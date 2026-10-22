@@ -62,6 +62,9 @@ struct apple_ans_nvme_req {
  *               port has hardware CLKREQ# pinmux and REFCLK gating
  * @read_only: diagnostic host rejects media changes and optional feature setup
  * @primary_ns_writes: diagnostic exception for namespace 1 Write and Flush
+ * @protect_system_ns: namespaces other than 1 hold LLB/iBoot, syscfg, NVRAM
+ *                     and the effaceable storage: keep them read-only and
+ *                     refuse commands that can reach them
  */
 struct apple_ans_host {
 	u32 l1ss_ctl1;
@@ -72,6 +75,7 @@ struct apple_ans_host {
 	bool l1ss_enable;
 	bool read_only;
 	bool primary_ns_writes;
+	bool protect_system_ns;
 };
 
 /*
@@ -88,6 +92,8 @@ static const struct apple_ans_host apple_ans_host_s8003 = {
 	.rdy_timeout_ms = 5000,
 	.late_bus_master = true,
 	.sleep_stop = true,
+	/* j71t: 2 LLB/iBoot, 3 syscfg, 4 iPCB, 5 NVRAM, 6 effaceable storage */
+	.protect_system_ns = true,
 };
 
 /*
@@ -180,15 +186,30 @@ bool nvme_pci_apple_ans_match(struct pci_dev *pdev)
 	       nvme_pci_apple_ans_host_match(pdev);
 }
 
+static bool apple_ans_unlock_system_namespaces;
+module_param(apple_ans_unlock_system_namespaces, bool, 0444);
+MODULE_PARM_DESC(apple_ans_unlock_system_namespaces,
+	"Apple ANS: DANGEROUS. Allow commands that can change namespaces other than NSID 1 (LLB/iBoot, syscfg, NVRAM, effaceable storage) or the whole controller. Default N; boot-time only.");
+
 unsigned long nvme_pci_apple_ans_quirks(struct pci_dev *pdev)
 {
 	const struct of_device_id *match = nvme_pci_apple_ans_host_match(pdev);
 	const struct apple_ans_host *host = match ? match->data : NULL;
+	unsigned long quirks = 0;
 
-	/* Avoid automatic power-state programming during read-only bring-up. */
-	if (!host || !host->read_only)
+	if (!host)
 		return 0;
-	return NVME_QUIRK_READ_ONLY | NVME_QUIRK_NO_APST |
+	if (host->protect_system_ns) {
+		if (apple_ans_unlock_system_namespaces)
+			dev_warn(&pdev->dev,
+				 "Apple ANS: system namespaces UNLOCKED (nvme.apple_ans_unlock_system_namespaces=1)\n");
+		else
+			quirks |= NVME_QUIRK_SYSTEM_NS_RO;
+	}
+	/* Avoid automatic power-state programming during read-only bring-up. */
+	if (!host->read_only)
+		return quirks;
+	return quirks | NVME_QUIRK_READ_ONLY | NVME_QUIRK_NO_APST |
 		(host->primary_ns_writes ? NVME_QUIRK_PRIMARY_NS_WRITES : 0);
 }
 
