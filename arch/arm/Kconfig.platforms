@@ -159,6 +159,17 @@ config ARCH_RDA
 	help
 	  This enables support for the RDA Micro 8810PL SoC family.
 
+config ARCH_SPRD
+	bool "Spreadtrum/Unisoc 32-bit SoCs (SC7730/SC8830 \"shark\")"
+	depends on ARCH_MULTI_V7
+	select ARM_GIC
+	select HAVE_ARM_ARCH_TIMER
+	select SPRD_SC8830_INTC
+	select SPRD_SC8830_TIMER
+	help
+	  Support for the 32-bit Spreadtrum SC7730/SC8830 ("scx35"/"shark")
+	  family, e.g. the Samsung Galaxy Tab E 9.6 (SM-T560, gtelwifi).
+
 menuconfig ARCH_SUNPLUS
 	bool "Sunplus SoCs"
 	depends on ARCH_MULTI_V7
