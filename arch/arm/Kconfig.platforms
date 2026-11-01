@@ -170,6 +170,15 @@ config ARCH_SPRD
 	  Support for the 32-bit Spreadtrum SC7730/SC8830 ("scx35"/"shark")
 	  family, e.g. the Samsung Galaxy Tab E 9.6 (SM-T560, gtelwifi).
 
+config SPRD_RESTART
+	bool "Restart through the SC2723 PMIC watchdog"
+	depends on ARCH_SPRD
+	select SPRD_ADI
+	help
+	  Restart handler for the SC7730: leaves the boot mode for the
+	  bootloader ("reboot recovery" boots the recovery partition) and
+	  lets the PMIC watchdog reset the system, as the vendor kernel does.
+
 config SPRD_ADI
 	bool
 
