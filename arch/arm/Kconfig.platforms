@@ -179,6 +179,14 @@ config SPRD_RESTART
 	  bootloader ("reboot recovery" boots the recovery partition) and
 	  lets the PMIC watchdog reset the system, as the vendor kernel does.
 
+config SPRD_CLK_GATES
+	bool "SC7730 enable registers as gate clocks (bring-up glue)"
+	depends on ARCH_SPRD && COMMON_CLK
+	help
+	  The 32 enable bits of a gate register as clocks, for drivers that
+	  want an "enable" clock (sprd_serial on UART0 for Bluetooth).
+	  Stop-gap until there is a clock driver for the SC7730.
+
 config SPRD_SC2723_LDO
 	bool "SC2723 PMIC LDOs as regulators (bring-up glue)"
 	depends on ARCH_SPRD && REGULATOR
