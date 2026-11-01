@@ -170,6 +170,9 @@ config ARCH_SPRD
 	  Support for the 32-bit Spreadtrum SC7730/SC8830 ("scx35"/"shark")
 	  family, e.g. the Samsung Galaxy Tab E 9.6 (SM-T560, gtelwifi).
 
+config SPRD_ADI
+	bool
+
 menuconfig ARCH_SUNPLUS
 	bool "Sunplus SoCs"
 	depends on ARCH_MULTI_V7
