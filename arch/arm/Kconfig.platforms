@@ -179,6 +179,15 @@ config SPRD_RESTART
 	  bootloader ("reboot recovery" boots the recovery partition) and
 	  lets the PMIC watchdog reset the system, as the vendor kernel does.
 
+config SPRD_SC2723_LDO
+	bool "SC2723 PMIC LDOs as regulators (bring-up glue)"
+	depends on ARCH_SPRD && REGULATOR
+	select SPRD_ADI
+	help
+	  LDOs of the SC2723 PMIC, one device tree node each, switched and
+	  set over the ADI bus: the microSD card supply, later the camera
+	  rails.
+
 config SPRD_SC2723_PMIC
 	bool "SC2723 PMIC regmap and interrupts (bring-up glue)"
 	depends on ARCH_SPRD && OF
