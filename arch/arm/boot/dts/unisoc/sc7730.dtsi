@@ -168,7 +168,7 @@
 		 * (AON_APB EB0 bit 27) is switched with the power domain.
 		 */
 		gpu: gpu@60000000 {
-			compatible = "arm,mali-400";
+			compatible = "sprd,sc7730-mali", "arm,mali-400";
 			reg = <0x60000000 0x10000>;
 			interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>,
@@ -231,6 +231,8 @@
 			compatible = "snps,dwc2";
 			reg = <0x20200000 0x40000>;
 			interrupts = <GIC_SPI 55 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&ap_ahb_gates 4>;
+			clock-names = "otg";
 			dr_mode = "peripheral";
 			usb-role-switch;
 			role-switch-default-mode = "peripheral";
@@ -267,6 +269,8 @@
 			      <0x20d00000 0x8>;
 			reg-names = "sdhci", "clk-cfg", "ap-ahb";
 			interrupts = <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&ap_ahb_gates 9>;
+			clock-names = "ahb";
 			sprd,clk-parent-rates = <48000000 76800000 96000000 128000000>;
 			sprd,ahb-eb-bit = <9>;
 			sprd,ahb-rst-bit = <12>;
@@ -284,6 +288,8 @@
 			      <0x20d00000 0x8>;
 			reg-names = "sdhci", "clk-cfg", "ap-ahb";
 			interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&ap_ahb_gates 8>;
+			clock-names = "ahb";
 			sprd,clk-parent-rates = <26000000 256000000 312000000 384000000>;
 			sprd,clk-sel = <3>;	/* 384 MHz like the vendor */
 			sprd,clk-has-div;
@@ -371,8 +377,8 @@
 			compatible = "sprd,sc9836-uart";
 			reg = <0x70000000 0x100>;
 			interrupts = <GIC_SPI 2 IRQ_TYPE_LEVEL_HIGH>;
-			clocks = <&ext_26m>, <&ap_apb_gates 13>;
-			clock-names = "uart", "enable";
+			clocks = <&ap_apb_gates 13>, <&ext_26m>;
+			clock-names = "enable", "uart";
 			status = "disabled";
 		};
 
@@ -380,8 +386,8 @@
 			compatible = "sprd,sc9836-uart";
 			reg = <0x70100000 0x100>;
 			interrupts = <GIC_SPI 3 IRQ_TYPE_LEVEL_HIGH>;
-			clocks = <&ext_26m>;
-			clock-names = "uart";
+			clocks = <&ap_apb_gates 14>, <&ext_26m>;
+			clock-names = "enable", "uart";
 			status = "disabled";
 		};
 	};
