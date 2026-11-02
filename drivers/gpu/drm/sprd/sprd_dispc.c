@@ -691,6 +691,19 @@ static void sprd_dispc_shutdown(struct platform_device *pdev)
 	drm_atomic_helper_shutdown(platform_get_drvdata(pdev));
 }
 
+static int sprd_dispc_suspend(struct device *dev)
+{
+	return drm_mode_config_helper_suspend(dev_get_drvdata(dev));
+}
+
+static int sprd_dispc_resume(struct device *dev)
+{
+	return drm_mode_config_helper_resume(dev_get_drvdata(dev));
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(sprd_dispc_pm_ops, sprd_dispc_suspend,
+				sprd_dispc_resume);
+
 static const struct of_device_id sprd_dispc_of_match[] = {
 	{ .compatible = "sprd,sc7730-dispc" },
 	{ }
@@ -704,6 +717,7 @@ static struct platform_driver sprd_dispc_platform_driver = {
 	.driver = {
 		.name = "sprd-dispc",
 		.of_match_table = sprd_dispc_of_match,
+		.pm = pm_sleep_ptr(&sprd_dispc_pm_ops),
 	},
 };
 module_platform_driver(sprd_dispc_platform_driver);
