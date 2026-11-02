@@ -179,6 +179,19 @@ config SPRD_RESTART
 	  bootloader ("reboot recovery" boots the recovery partition) and
 	  lets the PMIC watchdog reset the system, as the vendor kernel does.
 
+config SPRD_SC2723_PMIC
+	bool "SC2723 PMIC regmap and interrupts (bring-up glue)"
+	depends on ARCH_SPRD && OF
+	select SPRD_ADI
+	select REGMAP
+	select REGMAP_IRQ
+	help
+	  The SC2723 PMIC as a regmap over the ADI bus, with its interrupt
+	  controller, for the mainline sc27xx RTC (RTC_DRV_SC27XX) and PMIC
+	  EIC (GPIO_PMIC_EIC_SPRD, power and volume down keys) drivers.
+	  Stand-in for spi-sprd-adi plus the sc27xx MFD, which do not know
+	  the SC7730/SC2723 yet.
+
 config SPRD_ADI
 	bool
 
