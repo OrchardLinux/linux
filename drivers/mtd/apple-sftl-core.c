@@ -107,9 +107,29 @@ static const struct sftl_geometry sftl_16gb = {
 	.degrade_remnants = true, .hidden_tail_type2 = true,
 };
 
+/*
+ * iPhone 5 (N42) 16 GB SanDisk PPN, 12H321 on the media: the P105 16 GB
+ * layout (same 12H321 FTL) with 1056 instead of 1064 blocks
+ * per CAU. Read-only. Only buses, caus, blocks and pages are measured
+ * (live ADT flash-controller0/disk). subblocks, vfl_first, bootstrap and
+ * lpages are NOT measured: they assume the P105 tail (two VFL blocks at
+ * the top, seven blocks between them and the last superblock) moves down
+ * with the block count and that the exported size is the same 16 GB. The
+ * loader checks each against the media (VFL header +12/+14, member list,
+ * context cursor) and refuses on a mismatch, logging the media's value.
+ */
+static const struct sftl_geometry sftl_16gb_n42 = {
+	.buses = 2, .caus = 2, .lanes = 4, .blocks = 1056, .pages = 256,
+	.subblocks = 1046, .vfl_pages = 128, .vfl_first = 1054,
+	.bootstrap = { 1055, 1054 }, .nr_bootstrap = 2,
+	.map_batch = 16,
+	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
+};
+
 static const struct sftl_geometry *const sftl_geometries[] = {
 	&sftl_64gb,
 	&sftl_16gb,
+	&sftl_16gb_n42,
 };
 
 struct sftl_run {
@@ -520,8 +540,13 @@ static int sftl_vfl_members(struct apple_sftl *sftl)
 		members[i].lane = row[2];
 		if (members[i].block < sftl->geo->vfl_first ||
 		    members[i].block >= sftl->geo->blocks ||
-		    members[i].lane >= sftl->geo->lanes || row[3])
+		    members[i].lane >= sftl->geo->lanes || row[3]) {
+			dev_dbg(sftl->ppn->dev,
+				"VFL member %u: block %u lane %u (%02x), profile expects blocks %u..%u\n",
+				i, members[i].block, members[i].lane, row[3],
+				sftl->geo->vfl_first, sftl->geo->blocks - 1);
 			return -EBADMSG;
+		}
 		for (j = 0; j < i; j++)
 			if (members[j].block == members[i].block && members[j].lane == members[i].lane)
 				return -EBADMSG;
@@ -672,8 +697,14 @@ static int sftl_vfl_load_refs(struct apple_sftl *sftl, struct sftl_vfl_scan *sca
 	 */
 	if (get_unaligned_le16(scan->sample + 10) != 16 ||
 	    get_unaligned_le16(scan->sample + 12) != sftl->geo->subblocks ||
-	    get_unaligned_le16(scan->sample + 14) != sftl->geo->subblocks)
+	    get_unaligned_le16(scan->sample + 14) != sftl->geo->subblocks) {
+		dev_dbg(sftl->ppn->dev,
+			"VFL header +10 %u, FTL superblocks %u, VFL superblocks %u; profile expects 16, %u\n",
+			get_unaligned_le16(scan->sample + 10),
+			get_unaligned_le16(scan->sample + 12),
+			get_unaligned_le16(scan->sample + 14), sftl->geo->subblocks);
 		return -EOPNOTSUPP;
+	}
 	for (lane = 0; lane < sftl->geo->lanes; lane++) {
 		const struct sftl_vfl_slot *table;
 		u16 ref = get_unaligned_le16(scan->sample + 0x200 + 32 * lane);
@@ -1052,6 +1083,9 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 	 */
 	if (cursor != sftl->geo->lpages || !map_records ||
 	    (native && map_records % sftl->geo->map_batch)) {
+		dev_dbg(sftl->ppn->dev,
+			"context covers %u logical pages in %u records (native %d); profile expects %u in batches of %u\n",
+			cursor, map_records, native, sftl->geo->lpages, sftl->geo->map_batch);
 		if (short_range)
 			return -EBADMSG;
 		/* A partial program or a native aggregate that lost its tail does
