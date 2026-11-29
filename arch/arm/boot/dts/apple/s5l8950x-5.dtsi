@@ -13,6 +13,56 @@
 / {
 	aliases {
 		serial0 = &uart6;
+		bluetooth0 = &bluetooth;
+		touchscreen0 = &touchscreen;
+		wifi0 = &wifi;
+	};
+
+	/*
+	 * Physical buttons and mute switch (ADT /buttons): active-low on SoC
+	 * GPIOs 0..4, identical layout to P105 (iPad mini 1).
+	 * Codes: KEY_HOMEPAGE 172, KEY_POWER 116, KEY_VOLUMEUP 115,
+	 * KEY_VOLUMEDOWN 114, EV_SW 5, SW_MUTE_DEVICE 14.
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		autorepeat;
+
+		home {
+			label = "Home";
+			gpios = <&gpio 0 1>;
+			linux,code = <172>;
+			debounce-interval = <20>;
+		};
+
+		hold {
+			label = "Hold";
+			gpios = <&gpio 1 1>;
+			linux,code = <116>;
+			debounce-interval = <20>;
+		};
+
+		volume-up {
+			label = "Volume Up";
+			gpios = <&gpio 2 1>;
+			linux,code = <115>;
+			debounce-interval = <20>;
+		};
+
+		volume-down {
+			label = "Volume Down";
+			gpios = <&gpio 3 1>;
+			linux,code = <114>;
+			debounce-interval = <20>;
+		};
+
+		ringer-switch {
+			label = "Ringer Switch";
+			gpios = <&gpio 4 1>;
+			linux,input-type = <5>;
+			linux,code = <14>;
+			debounce-interval = <50>;
+		};
 	};
 };
 
@@ -27,4 +77,352 @@
 
 &uart6 {
 	status = "okay";
+};
+
+&gpio {
+	/*
+	 * UART3 (Bluetooth): ADT function-tx = 0x0400 (pin 32), function-rts =
+	 * 0x0402 (pin 34), so TX=32, RX=33, RTS=34, CTS=35.
+	 */
+	uart3_pins: uart3-pins {
+		pins = "gpio32", "gpio33", "gpio34", "gpio35";
+		function = "periph";
+	};
+};
+
+/*
+ * The PMGR gates of the consumers below (s5l8950x.dtsi keeps every gate
+ * disabled until a board has a consumer for it).  Each consumer holds its
+ * gate from probe: I2C, SPI and HDQ enable their clock at probe, the
+ * LM3534 backlight enables the DWI's, and the UART3 serial port its own
+ * while the Bluetooth line discipline has it open.
+ */
+&i2c0_ps {
+	status = "okay";
+};
+
+&i2c1_ps {
+	status = "okay";
+};
+
+&spi1_ps {
+	status = "okay";
+};
+
+&uart3_ps {
+	status = "okay";
+};
+
+&uart5_ps {
+	status = "okay";
+};
+
+/*
+ * UART3: BCM4334 Bluetooth half (ADT uart3/bluetooth, "bluetooth,n88").
+ *   function-power_enable = PMU GPIO 8 (0x68 + 8 = 0x70)
+ *   function-bt_wake      = SoC GPIO 7 (0x0007)
+ * Patchram: "BCM4334B1 37.4 MHz Centennial Murata" -> brcm/BCM4334B0.hcd.
+ * local-bd-address is filled at boot by m1n1 via the bluetooth0 alias.
+ */
+&uart3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart3_pins>;
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "brcm,bcm4334-bt";
+		shutdown-gpios = <&pmu 8 0>;
+		device-wakeup-gpios = <&gpio 7 0>;
+		max-speed = <1500000>;
+		local-bd-address = [00 00 00 00 00 00];
+	};
+};
+
+/*
+ * Attach Wi-Fi WL_REG_ON (PMU GPIO 10 = reg 0x72) to the shared S5L8950X
+ * USB/HSIC PHY defined in s5l8950x.dtsi.
+ */
+&otgphy {
+	hsic-supply = <&wlan_reg_on>;
+};
+
+&soc {
+	/*
+	 * DWI power-state switch (PMGR device-clocks index 0x4d -> 0xf101134).
+	 * SPI1/UART3/UART5/I2C* power-state gates come from s5l8950x.dtsi.
+	 */
+	dwi_ps: dwi-ps@f101134 {
+		compatible = "apple,s5l8940x-pmgr-clk-gate";
+		#clock-cells = <0>;
+		reg = <0xf101134 0x4>;
+		clocks = <&refclk24mhz>;
+		clock-output-names = "dwi_ps";
+	};
+
+	/*
+	 * Touch 32768 Hz reference clock: PWM channel 2 (live ADT
+	 * /arm-io/pwm/grape-clk, reg = 2, default-hz = 32768; multi-touch
+	 * function-clock_enable = Cmwp).  PMGR gate is index 0x49 = 0xf101124.
+	 *
+	 * Note: the vibrator (live ADT /arm-io/pwm/vibrator, PWM ch 1,
+	 * default-hz = 32000, enable = SoC GPIO 95 = 0x0b07) shares this
+	 * 0x33500000 MMIO window and is deferred until PWM is split into a
+	 * shared provider.
+	 */
+	touchclk: touchclk@3500000 {
+		compatible = "apple,s5l8940x-pwm-clk";
+		#clock-cells = <0>;
+		reg = <0x3500000 0x1000>, <0xf101124 0x4>;
+		clocks = <&refclk24mhz>;
+		clock-output-names = "touchclk";
+		clock-frequency = <32768>;
+		apple,pwm-channel = <2>;
+	};
+
+	/*
+	 * Digital Wire Interface (live ADT /arm-io/dwi, version = 1): carries
+	 * 11-bit brightness commands to the external TI LM3534 backlight.
+	 */
+	dwi: dwi@f107000 {
+		compatible = "apple,s5l8950x-dwi", "apple,s5l8940x-dwi";
+		reg = <0xf107000 0x1000>;
+		clocks = <&dwi_ps>;
+		apple,dwi-version = <1>;
+	};
+
+	/*
+	 * I2C0: Dialog D1972 PMU (0x74), TI LM3534 backlight (0x63), plus
+	 * audio/gyro/tristar (deferred).  Confirmed from live 12H321 ADT.
+	 */
+	i2c0: i2c@3200000 {
+		compatible = "apple,s5l8940x-i2c";
+		reg = <0x3200000 0x1000>;
+		clock-frequency = <100000>;
+		interrupts = <18>;
+		clocks = <&i2c0_ps>;
+		clock-names = "i2c";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		pmu: pmu@74 {
+			compatible = "apple,pmu-d1972";
+			reg = <0x74>;
+			system-power-controller;
+			gpio-controller;
+			#gpio-cells = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/*
+			 * Live ADT multi-touch function-power_ana = 0x020c (LDO 12):
+			 * AppleD1972PMU LDO table (0x810ece34) gives en_reg = 0x22,
+			 * en_mask = 0x04.  Whether the scan also needs LDO 15 (0x22
+			 * bit 0x40), as on the iPad mini 1, is not known yet.
+			 */
+			touch_ana: touch_ana@22 {
+				compatible = "apple,pmu-pwrsw";
+				reg = <0x22>;
+				mask = <0x04>;
+				enable = <0x04>;
+			};
+
+			/*
+			 * Live ADT multi-touch function-power_ldo = 0x0213 (LDO 19):
+			 * AppleD1972PMU LDO table gives en_reg = 0x23, en_mask = 0x40.
+			 */
+			touch_ldo: touch_ldo@23 {
+				compatible = "apple,pmu-pwrsw";
+				reg = <0x23>;
+				mask = <0x40>;
+				enable = <0x40>;
+			};
+
+			/*
+			 * BCM4334 WL_REG_ON: live ADT wlan function-device_reset is
+			 * PMU GPIO 10 (0x68 + 10 = 0x72), bit 1 is output level.
+			 */
+			wlan_reg_on: wlan_reg_on@72 {
+				compatible = "apple,pmu-pwrsw";
+				reg = <0x72>;
+				mask = <0x02>;
+				enable = <0x02>;
+			};
+
+			/*
+			 * D1972 USB input current limit (register 0x3f, 10 mA/LSB
+			 * from 70 mA; VBUS online = 0x0a bit 6; sag = 0x03).
+			 * Log-only until apple_pmu_charger.armed=1.
+			 */
+			charger@3f {
+				compatible = "apple,pmu-d1972-charger";
+				reg = <0x3f>;
+			};
+		};
+
+		/*
+		 * External TI LM3534 display backlight (live ADT "backlight,lm3534",
+		 * using-LM3534 = 1): enable via I2C reg 0x10 bit 0, 11-bit
+		 * brightness via DWI block.
+		 */
+		backlight: lm3534@63 {
+			compatible = "apple,lm3534-backlight";
+			reg = <0x63>;
+			apple,dwi = <&dwi>;
+		};
+	};
+
+	/*
+	 * I2C1: motion sensors (LIS3DSH accelerometer @ 0x1d, AK8963 compass @ 0x0c).
+	 */
+	i2c1: i2c@3300000 {
+		compatible = "apple,s5l8940x-i2c";
+		reg = <0x3300000 0x1000>;
+		clock-frequency = <100000>;
+		interrupts = <19>;
+		clocks = <&i2c1_ps>;
+		clock-names = "i2c";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		accelerometer@1d {
+			compatible = "st,lis3dsh-accel";
+			reg = <0x1d>;
+		};
+
+		compass@c {
+			compatible = "asahi-kasei,ak8963";
+			reg = <0x0c>;
+		};
+	};
+
+	/*
+	 * SPI1: Gen1 Z2 multi-touch controller (live ADT multi-touch,n41;
+	 * AppleMultitouchN1SPI C1F57,1, Family 0x57, 25x10, 5000x8900, N42.mtprops).
+	 * GPIOs (port << 8 | pin):
+	 *   function-enable_cs = 0x0601 -> SoC GPIO 49
+	 *   function-reset     = 0x1c07 -> SoC GPIO 231
+	 *   ATTN interrupt     = 0xc9   -> SoC GPIO 201 (active-low)
+	 */
+	spi1: spi@2100000 {
+		compatible = "apple,s5l8940x-spi";
+		reg = <0x2100000 0x1000>;
+		interrupts = <29>;
+		clocks = <&spi1_ps>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		/*
+		 * The kernel boots the digitizer, as iOS 8.4.1's
+		 * AppleMultitouchN1SPI does.  firmware-name is the "Constructed
+		 * Firmware" of the C1F57,1 entry in the firmware's N42.mtprops.
+		 * The panel and prox calibration come from the boot loader
+		 * (ADT multi-touch-calibration and prox-calibration, copied
+		 * through the touchscreen0 alias).  The clock values are those
+		 * of the "AppleMultitouchSPI - C1,N41" personality: fll-mval
+		 * 6099, ref-clk-div-val 2, clk32-clock-enable-val 1.
+		 */
+		touchscreen: touch@0 {
+			compatible = "apple,n42-z2-multitouch";
+			reg = <0>;
+			spi-max-frequency = <5000000>;
+			generation = <1>;
+			firmware-name = "apple/z2-n42.bin";
+			apple,fll-mval = <0x17d3>;
+			apple,ref-clk-div-val = <2>;
+			apple,firmware-execute-address = <0x10003400>;
+			apple,calibration-address = <0x10009000>;
+			apple,scan-start-report = [9b 0b 0b 02];
+			hv-supply = <&touch_ana>;
+			core-supply = <&touch_ldo>;
+			reset-gpios = <&gpio 231 0>;
+			cs-gpios = <&gpio 49 0>;
+			irq-gpios = <&gpio 201 1>;
+			touchscreen-inverted-y;
+			clocks = <&touchclk>;
+		};
+	};
+
+	/*
+	 * UART5 as 1-wire HDQ for the TI bq27540 gas gauge (live ADT
+	 * uart5/gas-gauge, pin 44 = 0x0504, PMGR gate uart5_ps @ 0xf10110c).
+	 * Delete the disabled UART5 serial node from s5l8950x.dtsi so there
+	 * is no duplicate unit-address at @2a00000.
+	 */
+	/delete-node/ serial@2a00000;
+
+	/*
+	 * s5l8950x: the driver runs Apple's own HDQ transaction here (iBEC
+	 * and AppleHDQGasGaugeControl): 0xC0 for a 0, an echo check, 0xF9
+	 * threshold, hi-lo-hi 16-bit reads.
+	 */
+	battery: hdq@2a00000 {
+		compatible = "apple,s5l8950x-hdq-battery", "apple,s5l8940x-hdq-battery";
+		reg = <0x2a00000 0x1000>;
+		clocks = <&uart5_ps>;
+		status = "okay";
+	};
+
+	/*
+	 * EHCI host for BCM4334 B3 Murata Wi-Fi (M=HEIN m=6.9 V=m, 0a5c:bd1a,
+	 * centennial.trx + heineken-m-ms.txt) on HSIC port 4.
+	 * Port 2 (cellular baseband) is intentionally masked out.
+	 */
+	ehci: usb@6400000 {
+		compatible = "apple,s5l8950x-ehci", "apple,s5l8940x-ehci",
+			     "generic-ehci";
+		reg = <0x6400000 0x10000>;
+		interrupts = <12>;
+		phys = <&otgphy 1>;
+		phy-names = "usb";
+		apple,hsic-ports = <0x8>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		/*
+		 * brcm,bcm4329-fmac lets brcmfmac read local-mac-address from
+		 * this node; m1n1 fills it from the ADT's mac-address-wifi0
+		 * through the wifi0 alias (otherwise the NVRAM placeholder
+		 * 02:00:00:00:00:00 is the MAC).
+		 */
+		wifi: wifi@4 {
+			compatible = "usba5c,bd1a", "brcm,bcm4329-fmac";
+			reg = <4>;
+			/* Live ADT wlan: HOST_READY 0x0606 = 54, DEVICE_READY 0x0701 = 57 */
+			apple,host-ready-gpios = <&gpio 54 0>;
+			apple,device-ready-gpios = <&gpio 57 0>;
+		};
+	};
+
+	/*
+	 * Display pipeline (live AppleMobileCLCD: 640x1136, stride 2560, BGRA /
+	 * a8r8g8b8, PixelClock 102.6 MHz; lcd,pinot reset GPIO 202, LDO 13).
+	 * First-stage display uses framebuffer0 (simple-framebuffer) in
+	 * s5l8950x.dtsi; CLCD and MIPI-DSIM stay disabled until KMS bring-up.
+	 */
+	clcd: display-controller@a104000 {
+		compatible = "apple,s5l8950x-clcd", "apple,s5l8940x-clcd";
+		reg = <0xa104000 0x1000>, <0x9200000 0x1000>;
+		status = "disabled";
+	};
+
+	dsim: dsi@9500000 {
+		compatible = "apple,s5l8950x-mipi-dsim", "apple,s5l8940x-mipi-dsim",
+			     "samsung,mipi-dsim-1";
+		reg = <0x9500000 0x1000>;
+		interrupts = <41>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		apple,lanes = <4>;
+		status = "disabled";
+
+		panel@0 {
+			compatible = "apple,lcd-pinot";
+			reg = <0>;
+			status = "disabled";
+		};
+	};
 };
