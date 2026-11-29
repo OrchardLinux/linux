@@ -91,6 +91,8 @@ struct hx_touch_data {
     struct delayed_work lost_work;
     unsigned lost_frame;
     const char *firmware_name;
+    bool raw_packet;
+    u32 ref_clk_div;
     u32 execute_addr;
     u32 cal_addr;
     u32 fll_mval;
@@ -819,7 +821,7 @@ static int hx_touch_hbpp_upload(struct hx_touch_data *hxt, const u8 *packet,
 }
 
 static int hx_touch_hbpp_cal_data(struct hx_touch_data *hxt,
-				 const struct firmware *cal)
+				 const struct firmware *cal, u32 addr)
 {
 	const u8 ack[] = { 0x1a, 0xa1 };
 	u8 *pkt = hxt->tx_data;
@@ -832,7 +834,7 @@ static int hx_touch_hbpp_cal_data(struct hx_touch_data *hxt,
 		padded = ALIGN(len, 4);
 		put_unaligned_be32(0x18e13001, pkt);
 		put_unaligned_be16(padded / 4, pkt + 4);
-		hx_touch_hbpp_put32(pkt + 6, hxt->cal_addr + off);
+		hx_touch_hbpp_put32(pkt + 6, addr + off);
 		put_unaligned_be16(hx_touch_sum16(pkt + 4, 6), pkt + 10);
 
 		sum = 0;
@@ -926,7 +928,7 @@ static int hx_touch_n1_calibrate(struct hx_touch_data *hxt)
 		u32 addr, value;
 	} regs[] = {
 		{ 0x10003060, hxt->fll_mval },	/* FLL M value */
-		{ 0x1000305c, 0x20 },		/* reference clock divider */
+		{ 0x1000305c, hxt->ref_clk_div },		/* reference clock divider */
 		{ 0x10003058, 6 },
 		{ 0x10003000, 3 },		/* constant calibration */
 		{ 0x10003518, 1 },		/* clk32 enable */
@@ -1076,6 +1078,32 @@ static int hx_touch_n1_start_scan(struct hx_touch_data *hxt)
 	return 0;
 }
 
+/* The bootloader can supply per-unit calibration directly in the DT. */
+static int hx_touch_n42_cal(struct hx_touch_data *hxt, const char *prop,
+			    const char *name, u32 addr, size_t limit)
+{
+	struct device *dev = &hxt->spi->dev;
+	const struct firmware *file = NULL;
+	struct firmware blob = {};
+	int len, ret;
+
+	blob.data = of_get_property(dev->of_node, prop, &len);
+	if (blob.data && len > 0 && memchr_inv(blob.data, 0, len)) {
+		blob.size = len;
+	} else {
+		ret = firmware_request_nowarn(&file, name, dev);
+		if (ret)
+			return ret == -ENOENT ? 0 : ret;
+		blob = *file;
+	}
+	if (!blob.size || blob.size > limit)
+		ret = -EINVAL;
+	else
+		ret = hx_touch_hbpp_cal_data(hxt, &blob, addr);
+	release_firmware(file);
+	return ret;
+}
+
 static int hx_touch_n1_boot(struct hx_touch_data *hxt, const u8 *packet,
 			    size_t len, const struct firmware *cal)
 {
@@ -1107,9 +1135,17 @@ static int hx_touch_n1_boot(struct hx_touch_data *hxt, const u8 *packet,
 	ret = hx_touch_hbpp_upload(hxt, packet, len);
 	if (ret)
 		return ret;
-	/* P105 has no prox-calibration in its ADT. */
-	if (cal) {
-		ret = hx_touch_hbpp_cal_data(hxt, cal);
+	if (hxt->raw_packet) {
+		ret = hx_touch_n42_cal(hxt, "apple,z2-prox-cal-blob",
+				       "apple/z2-prox-cal.bin", 0x10009600, 128);
+		if (ret)
+			return ret;
+		ret = hx_touch_n42_cal(hxt, "apple,z2-cal-blob", "apple/z2-cal.bin",
+				       hxt->cal_addr, 0x600);
+		if (ret)
+			return ret;
+	} else if (cal) {
+		ret = hx_touch_hbpp_cal_data(hxt, cal, hxt->cal_addr);
 		if (ret)
 			return ret;
 	}
@@ -1133,6 +1169,25 @@ static void hx_touch_boot_work(struct work_struct *work)
 	ret = request_firmware(&fw, hxt->firmware_name, dev);
 	if (ret)
 		return;
+	if (hxt->raw_packet) {
+		ret = -EINVAL;
+		if (fw->size >= 20 && fw->size <= SZ_128K &&
+		    !memcmp(fw->data, "\x18\xe1\x30\x01", 4)) {
+			ret = hx_touch_power_on(hxt);
+			if (!ret) {
+				ret = hx_touch_n1_boot(hxt, fw->data, fw->size, NULL);
+				if (ret)
+					hx_touch_power_off(hxt);
+			}
+		}
+		release_firmware(fw);
+		if (ret) {
+			dev_err(dev, "touch controller boot failed: %pe\n", ERR_PTR(ret));
+			return;
+		}
+		packet = NULL;
+		goto ready;
+	}
 	len = hx_touch_decode_mtprops(fw, &packet);
 	release_firmware(fw);
 	if (len < 0) {
@@ -1162,6 +1217,7 @@ static void hx_touch_boot_work(struct work_struct *work)
 		goto release_cal;
 	}
 
+	ready:
 	mutex_lock(&hxt->mutex);
 	hxt->ready = 1;
 	hx_touch_read_all_reports(hxt);
@@ -1245,6 +1301,9 @@ static int hx_touch_spi_probe(struct spi_device *spi)
     if (device_get_match_data(&spi->dev)) {
         struct device_node *np = spi->dev.of_node;
 
+        hxt->raw_packet = of_device_is_compatible(np, "apple,n42-z2-multitouch");
+        hxt->ref_clk_div = 0x20;
+        of_property_read_u32(np, "apple,ref-clk-div-val", &hxt->ref_clk_div);
         if (of_property_read_string(np, "firmware-name", &hxt->firmware_name) ||
             of_property_read_u32(np, "apple,firmware-execute-address", &hxt->execute_addr) ||
             of_property_read_u32(np, "apple,calibration-address", &hxt->cal_addr) ||
@@ -1379,6 +1438,7 @@ static void hx_touch_spi_remove(struct spi_device *spi)
 static const bool hx_touch_n1 = true;
 
 static const struct of_device_id hx_touch_of_match[] = {
+    { .compatible = "apple,n42-z2-multitouch", .data = &hx_touch_n1 },
     { .compatible = "apple,p105-z2-multitouch", .data = &hx_touch_n1 },
     { .compatible = "apple,z2-multitouch" },
     { },
@@ -1386,6 +1446,7 @@ static const struct of_device_id hx_touch_of_match[] = {
 MODULE_DEVICE_TABLE(of, hx_touch_of_match);
 
 static const struct spi_device_id hx_touch_spi_ids[] = {
+	{ "n42-z2-multitouch" },
 	{ "p105-z2-multitouch" },
 	{ "z2-multitouch" },
 	{ }
