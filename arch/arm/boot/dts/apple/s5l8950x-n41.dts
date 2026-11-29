@@ -22,3 +22,8 @@
 		linux,initrd-end   = <0x88000000>;
 	};
 };
+
+/* No N41 has been tested, so keep NAND disabled until one is. */
+&nand {
+	status = "disabled";
+};

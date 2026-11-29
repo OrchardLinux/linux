@@ -79,6 +79,35 @@
 	status = "okay";
 };
 
+/*
+ * SanDisk 1Xnm64GeX2 PPN 1.5.5, 2 buses x 2 CAUs x 1056 blocks (12H321
+ * ADT flash-controller0/disk), driven read-only.  The boot chain lives in
+ * the same NAND (boot-from-nand 1), so nothing may write it blindly.
+ */
+&fmi0_ps {
+	status = "okay";
+};
+
+&fmi0_bch_ps {
+	status = "okay";
+};
+
+&fmi1_ps {
+	status = "okay";
+};
+
+&fmi1_bch_ps {
+	status = "okay";
+};
+
+&fmi_dll_ps {
+	status = "okay";
+};
+
+&nand {
+	status = "okay";
+};
+
 &gpio {
 	/*
 	 * UART3 (Bluetooth): ADT function-tx = 0x0400 (pin 32), function-rts =
