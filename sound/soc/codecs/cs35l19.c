@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Cirrus Logic CS35L19 boosted class-D speaker amplifier (iPad mini 1).
+ * Cirrus Logic CS35L19 boosted class-D speaker amplifier (iPad mini 1, iPhone 5).
  *
  * The CS35L19 is the CS35L33's sibling -- the register map matches it reset
  * value for reset value -- with Apple's power-on sequence, which is what this
@@ -152,6 +152,8 @@ static int cs35l19_power_on(struct cs35l19 *cs)
 	if (st2 & 0x01)
 		dev_warn(cs->dev, "still powered down after power-up (status %02x %02x): no MCLK?\n",
 			 st1, st2);
+	else
+		dev_info(cs->dev, "powered up (status %02x %02x)\n", st1, st2);
 
 	for (i = 0; i < 8; i++)
 		regmap_write(map, 0x23 + i, cfg[4 + i]);
@@ -404,5 +406,5 @@ static struct i2c_driver cs35l19_i2c_driver = {
 };
 module_i2c_driver(cs35l19_i2c_driver);
 
-MODULE_DESCRIPTION("Cirrus Logic CS35L19 speaker amplifier (iPad mini 1)");
+MODULE_DESCRIPTION("Cirrus Logic CS35L19 speaker amplifier (iPad mini 1, iPhone 5)");
 MODULE_LICENSE("GPL");
