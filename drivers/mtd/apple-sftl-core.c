@@ -78,6 +78,7 @@ struct sftl_geometry {
 	bool summary_sequences;	/* a summary may consume one sequence per chunk */
 	bool degrade_remnants;	/* a context block with an unknown base only blocks writes */
 	bool hidden_tail_type2;	/* iOS 9 writes the hidden tail as type 2, flag 1 */
+	bool equal_sequences;	/* replay a record that repeats the previous sequence */
 	bool lwvm_pieces;	/* serve scattered LwVM partitions as disks */
 };
 
@@ -125,7 +126,7 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.bootstrap = { 1055, 1054 }, .nr_bootstrap = 2,
 	.map_batch = 16,
 	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
-	.lwvm_pieces = true,
+	.lwvm_pieces = true, .equal_sequences = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -198,6 +199,7 @@ struct apple_sftl {
 	u8 stage_oob[APPLE_PPN_OOB_SIZE], move_oob[APPLE_PPN_OOB_SIZE];
 	struct mutex lock; /* serializes reads and the shared page buffer */
 	bool failed;
+	u32 nr_equal;	/* journal records that repeated the previous sequence */
 };
 
 static u32 sftl_stride(const struct apple_sftl *sftl)
@@ -1691,6 +1693,45 @@ static bool sftl_context_gap(const struct apple_sftl *sftl, const struct sftl_re
 		(journal->items[low + count - 1].stamp & SFTL_SEQUENCE) == next - 1;
 }
 
+/* The first sequence of the block that holds a record: the order iOS
+ * replays blocks in.
+ */
+static u64 sftl_record_head(const struct apple_sftl *sftl, const u8 *heads,
+			    const struct sftl_record *record)
+{
+	return sftl_sequence(heads + record->address / sftl_stride(sftl) * SFTL_META);
+}
+
+static bool sftl_record_after(const struct apple_sftl *sftl, const u8 *heads,
+			      const struct sftl_record *a, const struct sftl_record *b)
+{
+	u64 head_a = sftl_record_head(sftl, heads, a), head_b = sftl_record_head(sftl, heads, b);
+
+	return head_a > head_b || (head_a == head_b && a->address > b->address);
+}
+
+/*
+ * Records that share a sequence are put in the order iOS replays them:
+ * by the first sequence of their block, then by position in it, so the
+ * later block's record is applied last. sort() is not stable; the runs
+ * are short, so an insertion pass over the sorted array is enough.
+ */
+static void sftl_order_equal(const struct apple_sftl *sftl, const u8 *heads,
+			     struct sftl_records *journal)
+{
+	u32 i, j;
+
+	for (i = 1; i < journal->count; i++) {
+		struct sftl_record record = journal->items[i];
+		u64 sequence = record.stamp & SFTL_SEQUENCE;
+
+		for (j = i; j && (journal->items[j - 1].stamp & SFTL_SEQUENCE) == sequence &&
+			    sftl_record_after(sftl, heads, &journal->items[j - 1], &record); j--)
+			journal->items[j] = journal->items[j - 1];
+		journal->items[j] = record;
+	}
+}
+
 static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_records *journal)
 {
 	u64 floor = sftl->checkpoint_sequence, expected = floor + 1;
@@ -1800,14 +1841,20 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		}
 	}
 	sort(journal->items, journal->count, sizeof(*journal->items), sftl_record_compare, NULL);
+	if (sftl->geo->equal_sequences)
+		sftl_order_equal(sftl, heads, journal);
 	for (i = 0; i < journal->count; i++) {
 		const struct sftl_record *record = &journal->items[i];
+		const struct sftl_record *prev = i ? &journal->items[i - 1] : NULL;
 		u64 sequence = record->stamp & SFTL_SEQUENCE;
 
 		ret = -EBADMSG;
 		if (sequence == expected + 4 && sftl_take_torn(sftl, expected - 1))
 			expected = sequence;
-		if (sequence != expected++)
+		if (sftl->geo->equal_sequences && prev &&
+		    sequence == (prev->stamp & SFTL_SEQUENCE))
+			sftl->nr_equal++;
+		else if (sequence != expected++)
 			goto out;
 		/* Context and summary chunks, and padding, map nothing. */
 		if (sftl_kind(record) == 0x1f || sftl_kind(record) == 0x1c ||
