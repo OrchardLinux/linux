@@ -54,6 +54,8 @@ void apple_sftl_set_checkpoint_ops(struct apple_sftl *sftl,
 
 struct apple_sftl_info {
 	bool read_only;
+	bool unmeasured;	/* guessed profile: log what the load decided */
+	bool lwvm_pieces;	/* profile serves scattered LwVM partitions */
 	u32 logical_pages;
 	u32 disk_pages;
 	u32 nr_runs;

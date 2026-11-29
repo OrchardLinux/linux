@@ -13,10 +13,14 @@
 #include <linux/slab.h>
 
 #include "apple-sftl.h"
+#include "apple-sftl-lwvm.h"
 
 #define SFTL_BLOCK_NAME "apple-sftl"
 #define SFTL_DISK_MINORS 16
 #define SFTL_LOGICAL_BYTES 4096U
+#define SFTL_LAYOUT_RUNS 64U
+
+struct sftl_piece;
 
 struct sftl_disk {
 	struct apple_sftl *ftl;
@@ -27,30 +31,52 @@ struct sftl_disk {
 	unsigned int id;
 	bool dead;
 	bool writable;
+	struct sftl_piece *pieces[APPLE_SFTL_LWVM_MAX_PARTS];
+};
+
+/*
+ * An LwVM partition stored in scattered chunks, which the partition parser
+ * skips. Its own read-only disk reads the parent's pages through the chunk
+ * map, under the parent's lock and with its buffer. There is no write path.
+ */
+struct sftl_piece {
+	struct sftl_disk *parent;
+	struct blk_mq_tag_set tags;
+	struct gendisk *disk;
+	struct apple_sftl_lwvm_part part;
 };
 
 static DEFINE_IDA(sftl_disk_ids);
 static int sftl_major;
 
-/* The blocking queue and this lock keep the preallocated buffer exclusive. */
-static int sftl_read_request(struct sftl_disk *sftl, struct request *request)
+/*
+ * The blocking queue and this lock keep the preallocated buffer exclusive.
+ * A pieced partition passes its LwVM part: each 4 KiB page is looked up in
+ * the chunk map, so a request can cross chunks in any order.
+ */
+static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
+			     const struct apple_sftl_lwvm_part *part)
 {
 	struct req_iterator iterator;
 	struct bio_vec bvec;
 	u64 position = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
 	u32 cached = U32_MAX;
+	int ret;
 
 	rq_for_each_segment(bvec, request, iterator) {
 		unsigned int done = 0;
 
 		while (done < bvec.bv_len) {
-			u32 logical = position >> 12;
-			unsigned int offset = position & (SFTL_LOGICAL_BYTES - 1);
-			unsigned int length = min(bvec.bv_len - done,
-						  SFTL_LOGICAL_BYTES - offset);
+			u64 source = position;
+			unsigned int offset, length;
 			void *mapped;
-			int ret;
+			u32 logical;
 
+			if (part && apple_sftl_lwvm_map(part, position, &source))
+				return -EIO;
+			logical = source >> 12;
+			offset = source & (SFTL_LOGICAL_BYTES - 1);
+			length = min(bvec.bv_len - done, SFTL_LOGICAL_BYTES - offset);
 			if (logical != cached) {
 				ret = apple_sftl_read(sftl->ftl, logical, sftl->buffer);
 				if (ret)
@@ -157,7 +183,7 @@ static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 	} else if (req_op(request) == REQ_OP_WRITE) {
 		ret = sftl->writable ? sftl_write_request(sftl, request) : -EROFS;
 	} else {
-		ret = sftl_read_request(sftl, request);
+		ret = sftl_read_request(sftl, request, NULL);
 	}
 	memalloc_noio_restore(noio_flags);
 	mutex_unlock(&sftl->io_lock);
@@ -166,13 +192,216 @@ static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 	return BLK_STS_OK;
 }
 
+/* Reads only: anything else ends here and never reaches the FTL. */
+static blk_status_t sftl_piece_queue_rq(struct blk_mq_hw_ctx *hctx,
+					const struct blk_mq_queue_data *data)
+{
+	struct request *request = data->rq;
+	struct sftl_piece *piece = request->q->queuedata;
+	struct sftl_disk *sftl = piece->parent;
+	sector_t capacity = get_capacity(piece->disk);
+	unsigned int noio_flags;
+	int ret;
+
+	if (req_op(request) != REQ_OP_READ) {
+		blk_mq_start_request(request);
+		ret = req_op(request) == REQ_OP_WRITE ? -EROFS : -EOPNOTSUPP;
+		blk_mq_end_request(request, errno_to_blk_status(ret));
+		return BLK_STS_OK;
+	}
+	mutex_lock(&sftl->io_lock);
+	noio_flags = memalloc_noio_save();
+	blk_mq_start_request(request);
+	if (sftl->dead)
+		ret = -ENODEV;
+	else if (blk_rq_pos(request) > capacity ||
+		 blk_rq_sectors(request) > capacity - blk_rq_pos(request))
+		ret = -EIO;
+	else
+		ret = sftl_read_request(sftl, request, &piece->part);
+	memalloc_noio_restore(noio_flags);
+	mutex_unlock(&sftl->io_lock);
+	blk_mq_end_request(request, errno_to_blk_status(ret));
+	return BLK_STS_OK;
+}
+
 static const struct blk_mq_ops sftl_mq_ops = {
 	.queue_rq = sftl_queue_rq,
+};
+
+static const struct blk_mq_ops sftl_piece_mq_ops = {
+	.queue_rq = sftl_piece_queue_rq,
 };
 
 static const struct block_device_operations sftl_block_ops = {
 	.owner = THIS_MODULE,
 };
+
+/* Runs of disk chunks, "partition chunks@first disk chunk", 64 at most. */
+static void sftl_piece_layout(struct device *dev, const char *name,
+			      const struct apple_sftl_lwvm_part *part)
+{
+	unsigned int k = 0, runs = 0, used = 0;
+	char line[112];
+
+	while (k < part->nr_chunks) {
+		unsigned int first = k;
+
+		while (k + 1 < part->nr_chunks && part->chunk[k + 1] == part->chunk[k] + 1)
+			k++;
+		k++;
+		if (++runs > SFTL_LAYOUT_RUNS)
+			continue;
+		if (first + 1 == k)
+			used += scnprintf(line + used, sizeof(line) - used, " %u@%u", first,
+					  part->chunk[first]);
+		else
+			used += scnprintf(line + used, sizeof(line) - used, " %u-%u@%u", first,
+					  k - 1, part->chunk[first]);
+		if (used > sizeof(line) - 20 || k == part->nr_chunks ||
+		    runs == SFTL_LAYOUT_RUNS) {
+			dev_dbg(dev, "%s: chunks%s\n", name, line);
+			used = 0;
+		}
+	}
+	if (runs > SFTL_LAYOUT_RUNS)
+		dev_dbg(dev, "%s: %u more runs not shown\n", name, runs - SFTL_LAYOUT_RUNS);
+}
+
+static void sftl_add_piece(struct platform_device *pdev, struct sftl_disk *sftl,
+			   const struct apple_sftl_lwvm_part *part, unsigned int slot,
+			   bool layout)
+{
+	struct queue_limits limits = {
+		.logical_block_size = SECTOR_SIZE,
+		.physical_block_size = SFTL_LOGICAL_BYTES,
+		.max_hw_sectors = 128,
+	};
+	struct sftl_piece *piece;
+	struct gendisk *disk;
+	int ret;
+
+	piece = kzalloc(sizeof(*piece), GFP_KERNEL);
+	if (!piece) {
+		ret = -ENOMEM;
+		goto warn;
+	}
+	piece->parent = sftl;
+	piece->part = *part;
+	ret = blk_mq_alloc_sq_tag_set(&piece->tags, &sftl_piece_mq_ops, 8,
+				      BLK_MQ_F_SHOULD_MERGE | BLK_MQ_F_BLOCKING);
+	if (ret)
+		goto free_piece;
+	disk = blk_mq_alloc_disk(&piece->tags, &limits, piece);
+	if (IS_ERR(disk)) {
+		ret = PTR_ERR(disk);
+		goto free_tags;
+	}
+	piece->disk = disk;
+	/* No major and no minors: a dynamic device number, no partitions. */
+	disk->flags |= GENHD_FL_NO_PART;
+	disk->fops = &sftl_block_ops;
+	disk->private_data = piece;
+	snprintf(disk->disk_name, DISK_NAME_LEN, "applesftl%ulwvm%u", sftl->id, slot);
+	set_capacity(disk, (part->end - part->begin) >> SECTOR_SHIFT);
+	set_disk_ro(disk, true);
+	ret = device_add_disk(&pdev->dev, disk, NULL);
+	if (ret)
+		goto put_disk;
+	sftl->pieces[slot - 1] = piece;
+	dev_info(&pdev->dev, "%s: LwVM partition %u \"%s\" %pUb, read-only, %llu bytes in %u chunks of %u KiB\n",
+		 disk->disk_name, slot, part->name, part->guid, part->end - part->begin,
+		 part->nr_chunks, 1U << (part->chunk_shift - 10));
+	if (layout) {
+		dev_dbg(&pdev->dev, "%s: LwVM bytes %#llx-%#llx, attributes %#llx, %u map entries\n",
+			disk->disk_name, part->begin, part->end, part->attributes, part->mapped);
+		sftl_piece_layout(&pdev->dev, disk->disk_name, part);
+	}
+	return;
+
+put_disk:
+	put_disk(disk);
+free_tags:
+	blk_mq_free_tag_set(&piece->tags);
+free_piece:
+	kfree(piece);
+warn:
+	dev_warn(&pdev->dev, "LwVM partition %u \"%s\" not added: %d\n", slot, part->name, ret);
+}
+
+/*
+ * Give each scattered LwVM partition its own disk, on profiles that ask for
+ * it (the N42 one) and only on a read-only medium: a second view of a
+ * written disk would read stale pages. Every failure here leaves the main
+ * disk as it is.
+ */
+static void sftl_add_pieces(struct platform_device *pdev, struct sftl_disk *sftl,
+			    const struct apple_sftl_info *info)
+{
+	u64 media = (u64)info->disk_pages * SFTL_LOGICAL_BYTES;
+	struct apple_sftl_lwvm *lwvm;
+	unsigned int noio_flags, i;
+	u8 *header;
+	int ret = -ENOMEM;
+
+	if (!info->lwvm_pieces || sftl->writable)
+		return;
+	lwvm = kzalloc(sizeof(*lwvm), GFP_KERNEL);
+	header = kmalloc(SFTL_LOGICAL_BYTES, GFP_KERNEL);
+	if (!lwvm || !header)
+		goto out;
+	mutex_lock(&sftl->io_lock);
+	noio_flags = memalloc_noio_save();
+	ret = apple_sftl_read(sftl->ftl, 0, header);
+	if (!ret)
+		ret = apple_sftl_lwvm_decode(header, media, lwvm);
+	/* As the partition parser: a damaged header falls back to its copy
+	 * in the last page of the first chunk.
+	 */
+	if (ret == -EBADMSG) {
+		u32 copy = (1U << (apple_sftl_lwvm_chunk_shift(media) - 12)) - 1;
+
+		ret = apple_sftl_read(sftl->ftl, copy, header);
+		if (!ret)
+			ret = apple_sftl_lwvm_decode(header, media, lwvm);
+	}
+	memalloc_noio_restore(noio_flags);
+	mutex_unlock(&sftl->io_lock);
+	if (ret)
+		goto out;
+	for (i = 0; i < lwvm->nr_parts; i++) {
+		const struct apple_sftl_lwvm_part *part = &lwvm->parts[i];
+
+		if (part->pieced)
+			sftl_add_piece(pdev, sftl, part, i + 1, info->unmeasured);
+		else if (part->error && info->unmeasured)
+			dev_info(&pdev->dev, "LwVM partition %u \"%s\" not served: map error %d, %u entries for %u chunks\n",
+				 i + 1, part->name, part->error, part->mapped, part->nr_chunks);
+	}
+out:
+	if (ret && ret != -ENOENT && info->unmeasured)
+		dev_info(&pdev->dev, "LwVM header not decoded (%d), no pieced partitions\n", ret);
+	kfree(header);
+	kfree(lwvm);
+}
+
+/* Before the parent: their reads take its lock, buffer and FTL. */
+static void sftl_remove_pieces(struct sftl_disk *sftl)
+{
+	unsigned int i;
+
+	for (i = 0; i < APPLE_SFTL_LWVM_MAX_PARTS; i++) {
+		struct sftl_piece *piece = sftl->pieces[i];
+
+		if (!piece)
+			continue;
+		del_gendisk(piece->disk);
+		put_disk(piece->disk);
+		blk_mq_free_tag_set(&piece->tags);
+		kfree(piece);
+		sftl->pieces[i] = NULL;
+	}
+}
 
 static int sftl_disk_probe(struct platform_device *pdev)
 {
@@ -262,6 +491,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu\n",
 		 disk->disk_name, sftl->writable ? "read-write" : "read-only",
 		 info.disk_pages, info.sequence);
+	sftl_add_pieces(pdev, sftl, &info);
 	return 0;
 
 put_disk:
@@ -287,6 +517,7 @@ static void sftl_disk_remove(struct platform_device *pdev)
 	mutex_lock(&sftl->io_lock);
 	sftl->dead = true;
 	mutex_unlock(&sftl->io_lock);
+	sftl_remove_pieces(sftl);
 	/* del_gendisk freezes and drains the queue before the provider is freed. */
 	del_gendisk(sftl->disk);
 	put_disk(sftl->disk);

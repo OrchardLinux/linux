@@ -209,6 +209,7 @@ config MTD_PARTITIONED_MASTER
 config MTD_APPLE_SFTL
 	tristate "Apple PPN VFL/SwissPPNFTL translation"
 	depends on BLOCK
+	select CRC32
 	help
 	  Recover the logical block medium stored in Apple VFL/SwissPPNFTL
 	  metadata on the measured 64 GB and 16 GB Hynix PPN layouts. The
@@ -223,6 +224,11 @@ config MTD_APPLE_SFTL
 	  H2FMI supplies this operation for packages whose geometry
 	  validates. Providers without a qualified erase operation return
 	  ENOSPC when their supply of blank blocks runs out.
+
+	  On the iPhone 5 (N42) layout, which is read-only, every LwVM
+	  partition that is stored in scattered chunks, and so is skipped by
+	  the LwVM partition parser, becomes a read-only disk of its own,
+	  applesftl<N>lwvm<P>. The other layouts are unchanged.
 
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS
