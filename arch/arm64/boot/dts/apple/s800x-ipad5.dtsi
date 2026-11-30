@@ -291,6 +291,24 @@
 			regulator-name = "touch-analog";
 		};
 
+		/*
+		 * Touch ID supplies. ADT mesa function-mesa_pwr is pmuL(0x307)
+		 * (LDO 7) and function-mesa_pwr1v8 is pmuL(0x30f) (LDO 15) on
+		 * all four boards; the D2365 LDO table puts their enable bits
+		 * at bit 0 of 0x312 and 0x319.
+		 */
+		mesa_3v0: regulator@312 {
+			compatible = "apple,d2365-mesa-ldo";
+			reg = <0x312 0x1>;
+			regulator-name = "mesa-3v0";
+		};
+
+		mesa_1v8: regulator@319 {
+			compatible = "apple,d2365-mesa-ldo";
+			reg = <0x319 0x1>;
+			regulator-name = "mesa-1v8";
+		};
+
 		pmu_adc: adc@4000 {
 			compatible = "apple,d2365-adc";
 			reg = <0x4000 0x14a>;
@@ -406,6 +424,31 @@
 		/* ADT spkr-gain-db: -3.0 dB */
 		cirrus,speaker-max-gain = <(-300)>;
 		#sound-dai-cells = <0>;
+	};
+};
+
+/* ADT /arm-io/spi2/mesa, the same on all four boards */
+&spi2 {
+	/* ADT function-spi_cs0 is null: the controller drives CS itself. */
+	status = "okay";
+
+	mesa: biosensor@0 {
+		compatible = "apple,s8000-mesa";
+		reg = <0>;
+		/* ADT spi-frequency 0x7a1200 */
+		spi-max-frequency = <8000000>;
+		/* Apple's Mesa driver uses clock phase 3: CPHA plus CFG[20]. */
+		spi-cpha;
+		apple,s8000-spi-clock-phase = <3>;
+		/* ADT reg +16 = 20 ns; Apple rounds this up to 1 us. */
+		spi-cs-setup-delay-ns = <1000>;
+		spi-cs-hold-delay-ns = <1000>;
+		vdd-3v0-supply = <&mesa_3v0>;
+		vdd-1v8-supply = <&mesa_1v8>;
+		/* ADT power-off-delay 0x3e8 */
+		apple,power-off-delay-ms = <1000>;
+		/* ADT interrupt-parent gpio, interrupts [44 3]. */
+		interrupts-extended = <&pinctrl_ap 44 IRQ_TYPE_EDGE_BOTH>;
 	};
 };
 
