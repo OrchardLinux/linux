@@ -10,9 +10,30 @@
 
 #include "s800-0-3-common.dtsi"
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/apple-aic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 
 / {
 	chassis-type = "tablet";
+
+	/*
+	 * Secure Enclave (ADT /arm-io/sep, the same on all four boards); the
+	 * driver remains inert without sep_a9.enable=1. The S8003 boards add
+	 * their compatible. "tz" (arm-io + 0x480) and "fuse-lock" (AP fuse
+	 * word 1) are the same on S8000 and S8003.
+	 */
+	sep: sep@20da00000 {
+		compatible = "apple,s8000-sep";
+		reg = <0x2 0x0da00000 0x0 0x10000>,
+		      <0x2 0x00000480 0x0 0x18>,
+		      <0x2 0x102bc004 0x0 0x4>;
+		reg-names = "sep", "tz", "fuse-lock";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 99 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 98 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 101 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 100 IRQ_TYPE_LEVEL_HIGH>;
+	};
 
 	aliases {
 		als0 = &als;
@@ -160,6 +181,11 @@
 
 &ps_dp {
 	apple,always-on;
+};
+
+/* sepOS owns its power state once booted: never let Linux write it. */
+&ps_sep {
+	apple,no-auto-pm;
 };
 
 &i2c0 {
