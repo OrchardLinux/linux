@@ -377,6 +377,8 @@
 		 */
 		touchscreen: touch@0 {
 			compatible = "apple,n42-z2-multitouch";
+			spi-cs-setup-delay-ns = <10000>;
+			spi-cs-hold-delay-ns = <10000>;
 			reg = <0>;
 			spi-max-frequency = <5000000>;
 			generation = <1>;
