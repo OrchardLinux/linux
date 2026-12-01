@@ -215,6 +215,21 @@ struct s5l_dir {
 	bool running;
 };
 
+/* N42 speaker wiring. Snapshot at PCM open, before formats are negotiated. */
+enum n42_speaker_frame {
+	N42_MCA_2X32,
+	N42_MCA_8X16,
+	N42_AMP_8X16,
+};
+
+static unsigned int speaker_frame;
+module_param(speaker_frame, uint, 0644);
+MODULE_PARM_DESC(speaker_frame, "N42: 0=MCA clocks 2x32, 1=MCA clocks 8x16, 2=amp clocks 8x16");
+
+static bool mclk_from_nco;
+module_param(mclk_from_nco, bool, 0644);
+MODULE_PARM_DESC(mclk_from_nco, "N42: use NCO2 for amp MCLK instead of the I2S2 idle MCLK output");
+
 struct s5l_audio {
 	struct device *dev;
 	const struct s5l_variant *v;
@@ -226,6 +241,9 @@ struct s5l_audio {
 	struct s5l_dir dir[2];		/* SNDRV_PCM_STREAM_PLAYBACK, _CAPTURE */
 	bool has_capture;		/* I2S0 with apple,capture-dma-channel */
 	unsigned int width;		/* bytes per sample */
+	unsigned int channels;
+	enum n42_speaker_frame frame;
+	bool nco_mclk;
 	unsigned int rate;
 	unsigned int port_rate;		/* I2S0: the rate it runs at, 0 = stopped */
 	bool mclk_on;			/* I2S0: the codec has MCLK */
@@ -361,20 +379,37 @@ static int s5l_mclk_enable(struct clk_hw *hw)
 {
 	struct s5l_audio *a = mclk_to_audio(hw);
 	unsigned int port = a->v->mclk_port;
+	u32 val;
 	int ret;
 
-	ret = s5l_nco_set(a, port, S5L_MCLK_HZ);
-	if (ret)
-		return ret;
 	writel(0, a->acs + AE2_LANE(port));
 	s5l_mcs_set(a, port, mcs_mclk);
-	/* what iOS's configure writes: TXCON bit 7 = MCLK/BCLK ratio 1 */
-	writel(1, a->i2s + I2S_STATUS);
-	writel(0x03000081, a->i2s + I2S_TXCON);
-	writel(0x1000, a->i2s + I2S_RXCON);
-	writel(0, a->i2s + I2S_TXCOM);
-	writel(0, a->i2s + I2S_RXCOM);
-	writel(1, a->i2s + I2S_CLKCON);
+	if (a->v->nco_a6 && !a->nco_mclk) {
+		/* SamsungI2S_setExternalMCLKRequest + its idle path: v3,
+		 * 24 MHz nclk / 2. TX and RX stay idle while MCK is routed.
+		 */
+		writel(0, a->i2s + I2S_TXCOM);
+		writel(0, a->i2s + I2S_RXCOM);
+		writel(0x134, a->i2s + I2S_CLKCON);
+		ret = readl_poll_timeout_atomic(a->i2s + I2S_CLKCON, val,
+						val & BIT(1), 1, 1000);
+		if (ret) {
+			dev_err(a->dev, "I2S2 idle MCLK timeout, CLKCON=%08x\n", val);
+			writel(I2S_CLKCON_STOP, a->i2s + I2S_CLKCON);
+			return ret;
+		}
+	} else {
+		ret = s5l_nco_set(a, port, S5L_MCLK_HZ);
+		if (ret)
+			return ret;
+		/* what iOS's configure writes: TXCON bit 7 = MCLK/BCLK ratio 1 */
+		writel(1, a->i2s + I2S_STATUS);
+		writel(0x03000081, a->i2s + I2S_TXCON);
+		writel(0x1000, a->i2s + I2S_RXCON);
+		writel(0, a->i2s + I2S_TXCOM);
+		writel(0, a->i2s + I2S_RXCOM);
+		writel(1, a->i2s + I2S_CLKCON);
+	}
 	writel(1, a->sw + SW2_PIN_MCK(a->v->amp_pin));
 	s5l_dump(a, "MCLK on", DUMP_I2S);
 	return 0;
@@ -386,7 +421,8 @@ static void s5l_mclk_disable(struct clk_hw *hw)
 
 	writel(0, a->sw + SW2_PIN_MCK(a->v->amp_pin));
 	writel(0x34, a->i2s + I2S_CLKCON);
-	s5l_nco_set(a, a->v->mclk_port, 0);
+	if (!a->v->nco_a6 || a->nco_mclk)
+		s5l_nco_set(a, a->v->mclk_port, 0);
 }
 
 static unsigned long s5l_mclk_recalc_rate(struct clk_hw *hw, unsigned long parent)
@@ -538,16 +574,27 @@ static int s5l_mca_configure(struct s5l_audio *a)
 	 * iOS asks for DMA at 4 words left (the low byte); 16 gives the
 	 * CDMA ~170 us instead of ~40 to answer, and costs nothing
 	 */
-	writel(0x002f0010, a->mca + MCA_TX_FIFO_CFG);
-	writel(0x002f0004, a->mca + MCA_RX_FIFO_CFG);
+	if (a->frame == N42_MCA_2X32) {
+		writel(0x002f0010, a->mca + MCA_TX_FIFO_CFG);
+		writel(0x002f0004, a->mca + MCA_RX_FIFO_CFG);
+	} else {
+		/* AppleAE2MCA at 48 kHz: 24 words/channel for S16. */
+		writel(((24 * a->channels - 1) << 16) | 4, a->mca + MCA_TX_FIFO_CFG);
+		writel(0x005f0004, a->mca + MCA_RX_FIFO_CFG);
+	}
 	writel(0, a->mca + MCA_TX_MODE);
-	writel(3, a->mca + MCA_TX_SLOTS);
-	writel(3, a->mca + MCA_RX_SLOTS);
-	writel(0x208, a->mca + MCA_TX_CFG);
+	writel(BIT(a->channels) - 1, a->mca + MCA_TX_SLOTS);
+	writel(a->frame == N42_MCA_2X32 ? 3 : 15, a->mca + MCA_RX_SLOTS);
+	writel(a->frame == N42_AMP_8X16 ? 0x108 : 0x208, a->mca + MCA_TX_CFG);
 	writel(0x10a, a->mca + MCA_RX_CFG);
 	writel(1, a->mca + MCA_CTL);
 	writel(0xb0003000, a->mca + MCA_STATUS);
-	writel(0x0f401007, a->mca + MCA_FRAME);
+	/* N42 12H321 0x80cf0a44 with the board descriptor. */
+	if (a->frame == N42_MCA_2X32)
+		writel(0x0f401007, a->mca + MCA_FRAME);
+	else
+		writel(a->frame == N42_AMP_8X16 ? 0x0f107002 : 0x0f107007,
+		       a->mca + MCA_FRAME);
 	return 0;
 }
 
@@ -558,17 +605,37 @@ static int s5l_port_prepare(struct s5l_audio *a)
 	/* MCA0 from its own NCO at 128 fs (MCLK = 2 x BCLK, 64 BCLKs a frame) */
 	writel(0, a->acs + AE2_LANE(AE2_MCA0));
 	s5l_mcs_set(a, AE2_MCA0, mcs_mca);
-	ret = s5l_nco_set(a, S5L_NCO_MCA0, 128 * a->rate);
-	if (ret)
-		return ret;
+	if (a->frame != N42_AMP_8X16) {
+		unsigned int ratio = a->frame == N42_MCA_8X16 ? 256 : 128;
+
+		ret = s5l_nco_set(a, S5L_NCO_MCA0, ratio * a->rate);
+		if (ret)
+			return ret;
+	}
 	ret = s5l_mca_configure(a);
 	if (ret)
 		return ret;
 	/* the amps' pin group: MCA0's frame clocks and data */
-	writel(SW2_PIN_MCA0_MASTER, a->sw + SW2_PIN(a->v->amp_pin));
+	if (a->frame == N42_AMP_8X16) {
+		/* TX data to pin2; take frame clocks from the first amp. */
+		writel(0xf000, a->sw + SW2_PIN(a->v->amp_pin));
+		writel(2, a->sw + 0x24);
+	} else {
+		if (a->v->nco_a6)
+			writel(0, a->sw + 0x24);
+		writel(SW2_PIN_MCA0_MASTER, a->sw + SW2_PIN(a->v->amp_pin));
+	}
 	/* the PCM holds MCA's power state; MCLK comes later, with the amp */
 	s5l_dump(a, "prepare", DUMP_MCA);
 	return 0;
+}
+
+static void n42_speaker_close(struct s5l_audio *a)
+{
+	writel(0, a->sw + SW2_PIN(a->v->amp_pin));
+	writel(0, a->sw + 0x24);
+	if (a->frame != N42_AMP_8X16)
+		s5l_nco_set(a, S5L_NCO_MCA0, 0);
 }
 
 /* the DMA fills the FIFO, then the port starts (playback only here) */
@@ -707,7 +774,7 @@ static const struct snd_pcm_hardware s5l_pcm_hw = {
 		 SNDRV_PCM_RATE_48000,
 	.rate_min = 32000,
 	.rate_max = 48000,
-	.channels_min = 2,
+	.channels_min = 1,
 	.channels_max = 2,
 	.buffer_bytes_max = 512 * 1024,
 	.period_bytes_min = 256,
@@ -745,6 +812,23 @@ static int s5l_pcm_open(struct snd_soc_component *component,
 	ret = snd_pcm_hw_constraint_mask64(rt, SNDRV_PCM_HW_PARAM_FORMAT, a->v->formats);
 	if (ret < 0)
 		return ret;
+	if (a->v->nco_a6) {
+		a->frame = READ_ONCE(speaker_frame);
+		if (a->frame > N42_AMP_8X16)
+			return -EINVAL;
+		a->nco_mclk = READ_ONCE(mclk_from_nco);
+	}
+	if (a->frame != N42_MCA_2X32) {
+		ret = snd_pcm_hw_constraint_mask64(rt, SNDRV_PCM_HW_PARAM_FORMAT,
+						   SNDRV_PCM_FMTBIT_S16_LE);
+		if (ret < 0)
+			return ret;
+		ret = snd_pcm_hw_constraint_single(rt, SNDRV_PCM_HW_PARAM_RATE, 48000);
+	} else {
+		ret = snd_pcm_hw_constraint_single(rt, SNDRV_PCM_HW_PARAM_CHANNELS, 2);
+	}
+	if (ret < 0)
+		return ret;
 	ret = clk_prepare_enable(a->port_clk);
 	if (ret)
 		return ret;
@@ -776,6 +860,7 @@ static int s5l_pcm_hw_params(struct snd_soc_component *component,
 	/* the port's: the same for both directions (symmetric_rate) */
 	a->width = params_width(params) / 8;
 	a->rate = params_rate(params);
+	a->channels = params_channels(params);
 	d->period_bytes = params_period_bytes(params);
 	d->periods = params_periods(params);
 	return 0;
@@ -828,6 +913,12 @@ static int s5l_pcm_trigger(struct snd_soc_component *component,
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		spin_lock_irqsave(&a->lock, flags);
 		d->ticks = 0;
+		if (a->v->nco_a6)
+			dev_info(a->dev, "speaker start frame=%u rate=%u channels=%u width=%u MCA=%08x route=%x/%x/%x\n",
+				 a->frame, a->rate, a->channels, a->width * 8,
+				 readl(a->mca + MCA_FRAME),
+				 readl(a->sw + SW2_PIN(2)), readl(a->sw + 0x24),
+				 readl(a->sw + SW2_PIN_MCK(2)));
 		ret = s5l_dma_start(d, d->last_period);
 		if (!ret) {
 			a->v->port_start(a, d->capture);
@@ -888,7 +979,7 @@ static struct snd_soc_dai_driver s5l_dai = {
 	.name = "s5l-mca0",
 	.playback = {
 		.stream_name = "MCA0 Playback",
-		.channels_min = 2,
+		.channels_min = 1,
 		.channels_max = 2,
 		.rates = SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
 			 SNDRV_PCM_RATE_48000,
@@ -935,6 +1026,29 @@ static int s5l_card_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+static int n42_speaker_hw_params(struct snd_pcm_substream *ss,
+				 struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(ss);
+	struct s5l_audio *a = snd_soc_component_get_drvdata(snd_soc_rtd_to_cpu(rtd, 0)->component);
+	struct snd_soc_dai *amp = snd_soc_rtd_to_codec(rtd, 0);
+	bool narrow = a->frame != N42_MCA_2X32;
+	int ret;
+
+	/* Release any inherited pin clocks before the codec can drive them. */
+	writel(0, a->sw + SW2_PIN(a->v->amp_pin));
+	ret = snd_soc_dai_set_fmt(amp, SND_SOC_DAIFMT_DSP_A |
+			(a->frame == N42_AMP_8X16 ? SND_SOC_DAIFMT_CBP_CFP :
+						    SND_SOC_DAIFMT_CBC_CFC));
+	if (ret)
+		return ret;
+	return snd_soc_dai_set_tdm_slot(amp, 0, 1, narrow ? 8 : 2, narrow ? 16 : 32);
+}
+
+static const struct snd_soc_ops n42_speaker_ops = {
+	.hw_params = n42_speaker_hw_params,
+};
+
 static int s5l_card_setup(struct s5l_audio *a, struct device *dev)
 {
 	struct device_node *np = a->dev->of_node;
@@ -964,6 +1078,10 @@ static int s5l_card_setup(struct s5l_audio *a, struct device *dev)
 	l->platforms = &a->platform;
 	l->num_platforms = 1;
 	l->init = a->v->card_init;
+	if (a->v->nco_a6) {
+		l->ops = &n42_speaker_ops;
+		l->ignore_pmdown_time = 1;
+	}
 	l->dai_fmt = a->v->dai_fmt;
 	l->playback_only = !a->has_capture;
 
@@ -1155,6 +1273,7 @@ static const struct s5l_variant s5l8950x_variant = {
 	.port_prepare = s5l_port_prepare,
 	.port_start = s5l_port_start,
 	.port_stop = s5l_port_stop,
+	.port_close = n42_speaker_close,
 	.mclk_port = 2,
 	.amp_pin = 2,
 	.nco_a6 = true,
