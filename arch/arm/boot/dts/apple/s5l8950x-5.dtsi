@@ -180,12 +180,16 @@
 	};
 
 	/*
-	 * Digital Wire Interface (live ADT /arm-io/dwi, version = 1): carries
-	 * 11-bit brightness commands to the external TI LM3534 backlight.
+	 * Digital Wire Interface (live ADT /arm-io/dwi@F700000, reg 0xf700000,
+	 * version = 1): carries 11-bit brightness commands to the external TI
+	 * LM3534 backlight.  iBoot leaves it set up (+0x00 = 1, +0x04 = 0x78)
+	 * with its last level in +0x14.  0xf107000 lies past the PMGR's range:
+	 * no level ever reached the LM3534, and once dark the panel never lit
+	 * again.
 	 */
-	dwi: dwi@f107000 {
+	dwi: dwi@f700000 {
 		compatible = "apple,s5l8950x-dwi", "apple,s5l8940x-dwi";
-		reg = <0xf107000 0x1000>;
+		reg = <0xf700000 0x1000>;
 		clocks = <&dwi_ps>;
 		apple,dwi-version = <1>;
 	};
