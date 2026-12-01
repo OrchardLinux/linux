@@ -70,4 +70,29 @@ void apple_sep_a9_bio_unregister(void *priv);
 void apple_sep_a9_bio_dirty(void);
 void apple_sep_a9_bio_sensor_ready(void);
 
+/*
+ * Shared mode: this boot serves the xART store of an installed iOS, so the
+ * templates in the SEP are iOS's.  Enrolling, deleting or saving one would
+ * seal them to keys iOS does not have.
+ */
+bool apple_sep_a9_xart_shared(void);
+
+/* The SBIO commands that enrol, delete or save a template. */
+static inline bool apple_sep_a9_sbio_changes_templates(u8 command)
+{
+	switch (command) {
+	case 0x03:
+	case 0x08:
+	case 0x2d:
+	case 0x37:
+	case 0x3c:
+	case 0x55:
+	case 0x57:
+	case 0x6c:
+		return true;
+	default:
+		return false;
+	}
+}
+
 #endif /* _APPLE_SEP_A9_INTERNAL_H */
