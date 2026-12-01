@@ -181,9 +181,7 @@
 	/*
 	 * The ADT's /buttons: hold GPIO 1, menu (Home) GPIO 0, volup 0x0701 =
 	 * 57, voldown 0x0703 = 59, ringerab 0x0602 = 50, all active low.  The
-	 * same codes as the mini's (p105ap.dts), and p105-keys does with them
-	 * what it does there: volume steps the iPad2 card's master, or, with
-	 * the side switch flipped, the backlight.
+	 * same key codes as the mini's.
 	 * The Smart Cover's hall-effect switch is PMU GPIO 14, an event of
 	 * the PMU's own interrupt controller -- not here yet.
 	 */
@@ -215,11 +213,15 @@
 			linux,code = <114>;
 			debounce-interval = <20>;
 		};
+	};
+
+	gpio-keys-switch {
+		compatible = "gpio-keys";
+
 		side-switch {
 			label = "Side Switch";
 			gpios = <&gpio 50 1>;
-			linux,input-type = <5>;
-			linux,code = <14>;
+			linux,code = <113>;	/* KEY_MUTE, held while on silent */
 			debounce-interval = <50>;
 		};
 	};
@@ -711,9 +713,11 @@
 					apple,wled-enables = <0x3f>;
 				};
 
-				/* The USB input limit, 0x3d.  The K93's charger
+				/*
+				 * The USB input limit, 0x3d. The K93's charger
 				 * node allows 2100 mA (usb-input-limit-max 0x834);
-				 * the driver writes nothing until armed. */
+				 * the driver is armed by default.
+				 */
 				charger@3d {
 					compatible = "apple,pmu-d1946-charger";
 					reg = <0x3d>;
