@@ -151,6 +151,15 @@
 			status = "disabled";
 		};
 
+		cpufreq: cpufreq@f800000 {
+			compatible = "apple,s5l8950x-cpufreq";
+			reg = <0x0f800000 0x1000>;
+			apple,pmgr = <&pmgr>;
+			apple,amc-high-values = <0x20400100 0x100010ff>;
+			clocks = <&refclk24mhz>;
+			status = "disabled";
+		};
+
 		/*
 		 * USB OTG gates (ADT usb-complex clock-gates; device-clocks
 		 * UPERF id 0x04 index 0x21, USB-OTG id 0x35 index 0x22, USBREG
