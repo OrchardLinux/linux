@@ -431,6 +431,7 @@
 			compatible = "cirrus,cs35l19";
 			reg = <0x40>;
 			reset-gpios = <&gpio 42 1>;
+			cirrus,independent-reset;
 			cirrus,keepalive-gpios = <&gpio 9 0>;
 			clocks = <&audio>;
 			clock-names = "mclk";
