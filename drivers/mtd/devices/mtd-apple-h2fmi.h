@@ -2,6 +2,7 @@
 #ifndef MTD_APPLE_H2FMI_H
 #define MTD_APPLE_H2FMI_H
 
+#include <linux/bitops.h>
 #include <linux/bits.h>
 #include <linux/math.h>
 #include <linux/errno.h>
@@ -92,13 +93,15 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 
 /*
  * Program and erase are offered only on the two P105 profiles they were
- * measured on. Any other accepted profile is read-only whatever the
- * platform compatible says.
+ * measured on, plus N42 (1056 blocks) when fenced writing is enabled.
+ * Any other accepted profile is read-only whatever the compatible says.
  */
 static inline bool h2fmi_geometry_writable(const struct h2fmi_geometry *g)
 {
 	return (g->caus == 2 && g->blocks == 1064) ||
-	       (g->caus == 8 && g->blocks == 2088);
+	       (g->caus == 8 && g->blocks == 2088) ||
+	       (IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE) &&
+		g->caus == 2 && g->blocks == 1056);
 }
 
 static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
@@ -112,8 +115,40 @@ static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
 	return 0;
 }
 
-/* SLC-view bootstrap members may occupy any of the last 32 blocks. */
-#define H2FMI_BOOTSTRAP_BLOCKS	32
+/* SLC-view bootstrap members may occupy any of the last 32 blocks on P105.
+ * On N42 (1056 blocks per CAU), blocks 1046..1053 hold the 8-block BFN tail
+ * (effaceable/NVRAM/syscfg/firm) and 1054..1055 hold the VFL.
+ */
+#define H2FMI_BOOTSTRAP_BLOCKS		32
+#define H2FMI_N42_BLOCKS		1056U
+#define H2FMI_N42_FTL_LIMIT		1046U
+
+/* Exclusive upper bound on physical blocks eligible for program or erase. */
+static inline u32 h2fmi_program_block_limit(const struct h2fmi_geometry *g)
+{
+	if (g->caus == 2 && g->blocks == H2FMI_N42_BLOCKS)
+		return H2FMI_N42_FTL_LIMIT;
+	return g->blocks > 2 ? g->blocks - 2 : 0;
+}
+
+static inline u32 h2fmi_erase_block_limit(const struct h2fmi_geometry *g)
+{
+	if (g->caus == 2 && g->blocks == H2FMI_N42_BLOCKS)
+		return H2FMI_N42_FTL_LIMIT;
+	return g->blocks > H2FMI_BOOTSTRAP_BLOCKS ?
+	       g->blocks - H2FMI_BOOTSTRAP_BLOCKS : 0;
+}
+
+static inline int h2fmi_program_row(const struct h2fmi_geometry *g,
+				    unsigned int cau, unsigned int block,
+				    unsigned int page, u32 *row)
+{
+	if (cau >= g->caus || block >= g->blocks || page >= g->pages)
+		return -EINVAL;
+	if (!block || block >= h2fmi_program_block_limit(g))
+		return -EPERM;
+	return h2fmi_page_row(g, cau, block, page, row);
+}
 
 /*
  * A single-row erase clears one block of one CAU: the row of its first
@@ -141,7 +176,7 @@ static inline int h2fmi_erase_row(const struct h2fmi_geometry *g,
 		return -EOPNOTSUPP;
 	if (cau >= g->caus || block >= g->blocks)
 		return -EINVAL;
-	if (!block || block >= g->blocks - H2FMI_BOOTSTRAP_BLOCKS)
+	if (!block || block >= h2fmi_erase_block_limit(g))
 		return -EPERM;
 	return h2fmi_page_row(g, cau, block, 0, row);
 }
@@ -183,6 +218,40 @@ static inline int h2fmi_page_status(u8 status)
 static inline bool h2fmi_raw_page_erased(u8 status, const u8 *raw)
 {
 	return status == PPN_ST_ERASED && !memchr_inv(raw, 0xff, H2FMI_PAGE_RAW);
+}
+
+/*
+ * SanDisk 1Xnm64GeX2 (N42, PPN 1.5.5) reports erased pages via status 0x49
+ * (iBEC 12H321 0xbff09908 and AppleSwissPPNFTL s_read.c 0x80dd52ba trust
+ * the status without scanning payload bytes), and isolated erased pages can
+ * show single-bit read disturb (observed once across >2,500 Flight 1 reads:
+ * 16,447/16,448 FF bytes on block 164 lane 0 page 0). Allow bounded erased-
+ * cell disturb when clean_by_status is enabled, while still rejecting
+ * genuinely programmed or torn data that reports status 0x49.
+ */
+#define H2FMI_CLEAN_MAX_NON_FF_BYTES	8U
+#define H2FMI_CLEAN_MAX_ZERO_BITS	16U
+
+static inline bool h2fmi_raw_page_erased_bounded(u8 status, const u8 *raw,
+						 unsigned int max_non_ff,
+						 unsigned int max_zero_bits)
+{
+	unsigned int i, non_ff = 0, zero_bits = 0;
+
+	if (status != PPN_ST_ERASED)
+		return false;
+	if (!max_non_ff)
+		return !memchr_inv(raw, 0xff, H2FMI_PAGE_RAW);
+	for (i = 0; i < H2FMI_PAGE_RAW; i++) {
+		if (raw[i] == 0xff)
+			continue;
+		if (++non_ff > max_non_ff)
+			return false;
+		zero_bits += hweight8((u8)~raw[i]);
+		if (zero_bits > max_zero_bits)
+			return false;
+	}
+	return true;
 }
 
 /*
@@ -229,6 +298,135 @@ static inline void h2fmi_full_address(u32 row, u32 *addr0, u32 *addr1)
 static inline int h2fmi_program_status(u8 status)
 {
 	return (status & BIT(6)) && !(status & (BIT(0) | BIT(4))) ? 0 : -EIO;
+}
+
+/*
+ * CDMA, the SoC's DMA engine, as iBEC's h2fmi drives it for page data
+ * (N42 iBEC 12H321: drivers/apple/cdma/cdma.c dma_execute_cmd 0xbff01c60,
+ * dma_continue_async 0xbff01f8c, dma_int_handler 0xbff022dc, dma_cancel
+ * 0xbff02458; H2fmi_dma_iboot.c h2fmi_dma_execute_async 0xbff06c44).
+ * A channel is a 0x1000 window at channel * 0x1000; window 0 holds the
+ * channel clock words.
+ */
+#define CDMA_CLK_ON		0x00	/* write a channel's bit: clock on */
+#define CDMA_CLK_OFF		0x08	/* write a channel's bit: clock off */
+#define CDMA_CLK_STATUS		0x10
+#define CDMA_CH(ch)		(0x1000 * (ch))
+#define CDMA_CSR		0x00
+#define CDMA_DCR		0x04
+#define CDMA_DAR		0x08	/* the device FIFO, full bus address */
+#define CDMA_DBR		0x0c	/* bytes left */
+#define CDMA_MAR		0x10
+#define CDMA_CAR		0x14	/* bus address of the first command */
+#define CDMA_ERR		0x18
+#define CDMA_CSR_RUN		BIT(0)
+#define CDMA_CSR_ABORT		BIT(1)
+#define CDMA_CSR_HALT_IE	BIT(3)
+#define CDMA_CSR_STATE		(BIT(16) | BIT(17))
+#define CDMA_CSR_RUNNING	BIT(16)
+#define CDMA_CSR_ERROR		BIT(18)
+#define CDMA_CSR_HALTED		BIT(19)	/* the command list ran to its end */
+#define CDMA_CSR_CMD_IRQ	BIT(20)
+#define CDMA_CSR_CLEAR		(BIT(18) | BIT(19) | BIT(20))
+/* cdma-version 5: attribute 0xb in the CSR and in memory-to-device commands,
+ * 6 in device-to-memory commands (iBEC's per-channel defaults). */
+#define CDMA_ATTR_CSR		0xb
+#define CDMA_ATTR_TX		0xb
+#define CDMA_ATTR_RX		0x6
+#define CDMA_CSR_START		(CDMA_ATTR_CSR << 24 | CDMA_CSR_CLEAR | \
+				 CDMA_CSR_HALT_IE | CDMA_CSR_RUN)
+#define CDMA_DCR_TX		BIT(1)	/* memory to device */
+#define CDMA_CMD_MEM		0x3	/* a memory segment */
+#define CDMA_CMD_LAST		BIT(8)	/* halt after this segment */
+#define CDMA_CMD_SIZE		32
+#define CDMA_SEGMENT_MAX	0x1000000
+
+/* FMI data FIFO channels and request lines out of iBEC's table at
+ * 0xbff42c3c: FMI0 data 5/0 (meta 6/1), FMI1 data 7/2 (meta 8/3). */
+#define H2FMI_DMA_SECTOR	1024
+#define H2FMI_DMA_BODY		16384	/* sixteen sectors, burst 32 */
+/* h2fmi_wait_done (0xbff052d4) is (register, mask, value) and writes the
+ * value back; h2fmi_read_raw_page waits FMI +0xc for 2/2, then the channel. */
+#define H2FMI_DMA_TAIL		(H2FMI_PAGE_RAW - H2FMI_DMA_BODY)
+
+/* DCR: request line, word size and burst as dma_execute_cmd encodes them. */
+static inline int h2fmi_cdma_dcr(u32 req, u32 word, u32 burst, bool tx, u32 *dcr)
+{
+	u32 v;
+
+	if (req > 0x3f)
+		return -EINVAL;
+	switch (word) {
+	case 1:
+		v = 0x0;
+		break;
+	case 2:
+		v = 0x4;
+		break;
+	case 4:
+		v = 0x8;
+		break;
+	default:
+		return -EINVAL;
+	}
+	switch (burst) {
+	case 1:
+		break;
+	case 2:
+		v |= 0x10;
+		break;
+	case 4:
+		v |= 0x20;
+		break;
+	case 8:
+		v |= 0x30;
+		break;
+	case 16:
+		v |= 0x40;
+		break;
+	case 32:
+		v |= 0x50;
+		break;
+	default:
+		return -EINVAL;
+	}
+	*dcr = req << 16 | v | (tx ? CDMA_DCR_TX : 0);
+	return 0;
+}
+
+/*
+ * One memory segment and the halt command behind it, as dma_continue_async
+ * lays them out: next command, control, bus address, length.  cmds_bus is
+ * where the list itself sits.
+ */
+static inline int h2fmi_cdma_commands(__le32 *cmds, u32 cmds_bus, u32 addr,
+				      u32 len, bool tx)
+{
+	if (!len || len > CDMA_SEGMENT_MAX)
+		return -EINVAL;
+	cmds[0] = cpu_to_le32(cmds_bus + CDMA_CMD_SIZE);
+	cmds[1] = cpu_to_le32((tx ? CDMA_ATTR_TX : CDMA_ATTR_RX) << 24 |
+			      CDMA_CMD_LAST | CDMA_CMD_MEM);
+	cmds[2] = cpu_to_le32(addr);
+	cmds[3] = cpu_to_le32(len);
+	cmds[8] = cpu_to_le32(cmds_bus + 2 * CDMA_CMD_SIZE);
+	cmds[9] = 0;
+	return 0;
+}
+
+/* FMI +0x34: whole 1024-byte sectors, or one short sector of whole words. */
+static inline int h2fmi_data_size(u32 bytes, u32 *reg)
+{
+	if (!bytes || bytes & 3)
+		return -EINVAL;
+	if (bytes < H2FMI_DMA_SECTOR) {
+		*reg = bytes << 8 | 1;
+		return 0;
+	}
+	if (bytes % H2FMI_DMA_SECTOR || bytes / H2FMI_DMA_SECTOR > 0xff)
+		return -EINVAL;
+	*reg = H2FMI_DMA_SECTOR << 8 | bytes / H2FMI_DMA_SECTOR;
+	return 0;
 }
 
 #endif
