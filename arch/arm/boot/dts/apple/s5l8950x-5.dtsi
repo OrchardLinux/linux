@@ -459,3 +459,16 @@
 		};
 	};
 };
+
+/* The GPU: drivers/gpu/drm/apple-sgx, its microkernel out of the IPSW. */
+&gfx_sys_ps {
+	status = "okay";
+};
+
+&gfx_ps {
+	status = "okay";
+};
+
+&sgx {
+	status = "okay";
+};
