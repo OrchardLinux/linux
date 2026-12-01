@@ -1554,6 +1554,8 @@ struct sep_a9 {
 	 */
 	enum sep_gl_mode gl_mode;
 	struct file *gl_bdev;
+	struct mutex gl_io_lock;	/* gl_slot_buf and all I/O on gl_bdev */
+	u8 *gl_slot_buf;		/* SEP_GL_SLOT_SIZE bytes, page aligned */
 	loff_t gl_start;		/* byte offset of slot 0 on gl_bdev */
 	u32 gl_slots;
 	u32 gl_used;
@@ -2640,29 +2642,80 @@ static const char *sep_gl_fault_name(enum sep_gl_fault fault)
 	}
 }
 
-static int sep_gl_pread(struct file *bdev, loff_t pos, u8 *buf, size_t len)
-{
-	ssize_t n = kernel_read(bdev, buf, len, &pos);
+/* The store is read and written in the 4 KiB blocks iOS uses for it. */
+#define SEP_GL_BLOCK		0x1000
 
-	if (n < 0)
-		return n;
-	return n == len ? 0 : -EIO;
+/* The blocks that hold a record of @size payload bytes, from the slot start. */
+static u32 sep_gl_record_span(u32 size)
+{
+	return round_up(SEP_GL_HDR_LEN + size, SEP_GL_BLOCK);
 }
 
 /*
- * Read the record in @slot into @buf (SEP_GL_HDR_LEN + SEP_GL_MAX_PAYLOAD
- * bytes); the payload starts at SEP_GL_HDR_LEN.  The slot must still be what
- * xart-gl checked: nothing may change the file while Linux serves it.
+ * A slot buffer for sep_gl_submit(): whole pages from the direct map, so it
+ * is neither a vmalloc address nor unaligned for the controller.
  */
-static int sep_gl_read_slot(struct sep_a9 *sep, u32 slot, u8 *buf)
+static u8 *sep_gl_alloc_buf(void)
+{
+	return alloc_pages_exact(SEP_GL_SLOT_SIZE, GFP_KERNEL | __GFP_ZERO);
+}
+
+static void sep_gl_free_buf(u8 *buf)
+{
+	if (!buf)
+		return;
+	memzero_explicit(buf, SEP_GL_SLOT_SIZE);
+	free_pages_exact(buf, SEP_GL_SLOT_SIZE);
+}
+
+/*
+ * One synchronous bio, past the page cache: bdev_rw_virt() with the request
+ * flags left to the caller.  @pos and @len are multiples of 4 KiB and @data
+ * comes from sep_gl_alloc_buf().
+ */
+static int sep_gl_submit(struct block_device *bdev, loff_t pos, void *data,
+			 size_t len, blk_opf_t opf)
+{
+	struct bio_vec bv;
+	struct bio bio;
+	int ret;
+
+	if (WARN_ON_ONCE(is_vmalloc_addr(data) || !virt_addr_valid(data)))
+		return -EIO;
+	if (WARN_ON_ONCE(pos < 0 || !len || len > SEP_GL_SLOT_SIZE ||
+			 pos % SEP_GL_BLOCK || len % SEP_GL_BLOCK))
+		return -EIO;
+
+	bio_init(&bio, bdev, &bv, 1, opf);
+	bio.bi_iter.bi_sector = pos >> SECTOR_SHIFT;
+	bio_add_virt_nofail(&bio, data, len);
+	ret = submit_bio_wait(&bio);
+	bio_uninit(&bio);
+	return ret;
+}
+
+static int sep_gl_read(struct block_device *bdev, loff_t pos, u8 *buf,
+		       size_t len)
+{
+	return sep_gl_submit(bdev, pos, buf, len, REQ_OP_READ | REQ_SYNC);
+}
+
+/*
+ * Read the record in @slot into gl_slot_buf; the payload starts at
+ * SEP_GL_HDR_LEN.  The slot must still be what xart-gl checked: nothing may
+ * change the file while Linux serves it.
+ */
+static int sep_gl_read_slot(struct sep_a9 *sep, u32 slot)
 {
 	const struct sep_gl_hdr *hdr = &sep->gl_table[slot];
 	u8 raw[SEP_GL_HDR_LEN];
+	u8 *buf = sep->gl_slot_buf;
 	int ret;
 
-	ret = sep_gl_pread(sep->gl_bdev,
-			   sep->gl_start + (loff_t)slot * SEP_GL_SLOT_SIZE,
-			   buf, SEP_GL_HDR_LEN + hdr->size);
+	lockdep_assert_held(&sep->gl_io_lock);
+	ret = sep_gl_read(file_bdev(sep->gl_bdev),
+			  sep->gl_start + (loff_t)slot * SEP_GL_SLOT_SIZE,
+			  buf, sep_gl_record_span(hdr->size));
 	if (ret)
 		return ret;
 	sep_gl_pack(raw, hdr);
@@ -2695,19 +2748,19 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 	const struct sep_gl_hdr *hdr = NULL;
 	u8 uuid[SEP_GL_UUID_LEN] = { };
 	struct sep_ep *e;
-	u8 *buf;
+	u8 *buf = sep->gl_slot_buf;
 	u32 before, generation;
 	u16 reply_len = 0, served_len = 0;
 	u8 result = SEP_XART_RESULT_OK, ns;
 	bool get, locker_get, refuse, crc_ok = true, committed = false;
 	int slot = -1, ret = 0;
 
-	buf = kvmalloc(SEP_GL_HDR_LEN + SEP_GL_MAX_PAYLOAD, GFP_KERNEL);
-
+	/* Outside lock, and held until the slot buffer is cleared again. */
+	mutex_lock(&sep->gl_io_lock);
 	mutex_lock(&sep->lock);
 	if (!sep->xart_pending || sep->xart_stopped) {
 		mutex_unlock(&sep->lock);
-		kvfree(buf);
+		mutex_unlock(&sep->gl_io_lock);
 		return;
 	}
 	sep_xart_unpack(sep->xart_request, &request);
@@ -2727,9 +2780,7 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 	sep->xart_request = 0;
 	mutex_unlock(&sep->lock);
 
-	if (!buf) {
-		ret = -ENOMEM;
-	} else if (get || locker_get) {
+	if (get || locker_get) {
 		u8 type = get ? (ns ? SEP_GL_TYPE_SEP_XART : SEP_GL_TYPE_USER_XART) :
 				(ns ? SEP_GL_TYPE_SEP_LOCKER : SEP_GL_TYPE_USER_LOCKER);
 
@@ -2737,7 +2788,7 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 				   get ? NULL : uuid);
 		if (slot >= 0) {
 			hdr = &sep->gl_table[slot];
-			ret = sep_gl_read_slot(sep, slot, buf);
+			ret = sep_gl_read_slot(sep, slot);
 		}
 	} else if (refuse) {
 		result = crc_ok ? SEP_XART_RESULT_EROFS : SEP_XART_RESULT_EINVAL;
@@ -2836,9 +2887,8 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 
 	memzero_explicit(&request, sizeof(request));
 	memzero_explicit(uuid, sizeof(uuid));
-	if (buf)
-		memzero_explicit(buf, SEP_GL_HDR_LEN + SEP_GL_MAX_PAYLOAD);
-	kvfree(buf);
+	memzero_explicit(buf, SEP_GL_SLOT_SIZE);
+	mutex_unlock(&sep->gl_io_lock);
 }
 
 static void sep_xart_work(struct work_struct *work)
@@ -4345,7 +4395,8 @@ static int sep_find_named_ep(struct sep_a9 *sep, u32 name)
  * (unencrypted volume, no snapshots, one uncloned file in one extent).  The
  * start is in 512-byte sectors from the start of the block device.
  *
- * The device is opened for reading only and every slot is read and checked.
+ * The device is opened for reading only and every slot is read and checked,
+ * with direct I/O so that no page-cache copy of the store stays behind.
  * The store is accepted only if iOS would find nothing to repair in it, it
  * holds a SEP xART record, and two slots are free.  Otherwise the call fails
  * and nothing changes.  SEP_A9_XART_SHARED_RW is not implemented: this driver
@@ -4389,25 +4440,30 @@ static int sep_ctrl_xart_shared_select(struct sep_a9 *sep,
 		goto out;
 	}
 	table = kvcalloc(slots, sizeof(*table), GFP_KERNEL);
-	slot_buf = kvmalloc(SEP_GL_HDR_LEN + SEP_GL_MAX_PAYLOAD, GFP_KERNEL);
+	slot_buf = sep_gl_alloc_buf();
 	if (!table || !slot_buf) {
 		ret = -ENOMEM;
 		goto out;
 	}
 	for (i = 0; i < slots && fault == SEP_GL_OK; i++) {
 		loff_t pos = start + (loff_t)i * SEP_GL_SLOT_SIZE;
+		u32 span;
 
-		ret = sep_gl_pread(bdev, pos, slot_buf, SEP_GL_HDR_LEN);
+		ret = sep_gl_read(file_bdev(bdev), pos, slot_buf, SEP_GL_BLOCK);
 		if (ret)
 			goto out;
 		sep_gl_unpack(slot_buf, &table[i]);
 		fault = sep_gl_check_hdr(&table[i]);
 		if (fault != SEP_GL_OK || table[i].type == SEP_GL_TYPE_FREE)
 			continue;
-		ret = sep_gl_pread(bdev, pos + SEP_GL_HDR_LEN,
-				   slot_buf + SEP_GL_HDR_LEN, table[i].size);
-		if (ret)
-			goto out;
+		span = sep_gl_record_span(table[i].size);
+		if (span > SEP_GL_BLOCK) {
+			ret = sep_gl_read(file_bdev(bdev), pos + SEP_GL_BLOCK,
+					  slot_buf + SEP_GL_BLOCK,
+					  span - SEP_GL_BLOCK);
+			if (ret)
+				goto out;
+		}
 		fault = sep_gl_check_payload(&table[i],
 					     slot_buf + SEP_GL_HDR_LEN);
 	}
@@ -4421,6 +4477,8 @@ static int sep_ctrl_xart_shared_select(struct sep_a9 *sep,
 		ret = -EUCLEAN;
 		goto out;
 	}
+	/* Before the worker can see the buffer: it must never be cleared later. */
+	memzero_explicit(slot_buf, SEP_GL_SLOT_SIZE);
 
 	mutex_lock(&sep->lock);
 	ret = 0;
@@ -4441,9 +4499,12 @@ static int sep_ctrl_xart_shared_select(struct sep_a9 *sep,
 		sep->gl_used = sum.used;
 		sep->gl_max_generation = sum.max_generation;
 		sep->gl_table = table;
+		/* From here on the worker's, under gl_io_lock. */
+		sep->gl_slot_buf = slot_buf;
 		WRITE_ONCE(sep->gl_mode, SEP_GL_RO);
 		bdev = NULL;
 		table = NULL;
+		slot_buf = NULL;
 	}
 	mutex_unlock(&sep->lock);
 	if (!ret)
@@ -4452,9 +4513,7 @@ static int sep_ctrl_xart_shared_select(struct sep_a9 *sep,
 			 slots, sum.used, sum.max_generation);
 out:
 	mutex_unlock(&sep->cfg_lock);
-	if (slot_buf)
-		memzero_explicit(slot_buf, SEP_GL_HDR_LEN + SEP_GL_MAX_PAYLOAD);
-	kvfree(slot_buf);
+	sep_gl_free_buf(slot_buf);
 	kvfree(table);
 	if (bdev)
 		bdev_fput(bdev);
@@ -7230,6 +7289,7 @@ static int sep_probe(struct platform_device *pdev)
 	mutex_init(&sep->lock);
 	mutex_init(&sep->tx_lock);
 	mutex_init(&sep->cfg_lock);
+	mutex_init(&sep->gl_io_lock);
 	init_completion(&sep->gt_ev);
 	init_completion(&sep->arts_done);
 	init_completion(&sep->arts_load_done);
@@ -7398,8 +7458,13 @@ static void sep_remove(struct platform_device *pdev)
 			writel(SEP_WRAP_INBOX_IRQ | SEP_WRAP_OUTBOX_IRQ,
 			       sep->base + r->mirror_set);
 	}
+	mutex_lock(&sep->gl_io_lock);
 	if (sep->gl_bdev)
 		bdev_fput(sep->gl_bdev);
+	sep->gl_bdev = NULL;
+	sep_gl_free_buf(sep->gl_slot_buf);
+	sep->gl_slot_buf = NULL;
+	mutex_unlock(&sep->gl_io_lock);
 	kvfree(sep->gl_table);
 	/* Published OOL buffers stay allocated: the SEP may still use them. */
 }
