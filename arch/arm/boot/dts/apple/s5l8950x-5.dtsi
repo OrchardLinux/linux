@@ -283,13 +283,16 @@
 			};
 
 			/*
-			 * D1972 USB input current limit (register 0x3f, 10 mA/LSB
-			 * from 70 mA; VBUS online = 0x0a bit 6; sag = 0x03).
-			 * Log-only until apple_pmu_charger.armed=1.
+			 * D1972 charger: USB input current limit (0x3f), charge
+			 * current (0x43).  charge-limits is the ADT /charger
+			 * property; the unit's usb-input-limit-calibration comes
+			 * from the bootloader.  Log-only until
+			 * apple_pmu_charger.armed=1.
 			 */
 			charger@3f {
 				compatible = "apple,pmu-d1972-charger";
 				reg = <0x3f>;
+				apple,charge-limits = <900 570 420 270>;
 			};
 		};
 
