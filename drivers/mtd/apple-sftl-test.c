@@ -3734,8 +3734,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 	 * block's summary counted; the next three continue from there.
 	 */
 	if (block == T16_OPEN && f->open_repeat && slot < 4) {
-		u64 sequence = T16_CONTEXT_BASE + 24 + f->range_records + t16_new_slots() +
-			       T16_SUMMARY - 1 + slot;
+		u64 sequence = t16_last(f) + slot;
 
 		memset(payload, 'r', 4096);
 		put_unaligned_le32(T16_OPEN_LBA + slot, payload);
