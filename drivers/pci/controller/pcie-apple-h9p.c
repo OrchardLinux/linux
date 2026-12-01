@@ -316,6 +316,15 @@
 #define H9P_NVMMU_SART_VA_BASE		0x0024
 #define H9P_NVMMU_SART_VA_END		0x0028
 #define H9P_NVMMU_SART_PA_BASE		0x002c
+/* Error report of AppleNVMeMMU (S8000/S8003), which has no acknowledge */
+#define H9P_NVMMU_ERR_ADDR		0x0030
+#define H9P_NVMMU_ERR_STATUS		0x0034
+#define H9P_NVMMU_ERR_PRP		0x0038
+#define H9P_NVMMU_ERR_CRYPTO		0x0040
+#define H9P_NVMMU_ERR_FETCH		GENMASK(6, 5)
+#define H9P_NVMMU_ERR_INCRYPTO		GENMASK(10, 7)
+#define H9P_NVMMU_ERR_OUTCRYPTO	GENMASK(14, 11)
+#define H9P_NVMMU_ERR_ADDR_TAG		GENMASK(29, 23)
 
 #define H9P_NVMMU_TCB_BYTES		0x80
 #define H9P_NVMMU_TCB_DWORDS		(H9P_NVMMU_TCB_BYTES / sizeof(u32))
@@ -332,8 +341,15 @@
 #define H9P_NVMMU_TCB_NPAGES		1
 #define H9P_NVMMU_TCB_PAGE0		2
 #define H9P_NVMMU_TCB_SGL		4
+#define H9P_NVMMU_TCB_IV		6
+#define H9P_NVMMU_TCB_KEY_WRAPPED	0x10
+#define H9P_NVMMU_TCB_KEY_RAW		0x18
+#define H9P_NVMMU_TCB_CRYPT		BIT(0)
+#define H9P_NVMMU_TCB_WRAPPED_KEY	BIT(2)
 #define H9P_NVMMU_TCB_READ		0x100
 #define H9P_NVMMU_TCB_WRITE		0x200
+#define H9P_NVMMU_KEY_WRAPPED_BYTES	0x40
+#define H9P_NVMMU_KEY_RAW_BYTES		0x20
 
 #define H9P_DEFAULT_MSI_DOORBELL	0xbffff000ULL
 
@@ -866,7 +882,11 @@ struct apple_h9p_nvmmu {
 	/* Serializes the invalidate FIFO wait and the invalidate write */
 	spinlock_t inv_lock;
 	/* With the invalidate FIFO: tags mapped since their last invalidate */
-	DECLARE_BITMAP(mapped, APPLE_ANS_NVMMU_MAX_REQS);
+	DECLARE_BITMAP(mapped, APPLE_ANS_NVMMU_TAGS);
+	/* Error status of the first fault interrupt, which is never cleared */
+	unsigned long fault;
+	/* The NVMMU reported an error: it gets no key any more */
+	bool crypt_dead;
 	u64 pa_base;
 	u32 va_base;
 	u32 size;
@@ -1960,8 +1980,33 @@ static irqreturn_t apple_h9p_nvmmu_irq(int irq, void *data)
 {
 	struct apple_h9p_nvmmu *nvmmu = data;
 	struct apple_h9p_pcie *pcie = nvmmu->pcie;
+	u32 status, addr, prp, crypto;
 
-	dev_err_ratelimited(pcie->dev, "storage-port NVMMU fault interrupt\n");
+	if (!pcie->hw->nvmmu_inv_fifo) {
+		dev_err_ratelimited(pcie->dev,
+				    "storage-port NVMMU fault interrupt\n");
+		return IRQ_HANDLED;
+	}
+
+	/*
+	 * iOS (AppleNVMeMMU) reads these and panics. It has no acknowledge
+	 * and no recovery to copy, so report the first fault, stop handing
+	 * keys to the NVMMU and mask the interrupt in case it stays asserted.
+	 */
+	status = readl(nvmmu->base + H9P_NVMMU_ERR_STATUS);
+	addr = readl(nvmmu->base + H9P_NVMMU_ERR_ADDR);
+	prp = readl(nvmmu->base + H9P_NVMMU_ERR_PRP);
+	crypto = readl(nvmmu->base + H9P_NVMMU_ERR_CRYPTO);
+	WRITE_ONCE(nvmmu->fault, status);
+	WRITE_ONCE(nvmmu->crypt_dead, true);
+	disable_irq_nosync(irq);
+	dev_err(pcie->dev,
+		"storage-port NVMMU %s error: status %#x addr %#x (tag %lu) prp %#x crypto tag %u\n",
+		status & H9P_NVMMU_ERR_FETCH ? "fetch" :
+		status & H9P_NVMMU_ERR_INCRYPTO ? "incrypto" :
+		status & H9P_NVMMU_ERR_OUTCRYPTO ? "outcrypto" : "translation",
+		status, addr, FIELD_GET(H9P_NVMMU_ERR_ADDR_TAG, addr), prp,
+		crypto & 0x7f);
 	return IRQ_HANDLED;
 }
 
@@ -2069,10 +2114,10 @@ static int apple_h9p_setup_nvmmu(struct apple_h9p_pcie *pcie)
 	nvmmu->pa_base = res.start;
 	nvmmu->va_base = iova;
 	nvmmu->size = size;
-	nvmmu->tcb_size = round_up(APPLE_ANS_NVMMU_MAX_REQS *
+	nvmmu->tcb_size = round_up(APPLE_ANS_NVMMU_TAGS *
 				   H9P_NVMMU_TCB_BYTES, PAGE_SIZE);
 	nvmmu->tcb_table_size = PAGE_SIZE * 16;
-	nvmmu->tcb_sgl_size = round_up(APPLE_ANS_NVMMU_MAX_REQS *
+	nvmmu->tcb_sgl_size = round_up(APPLE_ANS_NVMMU_TAGS *
 				       H9P_NVMMU_SGL_WORDS * sizeof(u32),
 				       PAGE_SIZE);
 
@@ -2169,10 +2214,16 @@ static int apple_h9p_nvmmu_invalidate(struct apple_h9p_pcie *pcie,
  * TCB, since iOS rejects in-out transfers, and the page count written last
  * when mapping and first when retiring, because a non-zero count is what
  * makes the TCB valid to the NVMMU.
+ *
+ * With @crypt the NVMMU decrypts what the controller reads: iOS sets the
+ * crypto flag, the IV of the first page and the key in the same TCB. Retiring
+ * zeroes the TCB, and with it the key.
  */
-int apple_ans_nvmmu_map(struct device *dev, unsigned int tag,
-			const u64 *pages, unsigned int npages,
-			bool to_memory, dma_addr_t *iova)
+int apple_ans_nvmmu_map_crypt(struct device *dev, unsigned int tag,
+			      const u64 *pages, unsigned int npages,
+			      bool to_memory,
+			      const struct apple_ans_crypt *crypt,
+			      dma_addr_t *iova)
 {
 	struct apple_h9p_nvmmu *nvmmu;
 	struct apple_h9p_pcie *pcie;
@@ -2180,14 +2231,23 @@ int apple_ans_nvmmu_map(struct device *dev, unsigned int tag,
 	unsigned int port;
 	unsigned int i;
 	u64 sgl_dma;
+	u32 flags;
 	u32 *tcb;
 	u32 *sgl;
 	int ret;
 
-	if (tag >= APPLE_ANS_NVMMU_MAX_REQS ||
-	    npages > APPLE_ANS_NVMMU_MAX_PAGES)
+	if (tag >= APPLE_ANS_NVMMU_TAGS || npages > APPLE_ANS_NVMMU_MAX_PAGES)
 		return -EINVAL;
 	if (npages && !pages)
+		return -EINVAL;
+	/* A key only decrypts, and only on the tags kept for that */
+	if (crypt && (!npages || !to_memory ||
+		      tag < APPLE_ANS_NVMMU_MAX_REQS ||
+		      crypt->key_len != (crypt->wrapped ?
+					 H9P_NVMMU_KEY_WRAPPED_BYTES :
+					 H9P_NVMMU_KEY_RAW_BYTES)))
+		return -EINVAL;
+	if (tag >= APPLE_ANS_NVMMU_MAX_REQS && npages && !to_memory)
 		return -EINVAL;
 
 	while (host_dev && host_dev->bus == dev->bus)
@@ -2209,6 +2269,8 @@ int apple_ans_nvmmu_map(struct device *dev, unsigned int tag,
 	nvmmu = &pcie->nvmmu;
 	if (!nvmmu->ready)
 		return -EOPNOTSUPP;
+	if (crypt && READ_ONCE(nvmmu->crypt_dead))
+		return -EIO;
 
 	tcb = (u32 *)nvmmu->tcb + tag * H9P_NVMMU_TCB_DWORDS;
 	sgl = (u32 *)nvmmu->tcb_sgl + tag * H9P_NVMMU_SGL_WORDS;
@@ -2228,8 +2290,20 @@ int apple_ans_nvmmu_map(struct device *dev, unsigned int tag,
 	for (i = 0; i < npages; i++)
 		sgl[i] = pages[i] >> ilog2(APPLE_ANS_NVMMU_PAGE_SIZE);
 
-	tcb[H9P_NVMMU_TCB_FLAGS] = to_memory ? H9P_NVMMU_TCB_WRITE :
-					       H9P_NVMMU_TCB_READ;
+	flags = to_memory ? H9P_NVMMU_TCB_WRITE : H9P_NVMMU_TCB_READ;
+	if (crypt) {
+		flags |= H9P_NVMMU_TCB_CRYPT;
+		memcpy(&tcb[H9P_NVMMU_TCB_IV], &crypt->iv, sizeof(crypt->iv));
+		if (crypt->wrapped) {
+			flags |= H9P_NVMMU_TCB_WRAPPED_KEY;
+			memcpy(&tcb[H9P_NVMMU_TCB_KEY_WRAPPED], crypt->key,
+			       H9P_NVMMU_KEY_WRAPPED_BYTES);
+		} else {
+			memcpy(&tcb[H9P_NVMMU_TCB_KEY_RAW], crypt->key,
+			       H9P_NVMMU_KEY_RAW_BYTES);
+		}
+	}
+	tcb[H9P_NVMMU_TCB_FLAGS] = flags;
 	tcb[H9P_NVMMU_TCB_PAGE0] = pages[0] >> ilog2(APPLE_ANS_NVMMU_PAGE_SIZE);
 	sgl_dma = nvmmu->tcb_sgl_dma + tag * H9P_NVMMU_SGL_WORDS * sizeof(*sgl);
 	memcpy(&tcb[H9P_NVMMU_TCB_SGL], &sgl_dma, sizeof(sgl_dma));
@@ -2242,6 +2316,18 @@ int apple_ans_nvmmu_map(struct device *dev, unsigned int tag,
 	if (iova)
 		*iova = H9P_NVMMU_FLATDMA_BASE + tag * H9P_NVMMU_FLATDMA_STRIDE;
 	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_ans_nvmmu_map_crypt);
+
+int apple_ans_nvmmu_map(struct device *dev, unsigned int tag,
+			const u64 *pages, unsigned int npages,
+			bool to_memory, dma_addr_t *iova)
+{
+	if (tag >= APPLE_ANS_NVMMU_MAX_REQS)
+		return -EINVAL;
+
+	return apple_ans_nvmmu_map_crypt(dev, tag, pages, npages, to_memory,
+					 NULL, iova);
 }
 EXPORT_SYMBOL_GPL(apple_ans_nvmmu_map);
 
@@ -2270,7 +2356,7 @@ int apple_ans_nvmmu_drain(struct device *dev)
 		return -ENODEV;
 	if (!pcie->hw->nvmmu_inv_fifo)
 		return 0;
-	if (!bitmap_empty(pcie->nvmmu.mapped, APPLE_ANS_NVMMU_MAX_REQS))
+	if (!bitmap_empty(pcie->nvmmu.mapped, APPLE_ANS_NVMMU_TAGS))
 		return -EBUSY;
 
 	return readl_poll_timeout(pcie->base_port[0] +
@@ -2279,6 +2365,17 @@ int apple_ans_nvmmu_drain(struct device *dev)
 				  S8003_NVMMU_INV_FIFO_TIMEOUT_US);
 }
 EXPORT_SYMBOL_GPL(apple_ans_nvmmu_drain);
+
+int apple_ans_nvmmu_crypt_status(struct device *dev)
+{
+	struct apple_h9p_pcie *pcie = apple_ans_endpoint_host(dev);
+
+	if (!pcie || !pcie->nvmmu.ready)
+		return -ENODEV;
+
+	return READ_ONCE(pcie->nvmmu.crypt_dead) ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(apple_ans_nvmmu_crypt_status);
 
 int apple_ans_stopped(struct device *dev)
 {
