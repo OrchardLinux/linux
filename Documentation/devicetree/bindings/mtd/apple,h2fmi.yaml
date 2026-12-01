@@ -12,8 +12,8 @@ maintainers:
 description:
   The H2FMI controller drives the PPN packages used as boot storage on
   Apple S5L8940X-family devices. Each of its two buses has separate FMI, FMC
-  and ECC register windows. The S5L8950X (A6) controller is driven
-  read-only and must not fall back to apple,s5l8940x-fmi.
+  and ECC register windows. The S5L8950X (A6) controller uses different NAND commands
+  and must not fall back to apple,s5l8940x-fmi.
 
 properties:
   compatible:
@@ -23,11 +23,11 @@ properties:
 
   reg:
     minItems: 6
-    maxItems: 6
+    maxItems: 7
 
   interrupts:
     minItems: 2
-    maxItems: 2
+    maxItems: 6
 
   clocks:
     description:
@@ -35,7 +35,16 @@ properties:
       FMI0-BCH, FMI1, FMI1-BCH and FMI-DLL), switched on before any
       register access.
     minItems: 1
-    maxItems: 5
+    maxItems: 6
+
+  apple,dma-channels:
+    description: CDMA channel and request number for each FMI data FIFO
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    minItems: 2
+    maxItems: 2
+    items:
+      minItems: 2
+      maxItems: 2
 
 required:
   - compatible
@@ -50,6 +59,15 @@ allOf:
     then:
       required:
         - clocks
+    else:
+      properties:
+        reg:
+          maxItems: 6
+        interrupts:
+          maxItems: 2
+        clocks:
+          maxItems: 5
+        apple,dma-channels: false
 
 additionalProperties: false
 
