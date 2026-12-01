@@ -188,6 +188,8 @@ struct sep_bio_a9_identities {
 #define SEP_A9_ST_SAVE_EXPORTED     (1U << 11)
 #define SEP_A9_ST_SAVE_REPLY_SENT   (1U << 12)
 #define SEP_A9_ST_SAVE_REPLY_TRIED  (1U << 13)
+/* This boot serves the anti-replay store of an installed iOS. */
+#define SEP_A9_ST_XART_SHARED       (1U << 14)
 
 struct sep_a9_status {
 	__u32 version;
@@ -270,6 +272,29 @@ struct sep_a9_xart_start {
 	__u64 cap_query;	/* optional pre-captured capability query (0 = kernel-captured) */
 };
 
+/*
+ * SEP_A9_XART_SHARED_SELECT: serve sepOS the anti-replay store of the iOS
+ * that is installed on this device, in place of a Linux-owned one.  @path
+ * names the block device, @start_sector (512-byte units from the start of
+ * that device) and @bytes the one extent of iOS's gigalocker file on it.
+ * A9 and A10 only: EOPNOTSUPP on A8.
+ * The store is chosen once per boot: EALREADY for a second call, EBUSY once
+ * SEP_A9_SET_NO_IOS or a Linux-owned store is in use, EUCLEAN when the store
+ * is not one that iOS would accept unchanged.  SEP_A9_XART_START then gives
+ * sepOS the capability; SEP_A9_SET_NO_IOS and SEP_A9_XART_STORE_LOAD are
+ * refused for the rest of the boot.
+ */
+#define SEP_A9_XART_PATH_LEN    64U
+#define SEP_A9_XART_SHARED_RW   (1U << 0)	/* flags: also write the store */
+
+struct sep_a9_xart_shared {
+	__u32 flags;
+	__u32 reserved;
+	__aligned_u64 start_sector;
+	__aligned_u64 bytes;
+	char  path[SEP_A9_XART_PATH_LEN];	/* NUL-terminated */
+};
+
 #define SEP_A9_GET_STATUS       _IOR(SEP_A9_IOC_MAGIC, 0x01, struct sep_a9_status)
 #define SEP_A9_GET_ENDPOINTS    _IOR(SEP_A9_IOC_MAGIC, 0x02, struct sep_a9_endpoints)
 #define SEP_A9_BOOT             _IOW(SEP_A9_IOC_MAGIC, 0x03, struct sep_a9_boot)
@@ -283,5 +308,6 @@ struct sep_a9_xart_start {
 #define SEP_A9_XART_START       _IOW(SEP_A9_IOC_MAGIC, 0x0b, struct sep_a9_xart_start)
 #define SEP_A9_XART_STORE_LOAD  _IOW(SEP_A9_IOC_MAGIC, 0x0c, struct sep_a9_blob)
 #define SEP_A9_XART_STORE_SAVE  _IOWR(SEP_A9_IOC_MAGIC, 0x0d, struct sep_a9_blob)
+#define SEP_A9_XART_SHARED_SELECT _IOW(SEP_A9_IOC_MAGIC, 0x0e, struct sep_a9_xart_shared)
 
 #endif /* _UAPI_LINUX_APPLE_SEP_H */

@@ -167,6 +167,7 @@ config APPLE_SEP_A9
 	# dcache_clean_inval_poc(), which arm64 does not export to modules.
 	bool "Apple A8/A9/A10 Secure Enclave mailbox"
 	depends on ARCH_APPLE || (ARM64 && COMPILE_TEST)
+	depends on BLOCK
 	select FW_LOADER
 	help
 	  Mailbox and control interface (/dev/sep-a9, /dev/sep-bio) for the

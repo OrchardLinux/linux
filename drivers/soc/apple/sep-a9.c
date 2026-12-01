@@ -33,7 +33,8 @@
  * Nothing is sent automatically until a privileged /dev/sep-a9 ioctl opts in.
  * Arming, publishing buffers and transactions are explicit ioctls; xART
  * responder mode (SEP_A9_XART_START) is consent-gated and services later
- * SEP-driven GET/SAVE words from RAM.
+ * SEP-driven GET/SAVE words from RAM or, after SEP_A9_XART_SHARED_SELECT,
+ * read-only from the store that iOS keeps on disk.
  *
  * Arming activates the AppleA7IOPV2 wrapper the way AppleA7IOP::start does
  * after setActive(true), but only while the SEP PMGR word is
@@ -48,6 +49,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/blkdev.h>
 #include <linux/capability.h>
 #include <linux/poll.h>
 #include <linux/debugfs.h>
@@ -367,6 +369,206 @@ static size_t sep_xart_frame_get(u8 *out, size_t capacity,
 	return framed_len;
 }
 /* <<< SEP_XART_CORE_END */
+
+/*
+ * iOS keeps xART in a "gigalocker" file: an array of 0x9000-byte slots with
+ * one record per slot.  AppleSEPManager writes a 0x22-byte header in front of
+ * each record; the record itself is the sepOS blob, byte for byte:
+ *
+ *	+0x00 u8	unused
+ *	+0x01 u8	type: 0 free, 1 USER xART, 2 SEP xART, 3 USER locker,
+ *			4 SEP locker
+ *	+0x02 u8[16]	locker UUID, all zero for types 1 and 2
+ *	+0x12 le32	payload size, 1..0x8000
+ *	+0x16 le32	CRC-32 of the payload (the zlib one)
+ *	+0x1a le64	generation, a file-wide counter of record writes
+ *	+0x22		payload
+ *
+ * A record's id is its type and UUID.  When iOS opens the file it wipes every
+ * slot that fails the checks below and the older one of two slots with the
+ * same id.  This block only reports such slots: repairing them is left to
+ * iOS.  It has no kernel dependencies either and is tested on the host
+ * against a real file.
+ */
+/* >>> SEP_GL_CORE_BEGIN */
+#define SEP_GL_SLOT_SIZE	0x9000
+#define SEP_GL_HDR_LEN		0x22
+#define SEP_GL_MAX_PAYLOAD	0x8000
+/* A main record goes to sepOS after a 17-byte prefix in a 0x8000-byte buffer. */
+#define SEP_GL_MAX_MAIN_PAYLOAD	(0x8000 - 17)
+#define SEP_GL_UUID_LEN		16
+#define SEP_GL_TYPE_FREE	0
+#define SEP_GL_TYPE_USER_XART	1
+#define SEP_GL_TYPE_SEP_XART	2
+#define SEP_GL_TYPE_USER_LOCKER	3
+#define SEP_GL_TYPE_SEP_LOCKER	4
+/* iOS keeps one free slot as the target of an update, and so needs two. */
+#define SEP_GL_MIN_FREE		2
+
+enum sep_gl_fault {
+	SEP_GL_OK,
+	SEP_GL_FREE_WITH_UUID,	/* would be wiped by iOS */
+	SEP_GL_BAD_TYPE,	/* would be wiped by iOS */
+	SEP_GL_BAD_SIZE,	/* would be wiped by iOS */
+	SEP_GL_BAD_CRC,		/* would be wiped by iOS */
+	SEP_GL_DUPLICATE,	/* the older copy would be wiped by iOS */
+	SEP_GL_NO_SEP_RECORD,	/* iOS has not initialised the store */
+	SEP_GL_NO_SPARE,	/* fewer than SEP_GL_MIN_FREE free slots */
+	SEP_GL_TOO_LARGE,	/* a main record a GET could not carry */
+};
+
+struct sep_gl_hdr {
+	u64 generation;
+	u32 size;
+	u32 crc;
+	u8 type;
+	u8 uuid[SEP_GL_UUID_LEN];
+};
+
+struct sep_gl_summary {
+	u64 max_generation;
+	u32 used;
+	u32 free;
+	u32 fault_slot;		/* valid when the check returned a fault */
+};
+
+static void sep_gl_unpack(const u8 *raw, struct sep_gl_hdr *hdr)
+{
+	unsigned int i;
+
+	hdr->type = raw[1];
+	memcpy(hdr->uuid, raw + 2, SEP_GL_UUID_LEN);
+	hdr->size = 0;
+	hdr->crc = 0;
+	hdr->generation = 0;
+	for (i = 0; i < 4; i++) {
+		hdr->size |= (u32)raw[0x12 + i] << (8 * i);
+		hdr->crc |= (u32)raw[0x16 + i] << (8 * i);
+	}
+	for (i = 0; i < 8; i++)
+		hdr->generation |= (u64)raw[0x1a + i] << (8 * i);
+}
+
+static void sep_gl_pack(u8 *raw, const struct sep_gl_hdr *hdr)
+{
+	unsigned int i;
+
+	raw[0] = 0;
+	raw[1] = hdr->type;
+	memcpy(raw + 2, hdr->uuid, SEP_GL_UUID_LEN);
+	for (i = 0; i < 4; i++) {
+		raw[0x12 + i] = (u8)(hdr->size >> (8 * i));
+		raw[0x16 + i] = (u8)(hdr->crc >> (8 * i));
+	}
+	for (i = 0; i < 8; i++)
+		raw[0x1a + i] = (u8)(hdr->generation >> (8 * i));
+}
+
+static u32 sep_gl_crc32(const u8 *bytes, size_t len)
+{
+	u32 crc = 0xffffffff;
+	size_t i;
+	unsigned int bit;
+
+	for (i = 0; i < len; i++) {
+		crc ^= bytes[i];
+		for (bit = 0; bit < 8; bit++)
+			crc = crc & 1 ? (crc >> 1) ^ 0xedb88320 : crc >> 1;
+	}
+	return ~crc;
+}
+
+static bool sep_gl_uuid_is_zero(const u8 *uuid)
+{
+	unsigned int i;
+
+	for (i = 0; i < SEP_GL_UUID_LEN; i++)
+		if (uuid[i])
+			return false;
+	return true;
+}
+
+/* The checks that need the header only.  A free slot is SEP_GL_OK. */
+static enum sep_gl_fault sep_gl_check_hdr(const struct sep_gl_hdr *hdr)
+{
+	if (hdr->type == SEP_GL_TYPE_FREE)
+		return sep_gl_uuid_is_zero(hdr->uuid) ? SEP_GL_OK :
+		       SEP_GL_FREE_WITH_UUID;
+	if (hdr->type > SEP_GL_TYPE_SEP_LOCKER)
+		return SEP_GL_BAD_TYPE;
+	if (!hdr->size || hdr->size > SEP_GL_MAX_PAYLOAD)
+		return SEP_GL_BAD_SIZE;
+	return SEP_GL_OK;
+}
+
+/* @payload holds hdr->size bytes of a used slot that passed the check above. */
+static enum sep_gl_fault sep_gl_check_payload(const struct sep_gl_hdr *hdr,
+					      const u8 *payload)
+{
+	return sep_gl_crc32(payload, hdr->size) == hdr->crc ? SEP_GL_OK :
+	       SEP_GL_BAD_CRC;
+}
+
+/* The slot that holds a record, or -1.  A NULL @uuid is the all-zero one. */
+static int sep_gl_find(const struct sep_gl_hdr *table, u32 slots, u8 type,
+		       const u8 *uuid)
+{
+	u32 i;
+
+	for (i = 0; i < slots; i++) {
+		if (table[i].type != type || type == SEP_GL_TYPE_FREE)
+			continue;
+		if (uuid ? !memcmp(table[i].uuid, uuid, SEP_GL_UUID_LEN) :
+			   sep_gl_uuid_is_zero(table[i].uuid))
+			return (int)i;
+	}
+	return -1;
+}
+
+/*
+ * The checks over the whole table, for slots that each passed the two checks
+ * above: no id twice, every main record fits a GET reply, a SEP xART record,
+ * and room for iOS's next writes.  iOS never saves a main record that large;
+ * a store with one is not served, because that GET could not be answered.
+ */
+static enum sep_gl_fault sep_gl_check_table(const struct sep_gl_hdr *table,
+					    u32 slots,
+					    struct sep_gl_summary *sum)
+{
+	u32 i;
+
+	memset(sum, 0, sizeof(*sum));
+	for (i = 0; i < slots; i++) {
+		if (table[i].type == SEP_GL_TYPE_FREE) {
+			sum->free++;
+			continue;
+		}
+		sum->used++;
+		if (table[i].generation > sum->max_generation)
+			sum->max_generation = table[i].generation;
+		if (sep_gl_find(table, i, table[i].type, table[i].uuid) >= 0) {
+			sum->fault_slot = i;
+			return SEP_GL_DUPLICATE;
+		}
+		if ((table[i].type == SEP_GL_TYPE_USER_XART ||
+		     table[i].type == SEP_GL_TYPE_SEP_XART) &&
+		    table[i].size > SEP_GL_MAX_MAIN_PAYLOAD) {
+			sum->fault_slot = i;
+			return SEP_GL_TOO_LARGE;
+		}
+	}
+	if (sep_gl_find(table, slots, SEP_GL_TYPE_SEP_XART, NULL) < 0)
+		return SEP_GL_NO_SEP_RECORD;
+	if (sum->free < SEP_GL_MIN_FREE)
+		return SEP_GL_NO_SPARE;
+	return SEP_GL_OK;
+}
+
+/* <<< SEP_GL_CORE_END */
+
+/* A gigalocker file of this size would hold 1820 records; iOS makes 6 MiB. */
+#define SEP_GL_MAX_BYTES	SZ_64M
+static_assert(SEP_GL_MAX_MAIN_PAYLOAD == SEP_XART_MAX_PAYLOAD);
 
 /* The whole 8-bit endpoint namespace; 0xfd..0xff are transport endpoints. */
 #define SEP_EP_COUNT		256
@@ -1339,6 +1541,21 @@ struct sep_a9 {
 	bool xart_stopped;		/* terminal protocol fault, under lock */
 	bool xart_ran;			/* one-shot gate, writer holds cfg_lock + lock */
 	bool xart_no_ios;		/* xart-no-ios override, one-way per boot */
+	/*
+	 * The iOS gigalocker, read-only.  Set once by SEP_A9_XART_SHARED_SELECT
+	 * under cfg_lock and lock before the opt-in, and constant afterwards.
+	 */
+	bool gl_ro;
+	struct file *gl_bdev;
+	loff_t gl_start;		/* byte offset of slot 0 on gl_bdev */
+	u32 gl_slots;
+	u32 gl_used;
+	u64 gl_max_generation;
+	struct sep_gl_hdr *gl_table;	/* every slot header as checked */
+	u32 gl_refused_saves;		/* under lock */
+	u32 gl_gets_served;		/* under lock */
+	/* Length of the record a main GET was answered with, 0 for none. */
+	u16 gl_served_len[SEP_XART_NS_COUNT];
 	/* Never set: the responder is a boot-lifetime service next to SBIO and sks. */
 	bool xart_exclusive;
 	u8 xart_ep;			/* under lock */
@@ -2016,6 +2233,12 @@ static void sep_xart_stop_after_commit_locked(struct sep_a9 *sep)
 	sep->xart_cleanup_confirmed = false;
 }
 
+/* The responder's name in its log lines: the RAM store or the iOS store. */
+static const char *sep_xart_name(const struct sep_a9 *sep)
+{
+	return sep->gl_ro ? "xart-gl" : "xart-ram";
+}
+
 /*
  * Claim one SEP-driven xarm word.  SAVE bytes are copied only after the SEP's
  * receive OOL ownership notification and a PoC invalidation.  The worker never
@@ -2036,7 +2259,8 @@ static bool sep_xart_rx(struct sep_a9 *sep, u64 msg)
 	sep_xart_unpack(msg, &request);
 	if (sep->xart_pending) {
 		sep_xart_stop_locked(sep);
-		dev_warn(sep->dev, "xart-ram: stopped on overlapping request\n");
+		dev_warn(sep->dev, "%s: stopped on overlapping request\n",
+			 sep_xart_name(sep));
 		goto out;
 	}
 	if (request.op == SEP_XART_OP_GET_LOCKER ||
@@ -2048,8 +2272,8 @@ static bool sep_xart_rx(struct sep_a9 *sep, u64 msg)
 		    (request.op == SEP_XART_OP_GET_LOCKER && request.len != 16) ||
 		    !e->recv || request.len > e->recv_len) {
 			sep_xart_stop_locked(sep);
-			dev_warn(sep->dev, "xart-ram: stopped on invalid locker request op %#x len %#x\n",
-				 request.op, request.len);
+			dev_warn(sep->dev, "%s: stopped on invalid locker request op %#x len %#x\n",
+				 sep_xart_name(sep), request.op, request.len);
 			goto out;
 		}
 		dcache_inval_poc((unsigned long)e->recv,
@@ -2059,19 +2283,22 @@ static bool sep_xart_rx(struct sep_a9 *sep, u64 msg)
 	}
 	if (request.op != SEP_XART_OP_GET && request.op != SEP_XART_OP_SAVE) {
 		sep_xart_stop_locked(sep);
-		dev_warn(sep->dev, "xart-ram: stopped on unsupported request\n");
+		dev_warn(sep->dev, "%s: stopped on unsupported request\n",
+			 sep_xart_name(sep));
 		goto out;
 	}
 	if (!sep_xart_request_valid(&request)) {
 		sep_xart_stop_locked(sep);
-		dev_warn(sep->dev, "xart-ram: stopped on invalid request metadata\n");
+		dev_warn(sep->dev, "%s: stopped on invalid request metadata\n",
+			 sep_xart_name(sep));
 		goto out;
 	}
 	if (!sep_xart_sequence_valid(sep->xart_phase, sep->xart_flow_ns,
 				     &request,
 				     sep->xart_record_valid[request.flags])) {
 		sep_xart_stop_locked(sep);
-		dev_warn(sep->dev, "xart-ram: stopped on duplicate or out-of-sequence request\n");
+		dev_warn(sep->dev, "%s: stopped on duplicate or out-of-sequence request\n",
+			 sep_xart_name(sep));
 		goto out;
 	}
 
@@ -2079,7 +2306,8 @@ static bool sep_xart_rx(struct sep_a9 *sep, u64 msg)
 	if (request.op == SEP_XART_OP_SAVE) {
 		if (!e->recv || request.len > e->recv_len) {
 			sep_xart_stop_locked(sep);
-			dev_warn(sep->dev, "xart-ram: stopped on receive OOL bounds failure\n");
+			dev_warn(sep->dev, "%s: stopped on receive OOL bounds failure\n",
+				 sep_xart_name(sep));
 			goto out;
 		}
 		dcache_inval_poc((unsigned long)e->recv,
@@ -2381,6 +2609,231 @@ out:
 
 static void sep_bio_event(char *variable);
 
+static const char *sep_gl_fault_name(enum sep_gl_fault fault)
+{
+	switch (fault) {
+	case SEP_GL_FREE_WITH_UUID:
+		return "free slot with a UUID";
+	case SEP_GL_BAD_TYPE:
+		return "invalid type";
+	case SEP_GL_BAD_SIZE:
+		return "invalid size";
+	case SEP_GL_BAD_CRC:
+		return "CRC mismatch";
+	case SEP_GL_DUPLICATE:
+		return "duplicate id";
+	case SEP_GL_NO_SEP_RECORD:
+		return "no SEP xART record";
+	case SEP_GL_NO_SPARE:
+		return "fewer than two free slots";
+	case SEP_GL_TOO_LARGE:
+		return "main record too large to serve";
+	default:
+		return "ok";
+	}
+}
+
+static int sep_gl_pread(struct file *bdev, loff_t pos, u8 *buf, size_t len)
+{
+	ssize_t n = kernel_read(bdev, buf, len, &pos);
+
+	if (n < 0)
+		return n;
+	return n == len ? 0 : -EIO;
+}
+
+/*
+ * Read the record in @slot into @buf (SEP_GL_HDR_LEN + SEP_GL_MAX_PAYLOAD
+ * bytes); the payload starts at SEP_GL_HDR_LEN.  The slot must still be what
+ * xart-gl checked: nothing may change the file while Linux serves it.
+ */
+static int sep_gl_read_slot(struct sep_a9 *sep, u32 slot, u8 *buf)
+{
+	const struct sep_gl_hdr *hdr = &sep->gl_table[slot];
+	u8 raw[SEP_GL_HDR_LEN];
+	int ret;
+
+	ret = sep_gl_pread(sep->gl_bdev,
+			   sep->gl_start + (loff_t)slot * SEP_GL_SLOT_SIZE,
+			   buf, SEP_GL_HDR_LEN + hdr->size);
+	if (ret)
+		return ret;
+	sep_gl_pack(raw, hdr);
+	/* Byte 0 is never written by iOS and not compared by it. */
+	if (memcmp(buf + 1, raw + 1, SEP_GL_HDR_LEN - 1) ||
+	    sep_gl_check_payload(hdr, buf + SEP_GL_HDR_LEN) != SEP_GL_OK)
+		return -ESTALE;
+	return 0;
+}
+
+/*
+ * Serve one request from the iOS gigalocker, read-only.
+ *
+ * A GET is answered with what the file holds: 17 zero bytes and the record
+ * for a main GET, the bare payload for a locker GET, and AppleSEPXART's "not
+ * found" answers when the id is absent (17 zero bytes, length 0).  sepOS
+ * aborts on a main GET that comes back with an error or with fewer than 17
+ * bytes, so a GET that cannot be served correctly is not answered at all and
+ * the responder stops for this boot.
+ *
+ * A SAVE or a locker DELETE is refused with EROFS.  sepOS then keeps its
+ * previous record and does not roll its nonce, so the store on disk stays the
+ * one that opens.  iOS panics on a SAVE whose CRC is wrong; answer EINVAL.
+ *
+ * No payload byte and no locker UUID is logged.
+ */
+static void sep_xart_gl_work(struct sep_a9 *sep)
+{
+	struct sep_xart_word request = { };
+	const struct sep_gl_hdr *hdr = NULL;
+	u8 uuid[SEP_GL_UUID_LEN] = { };
+	struct sep_ep *e;
+	u8 *buf;
+	u32 before, generation;
+	u16 reply_len = 0, served_len = 0;
+	u8 result = SEP_XART_RESULT_OK, ns;
+	bool get, locker_get, refuse, crc_ok = true, committed = false;
+	int slot = -1, ret = 0;
+
+	buf = kvmalloc(SEP_GL_HDR_LEN + SEP_GL_MAX_PAYLOAD, GFP_KERNEL);
+
+	mutex_lock(&sep->lock);
+	if (!sep->xart_pending || sep->xart_stopped) {
+		mutex_unlock(&sep->lock);
+		kvfree(buf);
+		return;
+	}
+	sep_xart_unpack(sep->xart_request, &request);
+	ns = request.flags & 1;
+	generation = sep->xart_pending_generation;
+	get = request.op == SEP_XART_OP_GET;
+	locker_get = request.op == SEP_XART_OP_GET_LOCKER;
+	refuse = request.op == SEP_XART_OP_SAVE ||
+		 request.op == SEP_XART_OP_SAVE_LOCKER ||
+		 request.op == SEP_XART_OP_DEL_LOCKER;
+	if (locker_get)
+		memcpy(uuid, sep->xart_request_data, SEP_GL_UUID_LEN);
+	else if (refuse && request.op != SEP_XART_OP_DEL_LOCKER)
+		crc_ok = sep_xart_crc16(sep->xart_request_data, request.len) ==
+			 request.crc;
+	memzero_explicit(sep->xart_request_data, SEP_XART_MAX_PAYLOAD);
+	sep->xart_request = 0;
+	mutex_unlock(&sep->lock);
+
+	if (!buf) {
+		ret = -ENOMEM;
+	} else if (get || locker_get) {
+		u8 type = get ? (ns ? SEP_GL_TYPE_SEP_XART : SEP_GL_TYPE_USER_XART) :
+				(ns ? SEP_GL_TYPE_SEP_LOCKER : SEP_GL_TYPE_USER_LOCKER);
+
+		slot = sep_gl_find(sep->gl_table, sep->gl_slots, type,
+				   get ? NULL : uuid);
+		if (slot >= 0) {
+			hdr = &sep->gl_table[slot];
+			ret = sep_gl_read_slot(sep, slot, buf);
+		}
+	} else if (refuse) {
+		result = crc_ok ? SEP_XART_RESULT_EROFS : SEP_XART_RESULT_EINVAL;
+	} else {
+		ret = -EOPNOTSUPP;
+	}
+
+	if (!ret && (get || locker_get)) {
+		mutex_lock(&sep->lock);
+		e = &sep->eps[sep->xart_ep];
+		if (!e->send) {
+			ret = -ENODEV;
+		} else if (get) {
+			reply_len = sep_xart_frame_get(e->send, e->send_len,
+					hdr ? buf + SEP_GL_HDR_LEN : NULL,
+					hdr ? hdr->size : 0, hdr);
+			if (reply_len < SEP_XART_PREFIX_LEN)
+				ret = -EOVERFLOW;
+			else if (hdr)
+				served_len = hdr->size;
+		} else if (hdr && hdr->size > e->send_len) {
+			ret = -EOVERFLOW;
+		} else if (hdr) {
+			reply_len = hdr->size;
+			memcpy(e->send, buf + SEP_GL_HDR_LEN, reply_len);
+		}
+		if (!ret && reply_len)
+			dcache_clean_poc((unsigned long)e->send,
+					 (unsigned long)e->send + reply_len);
+		mutex_unlock(&sep->lock);
+	}
+
+	if (!ret) {
+		before = readl(sep->mbox + SEP_MBOX_SND_STS);
+		ret = sep_xart_commit_response(sep,
+				sep_xart_response(&request, result, reply_len),
+				generation);
+		committed = !ret;
+		if (!ret)
+			ret = sep_tx_drain(sep, before, "xart-gl response");
+	}
+
+	mutex_lock(&sep->lock);
+	if (ret) {
+		if (!sep->xart_stopped) {
+			if (committed)
+				sep_xart_stop_after_commit_locked(sep);
+			else
+				sep_xart_stop_locked(sep);
+		}
+	} else if (sep->xart_enabled && !sep->xart_stopped &&
+		   sep->xart_pending && sep->xart_generation == generation &&
+		   sep->xart_pending_generation == generation) {
+		if (refuse) {
+			sep->gl_refused_saves++;
+			served_len = sep->gl_served_len[ns];
+		} else {
+			sep->gl_gets_served++;
+			if (get) {
+				sep->gl_served_len[ns] = served_len;
+				if (served_len)
+					sep->xart_get_hit++;
+				else
+					sep->xart_get_miss++;
+			}
+		}
+		sep->xart_pending = false;
+		sep->xart_ok++;
+	}
+	mutex_unlock(&sep->lock);
+
+	if (ret == -ECANCELED)
+		dev_info(sep->dev, "xart-gl: responder stopped during op %#x\n",
+			 request.op);
+	else if (ret)
+		dev_err(sep->dev,
+			"xart-gl: DEAD: op %#x ns %u not answered (%d, committed=%u); no xART until reboot\n",
+			request.op, ns, ret, committed);
+	else if (refuse)
+		dev_warn(sep->dev,
+			 "xart-gl: refused op %#x ns %u len %#x result %#x\n",
+			 request.op, ns, request.len, result);
+	else
+		dev_info(sep->dev,
+			 "xart-gl: served op %#x ns %u slot %d reply_len %#x\n",
+			 request.op, ns, slot, reply_len);
+	/*
+	 * A main SAVE after a main GET that returned a record: either a client
+	 * wrote, or sepOS could not open the record Linux served and made a new
+	 * one, which rolls the nonce.  Only the lengths can tell them apart.
+	 */
+	if (!ret && request.op == SEP_XART_OP_SAVE && served_len)
+		dev_err(sep->dev,
+			"xart-gl: STOP-SERIES: main SAVE ns %u len %#x after a served record of %#x bytes\n",
+			ns, request.len, served_len);
+
+	memzero_explicit(&request, sizeof(request));
+	memzero_explicit(uuid, sizeof(uuid));
+	if (buf)
+		memzero_explicit(buf, SEP_GL_HDR_LEN + SEP_GL_MAX_PAYLOAD);
+	kvfree(buf);
+}
+
 static void sep_xart_work(struct work_struct *work)
 {
 	bool store_changed = false;
@@ -2395,6 +2848,12 @@ static void sep_xart_work(struct work_struct *work)
 	bool get = false, save = false, committed = false;
 	bool locker = false;
 	int ret = 0;
+
+	/* Constant once the responder runs: the RAM store below is never used. */
+	if (sep->gl_ro) {
+		sep_xart_gl_work(sep);
+		return;
+	}
 
 	scratch = kvzalloc(SEP_XART_OOL_SIZE, GFP_KERNEL);
 	if (!scratch) {
@@ -3629,7 +4088,9 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 	struct sep_a9 *sep = file->private_data;
 	unsigned int i, complete = 0, published = 0;
 	u32 gt_ok, gt_stale;
-	bool gt_dead;
+	u32 gl_slots, gl_used, gl_refused_saves, gl_gets_served;
+	u64 gl_max_generation;
+	bool gt_dead, xart_no_ios, gl_ro;
 	int sbio_ep, sbio_ready;
 	char *buf;
 	ssize_t ret;
@@ -3651,6 +4112,13 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 	gt_ok = sep->gt_ok;
 	gt_stale = sep->gt_stale;
 	gt_dead = sep->gt_dead;
+	xart_no_ios = sep->xart_no_ios;
+	gl_ro = sep->gl_ro;
+	gl_slots = sep->gl_slots;
+	gl_used = sep->gl_used;
+	gl_max_generation = sep->gl_max_generation;
+	gl_refused_saves = sep->gl_refused_saves;
+	gl_gets_served = sep->gl_gets_served;
 	mutex_unlock(&sep->lock);
 
 	if (sep->running) {
@@ -3671,12 +4139,14 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 			 "tx=%llu rx=%llu tx_busy=%llu dropped=%llu log=%u\n"
 			 "rx_idle_ms=%u endpoints_complete=%u published=%u\n"
 			 "sbio_ep=%d sbio_ready=%d gt_ok=%u gt_stale=%u gt_dead=%d\n"
-			 "xart_no_ios=%u\n",
+			 "xart_no_ios=%u gl_mode=%s gl_slots=%u gl_used=%u gl_max_generation=%llu gl_refused_saves=%u gl_gets_served=%u\n",
 			 sep->tx_count, sep->rx_count, sep->tx_busy, sep->dropped,
 			 sep->log_count,
 			 sep->rx_count ? jiffies_to_msecs(jiffies - sep->last_rx) : 0,
 			 complete, published, sbio_ep, sbio_ready, gt_ok,
-			 gt_stale, gt_dead, READ_ONCE(sep->xart_no_ios));
+			 gt_stale, gt_dead, xart_no_ios, gl_ro ? "ro" : "off",
+			 gl_slots, gl_used, gl_max_generation, gl_refused_saves,
+			 gl_gets_served);
 
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, ret);
 	kfree(buf);
@@ -3859,6 +4329,128 @@ static int sep_find_named_ep(struct sep_a9 *sep, u32 name)
 	return found;
 }
 
+/*
+ * SEP_A9_XART_SHARED_SELECT: select the iOS gigalocker as the store for this
+ * boot.  The caller names the block device and where the file lies on it.
+ * The file's blocks are found by userspace, which also checks the APFS side
+ * (unencrypted volume, no snapshots, one uncloned file in one extent).  The
+ * start is in 512-byte sectors from the start of the block device.
+ *
+ * The device is opened for reading only and every slot is read and checked.
+ * The store is accepted only if iOS would find nothing to repair in it, it
+ * holds a SEP xART record, and two slots are free.  Otherwise the call fails
+ * and nothing changes.  SEP_A9_XART_SHARED_RW is not implemented: this driver
+ * has no code that writes to the block device.
+ */
+static int sep_ctrl_xart_shared_select(struct sep_a9 *sep,
+				       const struct sep_a9_xart_shared *arg)
+{
+	struct sep_gl_hdr *table = NULL;
+	struct sep_gl_summary sum = { };
+	enum sep_gl_fault fault = SEP_GL_OK;
+	unsigned long long sector = arg->start_sector, bytes = arg->bytes;
+	const char *path = arg->path;
+	struct file *bdev;
+	u8 *slot_buf = NULL;
+	loff_t start;
+	u32 slots, i;
+	int ret;
+
+	if (arg->reserved || (arg->flags & ~SEP_A9_XART_SHARED_RW) ||
+	    !path[0] || strnlen(path, sizeof(arg->path)) == sizeof(arg->path))
+		return -EINVAL;
+	if (arg->flags & SEP_A9_XART_SHARED_RW)
+		return -EOPNOTSUPP;
+	/* APFS blocks and iOS's own size rule (gl_open) are 4 KiB. */
+	if (sector % 8 || sector > (S64_MAX >> 10) || bytes % 0x1000 ||
+	    bytes < 2 * SEP_GL_SLOT_SIZE || bytes > SEP_GL_MAX_BYTES)
+		return -EINVAL;
+	start = (loff_t)sector << 9;
+	slots = bytes / SEP_GL_SLOT_SIZE;
+
+	mutex_lock(&sep->cfg_lock);
+	bdev = bdev_file_open_by_path(path, BLK_OPEN_READ, NULL, NULL);
+	if (IS_ERR(bdev)) {
+		ret = PTR_ERR(bdev);
+		bdev = NULL;
+		goto out;
+	}
+	if (start + bytes > bdev_nr_bytes(file_bdev(bdev))) {
+		ret = -ERANGE;
+		goto out;
+	}
+	table = kvcalloc(slots, sizeof(*table), GFP_KERNEL);
+	slot_buf = kvmalloc(SEP_GL_HDR_LEN + SEP_GL_MAX_PAYLOAD, GFP_KERNEL);
+	if (!table || !slot_buf) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; i < slots && fault == SEP_GL_OK; i++) {
+		loff_t pos = start + (loff_t)i * SEP_GL_SLOT_SIZE;
+
+		ret = sep_gl_pread(bdev, pos, slot_buf, SEP_GL_HDR_LEN);
+		if (ret)
+			goto out;
+		sep_gl_unpack(slot_buf, &table[i]);
+		fault = sep_gl_check_hdr(&table[i]);
+		if (fault != SEP_GL_OK || table[i].type == SEP_GL_TYPE_FREE)
+			continue;
+		ret = sep_gl_pread(bdev, pos + SEP_GL_HDR_LEN,
+				   slot_buf + SEP_GL_HDR_LEN, table[i].size);
+		if (ret)
+			goto out;
+		fault = sep_gl_check_payload(&table[i],
+					     slot_buf + SEP_GL_HDR_LEN);
+	}
+	if (fault != SEP_GL_OK)
+		sum.fault_slot = i - 1;
+	else
+		fault = sep_gl_check_table(table, slots, &sum);
+	if (fault != SEP_GL_OK) {
+		dev_warn(sep->dev, "xart-gl: not accepted: %s (slot %u)\n",
+			 sep_gl_fault_name(fault), sum.fault_slot);
+		ret = -EUCLEAN;
+		goto out;
+	}
+
+	mutex_lock(&sep->lock);
+	ret = 0;
+	if (sep->gl_ro) {
+		ret = -EALREADY;
+	} else if (sep->xart_ran || sep->xart_no_ios ||
+		   sep->xart_record_valid[0] || sep->xart_record_valid[1]) {
+		ret = -EBUSY;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++)
+			if (sep->xart_locker[i].used)
+				ret = -EBUSY;
+	}
+	if (!ret) {
+		sep->gl_bdev = bdev;
+		sep->gl_start = start;
+		sep->gl_slots = slots;
+		sep->gl_used = sum.used;
+		sep->gl_max_generation = sum.max_generation;
+		sep->gl_table = table;
+		WRITE_ONCE(sep->gl_ro, true);
+		bdev = NULL;
+		table = NULL;
+	}
+	mutex_unlock(&sep->lock);
+	if (!ret)
+		dev_info(sep->dev,
+			 "xart-gl: read-only iOS store accepted: %u slots, %u used, max generation %llu\n",
+			 slots, sum.used, sum.max_generation);
+out:
+	mutex_unlock(&sep->cfg_lock);
+	if (slot_buf)
+		memzero_explicit(slot_buf, SEP_GL_HDR_LEN + SEP_GL_MAX_PAYLOAD);
+	kvfree(slot_buf);
+	kvfree(table);
+	if (bdev)
+		bdev_fput(bdev);
+	return ret;
+}
 static int sep_arts_manifest_start(struct sep_a9 *sep)
 {
 	struct sep_ep *e;
@@ -5346,6 +5938,8 @@ static int sep_ctrl_get_status(struct sep_a9 *sep, struct sep_a9_status *st)
 		flags |= SEP_A9_ST_SBIO_READY;
 	if (READ_ONCE(sep->xart_no_ios))
 		flags |= SEP_A9_ST_XART_NO_IOS;
+	if (sep->gl_ro)
+		flags |= SEP_A9_ST_XART_SHARED;
 	if (sep->arts_manifest_ok)
 		flags |= SEP_A9_ST_ARTS_MANIFEST_OK;
 	if (sep->arts_loaded)
@@ -5665,7 +6259,8 @@ static int sep_ctrl_set_no_ios(struct sep_a9 *sep,
 
 	mutex_lock(&sep->cfg_lock);
 	mutex_lock(&sep->lock);
-	if (sep->xart_ran && !sep->xart_no_ios) {
+	/* One store per boot: not once the iOS store was selected. */
+	if (sep->gl_ro || (sep->xart_ran && !sep->xart_no_ios)) {
 		ret = -EBUSY;
 	} else if (!sep->xart_no_ios) {
 		WRITE_ONCE(sep->xart_no_ios, true);
@@ -5922,8 +6517,16 @@ static int sep_ctrl_xart_start(struct sep_a9 *sep,
 		return -EBUSY;
 
 	mutex_lock(&sep->cfg_lock);
-	if (!sep->xart_no_ios) {
+	if (!sep->gl_ro && !sep->xart_no_ios) {
 		ret = -EPERM;
+		goto out;
+	}
+	/*
+	 * With the iOS store only a query that the kernel saw is answered:
+	 * the caller cannot say which word of sepOS gets capability 1.
+	 */
+	if (sep->gl_ro && arg->cap_query) {
+		ret = -EINVAL;
 		goto out;
 	}
 	if (!sep->running || sep->xart_ran) {
@@ -6003,6 +6606,9 @@ out_lock:
 		mutex_lock(&sep->lock);
 		sep_xart_stop_locked(sep);
 		mutex_unlock(&sep->lock);
+	} else if (sep->gl_ro) {
+		dev_info(sep->dev,
+			 "xart-gl: capability 1 sent; serving the iOS store read-only\n");
 	} else {
 		dev_info(sep->dev,
 			 "xart: one-shot capability-1 responder enabled\n");
@@ -6084,7 +6690,7 @@ static int sep_ctrl_xart_store_load(struct sep_a9 *sep,
 		ret = -EPERM;
 		goto out_unlock;
 	}
-	if (sep->xart_ran) {
+	if (sep->xart_ran || sep->gl_ro) {
 		ret = -EBUSY;
 		goto out_unlock;
 	}
@@ -6364,6 +6970,20 @@ static long sep_ctrl_ioctl(struct file *file, unsigned int cmd,
 		}
 		ret = sep_ctrl_xart_start(sep, &arg);
 		memzero_explicit(&arg, sizeof(arg));
+		break;
+	}
+	case SEP_A9_XART_SHARED_SELECT: {
+		struct sep_a9_xart_shared arg;
+
+		if (copy_from_user(&arg, user, sizeof(arg))) {
+			ret = -EFAULT;
+			break;
+		}
+		/* Not implemented for the A8 store layout: A8 is unchanged. */
+		if (sep->soc == &sep_t7000)
+			ret = -EOPNOTSUPP;
+		else
+			ret = sep_ctrl_xart_shared_select(sep, &arg);
 		break;
 	}
 	case SEP_A9_XART_STORE_LOAD: {
@@ -6768,6 +7388,9 @@ static void sep_remove(struct platform_device *pdev)
 			writel(SEP_WRAP_INBOX_IRQ | SEP_WRAP_OUTBOX_IRQ,
 			       sep->base + r->mirror_set);
 	}
+	if (sep->gl_bdev)
+		bdev_fput(sep->gl_bdev);
+	kvfree(sep->gl_table);
 	/* Published OOL buffers stay allocated: the SEP may still use them. */
 }
 
