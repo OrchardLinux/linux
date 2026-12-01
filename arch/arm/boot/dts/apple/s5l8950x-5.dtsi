@@ -10,6 +10,8 @@
 
 #include "s5l8950x.dtsi"
 
+#include <dt-bindings/interrupt-controller/irq.h>
+
 / {
 	aliases {
 		serial0 = &uart6;
@@ -237,6 +239,20 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "okay";
+
+		gyroscope@6a {
+			compatible = "apple,ap3gdl-d5";
+			reg = <0x6a>;
+			interrupt-parent = <&gpio>;
+			/* The ST binding puts INT2 (data ready) first. */
+			interrupts = <67 IRQ_TYPE_LEVEL_HIGH>,
+				     <225 IRQ_TYPE_LEVEL_HIGH>;
+			st,drdy-int-pin = <2>;
+			mount-matrix = "-1", "0", "0",
+				       "0", "1", "0",
+				       "0", "0", "-1";
+			status = "okay";
+		};
 
 		pmu: pmu@74 {
 			compatible = "apple,pmu-d1972";
