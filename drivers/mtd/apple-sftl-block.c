@@ -9,28 +9,39 @@
 #include <linux/mtd/apple-ppn-access.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/sched/debug.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
+#include <linux/timer.h>
+#include <linux/vmalloc.h>
 
 #include "apple-sftl.h"
+#include "apple-sftl-provider.h"
 #include "apple-sftl-lwvm.h"
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE)
+#include "apple-n42-lwvm-alloc.h"
+#endif
 
 #define SFTL_BLOCK_NAME "apple-sftl"
 #define SFTL_DISK_MINORS 16
 #define SFTL_LOGICAL_BYTES 4096U
+#define SFTL_IO_TIMEOUT (600U * HZ)
 
 struct sftl_view;
 
 struct sftl_disk {
 	struct apple_sftl *ftl;
+	struct apple_ppn *provider;
 	struct blk_mq_tag_set tags;
 	struct gendisk *disk;
 	struct mutex io_lock; /* serializes requests using buffer */
 	u8 *buffer;
+	struct page *write_source[APPLE_SFTL_WRITE_MAX];
 	unsigned int id;
 	bool dead;
 	bool writable;
 	struct sftl_view *view;
+	bool n42_writable;
 };
 
 /*
@@ -50,11 +61,62 @@ static DEFINE_IDA(sftl_disk_ids);
 static int sftl_major;
 
 /*
+ * A write that covers a 4 KiB logical page whole has nothing to preserve:
+ * with write_whole_skip_read the page is not read first (counted in
+ * write_reads_skipped / write_reads).
+ */
+static bool write_whole_skip_read = true;
+module_param(write_whole_skip_read, bool, 0644);
+MODULE_PARM_DESC(write_whole_skip_read,
+		 "Do not read a 4 KiB logical page before a write that replaces it whole");
+static ulong write_reads, write_reads_skipped;
+module_param(write_reads, ulong, 0644);
+module_param(write_reads_skipped, ulong, 0644);
+
+#define SFTL_WRITE_SECTORS (APPLE_SFTL_WRITE_MAX * (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT))
+/* Two full N42 bus commands, 2 MiB per bus. */
+#define SFTL_READ_SECTORS (2U * APPLE_PPN_READ_MAX_PER_BUS * (APPLE_PPN_PAGE_SIZE / SECTOR_SIZE))
+#define SFTL_MAX_SECTORS ((SFTL_READ_SECTORS > SFTL_WRITE_SECTORS) ? \
+			  SFTL_READ_SECTORS : SFTL_WRITE_SECTORS)
+static unsigned int max_sectors = SFTL_MAX_SECTORS;
+module_param(max_sectors, uint, 0444);
+MODULE_PARM_DESC(max_sectors, "Largest request in 512-byte sectors (128..8192)");
+
+static void sftl_set_limits(struct queue_limits *limits, bool discard)
+{
+	unsigned int sectors = clamp(max_sectors, 128U, SFTL_MAX_SECTORS);
+
+	if (discard) {
+		/* A request holds one contiguous range in a native trim record. */
+		limits->max_hw_discard_sectors = round_down(UINT_MAX >> SECTOR_SHIFT,
+							SFTL_LOGICAL_BYTES >> SECTOR_SHIFT);
+		limits->discard_granularity = SFTL_LOGICAL_BYTES;
+	}
+	limits->max_hw_sectors = sectors;
+	/* Allow adjacent bios to merge up to both bus queues even with the
+	 * small readahead hint below. Otherwise blk_validate_limits()
+	 * applies the generic 1280 KiB request cap.
+	 */
+	limits->max_user_sectors = sectors;
+	/* 4 KiB segments: enough of them to fill a whole request. */
+	limits->max_segments = max_t(unsigned int, BLK_MAX_SEGMENTS,
+				     sectors / (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT));
+	/*
+	 * blk_apply_bdi_limits derives readahead from twice io_opt. One stripe
+	 * (four 16 KiB NAND pages, 64 KiB) gives 128 KiB of readahead: io_opt at
+	 * the request size gave 8 MiB, so every file access read 8 MiB from NAND
+	 * and Omarchy-A on the iPhone 5 crawled and drained its battery
+	 * (2026-11-30). Large requests still go whole up to max_hw_sectors.
+	 */
+	limits->io_opt = 4 * 16384;
+}
+
+/*
  * The blocking queue and this lock keep the preallocated buffer exclusive.
  * The view passes its map: each 4 KiB page is looked up in it, so a request
  * can cross chunks in any order.
  */
-static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
+static int sftl_read_view_request(struct sftl_disk *sftl, struct request *request,
 			     const struct apple_sftl_lwvm_view *view)
 {
 	struct req_iterator iterator;
@@ -105,14 +167,262 @@ static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
 	return 0;
 }
 
-/* Preserve untouched sectors at both ends and collect up to four 4 KiB
- * pages per physical program. Request segments can split a logical page.
+/* Save a cursor at each logical page boundary. Rows may finish out of
+ * request order, and even a single 4 KiB chunk can span multiple bios.
+ */
+struct sftl_read_target {
+	struct bio *bio;
+	struct page *direct;
+	struct bvec_iter iter;
+	unsigned int offset, length;
+};
+
+static struct page *sftl_direct_page(void *priv, unsigned int index)
+{
+	struct sftl_read_target *targets = priv;
+
+	return targets[index].direct;
+}
+
+/* A bio can refer to the same physical page more than once. Keep all
+ * aliases on the bounce path, including aliases of a partial segment.
+ */
+static void sftl_read_destinations(struct request *rq, struct sftl_read_target *targets,
+				   unsigned int n)
+{
+	DEFINE_XARRAY(seen);
+	struct req_iterator ri;
+	struct bio_vec bv;
+	unsigned int i;
+
+	rq_for_each_segment(bv, rq, ri) {
+		unsigned long pfn = page_to_pfn(bv.bv_page);
+		void *entry = xa_mk_value(xa_load(&seen, pfn) ? 2 : 1);
+
+		if (xa_is_err(xa_store(&seen, pfn, entry, GFP_NOIO)))
+			goto out;
+	}
+	for (i = 0; i < n; i++) {
+		struct sftl_read_target *t = &targets[i];
+
+		if (t->offset || t->length != 4096 || PAGE_SIZE != 4096)
+			continue;
+		bv = bio_iter_iovec(t->bio, t->iter);
+		if (!bv.bv_offset && bv.bv_len == 4096 &&
+		    xa_load(&seen, page_to_pfn(bv.bv_page)) == xa_mk_value(1))
+			t->direct = bv.bv_page;
+	}
+out:
+	xa_destroy(&seen);
+}
+
+static void sftl_copy_read_chunk(void *priv, unsigned int index, const u8 *data)
+{
+	const struct sftl_read_target *target = (struct sftl_read_target *)priv + index;
+	struct bvec_iter iter = target->iter;
+	struct bio *bio = target->bio;
+	unsigned int left = target->length, offset = target->offset;
+
+	while (left) {
+		struct bio_vec bv;
+		unsigned int n;
+		void *mapped;
+
+		while (!iter.bi_size) {
+			bio = bio->bi_next;
+			iter = bio->bi_iter;
+		}
+		bv = bio_iter_iovec(bio, iter);
+		n = min(left, bv.bv_len);
+		mapped = kmap_local_page(bv.bv_page);
+		if (data)
+			memcpy(mapped + bv.bv_offset, data + offset, n);
+		else
+			memset(mapped + bv.bv_offset, 0, n);
+		kunmap_local(mapped);
+		bio_advance_iter_single(bio, &iter, n);
+		left -= n;
+		offset += n;
+	}
+}
+
+static int sftl_read_request(struct sftl_disk *sftl, struct request *request)
+{
+	u64 pos = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
+	unsigned int offset = pos & (SFTL_LOGICAL_BYTES - 1);
+	unsigned int left = blk_rq_bytes(request), n = DIV_ROUND_UP(offset + left,
+								    SFTL_LOGICAL_BYTES);
+	struct sftl_read_target *targets;
+	struct bio *bio = request->bio;
+	struct bvec_iter iter;
+	unsigned int i;
+	u32 *logical;
+	int ret = -ENOMEM;
+
+	if (n <= 1 || !apple_sftl_provider_can_batch(sftl->provider))
+		return sftl_read_view_request(sftl, request, NULL);
+	targets = kvmalloc_array(n, sizeof(*targets), GFP_NOIO);
+	logical = kvmalloc_array(n, sizeof(*logical), GFP_NOIO);
+	if (!targets || !logical)
+		goto out;
+	iter = bio->bi_iter;
+	for (i = 0; i < n; i++) {
+		unsigned int length = min(left, SFTL_LOGICAL_BYTES - offset);
+		unsigned int advance = length;
+
+		logical[i] = pos >> 12;
+		targets[i] = (struct sftl_read_target) {
+			.bio = bio, .iter = iter, .offset = offset, .length = length,
+		};
+		while (advance) {
+			unsigned int bytes = min(advance, iter.bi_size);
+
+			if (!bytes && !bio->bi_next) {
+				ret = -EIO;
+				goto out;
+			}
+			bio_advance_iter(bio, &iter, bytes);
+			advance -= bytes;
+			if (!iter.bi_size && bio->bi_next) {
+				bio = bio->bi_next;
+				iter = bio->bi_iter;
+			}
+		}
+		pos += length;
+		left -= length;
+		offset = 0;
+	}
+	if (sftl->provider->ops->read_pages_overlap)
+		sftl_read_destinations(request, targets, n);
+	ret = apple_sftl_read_targets(sftl->ftl, logical, n, sftl_copy_read_chunk,
+				      sftl_direct_page, targets);
+out:
+	kvfree(logical);
+	kvfree(targets);
+	if (ret == -EOPNOTSUPP || ret == -ENOMEM)
+		return sftl_read_view_request(sftl, request, NULL);
+	return ret;
+}
+
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE)
+/*
+ * N42 install: Orchard's USB receiver writes the host's new LwVM header
+ * through this disk, the copy at LBA 4095 first, then the primary at LBA 0.
+ * The write fence never covers those pages; such a write passes only when
+ * n42_lwvm_header_write_ok() takes it, behind a one-page fence of its own.
+ * After the primary the fence becomes the entries of the new header.
+ */
+static int sftl_n42_header_write(struct sftl_disk *sftl, u32 lba)
+{
+	struct device *dev = disk_to_dev(sftl->disk);
+	u32 ranges[N42_INSTALL_MAX_RANGES][2], slots[N42_INSTALL_MAX_RANGES], nr, keep[4][2], nr_keep, i;
+	struct apple_sftl_lwvm *lw;
+	struct apple_sftl_info info;
+	u8 *p, *b;
+	u64 media;
+	int ret;
+
+	apple_sftl_get_info(sftl->ftl, &info);
+	media = (u64)info.disk_pages * SFTL_LOGICAL_BYTES;
+	lw = kvzalloc(sizeof(*lw), GFP_NOIO);
+	p = kmalloc(SFTL_LOGICAL_BYTES, GFP_NOIO);
+	b = kmalloc(SFTL_LOGICAL_BYTES, GFP_NOIO);
+	ret = lw && p && b ? 0 : -ENOMEM;
+	if (!ret)
+		ret = apple_sftl_read(sftl->ftl, N42_LWVM_PRIMARY_LBA, p);
+	if (!ret)
+		ret = apple_sftl_read(sftl->ftl, N42_LWVM_BACKUP_LBA, b);
+	if (!ret)
+		ret = n42_lwvm_header_write_ok(p, b, sftl->buffer, lba, media, lw);
+	if (ret) {
+		dev_warn(dev, "N42 install: LwVM header write to LBA %u refused (%d)\n", lba, ret);
+		ret = -EPERM;
+		goto out;
+	}
+	nr_keep = apple_sftl_get_write_fences(sftl->ftl, keep);
+	apple_sftl_set_write_fence(sftl->ftl, lba, lba + 1);
+	ret = apple_sftl_write(sftl->ftl, lba, sftl->buffer, 1);
+	apple_sftl_set_write_fences(sftl->ftl, (const u32 (*)[2])keep, nr_keep);
+	dev_info(dev, "N42 install: LwVM header %s (LBA %u) written: %d\n",
+		 lba ? "copy" : "primary", lba, ret);
+	if (ret || lba)
+		goto out;
+	ret = n42_lwvm_install_ranges(sftl->buffer, media, lw, ranges, slots, &nr);
+	if (!ret)
+		ret = apple_sftl_set_write_fences(sftl->ftl, (const u32 (*)[2])ranges, nr);
+	for (i = 0; !ret && i < nr; i++)
+		dev_info(dev, "N42: write fence [%u,%u) = LwVM partition %u\n",
+			 ranges[i][0], ranges[i][1], slots[i]);
+out:
+	kfree(b);
+	kfree(p);
+	kvfree(lw);
+	return ret;
+}
+#endif
+
+static struct page *sftl_buffer_page(void *addr)
+{
+	return is_vmalloc_addr(addr) ? vmalloc_to_page(addr) : virt_to_page(addr);
+}
+
+static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int count)
+{
+	struct page **pages = sftl->write_source;
+	const u8 *data = sftl->buffer;
+	void *mapped = NULL;
+	unsigned int i;
+	int ret;
+
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE)
+	if (sftl->n42_writable && (first == 0 || (first <= 4095 && first + count > 4095))) {
+		if (count != 1)
+			return -EPERM;
+		if (pages[0])
+			memcpy_from_page(sftl->buffer, pages[0], 0, SFTL_LOGICAL_BYTES);
+		return sftl_n42_header_write(sftl, first);
+	}
+#endif
+	/* The bios own these pages until request completion. Present whole
+	 * pages to the synchronous writer without copying the batch into the
+	 * block bounce buffer before it is packed into the two bus DMAs.
+	 */
+	if (count >= APPLE_PPN_PAGE_SIZE / SFTL_LOGICAL_BYTES) {
+		for (i = 0; i < count; i++) {
+			if (pages[i])
+				continue;
+			if (PAGE_SIZE != SFTL_LOGICAL_BYTES || !PAGE_ALIGNED(sftl->buffer))
+				break;
+			/* RMW and split chunks already live in the bounce buffer. */
+			pages[i] = sftl_buffer_page(sftl->buffer + i * SFTL_LOGICAL_BYTES);
+		}
+		if (i == count)
+			mapped = vm_map_ram(pages, count, NUMA_NO_NODE);
+	}
+	if (mapped) {
+		data = mapped;
+	} else {
+		for (i = 0; i < count; i++)
+			if (pages[i] && pages[i] != sftl_buffer_page(sftl->buffer + i * SFTL_LOGICAL_BYTES))
+				memcpy_from_page(sftl->buffer + i * SFTL_LOGICAL_BYTES,
+						 pages[i], 0, SFTL_LOGICAL_BYTES);
+	}
+	ret = apple_sftl_write_multi(sftl->ftl, first, data, count);
+	if (mapped)
+		vm_unmap_ram(mapped, count);
+	return ret;
+}
+
+/* Preserve untouched sectors at both ends and collect up to one
+ * 4 MiB request (256 physical programs) per call. Request segments can
+ * split a logical page.
  */
 static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 {
 	struct req_iterator iterator;
 	struct bio_vec bvec;
 	u64 position = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
+	u64 end = position + blk_rq_bytes(request);
 	u32 cached = U32_MAX, first = 0;
 	unsigned int count = 0;
 	int ret;
@@ -133,32 +443,45 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 			void *mapped;
 
 			if (logical != cached) {
-				if (count == 4) {
-					ret = apple_sftl_write(sftl->ftl, first,
-							       sftl->buffer, count);
+				if (count == APPLE_SFTL_WRITE_MAX) {
+					ret = sftl_write_pages(sftl, first, count);
 					if (ret)
 						return ret;
 					count = 0;
 				}
 				if (!count)
 					first = logical;
-				ret = apple_sftl_read(sftl->ftl, logical,
-						      sftl->buffer + count * SFTL_LOGICAL_BYTES);
-				if (ret)
-					return ret;
-				count++;
+				/* The request is contiguous: a page lying wholly
+				 * inside it is replaced whole, however its
+				 * segments split it. */
+				if (READ_ONCE(write_whole_skip_read) && !offset &&
+				    end - position >= SFTL_LOGICAL_BYTES) {
+					write_reads_skipped++;
+				} else {
+					ret = apple_sftl_read(sftl->ftl, logical,
+							      sftl->buffer + count * SFTL_LOGICAL_BYTES);
+					if (ret)
+						return ret;
+					write_reads++;
+				}
+				sftl->write_source[count++] = NULL;
 				cached = logical;
 			}
-			mapped = kmap_local_page(bvec.bv_page);
-			memcpy(sftl->buffer + (count - 1) * SFTL_LOGICAL_BYTES + offset,
-			       mapped + bvec.bv_offset + done, length);
-			kunmap_local(mapped);
+			if (PAGE_SIZE == SFTL_LOGICAL_BYTES && length == PAGE_SIZE &&
+			    !bvec.bv_offset && !done) {
+				sftl->write_source[count - 1] = bvec.bv_page;
+			} else {
+				mapped = kmap_local_page(bvec.bv_page);
+				memcpy(sftl->buffer + (count - 1) * SFTL_LOGICAL_BYTES + offset,
+				       mapped + bvec.bv_offset + done, length);
+				kunmap_local(mapped);
+			}
 			done += length;
 			position += length;
 		}
 	}
 	if (count) {
-		ret = apple_sftl_write(sftl->ftl, first, sftl->buffer, count);
+		ret = sftl_write_pages(sftl, first, count);
 		if (ret)
 			return ret;
 	}
@@ -186,15 +509,26 @@ static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 		ret = -ENODEV;
 	} else if (req_op(request) == REQ_OP_FLUSH) {
 		ret = apple_sftl_flush(sftl->ftl);
-	} else if (req_op(request) != REQ_OP_READ && req_op(request) != REQ_OP_WRITE) {
-		ret = -EOPNOTSUPP;
 	} else if (blk_rq_pos(request) > capacity ||
 		   blk_rq_sectors(request) > capacity - blk_rq_pos(request)) {
 		ret = -EIO;
 	} else if (req_op(request) == REQ_OP_WRITE) {
 		ret = sftl->writable ? sftl_write_request(sftl, request) : -EROFS;
+	} else if (req_op(request) == REQ_OP_DISCARD) {
+		unsigned int sectors_per_page = SFTL_LOGICAL_BYTES >> SECTOR_SHIFT;
+
+		if (!sftl->writable)
+			ret = -EROFS;
+		else if (!IS_ALIGNED(blk_rq_pos(request) | blk_rq_sectors(request),
+				     sectors_per_page))
+			ret = -EINVAL;
+		else
+			ret = apple_sftl_trim(sftl->ftl, blk_rq_pos(request) / sectors_per_page,
+					      blk_rq_sectors(request) / sectors_per_page);
+	} else if (req_op(request) == REQ_OP_READ) {
+		ret = sftl_read_request(sftl, request);
 	} else {
-		ret = sftl_read_request(sftl, request, NULL);
+		ret = -EOPNOTSUPP;
 	}
 	memalloc_noio_restore(noio_flags);
 	mutex_unlock(&sftl->io_lock);
@@ -229,7 +563,7 @@ static blk_status_t sftl_view_queue_rq(struct blk_mq_hw_ctx *hctx,
 		 blk_rq_sectors(request) > capacity - blk_rq_pos(request))
 		ret = -EIO;
 	else
-		ret = sftl_read_request(sftl, request, &view->map);
+		ret = sftl_read_view_request(sftl, request, &view->map);
 	memalloc_noio_restore(noio_flags);
 	mutex_unlock(&sftl->io_lock);
 	blk_mq_end_request(request, errno_to_blk_status(ret));
@@ -378,13 +712,66 @@ static void sftl_remove_view(struct sftl_disk *sftl)
 	kfree(view);
 	sftl->view = NULL;
 }
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE)
+/*
+ * N42 write tests: the block device is writable, and the SFTL hard LBA
+ * fence is every Linux or XBOOTLDR LwVM entry inside the install windows,
+ * chunks 144..179 and 372..952 (the rung-4 test partition, Orchard's boot
+ * and root). None yet: the fence stays empty and every write fails. Torn
+ * blocks would be evacuated outside the fence, so they keep the disk
+ * read-only. With the rung-5 reclaim test the writer reuses blank
+ * dirty-free blocks and leaves the native clean pool to iOS.
+ */
+static bool sftl_n42_fs_writable(struct platform_device *pdev, struct sftl_disk *sftl,
+				 const struct apple_sftl_info *info)
+{
+	struct apple_sftl_inspect *insp;
+	struct apple_sftl_lwvm *lw;
+	u8 *header;
+	u32 ranges[N42_INSTALL_MAX_RANGES][2], slots[N42_INSTALL_MAX_RANGES], nr = 0, i;
+	bool ok = false;
+	int ret;
+
+	insp = kvzalloc(sizeof(*insp), GFP_KERNEL);
+	lw = kvzalloc(sizeof(*lw), GFP_KERNEL);
+	header = kmalloc(APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
+	if (!insp || !lw || !header)
+		goto out;
+	if (apple_sftl_inspect(sftl->ftl, 0, insp, NULL) || (insp->nr_torn && !insp->torn_in_place) ||
+	    insp->vfl_degraded || insp->context_degraded) {
+		dev_warn(&pdev->dev, "N42: torn or degraded media, read-only\n");
+		goto out;
+	}
+	ok = true;
+	ret = apple_sftl_read(sftl->ftl, N42_LWVM_PRIMARY_LBA, header);
+	if (!ret)
+		ret = n42_lwvm_install_ranges(header, (u64)info->disk_pages * SFTL_LOGICAL_BYTES,
+					      lw, ranges, slots, &nr);
+	if (ret) {
+		apple_sftl_set_write_fence(sftl->ftl, 0, 0);
+		dev_info(&pdev->dev, "N42: no Linux LwVM entry in chunks 144..179 or 372..952 (%d), write fence empty\n",
+			 ret);
+		goto out;
+	}
+	apple_sftl_set_write_fences(sftl->ftl, (const u32 (*)[2])ranges, nr);
+	for (i = 0; i < nr; i++)
+		dev_info(&pdev->dev, "N42: write fence [%u,%u) = LwVM partition %u\n",
+			 ranges[i][0], ranges[i][1], slots[i]);
+	ret = apple_sftl_set_reuse_dirty(sftl->ftl, true);
+	dev_info(&pdev->dev, "N42: dirty-free reuse %s (%d)\n", ret ? "off" : "on", ret);
+out:
+	kfree(header);
+	kvfree(lw);
+	kvfree(insp);
+	return ok;
+}
+#endif
 
 static int sftl_disk_probe(struct platform_device *pdev)
 {
 	struct queue_limits limits = {
 		.logical_block_size = SECTOR_SIZE,
 		.physical_block_size = SFTL_LOGICAL_BYTES,
-		.max_hw_sectors = 128,
 	};
 	struct apple_ppn *provider = dev_get_platdata(&pdev->dev);
 	struct apple_sftl_info info;
@@ -408,12 +795,14 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	if (!sftl)
 		return -ENOMEM;
 	mutex_init(&sftl->io_lock);
-	sftl->buffer = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	sftl->provider = provider;
+	/* The provider accepts virtually contiguous page data. */
+	sftl->buffer = kvmalloc(APPLE_SFTL_WRITE_MAX * SFTL_LOGICAL_BYTES, GFP_KERNEL);
 	if (!sftl->buffer) {
 		ret = -ENOMEM;
 		goto free_state;
 	}
-	ret = apple_sftl_load(provider, &sftl->ftl);
+	ret = apple_sftl_load_disk(provider, &sftl->ftl);
 	if (ret)
 		goto free_buffer;
 	apple_sftl_get_info(sftl->ftl, &info);
@@ -424,9 +813,14 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	/* Appending continues the journal; it must end where the map does. */
 	sftl->writable = provider->ops->program_page && !info.read_only &&
 			 info.sequence == info.journal_sequence;
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE)
+	if (info.n42_install && sftl->writable)
+		sftl->writable = sftl_n42_fs_writable(pdev, sftl, &info);
+#endif
 	if (info.read_only)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
-	else if (provider->ops->program_page && !sftl->writable)
+	else if (provider->ops->program_page && !sftl->writable &&
+		 !(IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE) && info.n42_install))
 		dev_warn(&pdev->dev, "journal ends before the allocation floor, read-only\n");
 	if (sftl->writable)
 		limits.features |= BLK_FEAT_FUA;
@@ -445,7 +839,10 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	 * the bounded 500-second scan and synchronous data/footer programs.
 	 */
 	if (sftl->writable)
-		sftl->tags.timeout = 600U * HZ;
+		sftl->tags.timeout = SFTL_IO_TIMEOUT;
+	sftl->n42_writable = sftl->writable && info.n42_install &&
+			     IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE);
+	sftl_set_limits(&limits, sftl->n42_writable);
 	disk = blk_mq_alloc_disk(&sftl->tags, &limits, sftl);
 	if (IS_ERR(disk)) {
 		ret = PTR_ERR(disk);
@@ -467,6 +864,8 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu\n",
 		 disk->disk_name, sftl->writable ? "read-write" : "read-only",
 		 info.disk_pages, info.sequence);
+	if (sftl->writable)
+		apple_sftl_start_gc(sftl->ftl, &sftl->io_lock);
 	sftl_add_view(pdev, sftl, &info);
 	return 0;
 
@@ -480,7 +879,7 @@ free_id:
 free_ftl:
 	apple_sftl_free(sftl->ftl);
 free_buffer:
-	kfree(sftl->buffer);
+	kvfree(sftl->buffer);
 free_state:
 	kfree(sftl);
 	return ret;
@@ -500,9 +899,11 @@ static void sftl_disk_remove(struct platform_device *pdev)
 	blk_mq_free_tag_set(&sftl->tags);
 	ida_free(&sftl_disk_ids, sftl->id);
 	apple_sftl_free(sftl->ftl);
-	kfree(sftl->buffer);
+	kvfree(sftl->buffer);
 	kfree(sftl);
 }
+
+
 
 static struct platform_driver sftl_driver = {
 	.probe = sftl_disk_probe,

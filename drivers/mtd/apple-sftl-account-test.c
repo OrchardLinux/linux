@@ -265,6 +265,97 @@ static void account_native_free_allocation(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, plan.landing, 7);
 }
 
+static void account_16gb_n42_layout(struct kunit *test)
+{
+	struct apple_sftl_extent runs[] = {
+		{ 0, 5, 2 * APPLE_SFTL_16GB_STRIDE },
+		{ 5, APPLE_SFTL_16GB_LOGICAL_PAGES - 6, APPLE_SFTL_NO_ADDRESS },
+		{ APPLE_SFTL_16GB_LOGICAL_PAGES - 1, 1, 1045 * APPLE_SFTL_16GB_STRIDE + 3 },
+	};
+	struct apple_sftl_snapshot map = {
+		.runs = runs, .nr_runs = ARRAY_SIZE(runs),
+		.subblocks = APPLE_SFTL_N42_SUBBLOCKS,
+		.stride = APPLE_SFTL_16GB_STRIDE,
+		.logical_pages = APPLE_SFTL_16GB_LOGICAL_PAGES,
+	};
+	struct apple_sftl_checkpoint image = {};
+	struct apple_sftl_snapshot runtime = {};
+	struct apple_sftl_allocation plan = {};
+	struct apple_sftl_runtime_stats counters = {
+		.valid = 6, .free = 10, .data = 5, .context = 1, .reserved = 1,
+		.stat37 = 15292, .stat38_before_shift = 16384U << 6,
+	};
+	struct apple_sftl_user_seq *updates;
+	u8 footer[APPLE_SFTL_META] = { 0x1c, 8 };
+	u32 ctx_one = 532, ctx_two[2] = { 532, 495 };
+	u32 i;
+	u8 *donor, *reads, *stats;
+
+	image.count = APPLE_SFTL_16GB_ACCOUNT_RECORDS + APPLE_SFTL_16GB_MAP_MIN;
+	image.records = kunit_kcalloc(test, image.count, sizeof(*image.records), GFP_KERNEL);
+	updates = kunit_kcalloc(test, APPLE_SFTL_N42_SUBBLOCKS, sizeof(*updates), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, image.records);
+	KUNIT_ASSERT_NOT_NULL(test, updates);
+	apple_sftl_test_native_prefix_for(image.records, APPLE_SFTL_N42_SUBBLOCKS);
+	for (i = APPLE_SFTL_16GB_ACCOUNT_RECORDS; i < image.count; i++) {
+		image.records[i].meta[0] = 0x1f;
+		image.records[i].meta[1] = 4;
+		put_unaligned_le32(U32_MAX, image.records[i].meta + 12);
+	}
+	runtime.opaque = image.records;
+	runtime.nr_opaque = APPLE_SFTL_16GB_ACCOUNT_RECORDS;
+	runtime.subblocks = APPLE_SFTL_N42_SUBBLOCKS;
+
+	/* 1-site context validation (names=1 on 12H321). */
+	image.records[9].data[(532 - 512) * 8] = 7;
+	image.records[8].data[495 * 8] = 7;
+	KUNIT_EXPECT_TRUE(test, apple_sftl_account_context_sites(&runtime, &ctx_one, 1));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_account_context_sites(&runtime, ctx_two, 2));
+
+	/* Allocator prefers clean block 685 (wear 243) and schedules dirty block 745 (wear 242). */
+	image.records[9].data[(685 - 512) * 8] = 1;
+	put_unaligned_le16(243, image.records[9].data + (685 - 512) * 8 + 6);
+	image.records[9].data[(745 - 512) * 8] = 9;
+	put_unaligned_le16(242, image.records[9].data + (745 - 512) * 8 + 6);
+	KUNIT_ASSERT_EQ(test, apple_sftl_account_plan_allocation(&runtime, &plan), 0);
+	KUNIT_EXPECT_EQ(test, plan.landing, 685);
+	KUNIT_EXPECT_EQ(test, plan.nr_erase, 1);
+	KUNIT_EXPECT_EQ(test, plan.erase[0], 745);
+
+	/* Map accounting on 1046 subblocks / 4096 stride / 3906266 lpages. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_account_map(&image, &map), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(image.records[8].data + 2 * 8 + 2), 5);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(image.records[10].data + (1045 - 1024) * 8 + 2), 1);
+	stats = image.records[4].data;
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(stats + TEST_VALID_STAT_OFFSET), 6ULL);
+
+	/* Retire & release a 16 GB donor (clears read count in record 20..23). */
+	donor = image.records[8].data + 10 * 8;
+	reads = image.records[20].data + 10 * 4;
+	donor[0] = 3;
+	donor[1] = 8;
+	put_unaligned_le16(240, donor + 6);
+	put_unaligned_le32(999, reads);
+	put_unaligned_le16(4, footer + 12);
+	put_unaligned_le16(0xffff, footer + 14);
+	KUNIT_ASSERT_EQ(test, apple_sftl_account_retire(&image, 10, footer), 0);
+	KUNIT_EXPECT_EQ(test, donor[0], (u8)9);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(reads), 0U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_account_release(&image, 10, APPLE_SFTL_ERASED_DONOR), 0);
+	KUNIT_EXPECT_EQ(test, donor[0], (u8)1);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(donor + 6), 241);
+	KUNIT_ASSERT_EQ(test, apple_sftl_account_refresh(&image, &counters), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(stats + TEST_VALID_STAT_OFFSET + 16), 10ULL);
+
+	/* User-sequence update lands in records 12..19 (not 16..27). */
+	put_unaligned_le32(11, updates[10].data);
+	put_unaligned_le32(22, updates[10].data + 4);
+	put_unaligned_le32(16, updates[10].data + 8);
+	put_unaligned_le32(2, updates[10].data + 12);
+	KUNIT_ASSERT_EQ(test, apple_sftl_account_user_seq(&runtime, updates), 0);
+	KUNIT_EXPECT_MEMEQ(test, image.records[12].data + 10 * 16, updates[10].data, 16);
+}
+
 static struct kunit_case account_cases[] = {
 	KUNIT_CASE(account_recompute_valid_lbas),
 	KUNIT_CASE(account_invalid_layout_or_map),
@@ -272,6 +363,7 @@ static struct kunit_case account_cases[] = {
 	KUNIT_CASE(account_context_and_retired_donor),
 	KUNIT_CASE(account_native_free_allocation),
 	KUNIT_CASE(account_saved_counts_before_refresh),
+	KUNIT_CASE(account_16gb_n42_layout),
 	{}
 };
 
