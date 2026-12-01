@@ -14,6 +14,22 @@ config BLK_DEV_NVME
 	  To compile this driver as a module, choose M here: the
 	  module will be called nvme.
 
+config NVME_APPLE_ANS_KEYED_READ
+	bool "Apple ANS reads decrypted by the NVMMU"
+	depends on BLK_DEV_NVME && PCIE_APPLE_H9P
+	help
+	  The NVMMU in front of the ANS storage controller of Apple A9 SoCs
+	  decrypts what a read returns when the request carries a key. This
+	  adds the misc device apple-ans-crypt, through which root reads a
+	  few blocks of a namespace with a key and an IV, as needed to read
+	  files of an iOS installation on the same disk. There is no keyed
+	  write.
+
+	  The device answers only once the nvme module parameter
+	  apple_ans_keyed_read is set.
+
+	  If unsure, say N.
+
 config NVME_MULTIPATH
 	bool "NVMe multipath support"
 	depends on NVME_CORE
