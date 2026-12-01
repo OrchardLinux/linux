@@ -144,7 +144,11 @@ struct apple_sgx_kms {
 	wait_queue_head_t vbi_wq;
 	bool vbl_irq, base_pending, base_vref, flip_vbi;
 	dma_addr_t base_pa;
-	unsigned long n_vbi, n_at_vbi, n_timeout;
+	/* copy_flip: this commit's flip went by a copy; its event waits for
+	 * the next VBI (vbi_seq counts them) */
+	bool copy_flip;
+	unsigned long vbi_seq;
+	unsigned long n_vbi, n_at_vbi, n_timeout, n_copy_paced;
 	ktime_t vbi_last;
 	u32 vbi_period_us, vbi_min_us, vbi_max_us;
 
@@ -402,6 +406,12 @@ static void sgx_kms_update(struct drm_simple_display_pipe *pipe,
 		kms->n_copied++;
 	} else {
 		kms->n_copied++;
+		/* (a flip shown by a copy is done at the vertical blank too, as
+		 * a pointed one is -- not as soon as the copy is queued; an
+		 * async flip is) */
+		if (state->fb != old_state->fb && sgx_kms_use_vbi(kms) &&
+		    !pipe->crtc.state->async_flip)
+			kms->copy_flip = true;
 		drm_atomic_helper_damage_iter_init(&iter, old_state, state);
 		drm_atomic_for_each_plane_damage(&iter, &clip)
 			sgx_kms_show(kms, state, &clip);
@@ -413,6 +423,22 @@ static void sgx_kms_update(struct drm_simple_display_pipe *pipe,
  * (it takes the base there, or at once -- either way the buffer before is
  * no longer read): the line counter gone round and a line further, or a
  * frame's time, sleeping through most of it. */
+/* (A6) A flip shown by a copy: until the next VBI, the vblanks on until
+ * then.  The same hang guard as a pointed flip's. */
+static void sgx_kms_wait_vbi(struct apple_sgx_kms *kms)
+{
+	bool ref = !drm_crtc_vblank_get(&kms->pipe.crtc);
+	unsigned long seq = READ_ONCE(kms->vbi_seq);
+
+	if (wait_event_timeout(kms->vbi_wq, READ_ONCE(kms->vbi_seq) != seq,
+			       msecs_to_jiffies(SGX_KMS_VBI_WAIT_MS) + 1))
+		kms->n_copy_paced++;
+	else
+		kms->n_timeout++;
+	if (ref)
+		drm_crtc_vblank_put(&kms->pipe.crtc);
+}
+
 static void sgx_kms_wait_frame(struct apple_sgx_kms *kms)
 {
 	u32 h = kms->sgx->fb_h, prev, line, us;
@@ -492,7 +518,7 @@ static enum hrtimer_restart sgx_kms_vblank(struct hrtimer *timer)
 static irqreturn_t sgx_kms_vbi(int irq, void *data)
 {
 	struct apple_sgx_kms *kms = data;
-	bool flipped = false, put = false, vbl;
+	bool put = false, vbl;
 	ktime_t now;
 	u32 st;
 	s64 us;
@@ -508,7 +534,6 @@ static irqreturn_t sgx_kms_vbi(int irq, void *data)
 	if (kms->base_pending) {
 		put = sgx_kms_base_now(kms);
 		kms->n_at_vbi++;
-		flipped = true;
 	}
 	now = ktime_get();
 	us = ktime_us_delta(now, kms->vbi_last);
@@ -520,6 +545,7 @@ static irqreturn_t sgx_kms_vbi(int irq, void *data)
 	}
 	kms->vbi_last = now;
 	kms->n_vbi++;
+	kms->vbi_seq++;
 	vbl = kms->vbl_irq;
 	sgx_kms_vbi_want(kms);
 	spin_unlock(&kms->vbi_lock);
@@ -528,8 +554,8 @@ static irqreturn_t sgx_kms_vbi(int irq, void *data)
 	 * carries it) */
 	if (vbl)
 		drm_crtc_handle_vblank(&kms->pipe.crtc);
-	if (flipped)
-		wake_up_all(&kms->vbi_wq);
+	/* (flips waiting for their base, and copy flips for the blank) */
+	wake_up_all(&kms->vbi_wq);
 	if (put)
 		drm_crtc_vblank_put(&kms->pipe.crtc);
 	return IRQ_HANDLED;
@@ -601,6 +627,10 @@ static void sgx_kms_commit_tail(struct drm_atomic_state *state)
 		if (kms->flipped) {
 			sgx_kms_wait_frame(kms);
 			kms->flipped = false;
+		}
+		if (kms->copy_flip) {
+			sgx_kms_wait_vbi(kms);
+			kms->copy_flip = false;
 		}
 	}
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
@@ -852,6 +882,8 @@ static int sgx_kms_screen_show(struct seq_file *m, void *unused)
 			   READ_ONCE(kms->vbi_max_us), en, st);
 		seq_printf(m, "flips done at a VBI %lu, with no VBI in time (written at once) %lu\n",
 			   READ_ONCE(kms->n_at_vbi), READ_ONCE(kms->n_timeout));
+		seq_printf(m, "flips by a copy, done at the next VBI %lu\n",
+			   READ_ONCE(kms->n_copy_paced));
 	} else {
 		seq_puts(m, "no display VBI: flips wait on the line counter\n");
 	}
