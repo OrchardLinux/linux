@@ -27,3 +27,7 @@
 		linux,initrd-end   = <0x88000000>;
 	};
 };
+
+&cdma_ps {
+	status = "okay";
+};

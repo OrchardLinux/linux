@@ -204,10 +204,7 @@
 		 * latch", gadget start -EIO) although no USB gate is among
 		 * them.  An unregistered gate keeps the state iBoot left.
 		 */
-		/*
-		 * CDMA (ADT id 0x31, index 0x1f).  No Linux driver claims it yet,
-		 * so no board should enable it: it must stay as iBoot left it.
-		 */
+		/* CDMA clock gate, enabled on boards using the NAND sequencer. */
 		cdma_ps: cdma-ps@f10107c {
 			compatible = "apple,s5l8940x-pmgr-clk-gate";
 			#clock-cells = <0>;
@@ -540,12 +537,18 @@
 			      <0x1280000 0x1000>,	/* ECC0 */
 			      <0x1300000 0x1000>,	/* FMI1 */
 			      <0x1340000 0x1000>,	/* FMC1 */
-			      <0x1380000 0x1000>;	/* ECC1 */
-			interrupts = <33>, <34>;
+			      <0x1380000 0x1000>,	/* ECC1 */
+			      <0x7000000 0x2d000>;	/* CDMA */
+			/* AppleCDMA uses interrupt index channel - 1 (12H321
+			 * 0x80b30a64..0x80b30a7a). ADT cdma index 0 is AIC 51.
+			 */
+			interrupts = <33>, <34>, <55>, <56>, <57>, <58>;
 			clocks = <&fmi0_ps>, <&fmi0_bch_ps>, <&fmi1_ps>,
-				 <&fmi1_bch_ps>, <&fmi_dll_ps>;
+				 <&fmi1_bch_ps>, <&fmi_dll_ps>, <&cdma_ps>;
+			apple,dma-channels = <5 0>, <7 2>;
 			status = "disabled";
 		};
+
 
 		/*
 		 * USB OTG PHY (ADT /arm-io/otgphyctrl + /arm-io/usb-complex).
