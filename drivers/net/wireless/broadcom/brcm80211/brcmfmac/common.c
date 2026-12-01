@@ -11,6 +11,7 @@
 #include <linux/slab.h>
 #include <brcmu_wifi.h>
 #include <brcmu_utils.h>
+#include <brcm_hw_ids.h>
 #include "core.h"
 #include "bus.h"
 #include "debug.h"
@@ -338,6 +339,19 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 	if (bus->chip)
 		brcmf_chip_name(bus->chip, bus->chiprev,
 				ri->chipname, sizeof(ri->chipname));
+
+	/*
+	 * Apple's BCM43452 (BCM4345 rev 8) firmware starts a periodic PCIe
+	 * bus check that, one second in, overruns its own report buffer and
+	 * traps. Its "bus:stop_check" iovar turns that check off; it only
+	 * changes the firmware's diagnostics.
+	 */
+	if (bus->chip == BRCM_CC_4345_CHIP_ID && bus->chiprev >= 8 &&
+	    bus->proto_type == BRCMF_PROTO_MSGBUF) {
+		err = brcmf_fil_iovar_int_set(ifp, "bus:stop_check", 0);
+		if (err)
+			brcmf_dbg(INFO, "bus:stop_check failed: %d\n", err);
+	}
 
 	/* Do any CLM downloading */
 	err = brcmf_c_process_clm_blob(ifp);
