@@ -105,6 +105,8 @@
 #define SGX_DP_INT_EN		0x28
 #define SGX_DP_INT_STAT		0x2c
 #define SGX_DP_INT_VBI		BIT(0)
+/* how long a flip waits for the VBI before it writes the base itself */
+#define SGX_KMS_VBI_WAIT_MS	40
 
 /* (M49) off: every update copied onto the boot framebuffer, as before;
  * looked at in each update */
@@ -138,14 +140,15 @@ struct apple_sgx_kms {
 
 	/* (A6) the pipe's general control and VBI (0: none).  Under vbi_lock:
 	 * vbl_irq, the vblank is the VBI's (not the timer's); base_pending,
-	 * base_pa to be written at the next VBI (flip_vbi: this commit's
-	 * flip waits for that).  For debugfs: VBIs, the time between the last
-	 * two, flips done at a VBI and flips that waited a frame out. */
+	 * base_pa to be written at the next VBI, base_vref with a vblank
+	 * reference held for it, so that the VBI counts the vblank the flip
+	 * lands on (flip_vbi: this commit's flip waits for that).  For debugfs: VBIs, the time between the last
+	 * two, flips done at a VBI and flips whose VBI did not come in time. */
 	void __iomem *dp;
 	int vbi_irq;
 	spinlock_t vbi_lock;
 	wait_queue_head_t vbi_wq;
-	bool vbl_irq, base_pending, flip_vbi;
+	bool vbl_irq, base_pending, base_vref, flip_vbi;
 	dma_addr_t base_pa;
 	unsigned long n_vbi, n_at_vbi, n_timeout;
 	ktime_t vbi_last;
@@ -284,19 +287,20 @@ static void sgx_kms_show(struct apple_sgx_kms *kms, const struct drm_plane_state
 		drm_err_ratelimited(fb->dev, "the 2D engine's copy to the screen: %d\n", ret);
 }
 
-/* The VBI on while anyone wants it: vblanks, or a base to write.  A VBI
- * left from before is cleared first, so that the next one is a vertical
- * blank to come.  Under vbi_lock. */
+/* The VBI on while anyone wants it: vblanks, or a base to write; the
+ * pipe's other interrupts off (the enable register is the kernel's alone,
+ * as iOS's enable_interrupts keeps it).  Whatever was raised before is
+ * cleared first, so that the next VBI is a vertical blank to come.  Under
+ * vbi_lock. */
 static void sgx_kms_vbi_want(struct apple_sgx_kms *kms)
 {
-	bool want = kms->vbl_irq || kms->base_pending;
-	u32 en = readl(kms->dp + SGX_DP_INT_EN);
+	u32 want = kms->vbl_irq || kms->base_pending ? SGX_DP_INT_VBI : 0;
 
-	if (!!(en & SGX_DP_INT_VBI) == want)
+	if (readl(kms->dp + SGX_DP_INT_EN) == want)
 		return;
 	if (want)
-		writel(SGX_DP_INT_VBI, kms->dp + SGX_DP_INT_STAT);
-	writel(want ? en | SGX_DP_INT_VBI : en & ~SGX_DP_INT_VBI, kms->dp + SGX_DP_INT_EN);
+		writel(~0u, kms->dp + SGX_DP_INT_STAT);
+	writel(want, kms->dp + SGX_DP_INT_EN);
 }
 
 static bool sgx_kms_use_vbi(struct apple_sgx_kms *kms)
@@ -307,6 +311,7 @@ static bool sgx_kms_use_vbi(struct apple_sgx_kms *kms)
 static void sgx_kms_point(struct apple_sgx_kms *kms, dma_addr_t pa)
 {
 	unsigned long flags;
+	bool ref, extra = false;
 
 	if (pa == kms->shown)
 		return;
@@ -314,15 +319,36 @@ static void sgx_kms_point(struct apple_sgx_kms *kms, dma_addr_t pa)
 	kms->flipped = true;
 	kms->flip_vbi = sgx_kms_use_vbi(kms);
 	if (kms->flip_vbi) {
-		/* (written at the next VBI: sgx_kms_vbi) */
+		/* (written at the next VBI: sgx_kms_vbi; the vblanks on until
+		 * then -- none for a CRTC going off) */
+		ref = !drm_crtc_vblank_get(&kms->pipe.crtc);
 		spin_lock_irqsave(&kms->vbi_lock, flags);
 		kms->base_pa = pa;
 		kms->base_pending = true;
+		if (ref && kms->base_vref)
+			extra = true;
+		else if (ref)
+			kms->base_vref = true;
 		sgx_kms_vbi_want(kms);
 		spin_unlock_irqrestore(&kms->vbi_lock, flags);
+		if (extra)
+			drm_crtc_vblank_put(&kms->pipe.crtc);
 		return;
 	}
 	writel(pa, kms->clcd + SGX_CLCD_L0_BASE);
+}
+
+/* The base waiting written now, its vblank reference let go (no VBI in
+ * time, or the end).  Under vbi_lock; true: put the reference after. */
+static bool sgx_kms_base_now(struct apple_sgx_kms *kms)
+{
+	bool put = kms->base_vref;
+
+	if (kms->base_pending)
+		writel(kms->base_pa, kms->clcd + SGX_CLCD_L0_BASE);
+	kms->base_pending = false;
+	kms->base_vref = false;
+	return put;
 }
 
 /* Whether the plane can be shown by pointing the layer at its buffer, and
@@ -402,21 +428,24 @@ static void sgx_kms_wait_frame(struct apple_sgx_kms *kms)
 	unsigned long flags;
 
 	/* (A6) the base goes in at the next VBI; then the display no longer
-	 * reads the buffer before.  No VBI in a frame and a millisecond: the
-	 * base written now, and a frame waited out as below. */
+	 * reads the buffer before.  No VBI in two frames and more (a guard
+	 * against a hang only: jiffies are 10 ms here): the base written now,
+	 * and a frame waited out as below. */
 	if (kms->flip_vbi) {
+		bool put;
+
 		if (wait_event_timeout(kms->vbi_wq, !READ_ONCE(kms->base_pending),
-				       usecs_to_jiffies(ktime_to_us(kms->vblank_period) + 1000)))
+				       msecs_to_jiffies(SGX_KMS_VBI_WAIT_MS) + 1))
 			return;
 		spin_lock_irqsave(&kms->vbi_lock, flags);
-		if (kms->base_pending) {
-			writel(kms->base_pa, kms->clcd + SGX_CLCD_L0_BASE);
-			kms->base_pending = false;
-			sgx_kms_vbi_want(kms);
-		}
+		put = sgx_kms_base_now(kms);
+		sgx_kms_vbi_want(kms);
 		kms->n_timeout++;
 		spin_unlock_irqrestore(&kms->vbi_lock, flags);
-		drm_err_ratelimited(kms->pipe.crtc.dev, "no display VBI in a frame: base written at once\n");
+		if (put)
+			drm_crtc_vblank_put(&kms->pipe.crtc);
+		drm_err_ratelimited(kms->pipe.crtc.dev, "no display VBI in %u ms: base written at once\n",
+				    SGX_KMS_VBI_WAIT_MS);
 	}
 
 	end = ktime_add(ktime_get(), ktime_add_us(kms->vblank_period, 200));
@@ -469,19 +498,21 @@ static enum hrtimer_restart sgx_kms_vblank(struct hrtimer *timer)
 static irqreturn_t sgx_kms_vbi(int irq, void *data)
 {
 	struct apple_sgx_kms *kms = data;
-	bool flipped = false, vbl;
+	bool flipped = false, put = false, vbl;
 	ktime_t now;
+	u32 st;
 	s64 us;
 
 	spin_lock(&kms->vbi_lock);
-	if (!(readl(kms->dp + SGX_DP_INT_STAT) & SGX_DP_INT_VBI)) {
+	/* (every bit raised acknowledged, as iOS's interruptFilter does) */
+	st = readl(kms->dp + SGX_DP_INT_STAT);
+	writel(st, kms->dp + SGX_DP_INT_STAT);
+	if (!(st & SGX_DP_INT_VBI)) {
 		spin_unlock(&kms->vbi_lock);
-		return IRQ_NONE;
+		return st ? IRQ_HANDLED : IRQ_NONE;
 	}
-	writel(SGX_DP_INT_VBI, kms->dp + SGX_DP_INT_STAT);
 	if (kms->base_pending) {
-		writel(kms->base_pa, kms->clcd + SGX_CLCD_L0_BASE);
-		kms->base_pending = false;
+		put = sgx_kms_base_now(kms);
 		kms->n_at_vbi++;
 		flipped = true;
 	}
@@ -499,10 +530,14 @@ static irqreturn_t sgx_kms_vbi(int irq, void *data)
 	sgx_kms_vbi_want(kms);
 	spin_unlock(&kms->vbi_lock);
 
-	if (flipped)
-		wake_up_all(&kms->vbi_wq);
+	/* (the count first: the flip's event, sent by the woken commit,
+	 * carries it) */
 	if (vbl)
 		drm_crtc_handle_vblank(&kms->pipe.crtc);
+	if (flipped)
+		wake_up_all(&kms->vbi_wq);
+	if (put)
+		drm_crtc_vblank_put(&kms->pipe.crtc);
 	return IRQ_HANDLED;
 }
 
@@ -622,15 +657,17 @@ static void sgx_kms_vbi_fini(struct drm_device *drm, void *data)
 	struct apple_sgx_kms *kms = data;
 	unsigned long flags;
 
+	bool put;
+
 	spin_lock_irqsave(&kms->vbi_lock, flags);
 	kms->vbl_irq = false;
-	if (kms->base_pending)
-		writel(kms->base_pa, kms->clcd + SGX_CLCD_L0_BASE);
-	kms->base_pending = false;
-	writel(readl(kms->dp + SGX_DP_INT_EN) & ~SGX_DP_INT_VBI, kms->dp + SGX_DP_INT_EN);
-	writel(SGX_DP_INT_VBI, kms->dp + SGX_DP_INT_STAT);
+	put = sgx_kms_base_now(kms);
+	writel(0, kms->dp + SGX_DP_INT_EN);
+	writel(~0u, kms->dp + SGX_DP_INT_STAT);
 	spin_unlock_irqrestore(&kms->vbi_lock, flags);
 	free_irq(kms->vbi_irq, kms);
+	if (put)
+		drm_crtc_vblank_put(&kms->pipe.crtc);
 	kms->vbi_irq = 0;
 }
 
@@ -819,7 +856,7 @@ static int sgx_kms_screen_show(struct seq_file *m, void *unused)
 			   kms->vbi_irq, READ_ONCE(vbi) ? "" : " (off)", READ_ONCE(kms->n_vbi),
 			   READ_ONCE(kms->vbi_period_us), READ_ONCE(kms->vbi_min_us),
 			   READ_ONCE(kms->vbi_max_us), en, st);
-		seq_printf(m, "flips done at a VBI %lu, with no VBI in a frame %lu\n",
+		seq_printf(m, "flips done at a VBI %lu, with no VBI in time (written at once) %lu\n",
 			   READ_ONCE(kms->n_at_vbi), READ_ONCE(kms->n_timeout));
 	} else {
 		seq_puts(m, "no display VBI: flips wait on the line counter\n");
@@ -958,8 +995,8 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 	sgx_kms_find_clcd(kms, &fb);
 	if (kms->vbi_irq > 0) {
 		/* (nothing enabled until a flip or vblank wants it) */
-		writel(readl(kms->dp + SGX_DP_INT_EN) & ~SGX_DP_INT_VBI, kms->dp + SGX_DP_INT_EN);
-		writel(SGX_DP_INT_VBI, kms->dp + SGX_DP_INT_STAT);
+		writel(0, kms->dp + SGX_DP_INT_EN);
+		writel(~0u, kms->dp + SGX_DP_INT_STAT);
 		ret = request_irq(kms->vbi_irq, sgx_kms_vbi, 0, "apple-sgx-vbi", kms);
 		if (ret) {
 			drm_warn(drm, "display VBI %d: %d; flips wait on the line counter\n",
