@@ -3305,7 +3305,7 @@ EXPORT_SYMBOL_GPL(apple_sftl_flush);
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 {
 	info->read_only = sftl->vfl_degraded || sftl->context_degraded || !sftl->geo->writer;
-	info->unmeasured = sftl->geo->unmeasured;
+	info->unmeasured = sftl->geo == &sftl_16gb_n42;
 	info->lwvm_pieces = sftl->geo->lwvm_pieces;
 	info->logical_pages = sftl->geo->lpages;
 	info->disk_pages = sftl->geo->disk_pages;
