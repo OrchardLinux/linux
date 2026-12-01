@@ -2993,6 +2993,21 @@ static void mesa_a9_reset_enroll_report(struct mesa_a9 *mesa)
 	mesa->relay_sep_status = 0;
 }
 
+/*
+ * In shared mode the SEP holds the fingerprints of an installed iOS.  Enrolling,
+ * deleting or saving would seal them to keys iOS does not have, so each such
+ * path ends here, before anything is sent to sepOS.  Logged once per path.
+ */
+#define mesa_a9_shared_refused(mesa, what)				\
+({									\
+	bool __shared = apple_sep_a9_xart_shared();			\
+									\
+	if (__shared)							\
+		dev_warn_once(&(mesa)->spi->dev,			\
+			      "shared mode: %s refused\n", what);	\
+	__shared;							\
+})
+
 static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 {
 	static const u8 no_catacomb[4] = { 0xff, 0xff, 0xff, 0xff };
@@ -3002,6 +3017,8 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	unsigned int i, idle = 0;
 	int ret;
 
+	if (mesa_a9_shared_refused(mesa, "enrol"))
+		return -EPERM;
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
 		return ret;
@@ -3120,6 +3137,8 @@ static void mesa_bio_info(void *priv, struct sep_bio_info *out)
 	/* Capacity is usable slots in this context, not a hardware count. */
 	out->capacity = mesa_bio_enrol_blocked(mesa) ? 0 : SEP_BIO_A9_CAPACITY;
 	out->enroll_stages = MESA_A9_BIO_STAGES;
+	if (apple_sep_a9_xart_shared())
+		out->reserved[0] |= SEP_BIO_INFO_ENROL_UNSUPPORTED;
 	mutex_unlock(&bio->lock);
 }
 
@@ -3198,6 +3217,9 @@ out:
 
 static int mesa_bio_enrol(void *priv, const struct sep_bio_enrol_start *req)
 {
+	/* Here, so that the ioctl fails and not the worker behind it. */
+	if (mesa_a9_shared_refused((struct mesa_a9 *)priv, "enrol start"))
+		return -EPERM;
 	return mesa_bio_start(priv, req->label, NULL);
 }
 
@@ -3507,6 +3529,8 @@ static int mesa_bio_delete(void *priv, const struct sep_bio_delete *req)
 	bool removed = false;
 	int index, ret;
 
+	if (mesa_a9_shared_refused(mesa, "delete"))
+		return -EPERM;
 	ret = mesa_bio_lock_idle(mesa);
 	if (ret)
 		return ret;
@@ -3663,6 +3687,10 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 	u32 status;
 	int ret;
 
+	/* A load stays: it changes nothing that is stored. */
+	if (cmd != SEP_BIO_A9_CATACOMB_LOAD &&
+	    mesa_a9_shared_refused(mesa, "catacomb save"))
+		return -EPERM;
 	ret = mesa_bio_lock_idle(mesa);
 	if (ret)
 		return ret;

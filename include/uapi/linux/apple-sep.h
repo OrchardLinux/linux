@@ -55,6 +55,8 @@ struct sep_bio_info {
 
 /* reserved[0] flags; reserved[1] is a live SEP identity count only when valid. */
 #define SEP_BIO_INFO_LIVE_COUNT_VALID 1u
+/* Enrol and delete are refused: the templates belong to another system. */
+#define SEP_BIO_INFO_ENROL_UNSUPPORTED 2u
 
 struct sep_bio_list {
 	__u32 count;
