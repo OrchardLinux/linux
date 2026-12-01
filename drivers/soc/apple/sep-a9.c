@@ -49,6 +49,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/bio.h>
 #include <linux/blkdev.h>
 #include <linux/capability.h>
 #include <linux/poll.h>
@@ -58,6 +59,9 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/seq_file.h>
 #include <linux/firmware.h>
+#include <linux/pagemap.h>
+#include <linux/seq_buf.h>
+#include <linux/vmalloc.h>
 #include <linux/fs.h>
 #include <linux/rwsem.h>
 #include <linux/iopoll.h>
@@ -261,6 +265,7 @@ static const struct sep_soc_data sep_t7000 = {
 #define SEP_XART_MAX_PAYLOAD	(SEP_XART_OOL_SIZE - SEP_XART_PREFIX_LEN)
 /* Results are XNU errno values, as AppleSEPXART returns them. */
 #define SEP_XART_RESULT_OK	0x00
+#define SEP_XART_RESULT_EIO	0x05
 #define SEP_XART_RESULT_EINVAL	0x16
 #define SEP_XART_RESULT_EROFS	0x1e
 
@@ -389,6 +394,10 @@ static size_t sep_xart_frame_get(u8 *out, size_t capacity,
  * same id.  This block only reports such slots: repairing them is left to
  * iOS.  It has no kernel dependencies either and is tested on the host
  * against a real file.
+ *
+ * A record is never changed in place.  iOS writes the new copy, with the next
+ * generation, into a free slot and then zeroes the first 4 KiB of the old
+ * one; the block also holds that slot choice and the slot image.
  */
 /* >>> SEP_GL_CORE_BEGIN */
 #define SEP_GL_SLOT_SIZE	0x9000
@@ -415,6 +424,7 @@ enum sep_gl_fault {
 	SEP_GL_NO_SEP_RECORD,	/* iOS has not initialised the store */
 	SEP_GL_NO_SPARE,	/* fewer than SEP_GL_MIN_FREE free slots */
 	SEP_GL_TOO_LARGE,	/* a main record a GET could not carry */
+	SEP_GL_NO_USER_RECORD,	/* read-write only: iOS has made no USER record */
 };
 
 struct sep_gl_hdr {
@@ -509,20 +519,28 @@ static enum sep_gl_fault sep_gl_check_payload(const struct sep_gl_hdr *hdr,
 	       SEP_GL_BAD_CRC;
 }
 
-/* The slot that holds a record, or -1.  A NULL @uuid is the all-zero one. */
+/*
+ * The slot that holds a record, or -1.  A NULL @uuid is the all-zero one.
+ * An accepted store has no id twice.  After a failed write it can have, and
+ * then the copy with the higher generation is the record, as iOS's repair
+ * would choose.
+ */
 static int sep_gl_find(const struct sep_gl_hdr *table, u32 slots, u8 type,
 		       const u8 *uuid)
 {
+	int found = -1;
 	u32 i;
 
 	for (i = 0; i < slots; i++) {
 		if (table[i].type != type || type == SEP_GL_TYPE_FREE)
 			continue;
-		if (uuid ? !memcmp(table[i].uuid, uuid, SEP_GL_UUID_LEN) :
-			   sep_gl_uuid_is_zero(table[i].uuid))
-			return (int)i;
+		if (!(uuid ? !memcmp(table[i].uuid, uuid, SEP_GL_UUID_LEN) :
+			     sep_gl_uuid_is_zero(table[i].uuid)))
+			continue;
+		if (found < 0 || table[i].generation > table[found].generation)
+			found = (int)i;
 	}
-	return -1;
+	return found;
 }
 
 /*
@@ -564,6 +582,59 @@ static enum sep_gl_fault sep_gl_check_table(const struct sep_gl_hdr *table,
 	return SEP_GL_OK;
 }
 
+/*
+ * The extra check for a store that Linux will write to.  Without a USER
+ * record the first client write would make sepOS create one, and Linux must
+ * not be the system that creates a record iOS has not made.
+ */
+static enum sep_gl_fault sep_gl_check_rw(const struct sep_gl_hdr *table,
+					 u32 slots)
+{
+	return sep_gl_find(table, slots, SEP_GL_TYPE_USER_XART, NULL) < 0 ?
+	       SEP_GL_NO_USER_RECORD : SEP_GL_OK;
+}
+
+/*
+ * iOS's slot for a record write: the first free slot for an id that exists,
+ * the second for a new id; -1 if there is none.  Free means type 0, nothing
+ * else.
+ */
+static int sep_gl_pick_slot(const struct sep_gl_hdr *table, u32 slots,
+			    bool id_exists)
+{
+	u32 i, skip = id_exists ? 0 : 1;
+
+	for (i = 0; i < slots; i++) {
+		if (table[i].type != SEP_GL_TYPE_FREE)
+			continue;
+		if (!skip)
+			return (int)i;
+		skip--;
+	}
+	return -1;
+}
+
+/*
+ * Fill a SEP_GL_SLOT_SIZE-byte slot image: all zero, then the header (byte 0
+ * stays 0) and the payload.  @size is 1..SEP_GL_MAX_PAYLOAD and a NULL @uuid
+ * is the all-zero one.  @hdr gets the header as the table will hold it.
+ */
+static void sep_gl_build_slot(u8 *slot, u8 type, const u8 *uuid,
+			      const u8 *payload, u32 size, u64 generation,
+			      struct sep_gl_hdr *hdr)
+{
+	memset(slot, 0, SEP_GL_SLOT_SIZE);
+	memset(hdr, 0, sizeof(*hdr));
+	hdr->type = type;
+	if (uuid)
+		memcpy(hdr->uuid, uuid, SEP_GL_UUID_LEN);
+	hdr->size = size;
+	hdr->crc = sep_gl_crc32(payload, size);
+	hdr->generation = generation;
+	sep_gl_pack(slot, hdr);
+	memcpy(slot + SEP_GL_HDR_LEN, payload, size);
+}
+
 /* <<< SEP_GL_CORE_END */
 
 /* A gigalocker file of this size would hold 1820 records; iOS makes 6 MiB. */
@@ -574,6 +645,7 @@ static_assert(SEP_GL_MAX_MAIN_PAYLOAD == SEP_XART_MAX_PAYLOAD);
 enum sep_gl_mode {
 	SEP_GL_OFF,
 	SEP_GL_RO,
+	SEP_GL_RW,
 };
 
 /* The whole 8-bit endpoint namespace; 0xfd..0xff are transport endpoints. */
@@ -1554,15 +1626,32 @@ struct sep_a9 {
 	 */
 	enum sep_gl_mode gl_mode;
 	struct file *gl_bdev;
-	struct mutex gl_io_lock;	/* gl_slot_buf and all I/O on gl_bdev */
+	/*
+	 * gl_io_lock covers all I/O on gl_bdev, the buffers and gl_table.  It
+	 * is taken outside lock.  What status prints is also written under
+	 * lock.
+	 */
+	struct mutex gl_io_lock;
 	u8 *gl_slot_buf;		/* SEP_GL_SLOT_SIZE bytes, page aligned */
+	u8 *gl_verify_buf;		/* the same, read-write mode only */
+	u8 *gl_req_buf;			/* SEP_XART_MAX_PAYLOAD bytes, rw only */
 	loff_t gl_start;		/* byte offset of slot 0 on gl_bdev */
+	loff_t gl_end;			/* end of the last whole slot */
 	u32 gl_slots;
 	u32 gl_used;
 	u64 gl_max_generation;
 	struct sep_gl_hdr *gl_table;	/* every slot header as checked */
+	/* A failed write ends writing for the boot; set once, never cleared. */
+	bool gl_demoted;
+	bool gl_vwc, gl_fua;		/* what the device reported at accept */
+	u8 gl_main_lost;		/* bit per ns: record unreadable after a failed write */
+	const char *gl_fail;		/* the step the last failed write stopped at */
+	int gl_fail_slot;
 	u32 gl_refused_saves;		/* under lock */
 	u32 gl_gets_served;		/* under lock */
+	u32 gl_writes, gl_wipes, gl_deletes, gl_deletes_absent;
+	u32 gl_write_errors, gl_flush_errors, gl_verify_errors;
+	u32 gl_crc_refused;
 	/* Length of the record a main GET was answered with, 0 for none. */
 	u16 gl_served_len[SEP_XART_NS_COUNT];
 	/* Never set: the responder is a boot-lifetime service next to SBIO and sks. */
@@ -2637,6 +2726,8 @@ static const char *sep_gl_fault_name(enum sep_gl_fault fault)
 		return "fewer than two free slots";
 	case SEP_GL_TOO_LARGE:
 		return "main record too large to serve";
+	case SEP_GL_NO_USER_RECORD:
+		return "no USER xART record";
 	default:
 		return "ok";
 	}
@@ -2685,6 +2776,10 @@ static int sep_gl_submit(struct block_device *bdev, loff_t pos, void *data,
 	if (WARN_ON_ONCE(pos < 0 || !len || len > SEP_GL_SLOT_SIZE ||
 			 pos % SEP_GL_BLOCK || len % SEP_GL_BLOCK))
 		return -EIO;
+	/* A read, or the one plain write of sep_gl_write_blocks(). */
+	if (WARN_ON_ONCE(opf != (REQ_OP_READ | REQ_SYNC) &&
+			 opf != (REQ_OP_WRITE | REQ_SYNC | REQ_FUA)))
+		return -EIO;
 
 	bio_init(&bio, bdev, &bv, 1, opf);
 	bio.bi_iter.bi_sector = pos >> SECTOR_SHIFT;
@@ -2727,7 +2822,393 @@ static int sep_gl_read_slot(struct sep_a9 *sep, u32 slot)
 }
 
 /*
- * Serve one request from the iOS gigalocker, read-only.
+ * The payload sizes iOS takes.  A main record is also bounded by what a GET
+ * can carry, as at accept: Linux must not write a store it would not serve.
+ */
+static bool sep_gl_size_ok(u8 type, u32 size)
+{
+	if (!size || size > SEP_GL_MAX_PAYLOAD)
+		return false;
+	return (type != SEP_GL_TYPE_USER_XART && type != SEP_GL_TYPE_SEP_XART) ||
+	       size <= SEP_GL_MAX_MAIN_PAYLOAD;
+}
+
+/* A wipe is one block of zeroes over the start of a slot, as on iOS. */
+#define SEP_GL_WIPE_LEN		SEP_GL_BLOCK
+
+/* Under gl_io_lock.  False for good after the first failed write. */
+static bool sep_gl_writable(const struct sep_a9 *sep)
+{
+	return sep->gl_mode == SEP_GL_RW && !sep->gl_demoted;
+}
+
+static void sep_gl_count(struct sep_a9 *sep, u32 *counter)
+{
+	mutex_lock(&sep->lock);
+	(*counter)++;
+	mutex_unlock(&sep->lock);
+}
+
+/*
+ * Write @len bytes at the start of @slot, make them durable, read them back.
+ *
+ * This is the only function that writes to the block device, and so to the
+ * iOS container.  It writes a whole slot image into a slot the table has as
+ * free, or one block of zeroes over the start of a slot the table has as
+ * used, inside the slot array that xart-gl checked, and nothing else.  A
+ * request that is anything else is a bug in the caller and is refused.
+ *
+ * The write is a plain FUA write followed by a Flush whose status is checked,
+ * which is what iOS sends.  The read-back shows that the controller took the
+ * bytes at this place.  Whether they survive a power cut is a property of the
+ * controller that no check here can show; userspace qualifies it before it
+ * asks for read-write mode.
+ *
+ * An error does not say what is on the disk.  The caller reads the slot back
+ * and ends writing for the boot.
+ */
+static int sep_gl_write_blocks(struct sep_a9 *sep, u32 slot, const u8 *data,
+			       u32 len)
+{
+	bool wipe = len == SEP_GL_WIPE_LEN;
+	struct block_device *bdev;
+	struct sep_gl_hdr hdr;
+	loff_t pos;
+	int ret;
+
+	lockdep_assert_held(&sep->gl_io_lock);
+	sep->gl_fail = wipe ? "wipe" : "slot write";
+	sep->gl_fail_slot = slot;
+	if (WARN_ON_ONCE(!sep_gl_writable(sep) || !sep->gl_bdev ||
+			 !sep->gl_table || !sep->gl_verify_buf))
+		return -EIO;
+	if (WARN_ON_ONCE(slot >= sep->gl_slots))
+		return -EIO;
+	if (WARN_ON_ONCE(len != SEP_GL_SLOT_SIZE && len != SEP_GL_WIPE_LEN))
+		return -EIO;
+	bdev = file_bdev(sep->gl_bdev);
+	pos = sep->gl_start + (loff_t)slot * SEP_GL_SLOT_SIZE;
+	if (WARN_ON_ONCE(sep->gl_end != sep->gl_start +
+					(loff_t)sep->gl_slots * SEP_GL_SLOT_SIZE ||
+			 pos < sep->gl_start || pos + len > sep->gl_end ||
+			 sep->gl_end > bdev_nr_bytes(bdev)))
+		return -EIO;
+	if (wipe) {
+		/* Only zeroes, and only over a record. */
+		if (WARN_ON_ONCE(sep->gl_table[slot].type == SEP_GL_TYPE_FREE ||
+				 memchr_inv(data, 0, len)))
+			return -EIO;
+	} else {
+		/* Only a record iOS would accept, and never over a record. */
+		sep_gl_unpack(data, &hdr);
+		if (WARN_ON_ONCE(sep->gl_table[slot].type != SEP_GL_TYPE_FREE ||
+				 data[0] || hdr.type == SEP_GL_TYPE_FREE ||
+				 sep_gl_check_hdr(&hdr) != SEP_GL_OK ||
+				 !sep_gl_size_ok(hdr.type, hdr.size) ||
+				 memchr_inv(data + SEP_GL_HDR_LEN + hdr.size, 0,
+					    SEP_GL_SLOT_SIZE - SEP_GL_HDR_LEN -
+					    hdr.size) ||
+				 sep_gl_check_payload(&hdr, data + SEP_GL_HDR_LEN) !=
+				 SEP_GL_OK))
+			return -EIO;
+	}
+
+	/*
+	 * Without a write cache on the queue the block layer drops the Flush
+	 * (and FUA) before the driver sees it.  Accept refuses such a device;
+	 * the queue flag can still be changed from sysfs afterwards.
+	 */
+	if (!bdev_write_cache(bdev)) {
+		sep->gl_fail = "flush";
+		sep_gl_count(sep, &sep->gl_flush_errors);
+		return -EIO;
+	}
+
+	/* Never write-zeroes or discard: a wipe is a write of zeroes. */
+	ret = sep_gl_submit(bdev, pos, (void *)data, len,
+			    REQ_OP_WRITE | REQ_SYNC | REQ_FUA);
+	if (ret) {
+		sep_gl_count(sep, &sep->gl_write_errors);
+		goto out;
+	}
+	ret = blkdev_issue_flush(bdev);
+	if (ret) {
+		sep->gl_fail = "flush";
+		sep_gl_count(sep, &sep->gl_flush_errors);
+		goto out;
+	}
+	sep->gl_fail = "read-back";
+	ret = sep_gl_read(bdev, pos, sep->gl_verify_buf, len);
+	if (!ret && memcmp(sep->gl_verify_buf, data, len))
+		ret = -EIO;
+	if (ret)
+		sep_gl_count(sep, &sep->gl_verify_errors);
+out:
+	/* A buffered reader of the device in this boot must not see old pages. */
+	invalidate_inode_pages2_range(bdev->bd_mapping, pos >> PAGE_SHIFT,
+				      (pos + len - 1) >> PAGE_SHIFT);
+	memzero_explicit(sep->gl_verify_buf, SEP_GL_SLOT_SIZE);
+	return ret;
+}
+
+/*
+ * After a failed write: enter what @slot holds now.  A whole record is
+ * entered as it is; anything else (a zeroed first block, a torn slot, a read
+ * error) is entered as free.  Reads only.
+ */
+static void sep_gl_resync_slot(struct sep_a9 *sep, u32 slot)
+{
+	struct block_device *bdev = file_bdev(sep->gl_bdev);
+	loff_t pos = sep->gl_start + (loff_t)slot * SEP_GL_SLOT_SIZE;
+	struct sep_gl_hdr hdr = { }, free = { };
+	u8 *buf = sep->gl_slot_buf;
+	bool whole = false;
+	u32 span;
+
+	lockdep_assert_held(&sep->gl_io_lock);
+	if (WARN_ON_ONCE(slot >= sep->gl_slots))
+		return;
+	if (!sep_gl_read(bdev, pos, buf, SEP_GL_BLOCK)) {
+		sep_gl_unpack(buf, &hdr);
+		if (hdr.type != SEP_GL_TYPE_FREE &&
+		    sep_gl_check_hdr(&hdr) == SEP_GL_OK) {
+			span = sep_gl_record_span(hdr.size);
+			whole = span == SEP_GL_BLOCK ||
+				!sep_gl_read(bdev, pos + SEP_GL_BLOCK,
+					     buf + SEP_GL_BLOCK,
+					     span - SEP_GL_BLOCK);
+			whole = whole &&
+				sep_gl_check_payload(&hdr, buf + SEP_GL_HDR_LEN) ==
+				SEP_GL_OK;
+			/* As at accept: a main record a GET could not carry. */
+			if ((hdr.type == SEP_GL_TYPE_USER_XART ||
+			     hdr.type == SEP_GL_TYPE_SEP_XART) &&
+			    hdr.size > SEP_GL_MAX_MAIN_PAYLOAD)
+				whole = false;
+		}
+	}
+	mutex_lock(&sep->lock);
+	if (sep->gl_table[slot].type != SEP_GL_TYPE_FREE)
+		sep->gl_used--;
+	sep->gl_table[slot] = whole ? hdr : free;
+	if (whole)
+		sep->gl_used++;
+	mutex_unlock(&sep->lock);
+	memzero_explicit(buf, SEP_GL_SLOT_SIZE);
+}
+
+/* End writing for this boot.  GETs go on; there is no way back. */
+static void sep_gl_demote(struct sep_a9 *sep, u8 op, u8 ns, int err)
+{
+	lockdep_assert_held(&sep->gl_io_lock);
+	mutex_lock(&sep->lock);
+	sep->gl_demoted = true;
+	mutex_unlock(&sep->lock);
+	dev_err(sep->dev,
+		"xart-gl: DEMOTED to read-only for this boot: %s (op %#x ns %u slot %d, error %d)\n",
+		sep->gl_fail, op, ns, sep->gl_fail_slot, err);
+}
+
+/*
+ * Write one record the way iOS does: the new copy with the next generation
+ * into a free slot, made durable, then one block of zeroes over the old copy,
+ * made durable.  The table changes only after the last flush, and the caller
+ * answers sepOS only after this returns 0.
+ *
+ * The caller has checked @size.  On any error the table holds what the slots
+ * now read as, and the caller demotes.
+ */
+static int sep_gl_rec_write(struct sep_a9 *sep, u8 type, const u8 *uuid,
+			    const u8 *payload, u32 size, int *target, int *old,
+			    u64 *generation)
+{
+	struct sep_gl_hdr hdr, free = { };
+	int ret;
+
+	lockdep_assert_held(&sep->gl_io_lock);
+	*target = -1;
+	*old = -1;
+	*generation = 0;
+	sep->gl_fail = "slot write";
+	sep->gl_fail_slot = -1;
+	if (WARN_ON_ONCE(!sep_gl_size_ok(type, size)))
+		return -EIO;
+	*old = sep_gl_find(sep->gl_table, sep->gl_slots, type, uuid);
+	*target = sep_gl_pick_slot(sep->gl_table, sep->gl_slots, *old >= 0);
+	if (*target < 0) {
+		sep->gl_fail = "no free slot";
+		sep->gl_fail_slot = -1;
+		return -ENOSPC;
+	}
+	/* Kept even if a later step fails, as on iOS. */
+	mutex_lock(&sep->lock);
+	*generation = ++sep->gl_max_generation;
+	mutex_unlock(&sep->lock);
+
+	sep_gl_build_slot(sep->gl_slot_buf, type, uuid, payload, size,
+			  *generation, &hdr);
+	ret = sep_gl_write_blocks(sep, *target, sep->gl_slot_buf,
+				  SEP_GL_SLOT_SIZE);
+	if (ret) {
+		sep_gl_resync_slot(sep, *target);
+		goto lost;
+	}
+	if (*old >= 0) {
+		memset(sep->gl_slot_buf, 0, SEP_GL_SLOT_SIZE);
+		ret = sep_gl_write_blocks(sep, *old, sep->gl_slot_buf,
+					  SEP_GL_WIPE_LEN);
+		if (ret) {
+			sep_gl_resync_slot(sep, *target);
+			sep_gl_resync_slot(sep, *old);
+			goto lost;
+		}
+	}
+
+	mutex_lock(&sep->lock);
+	sep->gl_table[*target] = hdr;
+	if (*old >= 0) {
+		sep->gl_table[*old] = free;
+		sep->gl_wipes++;
+	} else {
+		sep->gl_used++;
+	}
+	mutex_unlock(&sep->lock);
+	return 0;
+
+lost:
+	/*
+	 * A main record that existed and now reads back nowhere must not be
+	 * answered as "not found": sepOS would make a new one.  Its GET is
+	 * left unanswered instead.
+	 */
+	if (*old >= 0 && !uuid &&
+	    sep_gl_find(sep->gl_table, sep->gl_slots, type, NULL) < 0)
+		sep->gl_main_lost |= BIT(type == SEP_GL_TYPE_SEP_XART);
+	return ret;
+}
+
+/* What the worker did with a request that writes. */
+enum sep_gl_done {
+	SEP_GL_DONE_NOTHING,
+	SEP_GL_DONE_RO,		/* not writable: refused as in read-only mode */
+	SEP_GL_DONE_NO_RECORD,	/* main SAVE without a served record */
+	SEP_GL_DONE_BAD_CRC,
+	SEP_GL_DONE_BAD_SIZE,
+	SEP_GL_DONE_WROTE,
+	SEP_GL_DONE_DELETED,
+	SEP_GL_DONE_ABSENT,
+	SEP_GL_DONE_FAILED,	/* demoted */
+};
+
+/*
+ * A SAVE, locker SAVE or locker DELETE in read-write mode.  The request body
+ * is in gl_req_buf.  Returns the result code for sepOS.  Zero is returned
+ * only when everything the request asked for is on the disk and flushed.
+ */
+static u8 sep_gl_serve_write(struct sep_a9 *sep,
+			     const struct sep_xart_word *request, u8 ns,
+			     const u8 *uuid, bool crc_ok, u16 served_len,
+			     enum sep_gl_done *done)
+{
+	const struct sep_gl_hdr free = { };
+	const u8 *payload = sep->gl_req_buf;
+	u32 size = request->len;
+	int target = -1, old = -1, ret;
+	u64 generation;
+	u8 type;
+
+	lockdep_assert_held(&sep->gl_io_lock);
+	if (request->op == SEP_XART_OP_DEL_LOCKER) {
+		if (request->len != SEP_GL_UUID_LEN) {
+			*done = SEP_GL_DONE_BAD_SIZE;
+			return SEP_XART_RESULT_EINVAL;
+		}
+		old = sep_gl_find(sep->gl_table, sep->gl_slots,
+				  ns ? SEP_GL_TYPE_SEP_LOCKER :
+				       SEP_GL_TYPE_USER_LOCKER, uuid);
+		if (old < 0) {
+			*done = SEP_GL_DONE_ABSENT;
+			dev_info(sep->dev,
+				 "xart-gl: delete of an absent locker ns %u; nothing written\n",
+				 ns);
+			return SEP_XART_RESULT_OK;
+		}
+		memset(sep->gl_slot_buf, 0, SEP_GL_SLOT_SIZE);
+		ret = sep_gl_write_blocks(sep, old, sep->gl_slot_buf,
+					  SEP_GL_WIPE_LEN);
+		if (ret) {
+			sep_gl_resync_slot(sep, old);
+			sep_gl_demote(sep, request->op, ns, ret);
+			*done = SEP_GL_DONE_FAILED;
+			return SEP_XART_RESULT_EIO;
+		}
+		mutex_lock(&sep->lock);
+		sep->gl_table[old] = free;
+		sep->gl_used--;
+		sep->gl_deletes++;
+		mutex_unlock(&sep->lock);
+		*done = SEP_GL_DONE_DELETED;
+		dev_info(sep->dev, "xart-gl: deleted locker ns %u slot %d\n",
+			 ns, old);
+		return SEP_XART_RESULT_OK;
+	}
+
+	/* iOS panics on a SAVE whose CRC is wrong; nothing is written. */
+	if (!crc_ok) {
+		*done = SEP_GL_DONE_BAD_CRC;
+		return SEP_XART_RESULT_EINVAL;
+	}
+	if (request->op == SEP_XART_OP_SAVE) {
+		type = ns ? SEP_GL_TYPE_SEP_XART : SEP_GL_TYPE_USER_XART;
+		uuid = NULL;
+		/*
+		 * sepOS reads a main record before it saves one.  A SAVE
+		 * without that would create a record iOS has not made.
+		 */
+		if (!served_len) {
+			dev_err(sep->dev,
+				"xart-gl: STOP-SERIES: main SAVE ns %u len %#x without a served record; refused\n",
+				ns, request->len);
+			*done = SEP_GL_DONE_NO_RECORD;
+			return SEP_XART_RESULT_EROFS;
+		}
+		dev_info(sep->dev,
+			 "xart-gl: main SAVE ns %u len %#x replaces a served record of %#x bytes\n",
+			 ns, request->len, served_len);
+	} else {
+		type = ns ? SEP_GL_TYPE_SEP_LOCKER : SEP_GL_TYPE_USER_LOCKER;
+		/* An empty locker payload is EINVAL on iOS too. */
+		if (size <= SEP_GL_UUID_LEN) {
+			*done = SEP_GL_DONE_BAD_SIZE;
+			return SEP_XART_RESULT_EINVAL;
+		}
+		payload += SEP_GL_UUID_LEN;
+		size -= SEP_GL_UUID_LEN;
+	}
+
+	/* Refused before anything is written, so no demotion. */
+	if (!sep_gl_size_ok(type, size)) {
+		*done = SEP_GL_DONE_BAD_SIZE;
+		return SEP_XART_RESULT_EINVAL;
+	}
+
+	/* Every error from here on is a failed write, whatever its errno. */
+	ret = sep_gl_rec_write(sep, type, uuid, payload, size, &target, &old,
+			       &generation);
+	if (ret) {
+		sep_gl_demote(sep, request->op, ns, ret);
+		*done = SEP_GL_DONE_FAILED;
+		return SEP_XART_RESULT_EIO;
+	}
+	*done = SEP_GL_DONE_WROTE;
+	dev_info(sep->dev,
+		 "xart-gl: wrote op %#x ns %u slot %d (was %d) len %#x generation %llu\n",
+		 request->op, ns, target, old, request->len, generation);
+	return SEP_XART_RESULT_OK;
+}
+
+/*
+ * Serve one request from the iOS gigalocker.
  *
  * A GET is answered with what the file holds: 17 zero bytes and the record
  * for a main GET, the bare payload for a locker GET, and AppleSEPXART's "not
@@ -2736,26 +3217,32 @@ static int sep_gl_read_slot(struct sep_a9 *sep, u32 slot)
  * bytes, so a GET that cannot be served correctly is not answered at all and
  * the responder stops for this boot.
  *
- * A SAVE or a locker DELETE is refused with EROFS.  sepOS then keeps its
- * previous record and does not roll its nonce, so the store on disk stays the
- * one that opens.  iOS panics on a SAVE whose CRC is wrong; answer EINVAL.
+ * In read-only mode, and after a failed write, a SAVE or a locker DELETE is
+ * refused with EROFS.  sepOS then keeps its previous record and does not roll
+ * its nonce, so the store on disk stays the one that opens.  iOS panics on a
+ * SAVE whose CRC is wrong; answer EINVAL.
+ *
+ * In read-write mode they are carried out by sep_gl_serve_write(), and the
+ * answer is sent only after its last flush: sepOS rolls its nonce when it
+ * sees result 0, and a record that is not on the disk by then is lost.
  *
  * No payload byte and no locker UUID is logged.
  */
 static void sep_xart_gl_work(struct sep_a9 *sep)
 {
+	enum sep_gl_done done = SEP_GL_DONE_NOTHING;
 	struct sep_xart_word request = { };
 	const struct sep_gl_hdr *hdr = NULL;
 	u8 uuid[SEP_GL_UUID_LEN] = { };
 	struct sep_ep *e;
 	u8 *buf = sep->gl_slot_buf;
 	u32 before, generation;
-	u16 reply_len = 0, served_len = 0;
+	u16 reply_len = 0, served_len = 0, saved_len;
 	u8 result = SEP_XART_RESULT_OK, ns;
-	bool get, locker_get, refuse, crc_ok = true, committed = false;
+	bool get, locker_get, writes, rw, crc_ok = true, committed = false;
 	int slot = -1, ret = 0;
 
-	/* Outside lock, and held until the slot buffer is cleared again. */
+	/* Outside lock, and held until the buffers are cleared again. */
 	mutex_lock(&sep->gl_io_lock);
 	mutex_lock(&sep->lock);
 	if (!sep->xart_pending || sep->xart_stopped) {
@@ -2768,14 +3255,19 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 	generation = sep->xart_pending_generation;
 	get = request.op == SEP_XART_OP_GET;
 	locker_get = request.op == SEP_XART_OP_GET_LOCKER;
-	refuse = request.op == SEP_XART_OP_SAVE ||
+	writes = request.op == SEP_XART_OP_SAVE ||
 		 request.op == SEP_XART_OP_SAVE_LOCKER ||
 		 request.op == SEP_XART_OP_DEL_LOCKER;
-	if (locker_get)
+	rw = writes && sep_gl_writable(sep);
+	saved_len = sep->gl_served_len[ns];
+	if (locker_get || (rw && request.op != SEP_XART_OP_SAVE))
 		memcpy(uuid, sep->xart_request_data, SEP_GL_UUID_LEN);
-	else if (refuse && request.op != SEP_XART_OP_DEL_LOCKER)
+	if (writes && request.op != SEP_XART_OP_DEL_LOCKER)
 		crc_ok = sep_xart_crc16(sep->xart_request_data, request.len) ==
 			 request.crc;
+	/* The receive path bounds every length by SEP_XART_MAX_PAYLOAD. */
+	if (rw && crc_ok && request.op != SEP_XART_OP_DEL_LOCKER)
+		memcpy(sep->gl_req_buf, sep->xart_request_data, request.len);
 	memzero_explicit(sep->xart_request_data, SEP_XART_MAX_PAYLOAD);
 	sep->xart_request = 0;
 	mutex_unlock(&sep->lock);
@@ -2789,11 +3281,17 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 		if (slot >= 0) {
 			hdr = &sep->gl_table[slot];
 			ret = sep_gl_read_slot(sep, slot);
+		} else if (get && (sep->gl_main_lost & BIT(ns))) {
+			ret = -ESTALE;
 		}
-	} else if (refuse) {
+	} else if (!writes) {
+		ret = -EOPNOTSUPP;
+	} else if (!rw) {
+		done = SEP_GL_DONE_RO;
 		result = crc_ok ? SEP_XART_RESULT_EROFS : SEP_XART_RESULT_EINVAL;
 	} else {
-		ret = -EOPNOTSUPP;
+		result = sep_gl_serve_write(sep, &request, ns, uuid, crc_ok,
+					    saved_len, &done);
 	}
 
 	if (!ret && (get || locker_get)) {
@@ -2821,6 +3319,7 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 		mutex_unlock(&sep->lock);
 	}
 
+	/* Everything a write asked for is on the disk and flushed by now. */
 	if (!ret) {
 		before = readl(sep->mbox + SEP_MBOX_SND_STS);
 		ret = sep_xart_commit_response(sep,
@@ -2842,9 +3341,16 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 	} else if (sep->xart_enabled && !sep->xart_stopped &&
 		   sep->xart_pending && sep->xart_generation == generation &&
 		   sep->xart_pending_generation == generation) {
-		if (refuse) {
-			sep->gl_refused_saves++;
-			served_len = sep->gl_served_len[ns];
+		if (writes) {
+			if (done == SEP_GL_DONE_RO ||
+			    done == SEP_GL_DONE_NO_RECORD)
+				sep->gl_refused_saves++;
+			else if (done == SEP_GL_DONE_BAD_CRC)
+				sep->gl_crc_refused++;
+			else if (done == SEP_GL_DONE_WROTE)
+				sep->gl_writes++;
+			else if (done == SEP_GL_DONE_ABSENT)
+				sep->gl_deletes_absent++;
 		} else {
 			sep->gl_gets_served++;
 			if (get) {
@@ -2867,27 +3373,31 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 		dev_err(sep->dev,
 			"xart-gl: DEAD: op %#x ns %u not answered (%d, committed=%u); no xART until reboot\n",
 			request.op, ns, ret, committed);
-	else if (refuse)
-		dev_warn(sep->dev,
-			 "xart-gl: refused op %#x ns %u len %#x result %#x\n",
-			 request.op, ns, request.len, result);
-	else
+	else if (!writes)
 		dev_info(sep->dev,
 			 "xart-gl: served op %#x ns %u slot %d reply_len %#x\n",
 			 request.op, ns, slot, reply_len);
+	else if (result != SEP_XART_RESULT_OK && done != SEP_GL_DONE_FAILED)
+		dev_warn(sep->dev,
+			 "xart-gl: refused op %#x ns %u len %#x result %#x\n",
+			 request.op, ns, request.len, result);
 	/*
-	 * A main SAVE after a main GET that returned a record: either a client
-	 * wrote, or sepOS could not open the record Linux served and made a new
-	 * one, which rolls the nonce.  Only the lengths can tell them apart.
+	 * Not writable, and a main SAVE after a main GET that returned a
+	 * record: either a client wrote, or sepOS could not open the record
+	 * Linux served and made a new one, which rolls the nonce.  Only the
+	 * lengths can tell them apart.
 	 */
-	if (!ret && request.op == SEP_XART_OP_SAVE && served_len)
+	if (!ret && done == SEP_GL_DONE_RO &&
+	    request.op == SEP_XART_OP_SAVE && saved_len)
 		dev_err(sep->dev,
 			"xart-gl: STOP-SERIES: main SAVE ns %u len %#x after a served record of %#x bytes\n",
-			ns, request.len, served_len);
+			ns, request.len, saved_len);
 
 	memzero_explicit(&request, sizeof(request));
 	memzero_explicit(uuid, sizeof(uuid));
 	memzero_explicit(buf, SEP_GL_SLOT_SIZE);
+	if (sep->gl_req_buf)
+		memzero_explicit(sep->gl_req_buf, SEP_XART_MAX_PAYLOAD);
 	mutex_unlock(&sep->gl_io_lock);
 }
 
@@ -3988,7 +4498,6 @@ int apple_sep_a9_sbio_transfer_ex(u8 command, const void *input,
 		ret = -EHOSTDOWN;
 		goto out;
 	}
-
 	ret = sep_gt_transfer(sep, ep, command, input, input_len, output,
 			      output_capacity, output_len, sep_status,
 			      submitted);
@@ -4139,6 +4648,8 @@ static bool sep_xart_blocks_unrelated_io(const struct sep_a9 *sep)
 	return READ_ONCE(sep->xart_exclusive);
 }
 
+#define SEP_STATUS_LEN		2048
+
 static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 				   size_t count, loff_t *ppos)
 {
@@ -4146,14 +4657,16 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 	unsigned int i, complete = 0, published = 0;
 	u32 gt_ok, gt_stale;
 	u32 gl_slots, gl_used, gl_refused_saves, gl_gets_served;
+	u32 gl_writes, gl_wipes, gl_deletes, gl_deletes_absent;
+	u32 gl_write_errors, gl_flush_errors, gl_verify_errors, gl_crc_refused;
 	u64 gl_max_generation;
-	bool gt_dead, xart_no_ios;
+	bool gt_dead, xart_no_ios, gl_demoted, gl_vwc, gl_fua;
 	enum sep_gl_mode gl_mode;
 	int sbio_ep, sbio_ready;
 	char *buf;
 	ssize_t ret;
 
-	buf = kzalloc(1024, GFP_KERNEL);
+	buf = kzalloc(SEP_STATUS_LEN, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
@@ -4177,35 +4690,50 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 	gl_max_generation = sep->gl_max_generation;
 	gl_refused_saves = sep->gl_refused_saves;
 	gl_gets_served = sep->gl_gets_served;
+	gl_demoted = sep->gl_demoted;
+	gl_writes = sep->gl_writes;
+	gl_wipes = sep->gl_wipes;
+	gl_deletes = sep->gl_deletes;
+	gl_deletes_absent = sep->gl_deletes_absent;
+	gl_write_errors = sep->gl_write_errors;
+	gl_flush_errors = sep->gl_flush_errors;
+	gl_verify_errors = sep->gl_verify_errors;
+	gl_crc_refused = sep->gl_crc_refused;
+	gl_vwc = sep->gl_vwc;
+	gl_fua = sep->gl_fua;
 	mutex_unlock(&sep->lock);
 
 	if (sep->running) {
 		u32 rsts = readl(sep->mbox + SEP_MBOX_RECV_STS);
 		u32 ssts = readl(sep->mbox + SEP_MBOX_SND_STS);
 
-		ret = scnprintf(buf, 1024,
+		ret = scnprintf(buf, SEP_STATUS_LEN,
 				"running=1\n"
 				"recv_sts=%#x (%s) snd_sts=%#x (%s) en_int=%#x\n",
 				rsts, rsts & SEP_MBOX_STS_EMPTY ? "empty" : "pending",
 				ssts, sep_fifo_state(ssts),
 				readl(sep->mbox + SEP_MBOX_EN_INT));
 	} else {
-		ret = scnprintf(buf, 1024,
+		ret = scnprintf(buf, SEP_STATUS_LEN,
 				"running=0 (mailbox untouched)\n");
 	}
-	ret += scnprintf(buf + ret, 1024 - ret,
+	ret += scnprintf(buf + ret, SEP_STATUS_LEN - ret,
 			 "tx=%llu rx=%llu tx_busy=%llu dropped=%llu log=%u\n"
 			 "rx_idle_ms=%u endpoints_complete=%u published=%u\n"
 			 "sbio_ep=%d sbio_ready=%d gt_ok=%u gt_stale=%u gt_dead=%d\n"
-			 "xart_no_ios=%u gl_mode=%s gl_slots=%u gl_used=%u gl_max_generation=%llu gl_refused_saves=%u gl_gets_served=%u\n",
+			 "xart_no_ios=%u gl_mode=%s gl_slots=%u gl_used=%u gl_max_generation=%llu gl_refused_saves=%u gl_gets_served=%u gl_demoted=%u gl_writes=%u gl_wipes=%u gl_deletes=%u gl_deletes_absent=%u gl_write_errors=%u gl_flush_errors=%u gl_verify_errors=%u gl_crc_refused=%u gl_vwc=%u gl_fua=%u\n",
 			 sep->tx_count, sep->rx_count, sep->tx_busy, sep->dropped,
 			 sep->log_count,
 			 sep->rx_count ? jiffies_to_msecs(jiffies - sep->last_rx) : 0,
 			 complete, published, sbio_ep, sbio_ready, gt_ok,
 			 gt_stale, gt_dead, xart_no_ios,
-			 gl_mode != SEP_GL_OFF ? "ro" : "off",
+			 gl_mode == SEP_GL_OFF ? "off" :
+			 gl_mode == SEP_GL_RW && !gl_demoted ? "rw" : "ro",
 			 gl_slots, gl_used, gl_max_generation, gl_refused_saves,
-			 gl_gets_served);
+			 gl_gets_served, gl_demoted, gl_writes, gl_wipes,
+			 gl_deletes, gl_deletes_absent, gl_write_errors,
+			 gl_flush_errors, gl_verify_errors, gl_crc_refused,
+			 gl_vwc, gl_fua);
 
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, ret);
 	kfree(buf);
@@ -4388,6 +4916,23 @@ static int sep_find_named_ep(struct sep_a9 *sep, u32 name)
 	return found;
 }
 
+/* Whether SEP_A9_XART_SHARED_SELECT may still select a store.  Under lock. */
+static int sep_gl_select_check(struct sep_a9 *sep)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&sep->lock);
+	if (sep->gl_mode != SEP_GL_OFF)
+		return -EALREADY;
+	if (sep->xart_ran || sep->xart_no_ios ||
+	    sep->xart_record_valid[0] || sep->xart_record_valid[1])
+		return -EBUSY;
+	for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++)
+		if (sep->xart_locker[i].used)
+			return -EBUSY;
+	return 0;
+}
+
 /*
  * SEP_A9_XART_SHARED_SELECT: select the iOS gigalocker as the store for this
  * boot.  The caller names the block device and where the file lies on it.
@@ -4395,12 +4940,20 @@ static int sep_find_named_ep(struct sep_a9 *sep, u32 name)
  * (unencrypted volume, no snapshots, one uncloned file in one extent).  The
  * start is in 512-byte sectors from the start of the block device.
  *
- * The device is opened for reading only and every slot is read and checked,
- * with direct I/O so that no page-cache copy of the store stays behind.
- * The store is accepted only if iOS would find nothing to repair in it, it
- * holds a SEP xART record, and two slots are free.  Otherwise the call fails
- * and nothing changes.  SEP_A9_XART_SHARED_RW is not implemented: this driver
- * has no code that writes to the block device.
+ * Every slot is read and checked, with direct I/O so that no page-cache copy
+ * of the store stays behind.  The store is accepted only if iOS would find
+ * nothing to repair in it, it holds a SEP xART record, and two slots are
+ * free.  Otherwise the call fails and nothing changes.
+ *
+ * Without SEP_A9_XART_SHARED_RW the device is opened for reading only.  With
+ * it the device is claimed exclusively for writing, so a mount or a second
+ * claimant fails, and more is asked for: a writable partition with 4 KiB
+ * logical blocks and a write cache (without one the block layer sends no
+ * Flush), a USER xART record next to the SEP one, and a Flush that succeeds.
+ * No block is written here.
+ *
+ * The mode is chosen once per boot.  A second call returns -EALREADY, and
+ * read-write is not tried at all once the RAM responder's store is in use.
  */
 static int sep_ctrl_xart_shared_select(struct sep_a9 *sep,
 				       const struct sep_a9_xart_shared *arg)
@@ -4410,8 +4963,9 @@ static int sep_ctrl_xart_shared_select(struct sep_a9 *sep,
 	enum sep_gl_fault fault = SEP_GL_OK;
 	unsigned long long sector = arg->start_sector, bytes = arg->bytes;
 	const char *path = arg->path;
-	struct file *bdev;
-	u8 *slot_buf = NULL;
+	u8 *slot_buf = NULL, *verify_buf = NULL, *req_buf = NULL;
+	bool rw, vwc = false, fua = false;
+	struct file *bdev = NULL;
 	loff_t start;
 	u32 slots, i;
 	int ret;
@@ -4419,8 +4973,7 @@ static int sep_ctrl_xart_shared_select(struct sep_a9 *sep,
 	if (arg->reserved || (arg->flags & ~SEP_A9_XART_SHARED_RW) ||
 	    !path[0] || strnlen(path, sizeof(arg->path)) == sizeof(arg->path))
 		return -EINVAL;
-	if (arg->flags & SEP_A9_XART_SHARED_RW)
-		return -EOPNOTSUPP;
+	rw = arg->flags & SEP_A9_XART_SHARED_RW;
 	/* APFS blocks and iOS's own size rule (gl_open) are 4 KiB. */
 	if (sector % 8 || sector > (S64_MAX >> 10) || bytes % 0x1000 ||
 	    bytes < 2 * SEP_GL_SLOT_SIZE || bytes > SEP_GL_MAX_BYTES)
@@ -4429,7 +4982,22 @@ static int sep_ctrl_xart_shared_select(struct sep_a9 *sep,
 	slots = bytes / SEP_GL_SLOT_SIZE;
 
 	mutex_lock(&sep->cfg_lock);
-	bdev = bdev_file_open_by_path(path, BLK_OPEN_READ, NULL, NULL);
+	/*
+	 * Checked again when the store is taken.  Here it keeps a line that
+	 * cannot be accepted from opening the device for writing.
+	 */
+	mutex_lock(&sep->lock);
+	ret = sep_gl_select_check(sep);
+	mutex_unlock(&sep->lock);
+	if (ret == -EALREADY || (rw && ret))
+		goto out;
+
+	if (rw)
+		bdev = bdev_file_open_by_path(path,
+					      BLK_OPEN_READ | BLK_OPEN_WRITE,
+					      sep, NULL);
+	else
+		bdev = bdev_file_open_by_path(path, BLK_OPEN_READ, NULL, NULL);
 	if (IS_ERR(bdev)) {
 		ret = PTR_ERR(bdev);
 		bdev = NULL;
@@ -4438,6 +5006,46 @@ static int sep_ctrl_xart_shared_select(struct sep_a9 *sep,
 	if (start + bytes > bdev_nr_bytes(file_bdev(bdev))) {
 		ret = -ERANGE;
 		goto out;
+	}
+	if (rw) {
+		unsigned int lbs = bdev_logical_block_size(file_bdev(bdev));
+
+		if (bdev_read_only(file_bdev(bdev))) {
+			ret = -EROFS;
+			goto out;
+		}
+		/* A wipe and a slot must be whole blocks of the device. */
+		if (lbs != SEP_GL_BLOCK) {
+			dev_warn(sep->dev,
+				 "xart-gl: not accepted: logical block size %u\n",
+				 lbs);
+			ret = -EINVAL;
+			goto out;
+		}
+		/* The block layer then also keeps every write inside it. */
+		if (!bdev_is_partition(file_bdev(bdev))) {
+			dev_warn(sep->dev,
+				 "xart-gl: not accepted: not a partition\n");
+			ret = -EINVAL;
+			goto out;
+		}
+		/*
+		 * Without a write cache on the queue the block layer completes
+		 * a Flush without sending it, and the check below and the one
+		 * after every write would show nothing.
+		 */
+		if (!bdev_write_cache(file_bdev(bdev))) {
+			dev_warn(sep->dev,
+				 "xart-gl: not accepted: no write cache reported, a Flush would not be sent\n");
+			ret = -EOPNOTSUPP;
+			goto out;
+		}
+		verify_buf = sep_gl_alloc_buf();
+		req_buf = kzalloc(SEP_XART_MAX_PAYLOAD, GFP_KERNEL);
+		if (!verify_buf || !req_buf) {
+			ret = -ENOMEM;
+			goto out;
+		}
 	}
 	table = kvcalloc(slots, sizeof(*table), GFP_KERNEL);
 	slot_buf = sep_gl_alloc_buf();
@@ -4471,49 +5079,69 @@ static int sep_ctrl_xart_shared_select(struct sep_a9 *sep,
 		sum.fault_slot = i - 1;
 	else
 		fault = sep_gl_check_table(table, slots, &sum);
+	if (fault == SEP_GL_OK && rw) {
+		fault = sep_gl_check_rw(table, slots);
+		sum.fault_slot = 0;
+	}
 	if (fault != SEP_GL_OK) {
 		dev_warn(sep->dev, "xart-gl: not accepted: %s (slot %u)\n",
 			 sep_gl_fault_name(fault), sum.fault_slot);
 		ret = -EUCLEAN;
 		goto out;
 	}
+	if (rw) {
+		/* With nothing to flush this is harmless; it must work later. */
+		ret = blkdev_issue_flush(file_bdev(bdev));
+		if (ret) {
+			dev_warn(sep->dev,
+				 "xart-gl: not accepted: flush failed (%d)\n",
+				 ret);
+			ret = -EIO;
+			goto out;
+		}
+		vwc = bdev_write_cache(file_bdev(bdev));
+		fua = bdev_fua(file_bdev(bdev));
+	}
 	/* Before the worker can see the buffer: it must never be cleared later. */
 	memzero_explicit(slot_buf, SEP_GL_SLOT_SIZE);
 
 	mutex_lock(&sep->lock);
-	ret = 0;
-	if (sep->gl_mode != SEP_GL_OFF) {
-		ret = -EALREADY;
-	} else if (sep->xart_ran || sep->xart_no_ios ||
-		   sep->xart_record_valid[0] || sep->xart_record_valid[1]) {
-		ret = -EBUSY;
-	} else {
-		for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++)
-			if (sep->xart_locker[i].used)
-				ret = -EBUSY;
-	}
+	ret = sep_gl_select_check(sep);
 	if (!ret) {
 		sep->gl_bdev = bdev;
 		sep->gl_start = start;
+		sep->gl_end = start + (loff_t)slots * SEP_GL_SLOT_SIZE;
 		sep->gl_slots = slots;
 		sep->gl_used = sum.used;
 		sep->gl_max_generation = sum.max_generation;
 		sep->gl_table = table;
 		/* From here on the worker's, under gl_io_lock. */
 		sep->gl_slot_buf = slot_buf;
-		WRITE_ONCE(sep->gl_mode, SEP_GL_RO);
+		sep->gl_verify_buf = verify_buf;
+		sep->gl_req_buf = req_buf;
+		sep->gl_vwc = vwc;
+		sep->gl_fua = fua;
+		WRITE_ONCE(sep->gl_mode, rw ? SEP_GL_RW : SEP_GL_RO);
 		bdev = NULL;
 		table = NULL;
 		slot_buf = NULL;
+		verify_buf = NULL;
+		req_buf = NULL;
 	}
 	mutex_unlock(&sep->lock);
-	if (!ret)
+	if (!ret && rw)
+		dev_info(sep->dev,
+			 "xart-gl: read-write iOS store accepted: %u slots, %u used, max generation %llu, vwc=%u fua=%u\n",
+			 slots, sum.used, sum.max_generation, vwc, fua);
+	else if (!ret)
 		dev_info(sep->dev,
 			 "xart-gl: read-only iOS store accepted: %u slots, %u used, max generation %llu\n",
 			 slots, sum.used, sum.max_generation);
 out:
 	mutex_unlock(&sep->cfg_lock);
 	sep_gl_free_buf(slot_buf);
+	sep_gl_free_buf(verify_buf);
+	kfree(req_buf);
 	kvfree(table);
 	if (bdev)
 		bdev_fput(bdev);
@@ -6008,6 +6636,8 @@ static int sep_ctrl_get_status(struct sep_a9 *sep, struct sep_a9_status *st)
 		flags |= SEP_A9_ST_XART_NO_IOS;
 	if (sep->gl_mode != SEP_GL_OFF)
 		flags |= SEP_A9_ST_XART_SHARED;
+	if (sep->gl_mode == SEP_GL_RW && !sep->gl_demoted)
+		flags |= SEP_A9_ST_XART_SHARED_RW;
 	if (sep->arts_manifest_ok)
 		flags |= SEP_A9_ST_ARTS_MANIFEST_OK;
 	if (sep->arts_loaded)
@@ -6675,6 +7305,9 @@ out_lock:
 		mutex_lock(&sep->lock);
 		sep_xart_stop_locked(sep);
 		mutex_unlock(&sep->lock);
+	} else if (sep->gl_mode == SEP_GL_RW) {
+		dev_info(sep->dev,
+			 "xart-gl: capability 1 sent; serving the iOS store read-write\n");
 	} else if (sep->gl_mode != SEP_GL_OFF) {
 		dev_info(sep->dev,
 			 "xart-gl: capability 1 sent; serving the iOS store read-only\n");
@@ -7459,11 +8092,20 @@ static void sep_remove(struct platform_device *pdev)
 			       sep->base + r->mirror_set);
 	}
 	mutex_lock(&sep->gl_io_lock);
-	if (sep->gl_bdev)
+	if (sep->gl_bdev) {
+		/* Every write was flushed before its answer; this one costs nothing. */
+		if (sep->gl_mode == SEP_GL_RW &&
+		    blkdev_issue_flush(file_bdev(sep->gl_bdev)))
+			dev_err(sep->dev, "xart-gl: last flush failed\n");
 		bdev_fput(sep->gl_bdev);
+	}
 	sep->gl_bdev = NULL;
 	sep_gl_free_buf(sep->gl_slot_buf);
+	sep_gl_free_buf(sep->gl_verify_buf);
+	kfree_sensitive(sep->gl_req_buf);
 	sep->gl_slot_buf = NULL;
+	sep->gl_verify_buf = NULL;
+	sep->gl_req_buf = NULL;
 	mutex_unlock(&sep->gl_io_lock);
 	kvfree(sep->gl_table);
 	/* Published OOL buffers stay allocated: the SEP may still use them. */

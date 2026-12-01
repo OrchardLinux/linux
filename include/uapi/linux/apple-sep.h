@@ -190,6 +190,8 @@ struct sep_bio_a9_identities {
 #define SEP_A9_ST_SAVE_REPLY_TRIED  (1U << 13)
 /* This boot serves the anti-replay store of an installed iOS. */
 #define SEP_A9_ST_XART_SHARED       (1U << 14)
+/* That store is also written; cleared when a write error ends the writing. */
+#define SEP_A9_ST_XART_SHARED_RW    (1U << 15)
 
 struct sep_a9_status {
 	__u32 version;
@@ -280,7 +282,11 @@ struct sep_a9_xart_start {
  * A9 and A10 only: EOPNOTSUPP on A8.
  * The store is chosen once per boot: EALREADY for a second call, EBUSY once
  * SEP_A9_SET_NO_IOS or a Linux-owned store is in use, EUCLEAN when the store
- * is not one that iOS would accept unchanged.  SEP_A9_XART_START then gives
+ * is not one that iOS would accept unchanged.  With SEP_A9_XART_SHARED_RW
+ * the device is claimed exclusively and the records that sepOS saves are
+ * written to the file, each read back and flushed before sepOS is answered;
+ * that needs a writable partition with 4 KiB logical blocks and a write
+ * cache (EROFS, EINVAL, EOPNOTSUPP otherwise).  SEP_A9_XART_START then gives
  * sepOS the capability; SEP_A9_SET_NO_IOS and SEP_A9_XART_STORE_LOAD are
  * refused for the rest of the boot.
  */
