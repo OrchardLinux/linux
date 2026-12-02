@@ -2112,6 +2112,14 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
 		coreid = BCMA_CORE_CHIPCOMMON;
 		base = 0x8c0;
 		words = 0xb9;
+		/*
+		 * On the BCM43452 A3 (rev 8) of the iPhone SE, reading the
+		 * whole 0xb9 words makes Apple's firmware trap 0.2 s after it
+		 * starts. Its Apple record ends within the first 0x30 bytes;
+		 * read only 0x40 words.
+		 */
+		if (devinfo->ci->chiprev >= 8)
+			words = 0x40;
 		optional = true;
 		break;
 	case BRCM_CC_4350_CHIP_ID:
