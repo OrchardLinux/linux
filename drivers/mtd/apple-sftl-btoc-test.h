@@ -64,9 +64,38 @@ static void sftl_test_populated_gc_landing_after_save(struct kunit *test)
 	sftl_test_btoc_checkpoint(test, true, 1, 256);
 }
 
+static void sftl_test_btoc_close_invariants(struct kunit *test)
+{
+	struct apple_sftl *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	u8 entries[3 * SFTL_META] = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->geo = &sftl_16gb_n42;
+	s->append_base = 100;
+	s->sequence = 179;
+	s->append_position = 8;
+	s->footer_runs = 2;
+	s->footer = entries;
+	put_unaligned_le32(4, entries + 12);
+	put_unaligned_le32(76, entries + 16);
+	put_unaligned_le32(4, entries + 28);
+	KUNIT_EXPECT_TRUE(test, sftl_summary_valid(s, 4, 80));
+	put_unaligned_le32(72, entries);
+	KUNIT_EXPECT_FALSE(test, sftl_summary_valid(s, 4, 80));
+	put_unaligned_le32(0, entries);
+	put_unaligned_le32(80, entries + 16);
+	KUNIT_EXPECT_FALSE(test, sftl_summary_valid(s, 4, 80));
+	put_unaligned_le32(3, entries + 16);
+	KUNIT_EXPECT_FALSE(test, sftl_summary_valid(s, 4, 80));
+	put_unaligned_le32(76, entries + 16);
+	put_unaligned_le32(1, entries + 44);
+	KUNIT_EXPECT_FALSE(test, sftl_summary_valid(s, 4, 80));
+}
+
 static struct kunit_case sftl_btoc_cases[] = {
 	KUNIT_CASE(sftl_test_empty_gc_landing_after_save),
 	KUNIT_CASE(sftl_test_trim_first_after_save),
+	KUNIT_CASE(sftl_test_btoc_close_invariants),
 	KUNIT_CASE(sftl_test_populated_gc_landing_after_save),
 	{}
 };
