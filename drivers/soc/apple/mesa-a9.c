@@ -707,7 +707,7 @@ struct mesa_a9_bio {
 	wait_queue_head_t *wq;
 	/* Snapshots never take the hardware lock, which spans the finger wait. */
 	struct mutex lock;
-	struct sep_bio_a9_identities ids;
+	struct sep_bio_a9_identities5 ids;
 	struct sep_bio_enrol_poll enrol;
 	struct sep_bio_verify_poll verify;
 	u8 label[SEP_BIO_LABEL_LEN];
@@ -3115,7 +3115,7 @@ out:
 	return ret;
 }
 
-static int mesa_bio_find(const struct sep_bio_a9_identities *ids, const u8 *uuid)
+static int mesa_bio_find(const struct sep_bio_a9_identities5 *ids, const u8 *uuid)
 {
 	unsigned int i;
 
@@ -3123,6 +3123,20 @@ static int mesa_bio_find(const struct sep_bio_a9_identities *ids, const u8 *uuid
 		if (!memcmp(ids->id[i].uuid, uuid, SEP_BIO_UUID_LEN))
 			return i;
 	return -ENOENT;
+}
+
+/*
+ * The table holds the five identities that the enclave can, which is what a
+ * catacomb of iOS may bring.  An enrolment here stops at three: a catacomb is
+ * saved through a 64 KiB buffer, the templates of one finger grow to 19 KiB
+ * as it is used, and a finger that cannot be saved is lost at the next boot.
+ */
+#define MESA_A9_BIO_ENROL_MAX	3U
+
+static u32 mesa_bio_capacity(void)
+{
+	return apple_sep_a9_xart_shared() ? SEP_BIO_A9_CAPACITY5 :
+					    MESA_A9_BIO_ENROL_MAX;
 }
 
 static void mesa_bio_info(void *priv, struct sep_bio_info *out)
@@ -3135,7 +3149,7 @@ static void mesa_bio_info(void *priv, struct sep_bio_info *out)
 	/* The local index cannot attest to a live SEP identity count. */
 	out->enrolled = bio->ids.count;
 	/* Capacity is usable slots in this context, not a hardware count. */
-	out->capacity = mesa_bio_enrol_blocked(mesa) ? 0 : SEP_BIO_A9_CAPACITY;
+	out->capacity = mesa_bio_enrol_blocked(mesa) ? 0 : mesa_bio_capacity();
 	out->enroll_stages = MESA_A9_BIO_STAGES;
 	if (apple_sep_a9_xart_shared())
 		out->reserved[0] |= SEP_BIO_INFO_ENROL_UNSUPPORTED;
@@ -3186,7 +3200,7 @@ static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce
 				 "bio start: fresh-provisioning opt-in active on a missing/unrestored store\n");
 		}
 	}
-	if (!ret && label && bio->ids.count >= SEP_BIO_A9_CAPACITY)
+	if (!ret && label && bio->ids.count >= MESA_A9_BIO_ENROL_MAX)
 		ret = -ENOSPC;
 	if (ret)
 		goto out;
@@ -3276,7 +3290,7 @@ static int mesa_bio_match(struct mesa_a9 *mesa)
 
 static int mesa_bio_record(struct mesa_a9 *mesa, const u8 *label)
 {
-	struct sep_bio_a9_identities *ids = &mesa->bio.ids;
+	struct sep_bio_a9_identities5 *ids = &mesa->bio.ids;
 	const u8 *uuid = mesa->enroll_identity + sizeof(__le32);
 	int i;
 
@@ -3286,7 +3300,7 @@ static int mesa_bio_record(struct mesa_a9 *mesa, const u8 *label)
 	/* A new enrolment must not relabel an existing finger. */
 	if (mesa_bio_find(ids, uuid) >= 0)
 		return -EEXIST;
-	if (ids->count >= SEP_BIO_A9_CAPACITY)
+	if (ids->count >= SEP_BIO_A9_CAPACITY5)
 		return -ENOSPC;
 	i = ids->count++;
 	memcpy(ids->id[i].uuid, uuid, SEP_BIO_UUID_LEN);
@@ -3317,7 +3331,7 @@ static void mesa_bio_work(struct work_struct *work)
 		 !(enrol && mesa_bio_fresh_enrol_allowed(mesa) &&
 		   !(bio->global_loaded && bio->user_loaded)))
 		ret = -EBUSY;
-	else if (enrol && bio->ids.count >= SEP_BIO_A9_CAPACITY)
+	else if (enrol && bio->ids.count >= MESA_A9_BIO_ENROL_MAX)
 		ret = -ENOSPC;
 	else if (enrol) {
 		ret = mesa_a9_enroll_locked(mesa, 0);
@@ -3746,7 +3760,7 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 	return ret;
 }
 
-static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities *ids, bool set)
+static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities5 *ids, bool set)
 {
 	struct mesa_a9 *mesa = priv;
 	struct mesa_a9_bio *bio = &mesa->bio;
@@ -3765,7 +3779,7 @@ static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities *ids, bo
 		ret = -EPERM;
 		goto out;
 	}
-	if (ids->count > SEP_BIO_A9_CAPACITY || ids->reserved) {
+	if (ids->count > SEP_BIO_A9_CAPACITY5 || ids->reserved) {
 		ret = -EINVAL;
 		goto out;
 	}

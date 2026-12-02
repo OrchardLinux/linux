@@ -5892,9 +5892,9 @@ static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 	case SEP_BIO_A9_CATACOMB_PREPARE:
 	case SEP_BIO_A9_CATACOMB_LOAD:
 		return sep_bio_blob(cmd, buf);
-	case SEP_BIO_A9_IDENTITIES_GET:
-	case SEP_BIO_A9_IDENTITIES_SET:
-		return bio_ops->identities(bio_priv, buf, cmd == SEP_BIO_A9_IDENTITIES_SET);
+	case SEP_BIO_A9_IDENTITIES_GET5:
+	case SEP_BIO_A9_IDENTITIES_SET5:
+		return bio_ops->identities(bio_priv, buf, cmd == SEP_BIO_A9_IDENTITIES_SET5);
 	default:
 		return -ENOTTY;
 	}
@@ -5904,10 +5904,24 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 {
 	void __user *user = (void __user *)arg;
 	size_t len = _IOC_SIZE(cmd);
+	size_t user_len = len;
 	u64 generation = 0;
 	bool admin = false;
 	void *buf = NULL;
 	int ret;
+
+	/*
+	 * The table has five slots here.  The ioctls of the three-slot table
+	 * keep working: only that part crosses, and GET fails when it does
+	 * not hold everything.
+	 */
+	if (cmd == SEP_BIO_A9_IDENTITIES_GET) {
+		cmd = SEP_BIO_A9_IDENTITIES_GET5;
+		len = sizeof(struct sep_bio_a9_identities5);
+	} else if (cmd == SEP_BIO_A9_IDENTITIES_SET) {
+		cmd = SEP_BIO_A9_IDENTITIES_SET5;
+		len = sizeof(struct sep_bio_a9_identities5);
+	}
 
 	switch (cmd) {
 	case SEP_BIO_ENROL_START:
@@ -5916,8 +5930,8 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	case SEP_BIO_A9_CATACOMB_PREPARE:
 	case SEP_BIO_A9_CATACOMB_CONFIRM:
 	case SEP_BIO_A9_CATACOMB_LOAD:
-	case SEP_BIO_A9_IDENTITIES_GET:
-	case SEP_BIO_A9_IDENTITIES_SET:
+	case SEP_BIO_A9_IDENTITIES_GET5:
+	case SEP_BIO_A9_IDENTITIES_SET5:
 		admin = true;
 		break;
 	case SEP_BIO_GET_INFO:
@@ -5951,14 +5965,23 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			ret = -ENOMEM;
 			goto out;
 		}
-		if ((_IOC_DIR(cmd) & _IOC_WRITE) && copy_from_user(buf, user, len)) {
+		if ((_IOC_DIR(cmd) & _IOC_WRITE) &&
+		    copy_from_user(buf, user, user_len)) {
 			ret = -EFAULT;
 			goto out;
 		}
 	}
+	if (user_len < len && cmd == SEP_BIO_A9_IDENTITIES_SET5 &&
+	    ((struct sep_bio_a9_identities5 *)buf)->count > SEP_BIO_A9_CAPACITY) {
+		ret = -EINVAL;
+		goto out;
+	}
 	ret = sep_bio_dispatch(cmd, buf, &generation);
+	if (!ret && user_len < len && cmd == SEP_BIO_A9_IDENTITIES_GET5 &&
+	    ((struct sep_bio_a9_identities5 *)buf)->count > SEP_BIO_A9_CAPACITY)
+		ret = -EOVERFLOW;
 	if (!ret && (_IOC_DIR(cmd) & _IOC_READ)) {
-		if (copy_to_user(user, buf, len))
+		if (copy_to_user(user, buf, user_len))
 			ret = -EFAULT;
 		else if (bio_ops && (cmd == SEP_BIO_ENROL_POLL || cmd == SEP_BIO_VERIFY_POLL))
 			bio_ops->ack(bio_priv, generation);

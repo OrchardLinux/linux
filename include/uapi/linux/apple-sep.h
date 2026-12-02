@@ -137,6 +137,8 @@ struct sep_bio_attest {
 #define SEP_BIO_A9_USER        0U
 #define SEP_BIO_A9_GLOBAL      1U
 #define SEP_BIO_A9_CAPACITY    3U
+/* Identities of one user in the SEP: the enclave holds five templates. */
+#define SEP_BIO_A9_CAPACITY5   5U
 
 struct sep_bio_a9_blob {
 	__u32 kind;		/* PREPARE selector, zero for LOAD */
@@ -150,11 +152,24 @@ struct sep_bio_a9_identities {
 	struct sep_bio_identity id[SEP_BIO_A9_CAPACITY];
 };
 
+/*
+ * The table of a catacomb that iOS saved, which may hold five fingers.  The
+ * ioctls of the three-slot table above keep working for a table of at most
+ * three identities; its GET fails with EOVERFLOW for more.
+ */
+struct sep_bio_a9_identities5 {
+	__u32 count;
+	__u32 reserved;
+	struct sep_bio_identity id[SEP_BIO_A9_CAPACITY5];
+};
+
 #define SEP_BIO_A9_CATACOMB_PREPARE _IOWR(SEP_BIO_IOC_MAGIC, 0x40, struct sep_bio_a9_blob)
 #define SEP_BIO_A9_CATACOMB_CONFIRM _IOW(SEP_BIO_IOC_MAGIC, 0x41, __u32)
 #define SEP_BIO_A9_CATACOMB_LOAD    _IOW(SEP_BIO_IOC_MAGIC, 0x42, struct sep_bio_a9_blob)
 #define SEP_BIO_A9_IDENTITIES_GET   _IOR(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities)
 #define SEP_BIO_A9_IDENTITIES_SET   _IOW(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities)
+#define SEP_BIO_A9_IDENTITIES_GET5  _IOR(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities5)
+#define SEP_BIO_A9_IDENTITIES_SET5  _IOW(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities5)
 
 /*
  * Userspace control interface for the Apple A8/A9/A10 Secure Enclave

@@ -61,7 +61,7 @@ struct apple_sep_a9_bio_ops {
 	void (*cancel)(void *priv, bool closing);
 	int (*delete)(void *priv, const struct sep_bio_delete *req); /* NULL = all */
 	int (*blob)(void *priv, unsigned int cmd, u32 kind, void *data, u32 *len);
-	int (*identities)(void *priv, struct sep_bio_a9_identities *ids, bool set);
+	int (*identities)(void *priv, struct sep_bio_a9_identities5 *ids, bool set);
 };
 
 int apple_sep_a9_bio_register(const struct apple_sep_a9_bio_ops *ops, void *priv,
