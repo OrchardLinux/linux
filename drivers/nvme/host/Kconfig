@@ -22,8 +22,8 @@ config NVME_APPLE_ANS_KEYED_READ
 	  decrypts what a read returns when the request carries a key. This
 	  adds the misc device apple-ans-crypt, through which root reads a
 	  few blocks of a namespace with a key and an IV, as needed to read
-	  files of an iOS installation on the same disk. There is no keyed
-	  write.
+	  files of an iOS installation on the same disk. Keyed writes are
+	  an option of their own.
 
 	  The device answers only once the nvme module parameter
 	  apple_ans_keyed_read is set.
@@ -31,6 +31,22 @@ config NVME_APPLE_ANS_KEYED_READ
 	  This is experimental. It was tested on one model, the iPad 5
 	  (j71t) with iPadOS 16.7 installed, where Touch ID reads the
 	  fingerprint files of iPadOS through it. It reads only.
+
+	  If unsure, say N.
+
+config NVME_APPLE_ANS_KEYED_WRITE
+	bool "Apple ANS writes encrypted by the NVMMU"
+	depends on NVME_APPLE_ANS_KEYED_READ
+	help
+	  The NVMMU also encrypts what a write carries when the request has
+	  a key. This adds a compare-and-rewrite to the misc device
+	  apple-ans-crypt: root replaces a few blocks of a partition that it
+	  named before, when they still hold the ciphertext it expects. It
+	  is how a file of an iOS installation on the same disk is changed
+	  in place. A wrong key, IV or block destroys what was there.
+
+	  The device rewrites only once the nvme module parameter
+	  apple_ans_keyed_write is set.
 
 	  If unsure, say N.
 

@@ -10,6 +10,8 @@
 #include <linux/bitmap.h>
 #include <linux/capability.h>
 #include <linux/dma-mapping.h>
+#include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/gfp.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
@@ -19,6 +21,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/pagemap.h>
 #include <linux/pci.h>
 #include <linux/pci_regs.h>
 #include <linux/slab.h>
@@ -155,9 +158,9 @@ struct apple_ans_nvme {
 	unsigned int last_req;
 	/* Protects the FlatDMA request-slot bitmap. */
 	spinlock_t req_lock;
-	/* Keyed reads, one at a time: the slot of the last one */
+	/* Keyed requests, one at a time: the slot of the last one */
 	unsigned int crypt_slot;
-	/* A keyed read failed or a slot is lost: none until the next boot */
+	/* A keyed request failed or a slot is lost: none until the next boot */
 	bool crypt_disabled;
 };
 
@@ -651,21 +654,28 @@ static blk_status_t nvme_pci_apple_ans_map_bvec(struct nvme_dev *dev,
 }
 
 /*
- * A keyed read takes the keyed-read slot that the last one did not use, as
- * iOS never has two keyed requests in a row on one NVMMU tag. The caller
- * serializes keyed reads.
+ * A keyed request takes the keyed-read slot that the last one did not use,
+ * as iOS never has two keyed requests in a row on one NVMMU tag. The caller
+ * serializes keyed requests. The only write is one that carries a key.
  */
 static blk_status_t nvme_pci_apple_ans_crypt_req(struct nvme_dev *dev,
 						 struct request *req,
+						 const struct apple_ans_crypt *crypt,
 						 struct apple_ans_nvme_req **areq,
 						 unsigned int *tag)
 {
 	struct apple_ans_nvme *ans = nvme_pci_apple_ans(dev);
 
 	if (!APPLE_ANS_CRYPT_REQS || ans->crypt_disabled ||
-	    rq_dma_dir(req) != DMA_FROM_DEVICE ||
 	    !IS_ALIGNED(blk_rq_payload_bytes(req), APPLE_ANS_NVMMU_PAGE_SIZE))
 		return BLK_STS_IOERR;
+	if (crypt->write) {
+		if (!IS_ENABLED(CONFIG_NVME_APPLE_ANS_KEYED_WRITE) ||
+		    !crypt->key_len || rq_dma_dir(req) != DMA_TO_DEVICE)
+			return BLK_STS_IOERR;
+	} else if (rq_dma_dir(req) != DMA_FROM_DEVICE) {
+		return BLK_STS_IOERR;
+	}
 
 	ans->crypt_slot = (ans->crypt_slot + 1) % APPLE_ANS_NVMMU_CRYPT_TAGS;
 	*tag = APPLE_ANS_NVMMU_MAX_REQS + ans->crypt_slot;
@@ -722,7 +732,8 @@ static blk_status_t nvme_pci_apple_ans_map_data(struct request *req)
 		return BLK_STS_IOERR;
 
 	if (crypt)
-		status = nvme_pci_apple_ans_crypt_req(dev, req, &areq, &tag);
+		status = nvme_pci_apple_ans_crypt_req(dev, req, crypt, &areq,
+						      &tag);
 	else
 		status = nvme_pci_apple_ans_alloc_req(dev, &areq, &tag);
 	if (status)
@@ -769,7 +780,7 @@ static blk_status_t nvme_pci_apple_ans_map_data(struct request *req)
 	/* A keyed-read slot without a key is a plain read through it */
 	if (crypt)
 		ret = apple_ans_nvmmu_map_crypt(dev->dev, tag, areq->pages,
-						npages, true,
+						npages, !crypt->write,
 						crypt->key_len ? crypt : NULL,
 						&flatdma);
 	else
@@ -801,8 +812,8 @@ MODULE_PARM_DESC(apple_ans_keyed_read,
 		 "Apple ANS: let root read blocks that the NVMMU decrypts with a given key (default: off)");
 
 /*
- * Serializes keyed reads, which keeps them to one keyed-read slot at a time,
- * and protects apple_ans_crypt_dev.
+ * Serializes keyed requests, which keeps them to one keyed-read slot at a
+ * time, and protects apple_ans_crypt_dev and what a file is bound to.
  */
 static DEFINE_MUTEX(apple_ans_crypt_lock);
 static struct nvme_dev *apple_ans_crypt_dev;
@@ -827,14 +838,15 @@ static struct nvme_ns *nvme_pci_apple_ans_crypt_ns(struct nvme_ctrl *ctrl,
 
 /*
  * Read @nblocks 4 KiB blocks of @ns from block @slba into the page-aligned
- * @buf through a keyed-read slot. An NVMe Read as any other: what makes the
- * NVMMU decrypt is in @crypt, which goes into the slot's TCB.
+ * @buf through a keyed-read slot, or with @crypt->write write them from it.
+ * An NVMe Read or Write as any other: what makes the NVMMU decrypt or encrypt
+ * is in @crypt, which goes into the slot's TCB.
  */
-static int nvme_pci_apple_ans_keyed_read(struct nvme_dev *dev,
-					 struct nvme_ns *ns, u64 slba,
-					 u32 nblocks,
-					 const struct apple_ans_crypt *crypt,
-					 void *buf)
+static int nvme_pci_apple_ans_keyed_rw(struct nvme_dev *dev,
+				       struct nvme_ns *ns, u64 slba,
+				       u32 nblocks,
+				       const struct apple_ans_crypt *crypt,
+				       void *buf)
 {
 	unsigned int shift = ilog2(APPLE_ANS_NVMMU_PAGE_SIZE) -
 			     ns->head->lba_shift;
@@ -844,10 +856,12 @@ static int nvme_pci_apple_ans_keyed_read(struct nvme_dev *dev,
 	blk_status_t status;
 	int ret;
 
-	c.rw.opcode = nvme_cmd_read;
+	c.rw.opcode = crypt->write ? nvme_cmd_write : nvme_cmd_read;
 	c.rw.nsid = cpu_to_le32(ns->head->ns_id);
 	c.rw.slba = cpu_to_le64(slba << shift);
 	c.rw.length = cpu_to_le16((nblocks << shift) - 1);
+	if (crypt->write)
+		c.rw.control = cpu_to_le16(NVME_RW_FUA);
 
 	req = blk_mq_alloc_request(ns->queue, nvme_req_op(&c), 0);
 	if (IS_ERR(req))
@@ -881,8 +895,10 @@ static int nvme_pci_apple_ans_keyed_read(struct nvme_dev *dev,
 		 */
 		nvme_pci_apple_ans(dev)->crypt_disabled = true;
 		dev_err(dev->dev,
-			"ANS keyed read of %u blocks at %llu failed (%d, NVMe status %#x): keyed reads are off until the next boot\n",
-			nblocks, slba, ret, nvme_req(req)->status);
+			"ANS keyed %s of %u blocks at %llu failed (%d, NVMe status %#x): keyed %s are off until the next boot\n",
+			crypt->write ? "write" : "read", nblocks, slba, ret,
+			nvme_req(req)->status,
+			crypt->write ? "reads and writes" : "reads");
 	}
 
 out_free:
@@ -890,18 +906,28 @@ out_free:
 	return ret;
 }
 
-static int nvme_pci_apple_ans_crypt_read(const struct apple_ans_keyed_read *kr,
-					 const struct apple_ans_crypt *crypt,
-					 void *buf)
+/* What a keyed request runs on, from _begin() to _end() */
+struct apple_ans_crypt_io {
+	struct nvme_dev *dev;
+	struct nvme_ns *ns;
+	int srcu_idx;
+};
+
+/*
+ * Take the one turn that keyed requests have and look up the namespace of
+ * @nblocks 4 KiB blocks from @slba. @enabled is the parameter of the caller's
+ * kind of request.
+ */
+static int nvme_pci_apple_ans_crypt_begin(struct apple_ans_crypt_io *io,
+					  const bool *enabled, u32 nsid,
+					  u64 slba, u32 nblocks)
 {
 	struct apple_ans_nvme *ans;
 	struct nvme_dev *dev;
-	struct nvme_ns *ns;
 	u64 blocks;
-	int srcu_idx;
 	int ret;
 
-	/* More keyed reads than the one the slots are kept for: refuse */
+	/* More keyed requests than the one the slots are kept for: refuse */
 	if (!mutex_trylock(&apple_ans_crypt_lock))
 		return -EBUSY;
 
@@ -911,7 +937,7 @@ static int nvme_pci_apple_ans_crypt_read(const struct apple_ans_keyed_read *kr,
 		goto out_unlock;
 	}
 	ans = nvme_pci_apple_ans(dev);
-	if (!READ_ONCE(apple_ans_keyed_read)) {
+	if (!READ_ONCE(*enabled)) {
 		ret = -EOPNOTSUPP;
 		goto out_unlock;
 	}
@@ -921,36 +947,57 @@ static int nvme_pci_apple_ans_crypt_read(const struct apple_ans_keyed_read *kr,
 		goto out_unlock;
 	}
 
-	srcu_idx = srcu_read_lock(&dev->ctrl.srcu);
-	ns = nvme_pci_apple_ans_crypt_ns(&dev->ctrl, kr->nsid);
-	if (!ns) {
+	io->dev = dev;
+	io->srcu_idx = srcu_read_lock(&dev->ctrl.srcu);
+	io->ns = nvme_pci_apple_ans_crypt_ns(&dev->ctrl, nsid);
+	if (!io->ns) {
 		ret = -ENODEV;
 		goto out_srcu;
 	}
-	if (ns->head->lba_shift > ilog2(APPLE_ANS_NVMMU_PAGE_SIZE) ||
-	    ns->head->lba_shift < SECTOR_SHIFT) {
+	if (io->ns->head->lba_shift > ilog2(APPLE_ANS_NVMMU_PAGE_SIZE) ||
+	    io->ns->head->lba_shift < SECTOR_SHIFT) {
 		ret = -EINVAL;
 		goto out_srcu;
 	}
-	blocks = get_capacity(ns->disk) >>
+	blocks = get_capacity(io->ns->disk) >>
 		 (ilog2(APPLE_ANS_NVMMU_PAGE_SIZE) - SECTOR_SHIFT);
-	if (kr->slba >= blocks || kr->nblocks > blocks - kr->slba) {
+	if (slba >= blocks || nblocks > blocks - slba) {
 		ret = -ERANGE;
 		goto out_srcu;
 	}
-
-	ret = nvme_pci_apple_ans_keyed_read(dev, ns, kr->slba, kr->nblocks,
-					    crypt, buf);
+	return 0;
 
 out_srcu:
-	srcu_read_unlock(&dev->ctrl.srcu, srcu_idx);
+	srcu_read_unlock(&dev->ctrl.srcu, io->srcu_idx);
 out_unlock:
 	mutex_unlock(&apple_ans_crypt_lock);
 	return ret;
 }
 
-static long nvme_pci_apple_ans_crypt_ioctl(struct file *file,
-					   unsigned int cmd, unsigned long arg)
+static void nvme_pci_apple_ans_crypt_end(struct apple_ans_crypt_io *io)
+{
+	srcu_read_unlock(&io->dev->ctrl.srcu, io->srcu_idx);
+	mutex_unlock(&apple_ans_crypt_lock);
+}
+
+static int nvme_pci_apple_ans_crypt_read(const struct apple_ans_keyed_read *kr,
+					 const struct apple_ans_crypt *crypt,
+					 void *buf)
+{
+	struct apple_ans_crypt_io io;
+	int ret;
+
+	ret = nvme_pci_apple_ans_crypt_begin(&io, &apple_ans_keyed_read,
+					     kr->nsid, kr->slba, kr->nblocks);
+	if (ret)
+		return ret;
+	ret = nvme_pci_apple_ans_keyed_rw(io.dev, io.ns, kr->slba, kr->nblocks,
+					  crypt, buf);
+	nvme_pci_apple_ans_crypt_end(&io);
+	return ret;
+}
+
+static long nvme_pci_apple_ans_ioctl_read(unsigned long arg)
 {
 	struct apple_ans_keyed_read kr;
 	struct apple_ans_crypt *crypt;
@@ -958,10 +1005,6 @@ static long nvme_pci_apple_ans_crypt_ioctl(struct file *file,
 	void *buf;
 	int ret;
 
-	if (cmd != APPLE_ANS_IOC_KEYED_READ)
-		return -ENOTTY;
-	if (!capable(CAP_SYS_ADMIN) || !capable(CAP_SYS_RAWIO))
-		return -EPERM;
 	if (copy_from_user(&kr, (void __user *)arg, sizeof(kr)))
 		return -EFAULT;
 
@@ -1009,17 +1052,424 @@ out_kr:
 	return ret;
 }
 
+#ifdef CONFIG_NVME_APPLE_ANS_KEYED_WRITE
+static bool apple_ans_keyed_write;
+module_param(apple_ans_keyed_write, bool, 0600);
+MODULE_PARM_DESC(apple_ans_keyed_write,
+		 "Apple ANS: let root rewrite blocks that the NVMMU encrypts with a given key (default: off)");
+
+static_assert(sizeof(struct apple_ans_keyed_bind) == 24);
+static_assert(sizeof(struct apple_ans_keyed_rewrite) == 128);
+
+/*
+ * What a file of the misc device may rewrite: @nblocks 4 KiB blocks from
+ * block @first of the partition behind @bdev_file. Set once per file.
+ */
+struct apple_ans_crypt_bind {
+	struct file *bdev_file;
+	u64 first;
+	u64 nblocks;
+	bool scratch;
+};
+
+/* The partition as 4 KiB blocks of its namespace, -EINVAL if it isn't any */
+static int nvme_pci_apple_ans_part_blocks(struct block_device *bdev,
+					  u64 *start, u64 *blocks)
+{
+	unsigned int per_block = APPLE_ANS_NVMMU_PAGE_SIZE >> SECTOR_SHIFT;
+	sector_t sect = bdev->bd_start_sect;
+
+	if (!bdev_is_partition(bdev) || !IS_ALIGNED(sect, per_block))
+		return -EINVAL;
+	*start = sect / per_block;
+	*blocks = bdev_nr_sectors(bdev) / per_block;
+	return 0;
+}
+
+static long nvme_pci_apple_ans_ioctl_bind(struct file *file, unsigned long arg)
+{
+	struct apple_ans_crypt_bind *bind;
+	struct apple_ans_keyed_bind kb;
+	struct block_device *bdev;
+	struct nvme_dev *dev;
+	struct nvme_ns *ns;
+	u64 start, blocks;
+	bool found = false;
+	int srcu_idx;
+	int ret;
+
+	if (copy_from_user(&kb, (void __user *)arg, sizeof(kb)))
+		return -EFAULT;
+	if (kb.flags & ~APPLE_ANS_KEYED_BIND_SCRATCH || !kb.nblocks)
+		return -EINVAL;
+	if (kb.flags & APPLE_ANS_KEYED_BIND_SCRATCH &&
+	    kb.nblocks > APPLE_ANS_KEYED_BIND_SCRATCH_MAX_BLOCKS)
+		return -EINVAL;
+
+	bind = kzalloc(sizeof(*bind), GFP_KERNEL);
+	if (!bind)
+		return -ENOMEM;
+	bind->first = kb.first;
+	bind->nblocks = kb.nblocks;
+	bind->scratch = kb.flags & APPLE_ANS_KEYED_BIND_SCRATCH;
+	/* Not an O_PATH file: this one came from the block device's open */
+	bind->bdev_file = fget(kb.fd);
+	if (!bind->bdev_file) {
+		ret = -EBADF;
+		goto out_free;
+	}
+	ret = -ENOTBLK;
+	if (!S_ISBLK(file_inode(bind->bdev_file)->i_mode))
+		goto out_put;
+	/* The caller could have written there without us */
+	ret = -EBADF;
+	if (!(bind->bdev_file->f_mode & FMODE_WRITE))
+		goto out_put;
+	bdev = file_bdev(bind->bdev_file);
+	ret = nvme_pci_apple_ans_part_blocks(bdev, &start, &blocks);
+	if (ret)
+		goto out_put;
+	ret = -ERANGE;
+	if (kb.first >= blocks || kb.nblocks > blocks - kb.first)
+		goto out_put;
+	ret = -EROFS;
+	if (bdev_read_only(bdev))
+		goto out_put;
+	/*
+	 * The first partition of this controller's disk is the iOS container
+	 * on every device that has one: nothing there has a raw key.
+	 */
+	ret = -EACCES;
+	if (bind->scratch && bdev_partno(bdev) == 1)
+		goto out_put;
+
+	mutex_lock(&apple_ans_crypt_lock);
+	dev = apple_ans_crypt_dev;
+	if (!dev) {
+		ret = -ENODEV;
+	} else if (!READ_ONCE(apple_ans_keyed_write)) {
+		ret = -EOPNOTSUPP;
+	} else if (nvme_pci_apple_ans(dev)->host->read_only) {
+		ret = -EROFS;
+	} else if (file->private_data) {
+		ret = -EBUSY;
+	} else {
+		srcu_idx = srcu_read_lock(&dev->ctrl.srcu);
+		list_for_each_entry_srcu(ns, &dev->ctrl.namespaces, list,
+					 srcu_read_lock_held(&dev->ctrl.srcu))
+			found |= ns->disk == bdev->bd_disk;
+		srcu_read_unlock(&dev->ctrl.srcu, srcu_idx);
+		ret = found ? 0 : -EXDEV;
+	}
+	if (!ret) {
+		file->private_data = bind;
+		dev_info(dev->dev,
+			 "ANS keyed writes: %s[%d] bound a file to %pg blocks %llu to %llu%s\n",
+			 current->comm, task_pid_nr(current), bdev, kb.first,
+			 kb.first + kb.nblocks - 1,
+			 bind->scratch ? " (scratch, raw key)" : "");
+	}
+	mutex_unlock(&apple_ans_crypt_lock);
+	if (!ret)
+		return 0;
+
+out_put:
+	fput(bind->bdev_file);
+out_free:
+	kfree(bind);
+	return ret;
+}
+
+/*
+ * The fence of a rewrite, under apple_ans_crypt_lock: the blocks lie in what
+ * the file was bound to, as that partition is now, and the kind of key is the
+ * one the binding is for.
+ */
+static int nvme_pci_apple_ans_bound(const struct apple_ans_crypt_bind *bind,
+				    const struct apple_ans_crypt_io *io,
+				    const struct apple_ans_keyed_rewrite *rw)
+{
+	struct block_device *bdev;
+	u64 start, blocks;
+	int ret;
+
+	if (!bind)
+		return -EBADFD;
+	bdev = file_bdev(bind->bdev_file);
+	if (bdev->bd_disk != io->ns->disk)
+		return -EXDEV;
+	if (bdev_read_only(bdev) ||
+	    nvme_pci_apple_ans(io->dev)->host->read_only)
+		return -EROFS;
+	ret = nvme_pci_apple_ans_part_blocks(bdev, &start, &blocks);
+	if (ret)
+		return ret;
+	/* The partition may have shrunk since */
+	if (bind->first >= blocks || bind->nblocks > blocks - bind->first)
+		return -EXDEV;
+	start += bind->first;
+	if (rw->slba < start || rw->slba - start >= bind->nblocks ||
+	    rw->nblocks > bind->nblocks - (rw->slba - start))
+		return -EXDEV;
+	if (bind->scratch != !!(rw->flags & APPLE_ANS_KEYED_WRITE_RAW_KEY))
+		return -EACCES;
+	return 0;
+}
+
+/* Drop what the page cache has of the rewritten blocks; nothing is written */
+static void nvme_pci_apple_ans_invalidate(struct block_device *bdev, u64 slba,
+					  u32 nblocks)
+{
+	loff_t pos = (loff_t)slba * APPLE_ANS_NVMMU_PAGE_SIZE -
+		     ((loff_t)bdev->bd_start_sect << SECTOR_SHIFT);
+	loff_t end = pos + (loff_t)nblocks * APPLE_ANS_NVMMU_PAGE_SIZE - 1;
+
+	invalidate_inode_pages2_range(bdev->bd_mapping, pos >> PAGE_SHIFT,
+				      end >> PAGE_SHIFT);
+}
+
+/*
+ * Compare and rewrite: @cur comes in as the ciphertext the caller expects on
+ * the disk and goes out as the ciphertext that is there after the write.
+ * Nothing is written unless the disk has what the caller expects and, with a
+ * wrapped key, both the old and the new plaintext begin a binary property
+ * list. @tmp is scratch. Every step that can fail sets rw->result first.
+ */
+static int nvme_pci_apple_ans_rewrite(struct file *file,
+				      struct apple_ans_keyed_rewrite *rw,
+				      struct apple_ans_crypt *crypt,
+				      void *new, void *cur, void *tmp)
+{
+	static const char magic[8] = "bplist00";
+	static const struct apple_ans_crypt plain;
+	size_t len = rw->nblocks * APPLE_ANS_NVMMU_PAGE_SIZE;
+	struct nvme_command flush = { };
+	struct apple_ans_crypt_io io;
+	int ret;
+
+	ret = nvme_pci_apple_ans_crypt_begin(&io, &apple_ans_keyed_write,
+					     rw->nsid, rw->slba, rw->nblocks);
+	if (ret)
+		return ret;
+	ret = nvme_pci_apple_ans_bound(file->private_data, &io, rw);
+	if (ret)
+		goto out;
+
+	rw->result = APPLE_ANS_REWRITE_FAILED;
+	ret = nvme_pci_apple_ans_keyed_rw(io.dev, io.ns, rw->slba, rw->nblocks,
+					  &plain, tmp);
+	if (ret)
+		goto out;
+	if (memcmp(tmp, cur, len)) {
+		rw->result = APPLE_ANS_REWRITE_STALE;
+		ret = -ESTALE;
+		goto out;
+	}
+	if (crypt->wrapped) {
+		ret = nvme_pci_apple_ans_keyed_rw(io.dev, io.ns, rw->slba,
+						  rw->nblocks, crypt, tmp);
+		if (ret)
+			goto out;
+		if (memcmp(tmp, magic, sizeof(magic)) ||
+		    memcmp(new, magic, sizeof(magic))) {
+			rw->result = APPLE_ANS_REWRITE_REFUSED;
+			ret = -EBADMSG;
+			goto out;
+		}
+	}
+
+	/* From here on the blocks may hold anything until the last compare */
+	rw->result = APPLE_ANS_REWRITE_UNKNOWN;
+	crypt->write = true;
+	ret = nvme_pci_apple_ans_keyed_rw(io.dev, io.ns, rw->slba, rw->nblocks,
+					  crypt, new);
+	crypt->write = false;
+	if (ret)
+		goto out;
+	/* A command of its own: the block layer drops a flush it thinks idle */
+	flush.common.opcode = nvme_cmd_flush;
+	flush.common.nsid = cpu_to_le32(io.ns->head->ns_id);
+	ret = nvme_submit_sync_cmd(io.ns->queue, &flush, NULL, 0);
+	if (ret) {
+		dev_err(io.dev->dev,
+			"ANS flush after a keyed write failed (%d): keyed reads and writes are off until the next boot\n",
+			ret);
+		ret = ret < 0 ? ret : -EIO;
+		goto out_disable;
+	}
+	nvme_pci_apple_ans_invalidate(file_bdev(((struct apple_ans_crypt_bind *)
+						 file->private_data)->bdev_file),
+				      rw->slba, rw->nblocks);
+	nvme_pci_apple_ans_invalidate(io.ns->disk->part0, rw->slba,
+				      rw->nblocks);
+
+	ret = nvme_pci_apple_ans_keyed_rw(io.dev, io.ns, rw->slba, rw->nblocks,
+					  &plain, cur);
+	if (ret)
+		goto out;
+	ret = nvme_pci_apple_ans_keyed_rw(io.dev, io.ns, rw->slba, rw->nblocks,
+					  crypt, tmp);
+	if (ret)
+		goto out;
+	if (memcmp(tmp, new, len)) {
+		rw->result = APPLE_ANS_REWRITE_MISMATCH;
+		dev_err(io.dev->dev,
+			"ANS keyed write of %u blocks at %llu does not read back: keyed reads and writes are off until the next boot\n",
+			rw->nblocks, rw->slba);
+		ret = -EIO;
+		goto out_disable;
+	}
+	rw->result = APPLE_ANS_REWRITE_DONE;
+	goto out;
+
+out_disable:
+	nvme_pci_apple_ans(io.dev)->crypt_disabled = true;
+out:
+	nvme_pci_apple_ans_crypt_end(&io);
+	return ret;
+}
+
+static long nvme_pci_apple_ans_ioctl_rewrite(struct file *file,
+					     unsigned long arg)
+{
+	struct apple_ans_keyed_rewrite __user *urw = (void __user *)arg;
+	struct apple_ans_keyed_rewrite rw;
+	struct apple_ans_crypt *crypt;
+	void *new, *cur, *tmp;
+	bool raw, have_cur;
+	size_t len;
+	int ret;
+
+	if (copy_from_user(&rw, urw, sizeof(rw)))
+		return -EFAULT;
+
+	raw = rw.flags & APPLE_ANS_KEYED_WRITE_RAW_KEY;
+	ret = -EINVAL;
+	if (rw.flags & ~APPLE_ANS_KEYED_WRITE_RAW_KEY || rw.reserved ||
+	    rw.key_len != (raw ? 32 : 64) ||
+	    !rw.nblocks || rw.nblocks > APPLE_ANS_KEYED_READ_MAX_BLOCKS)
+		goto out_rw;
+	/* A wrapped key is the key of a file, rewritten from its first block */
+	if (!raw && rw.iv)
+		goto out_rw;
+
+	len = rw.nblocks * APPLE_ANS_NVMMU_PAGE_SIZE;
+	ret = -ENOMEM;
+	crypt = kzalloc(sizeof(*crypt), GFP_KERNEL);
+	new = alloc_pages_exact(len, GFP_KERNEL | __GFP_ZERO);
+	cur = alloc_pages_exact(len, GFP_KERNEL | __GFP_ZERO);
+	tmp = alloc_pages_exact(len, GFP_KERNEL | __GFP_ZERO);
+	if (!crypt || !new || !cur || !tmp)
+		goto out_free;
+	crypt->iv = rw.iv;
+	crypt->key_len = rw.key_len;
+	crypt->wrapped = !raw;
+	memcpy(crypt->key, rw.key, rw.key_len);
+
+	ret = -EFAULT;
+	if (copy_from_user(new, u64_to_user_ptr(rw.data), len) ||
+	    copy_from_user(cur, u64_to_user_ptr(rw.expect), len))
+		goto out_free;
+
+	rw.result = APPLE_ANS_REWRITE_FAILED;
+	ret = nvme_pci_apple_ans_rewrite(file, &rw, crypt, new, cur, tmp);
+	/* @cur is the disk's ciphertext once the write and its flush are past */
+	have_cur = !ret || rw.result == APPLE_ANS_REWRITE_MISMATCH;
+	if (have_cur && rw.readback &&
+	    copy_to_user(u64_to_user_ptr(rw.readback), cur, len))
+		ret = ret ?: -EFAULT;
+	if (put_user(rw.result, &urw->result))
+		ret = ret ?: -EFAULT;
+
+out_free:
+	if (tmp) {
+		memzero_explicit(tmp, len);
+		free_pages_exact(tmp, len);
+	}
+	if (cur)
+		free_pages_exact(cur, len);
+	if (new) {
+		memzero_explicit(new, len);
+		free_pages_exact(new, len);
+	}
+	kfree_sensitive(crypt);
+out_rw:
+	memzero_explicit(&rw, sizeof(rw));
+	return ret;
+}
+
+static void nvme_pci_apple_ans_unbind(struct file *file)
+{
+	struct apple_ans_crypt_bind *bind;
+
+	mutex_lock(&apple_ans_crypt_lock);
+	bind = file->private_data;
+	file->private_data = NULL;
+	mutex_unlock(&apple_ans_crypt_lock);
+	if (bind) {
+		fput(bind->bdev_file);
+		kfree(bind);
+	}
+}
+#else
+static long nvme_pci_apple_ans_ioctl_bind(struct file *file, unsigned long arg)
+{
+	return -ENOTTY;
+}
+
+static long nvme_pci_apple_ans_ioctl_rewrite(struct file *file,
+					     unsigned long arg)
+{
+	return -ENOTTY;
+}
+
+static void nvme_pci_apple_ans_unbind(struct file *file)
+{
+}
+#endif
+
+static long nvme_pci_apple_ans_crypt_ioctl(struct file *file,
+					   unsigned int cmd, unsigned long arg)
+{
+	if (cmd != APPLE_ANS_IOC_KEYED_READ &&
+	    (!IS_ENABLED(CONFIG_NVME_APPLE_ANS_KEYED_WRITE) ||
+	     (cmd != APPLE_ANS_IOC_KEYED_BIND &&
+	      cmd != APPLE_ANS_IOC_KEYED_REWRITE)))
+		return -ENOTTY;
+	if (!capable(CAP_SYS_ADMIN) || !capable(CAP_SYS_RAWIO))
+		return -EPERM;
+
+	switch (cmd) {
+	case APPLE_ANS_IOC_KEYED_BIND:
+		return nvme_pci_apple_ans_ioctl_bind(file, arg);
+	case APPLE_ANS_IOC_KEYED_REWRITE:
+		return nvme_pci_apple_ans_ioctl_rewrite(file, arg);
+	default:
+		return nvme_pci_apple_ans_ioctl_read(arg);
+	}
+}
+
 static int nvme_pci_apple_ans_crypt_open(struct inode *inode,
 					 struct file *file)
 {
 	if (!capable(CAP_SYS_ADMIN) || !capable(CAP_SYS_RAWIO))
 		return -EPERM;
+	/* What the file is bound to; the misc core left its device here */
+	file->private_data = NULL;
 	return nonseekable_open(inode, file);
+}
+
+static int nvme_pci_apple_ans_crypt_release(struct inode *inode,
+					    struct file *file)
+{
+	nvme_pci_apple_ans_unbind(file);
+	return 0;
 }
 
 static const struct file_operations nvme_pci_apple_ans_crypt_fops = {
 	.owner		= THIS_MODULE,
 	.open		= nvme_pci_apple_ans_crypt_open,
+	.release	= nvme_pci_apple_ans_crypt_release,
 	.unlocked_ioctl	= nvme_pci_apple_ans_crypt_ioctl,
 	.compat_ioctl	= compat_ptr_ioctl,
 };
