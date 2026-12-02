@@ -2997,6 +2997,8 @@ static void mesa_a9_reset_enroll_report(struct mesa_a9 *mesa)
  * In shared mode the SEP holds the fingerprints of an installed iOS.  Enrolling,
  * deleting or saving would seal them to keys iOS does not have, so each such
  * path ends here, before anything is sent to sepOS.  Logged once per path.
+ * A delete and the save after it pass while the sep-bio file is in write-back
+ * mode: its holder writes the result into the files of iOS.
  */
 #define mesa_a9_shared_refused(mesa, what)				\
 ({									\
@@ -3543,7 +3545,9 @@ static int mesa_bio_delete(void *priv, const struct sep_bio_delete *req)
 	bool removed = false;
 	int index, ret;
 
-	if (mesa_a9_shared_refused(mesa, "delete"))
+	/* Write-back removes single identities; it never empties the table. */
+	if (!(req && apple_sep_a9_bio_writeback()) &&
+	    mesa_a9_shared_refused(mesa, "delete"))
 		return -EPERM;
 	ret = mesa_bio_lock_idle(mesa);
 	if (ret)
@@ -3702,7 +3706,7 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 	int ret;
 
 	/* A load stays: it changes nothing that is stored. */
-	if (cmd != SEP_BIO_A9_CATACOMB_LOAD &&
+	if (cmd != SEP_BIO_A9_CATACOMB_LOAD && !apple_sep_a9_bio_writeback() &&
 	    mesa_a9_shared_refused(mesa, "catacomb save"))
 		return -EPERM;
 	ret = mesa_bio_lock_idle(mesa);
