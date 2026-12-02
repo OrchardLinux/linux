@@ -172,6 +172,16 @@ struct sep_bio_a9_identities5 {
 #define SEP_BIO_A9_IDENTITIES_SET   _IOW(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities)
 #define SEP_BIO_A9_IDENTITIES_GET5  _IOR(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities5)
 #define SEP_BIO_A9_IDENTITIES_SET5  _IOW(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities5)
+/*
+ * Shared mode only, CAP_SYS_ADMIN: 1 lets this open file delete identities
+ * and save the catacomb so that the caller can write the two files of iOS;
+ * 0 or closing the file ends it.  The order is fixed and anything else gets
+ * EBADFD: DELETE (one or more), PREPARE user, CONFIRM user, PREPARE global,
+ * CONFIRM global.  The last one ends it and is refused with EROFS when the
+ * store of iOS can no longer be written.  Enrolling and DELETE_ALL stay
+ * refused.  ENXIO outside shared mode, EROFS without a writable store.
+ */
+#define SEP_BIO_A9_SHARED_WRITEBACK _IOW(SEP_BIO_IOC_MAGIC, 0x44, __u32)
 
 /*
  * Userspace control interface for the Apple A8/A9/A10 Secure Enclave

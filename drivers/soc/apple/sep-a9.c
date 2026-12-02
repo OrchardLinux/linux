@@ -4527,6 +4527,53 @@ static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
 }
 
 /*
+ * Shared mode, write-back.  The fingers are those of iOS, but a caller that
+ * also writes the result into the two catacomb files of iOS may delete one
+ * and save: iOS then loads what the SEP holds.  The one open sep-bio file
+ * asks for it with SEP_BIO_A9_SHARED_WRITEBACK and must keep to the order of
+ * iOS's own save: remove, user prepare, user confirm, global prepare, then
+ * the global confirm, which is the only step that reaches the xART store.
+ * Between the last two the caller writes the files.
+ *
+ * Written under sep_bio_lock.  The SBIO gate reads it from inside an ioctl
+ * on that file, which holds the lock.
+ */
+enum sep_bio_wb {
+	SEP_BIO_WB_OFF,
+	SEP_BIO_WB_ARMED,
+	SEP_BIO_WB_DELETED,
+	SEP_BIO_WB_USER_PREPARED,
+	SEP_BIO_WB_USER_CONFIRMED,
+	SEP_BIO_WB_GLOBAL_PREPARED,
+};
+
+static enum sep_bio_wb bio_wb;
+
+bool apple_sep_a9_bio_writeback(void)
+{
+	return READ_ONCE(bio_wb) != SEP_BIO_WB_OFF;
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_bio_writeback);
+
+/* The SBIO command that the armed file may send at this step, and no other. */
+static bool sep_bio_wb_allows(u8 command)
+{
+	switch (READ_ONCE(bio_wb)) {
+	case SEP_BIO_WB_ARMED:
+		return command == 0x57;
+	case SEP_BIO_WB_DELETED:
+		return command == 0x57 || command == 0x6c;
+	case SEP_BIO_WB_USER_PREPARED:
+	case SEP_BIO_WB_GLOBAL_PREPARED:
+		return command == 0x37;
+	case SEP_BIO_WB_USER_CONFIRMED:
+		return command == 0x6c;
+	default:
+		return false;
+	}
+}
+
+/*
  * True once this boot serves iOS's own xART store, read-only or read-write.
  * It does not go back to false while the SEP driver is bound.
  */
@@ -4587,8 +4634,13 @@ int apple_sep_a9_sbio_transfer_ex(u8 command, const void *input,
 		ret = -EHOSTDOWN;
 		goto out;
 	}
-	/* The Touch ID driver refuses these itself; this is the last gate. */
-	ret = sep_gl_shared_check(sep, ep, command);
+	/*
+	 * The Touch ID driver refuses these itself; this is the last gate.
+	 * Write-back opens it for one command at a time, here only: the debug
+	 * files keep the full refusal.
+	 */
+	ret = sep_bio_wb_allows(command) ? 0 :
+	      sep_gl_shared_check(sep, ep, command);
 	if (ret)
 		goto out;
 
@@ -5770,6 +5822,7 @@ static int sep_bio_release(struct inode *inode, struct file *file)
 	mutex_lock(&sep_bio_lock);
 	if (bio_ops && !bio_detached)
 		bio_ops->cancel(bio_priv, true);
+	WRITE_ONCE(bio_wb, SEP_BIO_WB_OFF);
 	bio_opened = false;
 	wake_up_interruptible(&sep_bio_wait);
 	mutex_unlock(&sep_bio_lock);
@@ -5841,13 +5894,94 @@ static bool sep_bio_shared_refuses(unsigned int cmd)
 	}
 }
 
+static bool sep_bio_store_writable(void)
+{
+	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
+	bool writable;
+
+	if (!sep)
+		return false;
+	mutex_lock(&sep->gl_io_lock);
+	writable = sep_gl_writable(sep);
+	mutex_unlock(&sep->gl_io_lock);
+	return writable;
+}
+
+static int sep_bio_wb_arm(u32 on)
+{
+	if (on > 1)
+		return -EINVAL;
+	if (!on) {
+		WRITE_ONCE(bio_wb, SEP_BIO_WB_OFF);
+		return 0;
+	}
+	if (!apple_sep_a9_xart_shared())
+		return -ENXIO;
+	/* The confirm at the end saves to iOS's store. */
+	if (!sep_bio_store_writable())
+		return -EROFS;
+	if (bio_wb != SEP_BIO_WB_OFF)
+		return -EALREADY;
+	WRITE_ONCE(bio_wb, SEP_BIO_WB_ARMED);
+	pr_info("sep-a9: shared write-back armed by %s[%d]\n", current->comm,
+		task_pid_nr(current));
+	return 0;
+}
+
+/*
+ * The step that a request is at while write-back is armed: 0 and the state
+ * to enter once the request succeeded, or why it is out of order.  Without
+ * write-back nothing is decided here and the driver's refusal stands.
+ */
+static int sep_bio_wb_step(unsigned int cmd, u32 kind, enum sep_bio_wb *next)
+{
+	enum sep_bio_wb now = bio_wb;
+
+	*next = now;
+	if (now == SEP_BIO_WB_OFF)
+		return 0;
+	switch (cmd) {
+	case SEP_BIO_DELETE_ALL:
+		return -EPERM;
+	case SEP_BIO_DELETE:
+		if (now != SEP_BIO_WB_ARMED && now != SEP_BIO_WB_DELETED)
+			return -EBADFD;
+		*next = SEP_BIO_WB_DELETED;
+		return 0;
+	case SEP_BIO_A9_CATACOMB_PREPARE:
+		if (now != (kind == SEP_BIO_A9_GLOBAL ? SEP_BIO_WB_USER_CONFIRMED :
+						       SEP_BIO_WB_DELETED))
+			return -EBADFD;
+		*next = now + 1;
+		return 0;
+	case SEP_BIO_A9_CATACOMB_CONFIRM:
+		if (kind != SEP_BIO_A9_GLOBAL) {
+			if (now != SEP_BIO_WB_USER_PREPARED)
+				return -EBADFD;
+			*next = SEP_BIO_WB_USER_CONFIRMED;
+			return 0;
+		}
+		if (now != SEP_BIO_WB_GLOBAL_PREPARED)
+			return -EBADFD;
+		/* sepOS would rotate its key pair with nowhere to save it. */
+		if (!sep_bio_store_writable())
+			return -EROFS;
+		*next = SEP_BIO_WB_OFF;
+		return 0;
+	default:
+		return 0;
+	}
+}
+
 static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 {
 	struct sep_bio_enrol_start *enrol = buf;
 	struct sep_bio_verify_start *verify = buf;
 	struct sep_bio_info *info = buf;
 	struct sep_bio_verify_poll *match = buf;
+	enum sep_bio_wb next;
 	u32 len = 0;
+	int ret;
 
 	switch (cmd) {
 	case SEP_BIO_GET_INFO:
@@ -5888,22 +6022,37 @@ static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 		return bio_ops->verify(bio_priv, verify);
 	case SEP_BIO_DELETE:
 	case SEP_BIO_DELETE_ALL:
-		return bio_ops->delete(bio_priv, cmd == SEP_BIO_DELETE ? buf : NULL);
+		ret = sep_bio_wb_step(cmd, 0, &next);
+		if (!ret)
+			ret = bio_ops->delete(bio_priv, cmd == SEP_BIO_DELETE ? buf : NULL);
+		break;
 	case SEP_BIO_ATTEST:
 		return -EOPNOTSUPP;
 	case SEP_BIO_A9_CATACOMB_CONFIRM:
 		if (*(u32 *)buf > SEP_BIO_A9_GLOBAL)
 			return -EINVAL;
-		return bio_ops->blob(bio_priv, cmd, *(u32 *)buf, NULL, &len);
+		ret = sep_bio_wb_step(cmd, *(u32 *)buf, &next);
+		if (!ret)
+			ret = bio_ops->blob(bio_priv, cmd, *(u32 *)buf, NULL, &len);
+		break;
 	case SEP_BIO_A9_CATACOMB_PREPARE:
+		ret = sep_bio_wb_step(cmd, ((struct sep_bio_a9_blob *)buf)->kind, &next);
+		if (!ret)
+			ret = sep_bio_blob(cmd, buf);
+		break;
 	case SEP_BIO_A9_CATACOMB_LOAD:
 		return sep_bio_blob(cmd, buf);
+	case SEP_BIO_A9_SHARED_WRITEBACK:
+		return sep_bio_wb_arm(*(u32 *)buf);
 	case SEP_BIO_A9_IDENTITIES_GET5:
 	case SEP_BIO_A9_IDENTITIES_SET5:
 		return bio_ops->identities(bio_priv, buf, cmd == SEP_BIO_A9_IDENTITIES_SET5);
 	default:
 		return -ENOTTY;
 	}
+	if (!ret)
+		WRITE_ONCE(bio_wb, next);
+	return ret;
 }
 
 static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -5938,6 +6087,7 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	case SEP_BIO_A9_CATACOMB_LOAD:
 	case SEP_BIO_A9_IDENTITIES_GET5:
 	case SEP_BIO_A9_IDENTITIES_SET5:
+	case SEP_BIO_A9_SHARED_WRITEBACK:
 		admin = true;
 		break;
 	case SEP_BIO_GET_INFO:
