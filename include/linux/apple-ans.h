@@ -11,9 +11,9 @@ struct device;
 
 #define APPLE_ANS_NVMMU_MAX_REQS	36
 /*
- * Request slots after the normal ones, for reads that the NVMMU decrypts with
- * a key from the request. Normal I/O never uses them, so that it can't
- * inherit what the NVMMU may have cached of a key.
+ * Request slots after the normal ones, for reads that the NVMMU decrypts and
+ * writes that it encrypts with a key from the request. Normal I/O never uses
+ * them, so that it can't inherit what the NVMMU may have cached of a key.
  */
 #define APPLE_ANS_NVMMU_CRYPT_TAGS	2
 #define APPLE_ANS_NVMMU_TAGS \
@@ -22,17 +22,19 @@ struct device;
 #define APPLE_ANS_NVMMU_PAGE_SIZE	4096
 
 /**
- * struct apple_ans_crypt - key of a read that the NVMMU decrypts
+ * struct apple_ans_crypt - key of a request that the NVMMU decrypts or encrypts
  * @iv: IV of the first 4 KiB page; the NVMMU counts up from it
  * @key: the key as the SEP wrapped it (64 bytes) or a raw key (32 bytes)
  * @key_len: bytes of @key in use
  * @wrapped: @key is SEP wrapped
+ * @write: the request is a write, which the NVMMU encrypts
  */
 struct apple_ans_crypt {
 	u64 iv;
 	u8 key[64];
 	u8 key_len;
 	bool wrapped;
+	bool write;
 };
 
 /*
@@ -41,7 +43,8 @@ struct apple_ans_crypt {
  *
  * apple_ans_nvmmu_map_crypt() also takes the tags from
  * APPLE_ANS_NVMMU_MAX_REQS on, which are the only ones that may carry a
- * @crypt, and those only for a read. apple_ans_nvmmu_crypt_status() is
+ * @crypt. With a @crypt, @to_memory must be the opposite of @crypt->write;
+ * without one, those tags only read. apple_ans_nvmmu_crypt_status() is
  * -EIO once the NVMMU has reported an error, after which it maps no @crypt
  * any more.
  */

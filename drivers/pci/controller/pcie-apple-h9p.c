@@ -2215,9 +2215,11 @@ static int apple_h9p_nvmmu_invalidate(struct apple_h9p_pcie *pcie,
  * when mapping and first when retiring, because a non-zero count is what
  * makes the TCB valid to the NVMMU.
  *
- * With @crypt the NVMMU decrypts what the controller reads: iOS sets the
- * crypto flag, the IV of the first page and the key in the same TCB. Retiring
- * zeroes the TCB, and with it the key.
+ * With @crypt the NVMMU decrypts what the controller reads, or with
+ * @crypt->write encrypts what the controller writes: iOS sets the crypto
+ * flag, the IV of the first page and the key in the same TCB, and the two
+ * directions differ in the direction flag only. Retiring zeroes the TCB, and
+ * with it the key.
  */
 int apple_ans_nvmmu_map_crypt(struct device *dev, unsigned int tag,
 			      const u64 *pages, unsigned int npages,
@@ -2240,14 +2242,18 @@ int apple_ans_nvmmu_map_crypt(struct device *dev, unsigned int tag,
 		return -EINVAL;
 	if (npages && !pages)
 		return -EINVAL;
-	/* A key only decrypts, and only on the tags kept for that */
-	if (crypt && (!npages || !to_memory ||
+	/*
+	 * A key goes only on the tags kept for that, and in the direction
+	 * that it was given for
+	 */
+	if (crypt && (!npages || to_memory == crypt->write ||
 		      tag < APPLE_ANS_NVMMU_MAX_REQS ||
 		      crypt->key_len != (crypt->wrapped ?
 					 H9P_NVMMU_KEY_WRAPPED_BYTES :
 					 H9P_NVMMU_KEY_RAW_BYTES)))
 		return -EINVAL;
-	if (tag >= APPLE_ANS_NVMMU_MAX_REQS && npages && !to_memory)
+	/* Nothing is written through those tags without a key */
+	if (tag >= APPLE_ANS_NVMMU_MAX_REQS && npages && !to_memory && !crypt)
 		return -EINVAL;
 
 	while (host_dev && host_dev->bus == dev->bus)
