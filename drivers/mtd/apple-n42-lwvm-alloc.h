@@ -39,6 +39,9 @@
 #define N42_LWVM_BACKUP_LBA	(N42_FS_CHUNK_LBAS - 1U)	/* 16 MiB - 4 KiB */
 /* Data's end after the 3 GiB release; the only layout lwvm_create accepts. */
 #define N42_LWVM_DATA_END	5605498880ULL
+/* Data's end as the 12H321 restore leaves it (2,384,273,408 + 13,470,220,288). */
+#define N42_LWVM_DATA_ORIGINAL_END	15854493696ULL
+
 
 #define N42_LWVM_BYTES		4096U
 #define N42_LWVM_ID		0x10U
@@ -73,6 +76,52 @@ static inline u32 n42_lwvm_crc(const u8 *h)
 	crc = crc32_le(crc, zero, sizeof(zero));
 	crc = crc32_le(crc, h + N42_LWVM_CRC + 4, N42_LWVM_BYTES - N42_LWVM_CRC - 4);
 	return ~crc;
+}
+
+/*
+ * iOS's own LwVM tail release for a Data filesystem shrunk to 3 GiB, byte for
+ * byte (resize-hfs-n42 n42_release_header, Shayne Legault, MIT; the header
+ * AppleLwVM writes): Data's end lowered to N42_LWVM_DATA_END, every Data
+ * chunk past it marked free, the CRC again. Nothing else changes. BEFORE must
+ * be the restore's two-entry layout, else -ESTALE. The caller checks that
+ * Data's filesystem fits before the header is written.
+ */
+static inline int n42_lwvm_release(const u8 *before, u8 *after, u64 media,
+				   struct apple_sftl_lwvm *lw)
+{
+	u32 keep, k;
+	int ret = apple_sftl_lwvm_decode(before, media, lw);
+
+	if (ret)
+		return ret;
+	if (lw->nr_parts != 2 || lw->parts[1].pieced ||
+	    lw->parts[1].end != N42_LWVM_DATA_ORIGINAL_END ||
+	    lw->parts[1].begin >= N42_LWVM_DATA_END ||
+	    (N42_LWVM_DATA_END - lw->parts[1].begin) & ((1ULL << lw->chunk_shift) - 1))
+		return -ESTALE;
+	keep = (N42_LWVM_DATA_END - lw->parts[1].begin) >> lw->chunk_shift;
+	memcpy(after, before, N42_LWVM_BYTES);
+	put_unaligned_le64(N42_LWVM_DATA_END, after + N42_LWVM_PARTS + N42_LWVM_PART_BYTES + 40);
+	for (k = 1; k < APPLE_SFTL_LWVM_CHUNKS; k++) {
+		u16 w = get_unaligned_le16(after + N42_LWVM_MAP + 2 * k);
+
+		if ((w >> 12) == 1 && (w & 0x3ff) >= keep)
+			put_unaligned_le16(N42_LWVM_FREE, after + N42_LWVM_MAP + 2 * k);
+	}
+	put_unaligned_le32(n42_lwvm_crc(after), after + N42_LWVM_CRC);
+	ret = apple_sftl_lwvm_decode(after, media, lw);
+	if (ret)
+		return ret;
+	return lw->nr_parts == 2 && lw->parts[1].end == N42_LWVM_DATA_END &&
+	       !lw->parts[1].pieced ? 0 : -EINVAL;
+}
+
+/* Data's end in HEADER (entry 2), or 0 when it has fewer entries. */
+static inline u64 n42_lwvm_data_end(const u8 *header)
+{
+	if (get_unaligned_le32(header + N42_LWVM_COUNT) < 2)
+		return 0;
+	return get_unaligned_le64(header + N42_LWVM_PARTS + N42_LWVM_PART_BYTES + 40);
 }
 
 static inline bool n42_lwvm_is_linux_entry(const u8 *entry)

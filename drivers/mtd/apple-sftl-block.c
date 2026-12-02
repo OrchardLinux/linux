@@ -318,13 +318,41 @@ out:
  * n42_lwvm_header_write_ok() takes it, behind a one-page fence of its own.
  * After the primary the fence becomes the entries of the new header.
  */
+/*
+ * The size Data's own HFS+/HFSX volume header gives (block size times total
+ * blocks), read from the flash through LWVM's map of Data (entry 2): what a
+ * tail release must keep. 0 when it can't be read or isn't HFS.
+ */
+static u64 sftl_n42_data_fs_bytes(struct sftl_disk *sftl, const struct apple_sftl_lwvm *lw)
+{
+	u64 disk;
+	u8 *page;
+	u64 bytes = 0;
+	const u8 *v;
+
+	if (lw->nr_parts < 2 || apple_sftl_lwvm_map(&lw->parts[1], 1024, &disk))
+		return 0;
+	page = kmalloc(SFTL_LOGICAL_BYTES, GFP_NOIO);
+	if (!page)
+		return 0;
+	if (!apple_sftl_read(sftl->ftl, disk / SFTL_LOGICAL_BYTES, page)) {
+		v = page + disk % SFTL_LOGICAL_BYTES;
+		if (disk % SFTL_LOGICAL_BYTES + 512 <= SFTL_LOGICAL_BYTES &&
+		    (get_unaligned_be16(v) == 0x4858 || get_unaligned_be16(v) == 0x482b))
+			bytes = (u64)get_unaligned_be32(v + 40) * get_unaligned_be32(v + 44);
+	}
+	kfree(page);
+	return bytes;
+}
+
 static int sftl_n42_header_write(struct sftl_disk *sftl, u32 lba)
 {
 	struct device *dev = disk_to_dev(sftl->disk);
 	u32 ranges[N42_INSTALL_MAX_RANGES][2], slots[N42_INSTALL_MAX_RANGES], nr, keep[4][2], nr_keep, i;
 	struct apple_sftl_lwvm *lw;
 	struct apple_sftl_info info;
-	u8 *p, *b;
+	u8 *p, *b, *released = NULL;
+	bool release_only = false;
 	u64 media;
 	int ret;
 
@@ -338,8 +366,41 @@ static int sftl_n42_header_write(struct sftl_disk *sftl, u32 lba)
 		ret = apple_sftl_read(sftl->ftl, N42_LWVM_PRIMARY_LBA, p);
 	if (!ret)
 		ret = apple_sftl_read(sftl->ftl, N42_LWVM_BACKUP_LBA, b);
-	if (!ret)
-		ret = n42_lwvm_header_write_ok(p, b, sftl->buffer, lba, media, lw);
+	/*
+	 * iOS shrank Data to 3 GiB (resize-hfs-n42) and left the LwVM table as
+	 * the restore wrote it: the host releases Data's tail here, in the same
+	 * header as its Linux entries or alone. The header must start from
+	 * iOS's own release of the table on the flash (n42_lwvm_release), and
+	 * Data's filesystem, read from the flash, must fit the released size.
+	 */
+	if (!ret && n42_lwvm_data_end(p) == N42_LWVM_DATA_ORIGINAL_END &&
+	    n42_lwvm_data_end(sftl->buffer) == N42_LWVM_DATA_END) {
+		u64 fs;
+
+		released = kmalloc(N42_LWVM_BYTES, GFP_NOIO);
+		ret = released ? n42_lwvm_release(p, released, media, lw) : -ENOMEM;
+		fs = ret ? 0 : sftl_n42_data_fs_bytes(sftl, lw);
+		if (!ret && (!fs || fs > N42_LWVM_DATA_END - lw->parts[1].begin)) {
+			dev_warn(dev, "N42 install: Data's filesystem (%llu bytes) does not fit the released 3 GiB\n", fs);
+			ret = -EPERM;
+		}
+		release_only = !ret && !memcmp(sftl->buffer, released, N42_LWVM_BYTES);
+		if (!ret)
+			dev_info(dev, "N42 install: releasing Data's LwVM tail (filesystem %llu bytes)%s\n",
+				 fs, release_only ? ", no Linux entries yet" : "");
+	}
+	if (!ret && release_only)
+		/* The copy first over an unchanged pair, then the primary over that copy. */
+		ret = !memcmp(lba ? p : b, lba ? b : sftl->buffer, N42_LWVM_BYTES) ? 0 : -EPERM;
+	else if (!ret)
+		/*
+		 * With a release, the pair on the flash counts as iOS's release:
+		 * for the copy both halves are; for the primary the copy just
+		 * written stands as it is.
+		 */
+		ret = n42_lwvm_header_write_ok(released ?: p,
+					       released && lba ? released : b,
+					       sftl->buffer, lba, media, lw);
 	if (ret) {
 		dev_warn(dev, "N42 install: LwVM header write to LBA %u refused (%d)\n", lba, ret);
 		ret = -EPERM;
@@ -353,6 +414,11 @@ static int sftl_n42_header_write(struct sftl_disk *sftl, u32 lba)
 		 lba ? "copy" : "primary", lba, ret);
 	if (ret || lba)
 		goto out;
+	if (release_only) {
+		/* Released and nothing added: the fence stays empty. */
+		apple_sftl_set_write_fence(sftl->ftl, 0, 0);
+		goto out;
+	}
 	ret = n42_lwvm_install_ranges(sftl->buffer, media, lw, ranges, slots, &nr);
 	if (!ret)
 		ret = apple_sftl_set_write_fences(sftl->ftl, (const u32 (*)[2])ranges, nr);
@@ -360,6 +426,7 @@ static int sftl_n42_header_write(struct sftl_disk *sftl, u32 lba)
 		dev_info(dev, "N42: write fence [%u,%u) = LwVM partition %u\n",
 			 ranges[i][0], ranges[i][1], slots[i]);
 out:
+	kfree(released);
 	kfree(b);
 	kfree(p);
 	kvfree(lw);
