@@ -379,15 +379,23 @@ static int sftl_n42_header_write(struct sftl_disk *sftl, u32 lba)
 
 		released = kmalloc(N42_LWVM_BYTES, GFP_NOIO);
 		ret = released ? n42_lwvm_release(p, released, media, lw) : -ENOMEM;
+		/*
+		 * iOS encrypts Data block by block (its key is in the effaceable
+		 * storage), so its HFSX header is usually unreadable here: then
+		 * iOS's own check before the install (resize-hfs-n42
+		 * verify-shrink, which the installer requires) is the gate. A
+		 * readable header must fit.
+		 */
 		fs = ret ? 0 : sftl_n42_data_fs_bytes(sftl, lw);
-		if (!ret && (!fs || fs > N42_LWVM_DATA_END - lw->parts[1].begin)) {
+		if (!ret && fs > N42_LWVM_DATA_END - lw->parts[1].begin) {
 			dev_warn(dev, "N42 install: Data's filesystem (%llu bytes) does not fit the released 3 GiB\n", fs);
 			ret = -EPERM;
 		}
 		release_only = !ret && !memcmp(sftl->buffer, released, N42_LWVM_BYTES);
 		if (!ret)
-			dev_info(dev, "N42 install: releasing Data's LwVM tail (filesystem %llu bytes)%s\n",
-				 fs, release_only ? ", no Linux entries yet" : "");
+			dev_info(dev, "N42 install: releasing Data's LwVM tail (filesystem %s)%s\n",
+				 fs ? "readable, fits" : "encrypted, checked by iOS",
+				 release_only ? ", no Linux entries yet" : "");
 	}
 	if (!ret && release_only)
 		/* The copy first over an unchanged pair, then the primary over that copy. */
