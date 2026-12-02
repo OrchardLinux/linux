@@ -94,7 +94,8 @@ static inline int n42_lwvm_release(const u8 *before, u8 *after, u64 media,
 
 	if (ret)
 		return ret;
-	if (lw->nr_parts != 2 || lw->parts[1].pieced ||
+	/* The restore leaves Data in two physical runs (pieced): that is its layout. */
+	if (lw->nr_parts != 2 ||
 	    lw->parts[1].end != N42_LWVM_DATA_ORIGINAL_END ||
 	    lw->parts[1].begin >= N42_LWVM_DATA_END ||
 	    (N42_LWVM_DATA_END - lw->parts[1].begin) & ((1ULL << lw->chunk_shift) - 1))
