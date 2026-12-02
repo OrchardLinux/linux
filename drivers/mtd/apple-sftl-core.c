@@ -361,6 +361,8 @@ struct sftl_next_stripe {
 };
 
 struct apple_sftl {
+	bool btoc_read_only;
+	DECLARE_BITMAP(btoc_bad_first, SFTL_MAX_SUBBLOCKS);
 	struct sftl_next_stripe *next_stripe;
 	/* Separate windows for sparse block heads/tails and walks inside a block. */
 	struct sftl_scan_window *window[2];
@@ -467,7 +469,7 @@ static void sftl_set_role(struct apple_sftl *sftl, u32 block, u8 role)
 
 static bool sftl_writer_enabled(const struct apple_sftl *sftl)
 {
-	if (sftl->lpp != 4)
+	if (sftl->btoc_read_only || sftl->lpp != 4)
 		return false;
 #if IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
 	if (sftl->test_writer)
@@ -2140,6 +2142,8 @@ static int sftl_read_open(struct apple_sftl *sftl, u32 address, unsigned int *ch
 	return ret;
 }
 
+#include "apple-sftl-btoc-audit.h"
+
 static int sftl_remember_user_seq(struct apple_sftl *sftl, u32 block, const u8 *footer, u32 runs)
 {
 	/* Four base chunks identify the layout validated by sftl_decode_generation. */
@@ -2241,17 +2245,10 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	memcpy(footer_meta, sftl->oob, sizeof(footer_meta));
 	base = sftl_sequence(footer_meta);
 	chunks = get_unaligned_le16(footer_meta + 12);
-	if (reclaim && sftl->geo->n42_install && chunks == 0xffff)
+	if (ios && chunks == 0xffff)
 		chunks = footer_meta[1] >> 1;
 	span = get_unaligned_le32(footer_meta + 8);
-	/*
-	 * 12H321 takes a closed block's base from its summary alone
-	 * (s_cxt_scan_diff); it never compares the first chunk, and refuses only
-	 * a first entry with rel != 0 (checked below).  iOS does close blocks
-	 * whose first chunk is later than the summary's base: block 877,
-	 * 2026-12-01, summary 0x3a77ce23, first chunk 0x3a77ce6b.  The strict
-	 * replay keeps requiring the two to agree.
-	 */
+	/* 12H321 takes the base from the published footer. */
 	if (chunks < sftl->lpp || chunks > 32 || chunks % sftl->lpp || footer_meta[1] >> 1 != chunks ||
 	    get_unaligned_le16(footer_meta + 14) != 0xffff ||
 	    (!ios && base != sftl_sequence(head)) || !span || base + span > SFTL_SEQUENCE + 1)
@@ -2320,7 +2317,8 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 			u32 address = block * sftl_stride(sftl) + position;
 
 			/* s_btoc_read: "0 == btoc->weaveSeqAdd" (panic). */
-			if ((!index && relative) ||
+			if ((!index && relative && !(test_bit(block, sftl->btoc_bad_first) &&
+			      (head[0] == 1 || head[0] == 2) && sftl_sequence(head) == base + relative)) ||
 			    (key < 0xffff0000 && key + (length - 1) < key)) {
 				ret = -EBADMSG;
 				goto out;
@@ -3257,6 +3255,11 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 		}
 	}
 	heads_done = ktime_get();
+	if (!deadline && geo->n42_install) {
+		struct apple_sftl_btoc_audit audit;
+
+		sftl_btoc_audit_locked(sftl, &audit);
+	}
 	if (reclaim && geo->n42_install && sftl_writer_enabled(sftl) &&
 	    !sftl->vfl_degraded && provider->ops->erase_block) {
 		sftl->pool = kvzalloc(sizeof(*sftl->pool), GFP_KERNEL);
@@ -5857,6 +5860,8 @@ static int sftl_gc_service(struct apple_sftl *sftl, unsigned long deadline)
 	u32 capacity, room, block;
 	int ret;
 
+	if (sftl->btoc_read_only)
+		return -EROFS;
 	if (!pool || !pool->gc_landing || pool->gc_landing != sftl->append_block ||
 	    pool->gc_count >= SFTL_GC_BATCH || sftl->failed || sftl->evacuate)
 		return 0;
@@ -6015,7 +6020,7 @@ static int sftl_gc_thread(void *arg)
 		mutex_lock(&sftl->lock);
 		wake = atomic_xchg(&sftl->gc_wake, 0);
 		pool = sftl->pool;
-		if (sftl->failed || sftl->evacuate ||
+		if (sftl->btoc_read_only || sftl->failed || sftl->evacuate ||
 		    (sftl->write_fenced && !sftl->nr_write_fence_more &&
 		     sftl->write_fence_start >= sftl->write_fence_end) ||
 		    (!wake && time_before(jiffies, sftl->last_io + 2 * HZ)))
@@ -6271,7 +6276,7 @@ static unsigned int sftl_stripe_room(struct apple_sftl *sftl, unsigned int want)
 	u32 block = sftl->append_block, slots;
 	unsigned int m;
 
-	if (want < 2 || !sftl->ppn->ops->program_pages || block == U32_MAX ||
+	if (sftl->btoc_read_only || want < 2 || !sftl->ppn->ops->program_pages || block == U32_MAX ||
 	    sftl->evacuate || sftl->failed || !sftl->writer_prepared)
 		return 0;
 	m = min_t(unsigned int, want, SFTL_STRIPE_MAX);

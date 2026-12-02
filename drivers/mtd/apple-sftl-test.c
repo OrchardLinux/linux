@@ -3530,6 +3530,7 @@ static void sftl_test_gc_preserves_last_sequences(struct kunit *test)
 #define N42_SUBBLOCKS		1046U
 
 struct t16_fixture {
+	bool bad_first_rel;
 	struct apple_ppn provider;
 	struct apple_ppn_ops ops;
 	u16 blocks, subblocks;	/* per CAU; the VFL is in the top two blocks */
@@ -3730,12 +3731,12 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 	if (block == T16_OLD) {
 		if (slot >= slots - T16_SUMMARY) {
 			t16_meta(meta, 0x1c, T16_SUMMARY << 1, T16_OLD_BASE,
-				 slots - T16_SUMMARY, 0);
+				 slots - T16_SUMMARY + (f->bad_first_rel ? 72 : 0), 0);
 			put_unaligned_le16(T16_SUMMARY, meta + 12);
 			put_unaligned_le16(0xffff, meta + 14);
 			memset(payload, 0, 4096);
 			if (slot == slots - T16_SUMMARY) {
-				put_unaligned_le32(0, payload);
+				put_unaligned_le32(f->bad_first_rel ? 72 : 0, payload);
 				put_unaligned_le32(0, payload + 4);
 				put_unaligned_le32(0, payload + 8);
 				put_unaligned_le32(slots - T16_SUMMARY, payload + 12);
@@ -3744,7 +3745,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		}
 		memset(payload, 'o' + slot % 7, 4096);
 		put_unaligned_le32(slot, payload);
-		t16_meta(meta, 1, 0, T16_OLD_BASE + slot, slot, 0);
+		t16_meta(meta, 1, 0, T16_OLD_BASE + slot + (f->bad_first_rel ? 72 : 0), slot, 0);
 		return;
 	}
 	if (block == T16_NEW && f->new_block) {
@@ -4434,6 +4435,31 @@ static void sftl_test_16gb_context_rules(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, info.journal_sequence,
 			t16_last(f) - T16_SUMMARY);
 	apple_sftl_free(sftl);
+}
+
+/* A native-looking run below the replay cutoff must still disable writes. */
+static void sftl_test_n42_covered_bad_first_rel(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl_btoc_audit audit;
+	struct apple_sftl_info info;
+	struct apple_sftl *s;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->provider.blocks = f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	f->legacy = true;
+	f->bad_first_rel = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &s), 0);
+	apple_sftl_test_enable_writer(s);
+	apple_sftl_get_info(s, &info);
+	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, apple_sftl_btoc_audit(s, &audit), 0);
+	KUNIT_EXPECT_EQ(test, audit.flagged, 1U);
+	KUNIT_EXPECT_GE(test, audit.closed, 2U);
+	t16_expect_page(test, s, 0, 'o', 0);
+	apple_sftl_free(s);
 }
 
 /*
@@ -5715,6 +5741,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_trim_flag1),
 	KUNIT_CASE(sftl_test_16gb_closed_trim_flag1),
 	KUNIT_CASE(sftl_test_16gb_hidden_tail),
+	KUNIT_CASE(sftl_test_n42_covered_bad_first_rel),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
 	KUNIT_CASE(sftl_test_n42_ios_relocated_copy),
 	KUNIT_CASE(sftl_test_n42_ios_gap),

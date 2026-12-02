@@ -659,6 +659,33 @@ static const struct blk_mq_ops sftl_view_mq_ops = {
 	.queue_rq = sftl_view_queue_rq,
 };
 
+static ssize_t btoc_audit_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct gendisk *disk = dev_to_disk(dev);
+	struct sftl_disk *s = disk->private_data;
+	struct apple_sftl_btoc_audit audit;
+	int ret;
+
+	mutex_lock(&s->io_lock);
+	ret = s->dead ? -ENODEV : apple_sftl_btoc_audit(s->ftl, &audit);
+	if (!ret && audit.flagged) {
+		s->writable = false;
+		set_disk_ro(disk, true);
+	}
+	mutex_unlock(&s->io_lock);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "listed=%u closed=%u flagged=%u\n",
+			  audit.listed, audit.closed, audit.flagged);
+}
+static DEVICE_ATTR_RO(btoc_audit);
+
+static struct attribute *sftl_n42_attrs[] = {
+	&dev_attr_btoc_audit.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(sftl_n42);
+
 static const struct block_device_operations sftl_block_ops = {
 	.owner = THIS_MODULE,
 };
@@ -1027,7 +1054,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	set_capacity(disk, (sector_t)info.disk_pages * (SFTL_LOGICAL_BYTES / SECTOR_SIZE));
 	set_disk_ro(disk, !sftl->writable);
 	platform_set_drvdata(pdev, sftl);
-	ret = device_add_disk(&pdev->dev, disk, NULL);
+	ret = device_add_disk(&pdev->dev, disk, info.n42_install ? sftl_n42_groups : NULL);
 	if (ret)
 		goto put_disk;
 	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu\n",

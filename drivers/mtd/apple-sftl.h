@@ -68,6 +68,11 @@ struct apple_sftl_info {
 
 int apple_sftl_load_disk(struct apple_ppn *provider, struct apple_sftl **out);
 void apple_sftl_start_gc(struct apple_sftl *sftl, struct mutex *disk_io_lock);
+struct apple_sftl_btoc_audit {
+	u32 listed, closed, flagged;
+};
+
+int apple_sftl_btoc_audit(struct apple_sftl *sftl, struct apple_sftl_btoc_audit *audit);
 int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out);
 void apple_sftl_free(struct apple_sftl *sftl);
 int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data);
