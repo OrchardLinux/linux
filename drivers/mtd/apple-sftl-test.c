@@ -5739,3 +5739,7 @@ static struct kunit_suite apple_sftl_suite = {
 kunit_test_suite(apple_sftl_suite);
 
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST) || IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE)
+#include "apple-sftl-gc-media-test.h"
+#endif
