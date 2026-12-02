@@ -2,6 +2,7 @@
 /* Block frontend for Apple's VFL/SwissPPNFTL logical medium. */
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
+#include <linux/debugfs.h>
 #include <linux/highmem.h>
 #include <linux/idr.h>
 #include <linux/jiffies.h>
@@ -42,6 +43,11 @@ struct sftl_disk {
 	bool writable;
 	struct sftl_view *view;
 	bool n42_writable;
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE)
+	struct dentry *ctl_dir;
+	unsigned int checkpoints;
+	char ctl_status[384];
+#endif
 };
 
 /*
@@ -713,6 +719,94 @@ static void sftl_remove_view(struct sftl_disk *sftl)
 	sftl->view = NULL;
 }
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE)
+static ssize_t install_ctl_read(struct file *file, char __user *out, size_t count,
+				loff_t *pos)
+{
+	struct sftl_disk *disk = file->private_data;
+	ssize_t ret;
+
+	mutex_lock(&disk->io_lock);
+	ret = simple_read_from_buffer(out, count, pos, disk->ctl_status,
+				      strlen(disk->ctl_status));
+	mutex_unlock(&disk->io_lock);
+	return ret;
+}
+
+static ssize_t install_ctl_write(struct file *file, const char __user *in, size_t count,
+				 loff_t *pos)
+{
+	struct sftl_disk *disk = file->private_data;
+	struct apple_sftl_checkpoint_report rep = {};
+	struct apple_sftl_info info;
+	char input[128], *cmd;
+	u32 lba = 0, pages = 0;
+	bool pad;
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count >= sizeof(input))
+		return -EINVAL;
+	if (copy_from_user(input, in, count))
+		return -EFAULT;
+	if (memchr(input, 0, count))
+		return -EINVAL;
+	input[count] = 0;
+	cmd = strim(input);
+	pad = str_has_prefix(cmd, "pad ");
+	if (pad) {
+		if (kstrtou32(skip_spaces(cmd + 4), 0, &lba))
+			return -EINVAL;
+	} else if (strcmp(cmd, "checkpoint")) {
+		return -EINVAL;
+	}
+
+	mutex_lock(&disk->io_lock);
+	apple_sftl_get_info(disk->ftl, &info);
+	if (disk->dead || !disk->n42_writable || info.read_only)
+		ret = -EROFS;
+	else if (pad)
+		ret = apple_sftl_pad_open_block(disk->ftl, lba, disk->buffer, &pages);
+	else if (info.tolerated)
+		ret = -EPERM;
+	else if (disk->checkpoints >= 8)
+		ret = -EMLINK;
+	else {
+		ret = apple_sftl_write_checkpoint(disk->ftl, &rep);
+		if (!ret)
+			disk->checkpoints++;
+	}
+	apple_sftl_get_info(disk->ftl, &info);
+	if (pad)
+		scnprintf(disk->ctl_status, sizeof(disk->ctl_status),
+			  "pad: from %u rewrote %u pages, closed=%d ret=%d\n",
+			  lba, pages, !ret || ret == -EALREADY, ret);
+	else
+		scnprintf(disk->ctl_status, sizeof(disk->ctl_status),
+			  "checkpoint: ret=%d ctx %u -> %u records=%u pages=%u runs=%u reconciled closed=%u open=%u ckpt %llu -> %llu (#%u this boot)\n",
+			  ret, rep.old_ctx, rep.new_ctx, rep.nr_records, rep.nr_pages,
+			  rep.nr_runs, rep.reconciled_closed, rep.reconciled_open,
+			  rep.old_ckpt_seq, rep.new_ckpt_seq, disk->checkpoints);
+	{
+		size_t len = strlen(disk->ctl_status);
+
+		scnprintf(disk->ctl_status + len, sizeof(disk->ctl_status) - len,
+			  "RESULT: %s (%s %d) seq=%llu ckpt=%llu\n",
+			  ret ? "FAIL" : "PASS", pad ? "pad" : "checkpoint", ret,
+			  info.sequence, info.checkpoint_sequence);
+	}
+	mutex_unlock(&disk->io_lock);
+	return ret ? ret : count;
+}
+
+static const struct file_operations install_ctl_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = install_ctl_read,
+	.write = install_ctl_write,
+	.llseek = default_llseek,
+};
+
 /*
  * N42 write tests: the block device is writable, and the SFTL hard LBA
  * fence is every Linux or XBOOTLDR LwVM entry inside the install windows,
@@ -866,6 +960,12 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		 info.disk_pages, info.sequence);
 	if (sftl->writable)
 		apple_sftl_start_gc(sftl->ftl, &sftl->io_lock);
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE)
+	if (info.n42_install) {
+		sftl->ctl_dir = debugfs_create_dir("n42_sftl", NULL);
+		debugfs_create_file("install_ctl", 0600, sftl->ctl_dir, sftl, &install_ctl_fops);
+	}
+#endif
 	sftl_add_view(pdev, sftl, &info);
 	return 0;
 
@@ -889,6 +989,9 @@ static void sftl_disk_remove(struct platform_device *pdev)
 {
 	struct sftl_disk *sftl = platform_get_drvdata(pdev);
 
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE)
+	debugfs_remove_recursive(sftl->ctl_dir);
+#endif
 	mutex_lock(&sftl->io_lock);
 	sftl->dead = true;
 	mutex_unlock(&sftl->io_lock);

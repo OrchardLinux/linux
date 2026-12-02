@@ -7451,6 +7451,34 @@ static int sftl_gc_save(struct apple_sftl *sftl)
 	return ret;
 }
 
+/* Caller holds the disk I/O lock, also taken by background GC. Use only
+ * ordinary fenced writes, rewriting each logical page with its own bytes.
+ */
+int apple_sftl_pad_open_block(struct apple_sftl *sftl, u32 lba, u8 *page, u32 *pages)
+{
+	bool open;
+	int ret;
+
+	*pages = 0;
+	for (;;) {
+		mutex_lock(&sftl->lock);
+		open = sftl->append_block != U32_MAX;
+		mutex_unlock(&sftl->lock);
+		if (!open)
+			return *pages ? 0 : -EALREADY;
+		if (*pages >= 4096)
+			return -ENOSPC;
+		ret = apple_sftl_read(sftl, lba, page);
+		if (!ret)
+			ret = apple_sftl_write(sftl, lba, page, 1);
+		if (ret)
+			return ret;
+		(*pages)++;
+		lba++;
+	}
+}
+EXPORT_SYMBOL_GPL(apple_sftl_pad_open_block);
+
 int apple_sftl_write_checkpoint(struct apple_sftl *sftl,
 				struct apple_sftl_checkpoint_report *rep)
 {

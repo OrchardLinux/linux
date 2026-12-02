@@ -130,6 +130,7 @@ struct apple_sftl_checkpoint_report {
 	u64 seq_after;
 };
 
+int apple_sftl_pad_open_block(struct apple_sftl *sftl, u32 lba, u8 *page, u32 *pages);
 int apple_sftl_write_checkpoint(struct apple_sftl *sftl,
 				struct apple_sftl_checkpoint_report *report);
 #endif
