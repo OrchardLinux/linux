@@ -719,6 +719,12 @@ enum sep_gl_mode {
  * exactly what we do not copy.
  */
 #define SEP_GT_MAX_TOTAL	0x10000
+/*
+ * A request may be longer than a reply: a catacomb of five fingers that iOS
+ * saved is a load of about 95 KiB.  Eight chunks of the 16 KiB buffer carry
+ * a little less than this; requests above 19,668 bytes are unproven.
+ */
+#define SEP_GT_MAX_REQUEST	0x20000
 #define SEP_GT_MAX_CHUNKS	8
 #define SEP_GT_TIMEOUT_MS	10000
 #define SEP_GT_QUIET_MS		100	/* quarantine after a timeout/-EPROTO */
@@ -4281,7 +4287,7 @@ static int sep_gt_transfer(struct sep_a9 *sep, u8 ep, u8 cmd,
 	cap_recv = sep_gt_cap(e->recv_len);
 	if (!cap_send || !cap_recv)
 		return -ENODEV;
-	if (in_len > SEP_GT_MAX_TOTAL ||
+	if (in_len > SEP_GT_MAX_REQUEST ||
 	    in_len > (size_t)SEP_GT_MAX_CHUNKS * cap_send)
 		return -EMSGSIZE;
 	if (in_len && !in)
@@ -5799,7 +5805,7 @@ static int sep_bio_blob(unsigned int cmd, struct sep_bio_a9_blob *req)
 	    READ_ONCE(sep_a9_single_user_store))
 		return bio_ops->blob(bio_priv, cmd, req->kind, NULL, &req->length);
 	if (load && (req->kind || req->length < 0x40 ||
-		     req->length > SEP_BIO_A9_BLOB_MAX))
+		     req->length > SEP_BIO_A9_LOAD_MAX))
 		return -EINVAL;
 	if (!load && req->kind > SEP_BIO_A9_GLOBAL)
 		return -EINVAL;

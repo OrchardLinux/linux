@@ -134,6 +134,8 @@ struct sep_bio_attest {
 
 /* A9 extension. The fixed-width pointer keeps a 64 KiB blob out of _IOC_SIZE. */
 #define SEP_BIO_A9_BLOB_MAX    65536U
+/* A catacomb to load may be one that iOS saved, with five fingers. */
+#define SEP_BIO_A9_LOAD_MAX    131072U
 #define SEP_BIO_A9_USER        0U
 #define SEP_BIO_A9_GLOBAL      1U
 #define SEP_BIO_A9_CAPACITY    3U
@@ -142,7 +144,7 @@ struct sep_bio_attest {
 
 struct sep_bio_a9_blob {
 	__u32 kind;		/* PREPARE selector, zero for LOAD */
-	__u32 length;		/* output on PREPARE, input on LOAD */
+	__u32 length;		/* output on PREPARE, input on LOAD (up to LOAD_MAX) */
 	__aligned_u64 data;	/* userspace buffer, BLOB_MAX bytes for PREPARE */
 };
 
