@@ -4554,7 +4554,7 @@ static void sftl_open_block(struct apple_sftl *sftl, u32 block)
 	sftl->append_block = block;
 	sftl->append_capacity = sftl_slots(sftl, sftl->lanes[block]) - reserve;
 	sftl->append_position = 0;
-	sftl->append_base = sftl->sequence + 1;
+	sftl->append_base = 0; /* The first programmed record establishes the base. */
 	sftl->append_has_trim = false;
 	sftl->footer_runs = 0;
 	memset(sftl->footer, 0, SFTL_FOOTER_BYTES);
@@ -4611,10 +4611,13 @@ static void sftl_data_meta(u8 *meta, u64 sequence, u32 logical_page)
 
 static void sftl_append_summary(struct apple_sftl *sftl, const u8 *meta)
 {
-	u32 relative = sftl_sequence(meta) - sftl->append_base;
+	u32 relative;
 	u32 high = get_unaligned_le32(meta + 12), key = get_unaligned_le32(meta + 8);
 	u8 *entry;
 
+	if (!sftl->footer_runs)
+		sftl->append_base = sftl_sequence(meta);
+	relative = sftl_sequence(meta) - sftl->append_base;
 	if (sftl->footer_runs) {
 		u32 length;
 
@@ -5229,6 +5232,36 @@ static bool sftl_block_full(const struct apple_sftl *sftl)
 	       sftl_slots(sftl, sftl->lanes[sftl->append_block]);
 }
 
+/* Check the complete serialized run list before programming even the first
+ * summary page. A checkpoint may introduce sequence gaps inside a block.
+ */
+static bool sftl_summary_valid(struct apple_sftl *sftl, u32 chunks, u64 span)
+{
+	u32 i, end = 0, position = 0;
+	const u8 *entry = sftl->footer;
+
+	if (!sftl->append_base || !span || span > U32_MAX ||
+	    sftl->sequence > SFTL_SEQUENCE || !sftl->footer_runs ||
+	    sftl->footer_runs >= chunks * (SFTL_CHUNK / SFTL_META) ||
+	    get_unaligned_le32(entry))
+		return false;
+	for (i = 0; i < sftl->footer_runs; i++, entry += SFTL_META) {
+		u32 rel = get_unaligned_le32(entry);
+		u32 key = get_unaligned_le32(entry + 8);
+		u32 length = get_unaligned_le32(entry + 12);
+
+		if (!length || rel < end || rel >= span || length > span - rel ||
+		    length > sftl->append_position - position)
+			return false;
+		if (key != SFTL_TRIM && key != SFTL_PAD &&
+		    (key >= sftl->geo->lpages || length > sftl->geo->lpages - key))
+			return false;
+		position += length;
+		end = rel + length;
+	}
+	return position == sftl->append_position && !get_unaligned_le32(entry + 12);
+}
+
 static int sftl_close_block(struct apple_sftl *sftl)
 {
 	u64 span = sftl->sequence - sftl->append_base + 1;
@@ -5239,10 +5272,13 @@ static int sftl_close_block(struct apple_sftl *sftl)
 	unsigned int chunk, index;
 	int ret;
 
-	if (!span || span > U32_MAX)
-		return -EOVERFLOW;
 	if (footer_chunks < 4 || footer_chunks > sftl->geo->footer_max || footer_chunks % 4)
 		return -EINVAL;
+	if (!sftl_summary_valid(sftl, footer_chunks, span)) {
+		pr_err("apple-sftl: refusing BTOC block=%u base=%llu span=%llu runs=%u position=%u\n",
+		       block, sftl->append_base, span, sftl->footer_runs, sftl->append_position);
+		return -EBADMSG;
+	}
 	put_unaligned_le64(sftl->append_base << 16 | (u16)(footer_chunks << 1) << 8 | 0x1c, meta);
 	put_unaligned_le32(span, meta + 8);
 	put_unaligned_le16(footer_chunks, meta + 12);
@@ -7751,3 +7787,7 @@ unlock:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_inspect);
+
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_KUNIT_TEST) && !defined(APPLE_SFTL_HOST_TEST)
+#include "apple-sftl-btoc-test.h"
+#endif
