@@ -13,6 +13,49 @@
 	aliases {
 		als0 = &als0;
 	};
+
+	sound_headphones: sound-headphones {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "iPad Pro Headphones";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&jack_cpu>;
+		simple-audio-card,frame-master = <&jack_cpu>;
+		simple-audio-card,widgets = "Headphone", "Headphones";
+		simple-audio-card,routing = "Headphones", "Jack HP";
+		simple-audio-card,pin-switches = "Headphones";
+		simple-audio-card,aux-devs = <&jack_codec>;
+		status = "disabled";
+
+		jack_cpu: simple-audio-card,cpu {
+			sound-dai = <&mca0>;
+		};
+
+		simple-audio-card,codec {
+			sound-dai = <&jack_codec>;
+		};
+	};
+};
+
+&i2c2 {
+	/*
+	 * Headphone jack codec (ADT i2c2/audio-codec): reset on AP GPIO 8,
+	 * IRQ on AP GPIO 74. Tip sense is inverted as on Apple's other
+	 * CS42L83 boards.
+	 */
+	jack_codec: audio-codec@48 {
+		compatible = "cirrus,cs42l83";
+		reg = <0x48>;
+		reset-gpios = <&pinctrl_ap 8 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 74 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		cirrus,ts-inv = <1>;
+		sound-name-prefix = "Jack";
+	};
+};
+
+/* ADT mca0 function-i2s_route: aud0 -> pin0 */
+&mca0 {
+	apple,i2s-switch = <&i2s_switch 0 0>;
 };
 
 &aop {
