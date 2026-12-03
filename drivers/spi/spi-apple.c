@@ -148,6 +148,7 @@ struct apple_spi_hw {
 };
 
 struct apple_spi {
+	struct spi_controller *ctlr;
 	void __iomem      *regs;        /* MMIO register address */
 	struct clk        *clk;         /* bus clock */
 	struct completion done;         /* wake-up from interrupt */
@@ -1352,6 +1353,7 @@ static int apple_spi_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	spi = spi_controller_get_devdata(ctlr);
+	spi->ctlr = ctlr;
 	platform_set_drvdata(pdev, spi);
 	init_completion(&spi->done);
 	init_completion(&spi->dma_done);
@@ -1535,11 +1537,34 @@ static const struct of_device_id apple_spi_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_spi_of_match);
 
+/*
+ * The controller's power domain goes off in the noirq phase of system sleep,
+ * whatever its runtime PM state. Refuse messages from suspend to resume, so
+ * that a client that still sends one gets -ESHUTDOWN instead of an access to
+ * a powered-off block.
+ */
+static int apple_spi_suspend(struct device *dev)
+{
+	struct apple_spi *spi = dev_get_drvdata(dev);
+
+	return spi_controller_suspend(spi->ctlr);
+}
+
+static int apple_spi_resume(struct device *dev)
+{
+	struct apple_spi *spi = dev_get_drvdata(dev);
+
+	return spi_controller_resume(spi->ctlr);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_spi_pm_ops, apple_spi_suspend, apple_spi_resume);
+
 static struct platform_driver apple_spi_driver = {
 	.probe = apple_spi_probe,
 	.driver = {
 		.name = "apple-spi",
 		.of_match_table = apple_spi_of_match,
+		.pm = pm_sleep_ptr(&apple_spi_pm_ops),
 	},
 };
 module_platform_driver(apple_spi_driver);
