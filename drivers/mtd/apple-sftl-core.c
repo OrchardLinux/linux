@@ -227,7 +227,9 @@ struct sftl_records {
 #define SFTL_GC_BATCH 32U
 #define SFTL_GC_TIMEOUT (15U * HZ)
 #define SFTL_GC_SAVE_TIMEOUT (45U * HZ)
-#define SFTL_GC_SAVES 4U
+/* Explicit (shutdown, install) checkpoints per boot. Collection saves are
+ * not counted: 12H321 collects for as long as a write needs space.
+ */
 #define SFTL_N42_SAVES 8U
 
 /* Each reason has its own rate limit. Selection guards count once per block
@@ -339,11 +341,15 @@ MODULE_PARM_DESC(gc_victims, "N42 partial-block collection attempts");
 MODULE_PARM_DESC(gc_pages_moved, "Live 4 KiB pages relocated and verified");
 MODULE_PARM_DESC(gc_retired, "Collected donors released after checkpoint verification");
 
+static ulong gc_saves;
+module_param(gc_saves, ulong, 0444);
+MODULE_PARM_DESC(gc_saves, "Verified collection checkpoints saved this boot");
+
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE) || \
     IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
 /* Shared by cold reopens in this boot, under the save lock. */
 static DEFINE_MUTEX(sftl_save_lock);
-static unsigned int gc_saves, n42_saves;
+static unsigned int n42_saves;
 #endif
 
 #define SFTL_SCAN_DEPTH 32
@@ -457,6 +463,8 @@ struct apple_sftl {
 	 */
 	DECLARE_BITMAP(head_unread, SFTL_MAX_BLOCKS);
 	DECLARE_BITMAP(linux_erased, SFTL_MAX_SUBBLOCKS);
+	/* Context sites a collection save retired and returned to the pool. */
+	DECLARE_BITMAP(returned_sites, SFTL_MAX_SUBBLOCKS);
 	DECLARE_BITMAP(fallback_live, SFTL_MAX_SUBBLOCKS);
 };
 
@@ -4254,7 +4262,9 @@ static bool sftl_reuse_available(struct apple_sftl *sftl, u32 block)
 {
 	return (sftl->roles[block] == SFTL_DIRTY_FREE ||
 		(sftl->pool && sftl->roles[block] == SFTL_ERASE_PENDING &&
-		 test_bit(block, sftl->pool->runtime_retired))) &&
+		 test_bit(block, sftl->pool->runtime_retired)) ||
+		(sftl->pool && sftl->roles[block] == SFTL_CLEAN_FREE &&
+		 test_bit(block, sftl->returned_sites))) &&
 		!test_bit(block, sftl->used) && sftl_reuse_permitted(sftl, block);
 }
 
@@ -5948,9 +5958,7 @@ static bool sftl_gc_has_space(struct apple_sftl *sftl, u32 need, unsigned long d
 
 static bool sftl_gc_allowed(struct apple_sftl *sftl)
 {
-	return sftl->pool->maps_complete && !sftl->tolerated &&
-	       READ_ONCE(gc_saves) < SFTL_GC_SAVES &&
-	       READ_ONCE(n42_saves) < SFTL_N42_SAVES - 1;
+	return sftl->pool->maps_complete && !sftl->tolerated;
 }
 
 /* Only the seven-block floor is certified in a host claim. Work toward
@@ -6061,7 +6069,7 @@ static int sftl_gc_claim(struct apple_sftl *sftl, unsigned long deadline)
 	u32 block, slots, site, credit = 0, nominal = sftl_stride(sftl);
 	u32 floor = 7 * nominal, landing, previous, need, victim;
 	unsigned long copy_deadline;
-	bool pressure, mandatory, saved = false;
+	bool pressure, mandatory, stalled = false;
 	int ret;
 
 again:
@@ -6116,16 +6124,20 @@ again:
 	}
 	mandatory = !sftl_gc_has_space(sftl, slots + floor, deadline);
 	if (pool->gc_count && (ret == -ENOSPC || mandatory || (!sftl->gc_task && pool->gc_count >= SFTL_GC_BATCH))) {
+		previous = sftl_gc_space(sftl).certified;
 		ret = sftl_gc_save(sftl);
 		if (ret)
 			return ret;
-		saved = true;
+		/* 0x80dd381c steps while below the floor; each step frees its
+		 * victim. Stop only when a released batch freed nothing.
+		 */
+		stalled = sftl_gc_space(sftl).certified <= previous;
 		deadline = jiffies + SFTL_CLAIM_TIMEOUT;
 		goto again;
 	}
 	if (ret)
 		return ret;
-	if (mandatory && (saved || !pressure || !pool->gc_site ||
+	if (mandatory && (stalled || !pressure || !pool->gc_site ||
 	    !sftl_gc_pick(sftl, slots - sftl->geo->footer_max - 4)))
 		return -ENOSPC;
 
@@ -6149,6 +6161,8 @@ again:
 	 * landing while the host waits. Only verified, released capacity can
 	 * admit its write. As in sftl_compact, the verified stream keeps its
 	 * cursor and BTOC across the save; later runs have new weave sequences.
+	 * A batch that cannot restore the floor parks and fails this claim;
+	 * a later claim collects again while saves keep releasing capacity.
 	 */
 	do {
 		previous = pool->gc_count;
@@ -7217,8 +7231,7 @@ static int sftl_write_checkpoint_locked(struct apple_sftl *sftl,
 	memset(rep, 0, sizeof(*rep));
 	rep->old_ctx = U32_MAX;
 	rep->new_ctx = U32_MAX;
-	if (sftl->pool && (n42_saves >= SFTL_N42_SAVES || (gc && (gc_saves >= SFTL_GC_SAVES ||
-							 n42_saves >= SFTL_N42_SAVES - 1))))
+	if (sftl->pool && !gc && n42_saves >= SFTL_N42_SAVES)
 		return -ENOSPC;
 	stride = sftl_stride(sftl);
 	if (sftl->failed) {
@@ -7295,9 +7308,10 @@ static int sftl_write_checkpoint_locked(struct apple_sftl *sftl,
 	rep->nr_pages = image->count / 4;
 	rep->nr_runs = snap->nr_runs;
 	if (sftl->pool) {
-		n42_saves++;
 		if (gc)
 			gc_saves++;
+		else
+			n42_saves++;
 	}
 	ret = apple_sftl_checkpoint_stage(image, new_ctx, sftl->lanes[new_ctx],
 					  &sftl_context_io, &move, &readback);
@@ -7455,11 +7469,33 @@ verify_error:
 		sftl->pool->context_site = final_site;
 		/* The replacement table preceded retirement of the old site.
 		 * Carry its successful erase into the next ordinary checkpoint.
+		 * 12H321 retires a context site as clean free (type 1, wear + 1)
+		 * and counts it as free space at once (0x80dd07ac, 0x80dd6370).
+		 * The dirty-free writer leaves type 1 to iOS, so without
+		 * returned_sites every collection save would shrink the reusable
+		 * pool by one block.
 		 */
 		sftl_set_role(sftl, old_site, SFTL_CLEAN_FREE);
 		sftl->block_flags[old_site] = 0;
 		sftl->wear[old_site]++;
 		__set_bit(old_site, sftl->linux_erased);
+		__set_bit(old_site, sftl->returned_sites);
+		/* The adopted pool proposes only boot candidates. Arm returned
+		 * sites from the save after their retirement on, once no saved
+		 * table names them context; reuse certifies and erases them.
+		 */
+		for_each_set_bit(block, sftl->returned_sites, sftl_data_limit(sftl)) {
+			if (sftl->roles[block] != SFTL_CLEAN_FREE || sftl->pool->valid[block]) {
+				__clear_bit(block, sftl->returned_sites);
+				continue;
+			}
+			if (block == old_site || sftl->pool->lanes[block] ||
+			    !sftl_reuse_permitted(sftl, block))
+				continue;
+			__clear_bit(block, sftl->used);
+			sftl->pool->lanes[block] = sftl->lanes[block];
+			__set_bit(block, sftl->pool->unchecked);
+		}
 	}
 	__set_bit(new_ctx, sftl->used);
 	ret = 0;
