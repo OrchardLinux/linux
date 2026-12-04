@@ -287,6 +287,72 @@ static void h2fmi_sdr_facts_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, H2FMI_CHUNKS * H2FMI_CHUNK_RAW, H2FMI_PAGE_RAW);
 }
 
+static void h2fmi_ppn13_64gb_test(struct kunit *test)
+{
+	static const u32 ppn13_64gb[] = {
+		4, 2, 2064, 12, 256, 128, 8, 1, 2, 8224,
+	};
+	static const u8 id13[H2FMI_ID_SIZE] = { 'P', 'P', 'N', 1, 3, 0, 0, 0 };
+	static const u8 id15[H2FMI_ID_SIZE] = { 'P', 'P', 'N', 1, 5, 5, 0, 0 };
+	u8 params[H2FMI_PARAMS_SIZE];
+	struct h2fmi_geometry g;
+	u8 *raw, *data_in, *data_out, oob_in[H2FMI_J2A_PAGE_OOB], oob_out[H2FMI_J2A_PAGE_OOB];
+	u32 row, addr0, addr1, i;
+
+	KUNIT_EXPECT_TRUE(test, h2fmi_ppn13_id(id13));
+	KUNIT_EXPECT_FALSE(test, h2fmi_ppn13_id(id15));
+
+	h2fmi_test_params(params, ppn13_64gb);
+	KUNIT_ASSERT_EQ(test, h2fmi_parse_ppn13_64gb_geometry(params, sizeof(params), &g), 0);
+	KUNIT_EXPECT_EQ(test, g.caus, 4U);
+	KUNIT_EXPECT_EQ(test, g.blocks, 2064U);
+	KUNIT_EXPECT_EQ(test, g.pages, 256U);
+	KUNIT_EXPECT_EQ(test, g.slc_pages, 128U);
+	KUNIT_EXPECT_TRUE(test, h2fmi_erase_geometry_valid(&g));
+
+	/* Row fits in 3 bytes (22 bits = 8 page + 12 block + 2 cau, bit 22 = SLC). */
+	KUNIT_ASSERT_EQ(test, h2fmi_page_row(&g, 3, 2063, 255, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x380fffU);
+	KUNIT_EXPECT_LT(test, row, 1U << (8 * H2FMI_PPN13_ROW_BYTES));
+	KUNIT_ASSERT_EQ(test, h2fmi_slc_row(&g, 0, 2061, 0, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x480d00U);
+	KUNIT_EXPECT_LT(test, row, 1U << (8 * H2FMI_PPN13_ROW_BYTES));
+
+	/* Erase protects block 0 and bootstrap window 2032..2063 (incl. VFL block 2061!). */
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, 0, &row), -EPERM);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, 2032, &row), -EPERM);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, 2061, &row), -EPERM);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 3, 2063, &row), -EPERM);
+	KUNIT_ASSERT_EQ(test, h2fmi_erase_row(&g, 0, 1, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x100U);
+	KUNIT_ASSERT_EQ(test, h2fmi_erase_row(&g, 3, 2031, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x37ef00U);
+
+	/* 7-byte full address: 8224 (0x2020) + 3-byte row. */
+	h2fmi_full_address_raw(H2FMI_J2A_PAGE_RAW, 0x380fffU, &addr0, &addr1);
+	KUNIT_EXPECT_EQ(test, addr0, 0x2020U);
+	KUNIT_EXPECT_EQ(test, addr1, 0x380fffU);
+
+	/* 2-chunk 8224 B raw split/join round-trip. */
+	raw = kunit_kmalloc(test, H2FMI_J2A_PAGE_RAW, GFP_KERNEL);
+	data_in = kunit_kmalloc(test, H2FMI_J2A_PAGE_DATA, GFP_KERNEL);
+	data_out = kunit_kmalloc(test, H2FMI_J2A_PAGE_DATA, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	KUNIT_ASSERT_NOT_NULL(test, data_in);
+	KUNIT_ASSERT_NOT_NULL(test, data_out);
+	for (i = 0; i < H2FMI_J2A_PAGE_DATA; i++)
+		data_in[i] = (u8)((i * 37 + 13) & 0xff);
+	for (i = 0; i < H2FMI_J2A_PAGE_OOB; i++)
+		oob_in[i] = (u8)(0xa0 + i);
+	h2fmi_join_chunks(raw, data_in, oob_in, H2FMI_J2A_CHUNKS);
+	KUNIT_EXPECT_MEMEQ(test, raw + H2FMI_CHUNK_LO, oob_in, H2FMI_CHUNK_META);
+	KUNIT_EXPECT_MEMEQ(test, raw + H2FMI_CHUNK_RAW + H2FMI_CHUNK_LO,
+			   oob_in + H2FMI_CHUNK_META, H2FMI_CHUNK_META);
+	h2fmi_split_chunks(raw, data_out, oob_out, H2FMI_J2A_CHUNKS);
+	KUNIT_EXPECT_MEMEQ(test, data_out, data_in, H2FMI_J2A_PAGE_DATA);
+	KUNIT_EXPECT_MEMEQ(test, oob_out, oob_in, H2FMI_J2A_PAGE_OOB);
+}
+
 static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_raw_write_ownership_test),
 	KUNIT_CASE(h2fmi_geometry_test),
@@ -298,6 +364,7 @@ static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_slc_row_test),
 	KUNIT_CASE(h2fmi_program_status_test),
 	KUNIT_CASE(h2fmi_sdr_facts_test),
+	KUNIT_CASE(h2fmi_ppn13_64gb_test),
 	{}
 };
 
