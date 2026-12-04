@@ -107,15 +107,11 @@
 		stride = <8192>;
 		format = "x8r8g8b8";
 		/*
-		 * The panel is portrait and scans out 2048 x 1536, turned:
-		 * simpledrm presents 1536 x 2048 and turns each damaged
-		 * rectangle as it copies it, so that compositors and fbcon
-		 * render unrotated: upright pixel (x, y) at scanout
-		 * (2047 - y, x), the turn fbcon=rotate:1 used to draw on
-		 * simplefb.  The touchscreen's axes are already the upright
-		 * ones.
+		 * No "rotation": match apple-sgx KMS's native 2048 x 1536
+		 * landscape scanout (Home on left), as s5l8940x-k93.dts does,
+		 * so simpledrm, apple-sgx, touch@0 (touchscreen-swapped-x-y),
+		 * and accelerometer@19 (mount-matrix) all share the same axes.
 		 */
-		rotation = <90>;
 	};
 
 	reserved-memory {
@@ -428,6 +424,35 @@
 			clock-output-names = "i2s0_ps";
 		};
 
+		/* PowerVR SGX543MP4 power states: GFX_SYS-CLK (index 0x09)
+		 * and GFX-CLK (index 0x0a), enabled in this order by apple-sgx. */
+		gfx_sys_ps: gfx-sys-ps@f101024 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101024 0x4>;
+			clocks = <&uart_clk>;
+			clock-output-names = "gfx_sys_ps";
+		};
+
+		gfx_ps: gfx-ps@f101028 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101028 0x4>;
+			clocks = <&uart_clk>;
+			clock-output-names = "gfx_ps";
+		};
+
+		/* PowerVR SGX543MP4 (ADT /arm-io/sgx, "gpu,s5l8945x", IRQ 49):
+		 * six 16 KiB register banks (broadcast, master, cores 0..3). */
+		sgx: gpu@5100000 {
+			compatible = "apple,s5l8945x-sgx", "apple,s5l8940x-sgx";
+			reg = <0x5100000 0x18000>;
+			interrupts = <49>;
+			clocks = <&gfx_sys_ps>, <&gfx_ps>;
+			clock-names = "gfx_sys", "gfx";
+			apple,brn-31195;
+		};
+
 		/*
 		 * The audio port (sound/soc/apple/s5l-audio.c; docs/research/
 		 * j1-a5x.md): I2S0 sends the samples as clock master, 2 x 16
@@ -644,6 +669,15 @@
 			accelerometer@19 {
 				compatible = "st,lis331dlh-accel";
 				reg = <0x19>;
+				/*
+				 * ADT /arm-io/i2c2/accelerometer orientation is
+				 * diag(1, -1, 1) in iOS portrait axes; turned
+				 * to the 2048x1536 landscape scanout (Home on
+				 * left) and IIO gravity sign.
+				 */
+				mount-matrix = "0", "-1", "0",
+					       "-1", "0", "0",
+					       "0", "0", "-1";
 			};
 
 			als@39 {
@@ -686,29 +720,27 @@
 				 * (measured: driven high the chip never enters HBPP).
 				 * The boot tool drives it via HXT_IOC_SET_DL. */
 				download-gpios = <&gpio 166 1>;
-				/* The panel's y grows bottom to top.  Measured on an
-				 * iPad3,3 (J2A), whose Z2 firmware is byte-identical to
-				 * this board's J1.mtprops: without this property the
-				 * top-left corner read (28, 3947), with it (94, 156).
-				 * The P105 sets it too. */
-				touchscreen-inverted-y;
+				/* The digitizer is portrait with y growing bottom
+				 * to top (measured on J2A), and the scanout is
+				 * landscape with Home on left: screen x = y,
+				 * screen y = x, matching s5l8940x-k93.dts. */
+				touchscreen-swapped-x-y;
 				clocks = <&uart_clk>;
 			};
 		};
 
 		/*
-		 * Display pipeline, recorded and left off. The mini's node
-		 * here is MIPI-DSI. This ADT's panel is eDP (edp@9500000,
-		 * max 4 lanes) fed by CLCD, with a highland-park block at
-		 * 0xb020000 that the mini does not have. simpledrm can reuse
-		 * iBoot's scanout once its base is known; it cannot be copied
-		 * from the mini's 768x1024 region at 0x9f6fc000.
+		 * Display controller (ADT /arm-io/clcd, "clcd,s5l8945x",
+		 * 0x3a100000-0x3a107000, IRQs 43 and 42): iBoot leaves it
+		 * scanning out the boot framebuffer into eDP.  apple-sgx KMS
+		 * uses window 0 (+0x44 layer 0 base) and window 1 (+0x54
+		 * scanline counter) for zero-copy direct scanout, matching
+		 * k93 and p105.
 		 */
-		clcd: display-controller@a100000 {
-			compatible = "apple,s5l8940x-clcd";
-			reg = <0xa100000 0x7000>;
+		clcd: display-controller@a104000 {
+			compatible = "apple,s5l8945x-clcd", "apple,s5l8940x-clcd";
+			reg = <0xa104000 0x1000>, <0x9200000 0x1000>;
 			interrupts = <43 42>;
-			status = "disabled";
 		};
 
 		otgphy: phy@6000000 {
