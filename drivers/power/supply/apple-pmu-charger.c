@@ -83,9 +83,8 @@
  * poll; the charge current is rewritten when it flips.
  *
  * Common rules:
- *  - D1972 writes require d1972_armed (default off). D1946 uses armed
- *    (default on). Disarming puts back what the driver
- *    found at probe.
+ *  - D1972 follows the iOS charging policy from probe. D1946 uses armed
+ *    (default on). Disarming D1946 restores the input limit found at probe.
  *  - pmu_chg_write() admits 0x3d on D1946 and 0x3f, 0x43 and 0x46 on
  *    D1972. d1972_set_suspend() updates only bit 2 of 0x1b.  The event
  *    registers 0x01..0x09, which clear on read, are never read.
@@ -220,10 +219,6 @@ static const struct pmu_chg_chip pmu_chg_d1972 = {
 	.ios_policy = true,
 };
 
-static bool d1972_armed;
-module_param(d1972_armed, bool, 0644);
-MODULE_PARM_DESC(d1972_armed, "enable D1972 charger writes (default off)");
-
 static bool armed = true;
 module_param(armed, bool, 0644);
 MODULE_PARM_DESC(armed, "enable D1946 charger writes (default on)");
@@ -277,7 +272,7 @@ struct pmu_chg {
 
 static bool pmu_chg_armed(struct pmu_chg *c)
 {
-	return c->chip == &pmu_chg_d1972 ? READ_ONCE(d1972_armed) : READ_ONCE(armed);
+	return c->chip == &pmu_chg_d1972 || READ_ONCE(armed);
 }
 
 static bool pmu_chg_writable(struct pmu_chg *c, unsigned int reg)
@@ -722,33 +717,12 @@ static void d1972_log_status(struct pmu_chg *c)
 	c->chg_to = to;
 }
 
-static void d1972_disarm(struct pmu_chg *c)
-{
-	if (pmu_chg_write(c, D1972_ICHG, c->probe_ichg) ||
-	    d1972_set_suspend(c, c->probe_suspend) ||
-	    pmu_chg_write(c, D1972_ILIM, c->probe_code))
-		return;	/* restoration stays pending for the next poll */
-	dev_info(c->dev, "disarmed: 0x3f, 0x43 and 0x1b bit 2 back to 0x%02x, 0x%02x, %d\n",
-		 c->probe_code, c->probe_ichg, c->probe_suspend);
-	c->was_armed = false;
-	c->cur_ma = 0;
-	c->logged_ma = 0;
-	c->logged_code = 0;
-	c->logged_ichg = 0;
-	c->update_now = true;
-}
-
 /* returns the delay to the next poll */
 static unsigned int d1972_work(struct pmu_chg *c, bool *changed)
 {
-	bool is_armed = pmu_chg_armed(c), online, update, was_hot;
-	unsigned int target;
+	bool online, update, was_hot;
 	u8 ichg;
 
-	if (c->was_armed && !is_armed) {
-		d1972_disarm(c);
-		return POLL_MS;
-	}
 	if (d1972_read_status(c))
 		return POLL_MS;
 	d1972_log_status(c);
@@ -767,23 +741,6 @@ static unsigned int d1972_work(struct pmu_chg *c, bool *changed)
 		c->attach_at = online ? jiffies | 1 : 0;
 		c->update_now = true;
 	}
-
-	target = d1972_target_ma(c);
-	if (!is_armed) {
-		bool s;
-		u8 code = d1972_ilim_code(c, target, &s);
-
-		ichg = d1972_ichg_code(c);
-		if (online && (code != c->logged_code || ichg != c->logged_ichg)) {
-			dev_info(c->dev, "disarmed: would set 0x43 = 0x%02x (%u mA charge), 0x3f = 0x%02x (%u mA asked, %u mA set)\n",
-				 ichg, ichg * D1972_ICHG_LSB_MA, code, target,
-				 d1972_code_to_ma(code));
-			c->logged_code = code;
-			c->logged_ichg = ichg;
-		}
-		return POLL_MS;
-	}
-	c->was_armed = true;
 
 	if (c->backoff_ma &&
 	    time_after(jiffies, c->backoff_at + D1972_BACKOFF_S * HZ)) {
@@ -1082,11 +1039,10 @@ static int pmu_chg_probe(struct platform_device *pdev)
 		return ret;
 	schedule_delayed_work(&c->work, msecs_to_jiffies(POLL_MS));
 	if (chip->ios_policy)
-		dev_info(&pdev->dev, "%s: 0x3f = 0x%02x, 0x43 = 0x%02x, 0x1b bit 2 = %d at probe; VBUS %s; calibration %08x %08x %08x%s; input max %u mA; %s\n",
+		dev_info(&pdev->dev, "%s: 0x3f = 0x%02x, 0x43 = 0x%02x, 0x1b bit 2 = %d at probe; VBUS %s; calibration %08x %08x %08x%s; input max %u mA; armed\n",
 			 chip->name, c->probe_code, c->probe_ichg, c->probe_suspend,
 			 c->online ? "on" : "off", c->cal[0], c->cal[1], c->cal[2],
-			 c->has_cal ? "" : " (none)", c->ilim_max_ma,
-			 pmu_chg_armed(c) ? "armed" : "disarmed (log only)");
+			 c->has_cal ? "" : " (none)", c->ilim_max_ma);
 	else
 		dev_info(&pdev->dev, "%s: 0x%02x = 0x%02x (%u mA) at probe, VBUS %s, %s\n",
 			 chip->name, chip->ilim_reg, c->probe_code,

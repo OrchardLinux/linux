@@ -285,8 +285,8 @@
 			 * D1972 charger: USB input current limit (0x3f), charge
 			 * current (0x43).  charge-limits is the ADT /charger
 			 * property; the unit's usb-input-limit-calibration comes
-			 * from the bootloader.  Log-only until
-			 * apple_pmu_charger.d1972_armed=1.
+			 * from the bootloader.  The D1972 charges by default
+			 * following the iOS policy.
 			 */
 			charger@3f {
 				compatible = "apple,pmu-d1972-charger";
