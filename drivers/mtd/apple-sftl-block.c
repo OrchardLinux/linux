@@ -2,6 +2,7 @@
 /* Block frontend for Apple's VFL/SwissPPNFTL logical medium. */
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
+#include <linux/debugfs.h>
 #include <linux/highmem.h>
 #include <linux/idr.h>
 #include <linux/jiffies.h>
@@ -34,6 +35,8 @@ struct sftl_disk {
 	bool fenced;
 	struct apple_sftl_lwvm_fence fence;
 	struct sftl_view *view;
+	struct dentry *debugfs_dir;
+	struct device *dev;
 };
 
 /*
@@ -438,6 +441,201 @@ static int sftl_init_fence(struct platform_device *pdev, struct sftl_disk *sftl,
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_J2A_WRITE) && IS_ENABLED(CONFIG_DEBUG_FS)
+static ssize_t j2a_status_read(struct file *file, char __user *ubuf,
+			       size_t count, loff_t *ppos)
+{
+	struct sftl_disk *sftl = file->private_data;
+	struct apple_sftl_info info;
+	char buf[256];
+	int len;
+
+	apple_sftl_get_info(sftl->ftl, &info);
+	len = scnprintf(buf, sizeof(buf),
+			"writable=%u fenced=%u writable_chunks=%u disk_pages=%u seq=%llu journal=%llu ckpt=%llu\n",
+			sftl->writable, sftl->fenced, sftl->fence.writable_count,
+			info.disk_pages, info.sequence, info.journal_sequence,
+			info.checkpoint_sequence);
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static const struct file_operations j2a_status_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = j2a_status_read,
+	.llseek = default_llseek,
+};
+
+static ssize_t j2a_lwvm_install_write(struct file *file, const char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	struct sftl_disk *sftl = file->private_data;
+	struct apple_sftl_info info;
+	struct apple_sftl_lwvm *old_lwvm = NULL, *new_lwvm = NULL;
+	struct apple_sftl_lwvm_fence new_fence;
+	u8 *old_pri = NULL, *old_bak = NULL, *new_hdr = NULL, *verify = NULL;
+	unsigned int shift, noio_flags, k;
+	u64 media;
+	u32 copy_lba;
+	int ret;
+
+	if (*ppos != 0 || count != SFTL_LOGICAL_BYTES)
+		return -EINVAL;
+	apple_sftl_get_info(sftl->ftl, &info);
+	if (info.read_only || !info.fenced_write ||
+	    info.sequence != info.journal_sequence)
+		return -EROFS;
+	media = (u64)info.disk_pages * SFTL_LOGICAL_BYTES;
+	shift = apple_sftl_lwvm_chunk_shift(media);
+	if (!shift || shift <= 12)
+		return -EINVAL;
+	copy_lba = (1U << (shift - 12)) - 1;
+
+	old_lwvm = kzalloc(sizeof(*old_lwvm), GFP_KERNEL);
+	new_lwvm = kzalloc(sizeof(*new_lwvm), GFP_KERNEL);
+	old_pri = kmalloc(SFTL_LOGICAL_BYTES, GFP_KERNEL);
+	old_bak = kmalloc(SFTL_LOGICAL_BYTES, GFP_KERNEL);
+	new_hdr = kmalloc(SFTL_LOGICAL_BYTES, GFP_KERNEL);
+	verify = kmalloc(SFTL_LOGICAL_BYTES, GFP_KERNEL);
+	if (!old_lwvm || !new_lwvm || !old_pri || !old_bak || !new_hdr || !verify) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+	if (copy_from_user(new_hdr, ubuf, SFTL_LOGICAL_BYTES)) {
+		ret = -EFAULT;
+		goto out_free;
+	}
+
+	mutex_lock(&sftl->io_lock);
+	noio_flags = memalloc_noio_save();
+	if (sftl->dead) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	ret = apple_sftl_read(sftl->ftl, 0, old_pri);
+	if (!ret)
+		ret = apple_sftl_read(sftl->ftl, copy_lba, old_bak);
+	if (ret)
+		goto out_unlock;
+	if (memcmp(old_pri, old_bak, SFTL_LOGICAL_BYTES)) {
+		ret = -EUCLEAN;
+		goto out_unlock;
+	}
+	ret = apple_sftl_lwvm_decode(old_pri, media, old_lwvm);
+	if (ret)
+		goto out_unlock;
+	ret = apple_sftl_lwvm_build_fence(new_hdr, new_hdr, media, &new_fence);
+	if (ret)
+		goto out_unlock;
+	if (!new_fence.writable_count) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	ret = apple_sftl_lwvm_decode(new_hdr, media, new_lwvm);
+	if (ret)
+		goto out_unlock;
+
+	/* Strictly allow adding Linux p3 to a stock 2-partition iOS table. */
+	if (old_lwvm->nr_parts != 2 || new_lwvm->nr_parts != 3) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	/* p1 System descriptor and every p1 chunk must be unchanged. */
+	if (memcmp(old_pri + 0x200, new_hdr + 0x200, 0x80) ||
+	    old_lwvm->parts[0].nr_chunks != new_lwvm->parts[0].nr_chunks) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
+	for (k = 0; k < old_lwvm->parts[0].nr_chunks; k++) {
+		if (old_lwvm->parts[0].chunk[k] != new_lwvm->parts[0].chunk[k]) {
+			ret = -EPERM;
+			goto out_unlock;
+		}
+	}
+	/* p2 Data identity/begin/attr/name unchanged, shrunk to >= 8 GiB, retained chunks unchanged. */
+	if (memcmp(old_pri + 0x280, new_hdr + 0x280, 40) ||
+	    memcmp(old_pri + 0x280 + 48, new_hdr + 0x280 + 48, 80) ||
+	    new_lwvm->parts[1].end > old_lwvm->parts[1].end ||
+	    new_lwvm->parts[1].end - new_lwvm->parts[1].begin < (8ULL << 30)) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
+	for (k = 0; k < new_lwvm->parts[1].nr_chunks; k++) {
+		if (old_lwvm->parts[1].chunk[k] != new_lwvm->parts[1].chunk[k]) {
+			ret = -EPERM;
+			goto out_unlock;
+		}
+	}
+	/* p3 must be contiguous and sit after shrunk p2. */
+	if (new_lwvm->parts[2].pieced ||
+	    new_lwvm->parts[2].begin < new_lwvm->parts[1].end) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	/* 1. Write backup LwVM header first and verify readback. */
+	ret = apple_sftl_write(sftl->ftl, copy_lba, new_hdr, 1);
+	if (!ret)
+		ret = apple_sftl_read(sftl->ftl, copy_lba, verify);
+	if (!ret && memcmp(new_hdr, verify, SFTL_LOGICAL_BYTES))
+		ret = -EIO;
+	if (ret) {
+		dev_err(sftl->dev, "LwVM backup write/verify failed: %d\n", ret);
+		goto out_unlock;
+	}
+	dev_info(sftl->dev, "LwVM backup header at LBA %u written and verified\n", copy_lba);
+
+	/* 2. Write primary LwVM header and verify readback. */
+	ret = apple_sftl_write(sftl->ftl, 0, new_hdr, 1);
+	if (!ret)
+		ret = apple_sftl_read(sftl->ftl, 0, verify);
+	if (!ret && memcmp(new_hdr, verify, SFTL_LOGICAL_BYTES))
+		ret = -EIO;
+	if (ret) {
+		dev_err(sftl->dev, "LwVM primary write/verify failed: %d\n", ret);
+		goto out_unlock;
+	}
+	ret = apple_sftl_flush(sftl->ftl);
+	apple_sftl_get_info(sftl->ftl, &info);
+	dev_info(sftl->dev, "LwVM primary header at LBA 0 written and verified (seq %llu, %u Linux chunks)\n",
+		 info.sequence, new_fence.writable_count);
+
+out_unlock:
+	memalloc_noio_restore(noio_flags);
+	mutex_unlock(&sftl->io_lock);
+out_free:
+	kfree(verify);
+	kfree(new_hdr);
+	kfree(old_bak);
+	kfree(old_pri);
+	kfree(new_lwvm);
+	kfree(old_lwvm);
+	return ret ? ret : count;
+}
+
+static const struct file_operations j2a_lwvm_install_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = j2a_lwvm_install_write,
+	.llseek = noop_llseek,
+};
+
+static void sftl_j2a_debugfs_init(struct sftl_disk *sftl)
+{
+	sftl->debugfs_dir = debugfs_create_dir("apple_sftl_j2a", NULL);
+	if (IS_ERR_OR_NULL(sftl->debugfs_dir)) {
+		sftl->debugfs_dir = NULL;
+		return;
+	}
+	debugfs_create_file("status", 0400, sftl->debugfs_dir, sftl, &j2a_status_fops);
+	debugfs_create_file("lwvm_install", 0200, sftl->debugfs_dir, sftl, &j2a_lwvm_install_fops);
+}
+#else
+static void sftl_j2a_debugfs_init(struct sftl_disk *sftl)
+{
+}
+#endif
+
 static int sftl_disk_probe(struct platform_device *pdev)
 {
 	struct queue_limits limits = {
@@ -466,6 +664,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	sftl = kzalloc(sizeof(*sftl), GFP_KERNEL);
 	if (!sftl)
 		return -ENOMEM;
+	sftl->dev = &pdev->dev;
 	mutex_init(&sftl->io_lock);
 	sftl->buffer = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
 	if (!sftl->buffer) {
@@ -492,7 +691,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	}
 	if (info.read_only)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
-	else if (provider->ops->program_page && !sftl->writable)
+	else if (provider->ops->program_page && info.sequence != info.journal_sequence)
 		dev_warn(&pdev->dev, "journal ends before the allocation floor, read-only\n");
 	if (sftl->writable)
 		limits.features |= BLK_FEAT_FUA;
@@ -533,6 +732,8 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu\n",
 		 disk->disk_name, sftl->writable ? "read-write" : "read-only",
 		 info.disk_pages, info.sequence);
+	if (provider->ops->program_page && info.fenced_write)
+		sftl_j2a_debugfs_init(sftl);
 	sftl_add_view(pdev, sftl, &info);
 	return 0;
 
@@ -559,6 +760,7 @@ static void sftl_disk_remove(struct platform_device *pdev)
 	mutex_lock(&sftl->io_lock);
 	sftl->dead = true;
 	mutex_unlock(&sftl->io_lock);
+	debugfs_remove_recursive(sftl->debugfs_dir);
 	sftl_remove_view(sftl);
 	/* del_gendisk freezes and drains the queue before the provider is freed. */
 	del_gendisk(sftl->disk);

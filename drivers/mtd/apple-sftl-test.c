@@ -4407,6 +4407,8 @@ struct j2a_fixture {
 	struct j2a_page *written[2][256]; /* candidate blocks 10 and 11, lane 0 only */
 	unsigned int programs;
 	unsigned int fail_program;
+	unsigned int erases;
+	unsigned int last_erased_block;
 };
 
 static int j2a_vfl_read(unsigned int lane, unsigned int page,
@@ -4520,6 +4522,20 @@ static int j2a_program_page(void *priv, unsigned int bus, unsigned int cau,
 	memcpy(p->data, data, J2A_PAGE_SIZE);
 	memcpy(p->oob, oob, J2A_OOB_SIZE);
 	f->written[block - J2A_CAND_A][page] = p;
+	return 0;
+}
+
+static int j2a_erase_block(void *priv, unsigned int bus, unsigned int cau,
+			   unsigned int block)
+{
+	struct j2a_fixture *f = priv;
+	unsigned int lane = cau * 2 + bus;
+
+	if ((block != J2A_CAND_A && block != J2A_CAND_B) || lane)
+		return -EINVAL;
+	memset(f->written[block - J2A_CAND_A], 0, sizeof(f->written[0]));
+	f->erases++;
+	f->last_erased_block = block;
 	return 0;
 }
 
@@ -4701,6 +4717,45 @@ static void sftl_test_64gb_8k_program_failure_evacuate(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+static void sftl_test_64gb_8k_reuse_blank_dirty(struct kunit *test)
+{
+	struct j2a_fixture *f;
+	struct apple_sftl *sftl = NULL;
+	u8 *wbuf, *rbuf;
+
+	if (!IS_ENABLED(CONFIG_MTD_APPLE_SFTL_J2A_WRITE))
+		kunit_skip(test, "requires CONFIG_MTD_APPLE_SFTL_J2A_WRITE");
+	f = j2a_fixture_init(test);
+	wbuf = kunit_kmalloc(test, J2A_PAGE_SIZE, GFP_KERNEL);
+	rbuf = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, wbuf);
+	KUNIT_ASSERT_NOT_NULL(test, rbuf);
+	/* Keep block 10 CLEAN_FREE (1) and mark block 11 blank DIRTY_FREE (9) with wear 5. */
+	f->ctx[4].data[J2A_CAND_B * 8] = 9;
+	put_unaligned_le16(5, f->ctx[4].data + J2A_CAND_B * 8 + 6);
+	f->ops.erase_block = j2a_erase_block;
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	memset(wbuf, 0xa5, 4096);
+	memset(wbuf + 4096, 0x5a, 4096);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 700, wbuf, 2), 0);
+	/* Blank DIRTY_FREE block 11 must be erased & used, leaving CLEAN_FREE block 10 untouched. */
+	KUNIT_EXPECT_EQ(test, f->erases, 1U);
+	KUNIT_EXPECT_EQ(test, f->last_erased_block, J2A_CAND_B);
+	KUNIT_EXPECT_NULL(test, f->written[0][0]);
+	KUNIT_ASSERT_NOT_NULL(test, f->written[1][0]);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 700, rbuf), 0);
+	KUNIT_EXPECT_EQ(test, rbuf[0], (u8)0xa5);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 701, rbuf), 0);
+	KUNIT_EXPECT_EQ(test, rbuf[0], (u8)0x5a);
+	apple_sftl_free(sftl);
+}
+
 static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_rotate_mounted),
 	KUNIT_CASE(sftl_test_vfl_rotation_cuts),
@@ -4779,6 +4834,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_64gb_8k_load_and_write),
 	KUNIT_CASE(sftl_test_64gb_8k_close_and_reload),
 	KUNIT_CASE(sftl_test_64gb_8k_program_failure_evacuate),
+	KUNIT_CASE(sftl_test_64gb_8k_reuse_blank_dirty),
 	{}
 };
 
