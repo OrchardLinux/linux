@@ -230,6 +230,15 @@ config MTD_APPLE_SFTL
 	  read-only as partitions of a second disk, applesftlNlwvm, with their
 	  LwVM number, PARTUUID and name.
 
+config MTD_APPLE_SFTL_N42_WRITE
+	bool "Fenced writes to N42 Linux LwVM partitions"
+	depends on MTD_APPLE_SFTL
+	help
+	  Allow the SFTL writer on the iPhone 5 16 GB SanDisk geometry.
+	  It accepts Linux and XBOOTLDR partition writes only inside the
+	  verified N42 install windows. Other layouts are unsupported.
+	  Raw MTD writes remain disabled. Say N for a read-only kernel.
+
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS
 	depends on KUNIT && MTD_APPLE_SFTL

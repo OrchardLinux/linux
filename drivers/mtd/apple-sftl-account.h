@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 #define APPLE_SFTL_ACCOUNT_RECORDS 32U
+#define APPLE_SFTL_16GB_ACCOUNT_RECORDS 24U
 
 /* Native subtype 5 keeps one little-endian tuple per closed block. */
 struct apple_sftl_user_seq {
@@ -13,7 +14,12 @@ struct apple_sftl_user_seq {
 
 struct apple_sftl_checkpoint;
 struct apple_sftl_gc_io;
+struct apple_sftl_layout;
 struct apple_sftl_snapshot;
+
+bool apple_sftl_layout_for_subblocks(u32 subblocks, struct apple_sftl_layout *out);
+bool apple_sftl_snapshot_layout(const struct apple_sftl_snapshot *snapshot,
+				struct apple_sftl_layout *out);
 
 #define APPLE_SFTL_CLEAN_POOL 6
 
@@ -31,6 +37,8 @@ int apple_sftl_account_plan_allocation(const struct apple_sftl_snapshot *runtime
 
 int apple_sftl_account_read_stats(struct apple_sftl_checkpoint *image,
 				  const struct apple_sftl_gc_io *io, void *priv);
+bool apple_sftl_account_context_sites(const struct apple_sftl_snapshot *snapshot,
+				      const u32 *blocks, u32 nr_blocks);
 bool apple_sftl_account_context_pair(const struct apple_sftl_snapshot *snapshot, const u32 blocks[2]);
 bool apple_sftl_account_gc_image(const struct apple_sftl_snapshot *before,
 				 const struct apple_sftl_checkpoint *image, const u32 blocks[2],

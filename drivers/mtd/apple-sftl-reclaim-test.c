@@ -6,7 +6,9 @@
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
+#include "apple-sftl-account.h"
 #include "apple-sftl-reclaim.h"
+#include "apple-sftl-test-fixture.h"
 
 static void reclaim_source(struct apple_sftl_snapshot *snapshot,
 			   struct apple_sftl_context_record *opaque,
@@ -456,6 +458,84 @@ static void reclaim_copy_live_pages(struct kunit *test)
 	}
 }
 
+static void reclaim_16gb_n42_checkpoint_and_gc(struct kunit *test)
+{
+	struct apple_sftl_context_record *opaque;
+	struct apple_sftl_extent runs[2], recovered_runs[2];
+	struct apple_sftl_snapshot snapshot = {}, recovered;
+	struct apple_sftl_checkpoint *image = NULL;
+	struct apple_sftl_gc *gc = NULL;
+	struct apple_sftl_gc_block victim = {
+		.block = 4, .lanes = 0xf, .footer_chunks = 4, .closed = true, .last_sequence = 199,
+	};
+	struct apple_sftl_gc_block dest = { .block = 7, .lanes = 0xf, .blank = true };
+	const struct apple_sftl_gc_copy *copy;
+	u32 ctx_block = 532;
+
+	opaque = kunit_kcalloc(test, APPLE_SFTL_16GB_ACCOUNT_RECORDS,
+			       sizeof(*opaque), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, opaque);
+	apple_sftl_test_native_prefix_for(opaque, APPLE_SFTL_N42_SUBBLOCKS);
+	put_unaligned_le32(1, opaque[0].data);
+	put_unaligned_le32(495, opaque[0].data + 4);
+	opaque[8].data[4 * 8] = 3;
+	opaque[8].data[4 * 8 + 1] = 8;
+	opaque[8].data[7 * 8] = 1;
+	opaque[8].data[495 * 8] = 7;
+	opaque[9].data[(532 - 512) * 8] = 1;
+
+	/* Place a live extent near the end of the 4096-slot block (past slot 2048,
+	 * verifying lane_slots=1024 rather than 64 GB's 512).
+	 */
+	runs[0] = (struct apple_sftl_extent) {
+		.logical = 0, .length = 2,
+		.provider = 4 * APPLE_SFTL_16GB_STRIDE + 4088,
+	};
+	runs[1] = (struct apple_sftl_extent) {
+		.logical = 2, .length = APPLE_SFTL_16GB_LOGICAL_PAGES - 2,
+		.provider = APPLE_SFTL_NO_ADDRESS,
+	};
+	snapshot = (struct apple_sftl_snapshot) {
+		.runs = runs, .nr_runs = ARRAY_SIZE(runs),
+		.opaque = opaque, .nr_opaque = APPLE_SFTL_16GB_ACCOUNT_RECORDS,
+		.sequence = 200, .checkpoint_sequence = 100, .journal_sequence = 200,
+		.subblocks = APPLE_SFTL_N42_SUBBLOCKS,
+		.stride = APPLE_SFTL_16GB_STRIDE,
+		.logical_pages = APPLE_SFTL_16GB_LOGICAL_PAGES,
+	};
+	KUNIT_ASSERT_EQ(test, apple_sftl_checkpoint_build(&snapshot, &ctx_block, 1, 64, &image), 0);
+	/* 24 opaque + min 32 map records (batch 16) = 56 records. */
+	KUNIT_EXPECT_EQ(test, image->count, 56U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(image->records[0].data), 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(image->records[0].data + 4), 532U);
+	/* Unmapped sentinel on 16 GB must be 0x7fffff. */
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(image->records[24].data + 16), 0x7fffffU);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(image->records[25].data), U32_MAX);
+	apple_sftl_checkpoint_free(image);
+	image = NULL;
+
+	/* Plan and verify a 16 GB GC transaction (24 opaque records = 98,688 B). */
+	KUNIT_ASSERT_EQ(test, apple_sftl_gc_plan(&snapshot, &victim, &dest, 64, 131072, &gc), 0);
+	copy = apple_sftl_gc_next_copy(gc);
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	KUNIT_EXPECT_EQ(test, copy->source, 4 * APPLE_SFTL_16GB_STRIDE + 4088);
+	KUNIT_EXPECT_EQ(test, copy->destination, 7 * APPLE_SFTL_16GB_STRIDE + 2);
+	KUNIT_ASSERT_EQ(test, apple_sftl_gc_copy_done(gc, copy, 204), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_gc_checkpoint(gc, &ctx_block, 1, &image), 0);
+	KUNIT_EXPECT_EQ(test, image->count, 56U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_gc_checkpoint_done(gc, image), 0);
+	memcpy(recovered_runs, runs, sizeof(runs));
+	recovered_runs[0].provider = 7 * APPLE_SFTL_16GB_STRIDE + 2;
+	recovered = snapshot;
+	recovered.runs = recovered_runs;
+	recovered.sequence = image->sequence;
+	recovered.journal_sequence = image->sequence;
+	recovered.checkpoint_sequence = image->sequence;
+	KUNIT_ASSERT_EQ(test, apple_sftl_gc_recovered(gc, &recovered), 0);
+	apple_sftl_checkpoint_free(image);
+	apple_sftl_gc_free(gc);
+}
+
 static struct kunit_case reclaim_cases[] = {
 	KUNIT_CASE(reclaim_copy_live_pages),
 	KUNIT_CASE(reclaim_metadata_vector),
@@ -466,6 +546,7 @@ static struct kunit_case reclaim_cases[] = {
 	KUNIT_CASE(reclaim_gc_transaction),
 	KUNIT_CASE(reclaim_gc_fail_stop),
 	KUNIT_CASE(reclaim_obsolete_history_needs_checkpoint),
+	KUNIT_CASE(reclaim_16gb_n42_checkpoint_and_gc),
 	{}
 };
 

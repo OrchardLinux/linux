@@ -7,12 +7,36 @@
 #define APPLE_SFTL_CHUNK 4096U
 #define APPLE_SFTL_META 16U
 #define APPLE_SFTL_NATIVE_MAP_BATCH 64U
+#define APPLE_SFTL_16GB_MAP_BATCH 16U
+#define APPLE_SFTL_16GB_MAP_MIN 32U
 #define APPLE_SFTL_STRIDE 8192U
+#define APPLE_SFTL_16GB_STRIDE 4096U
 #define APPLE_SFTL_SUBBLOCKS 2086U
+#define APPLE_SFTL_P105_16GB_SUBBLOCKS 1055U
+#define APPLE_SFTL_N42_SUBBLOCKS 1046U
 #define APPLE_SFTL_LOGICAL_PAGES 15625016U
+#define APPLE_SFTL_16GB_LOGICAL_PAGES 3906266U
 #define APPLE_SFTL_NO_ADDRESS ((u32)~0U)
 
 struct apple_sftl;
+
+/* Measured native checkpoint and accounting layout for a supported profile. */
+struct apple_sftl_layout {
+	u32 subblocks;
+	u32 stride;
+	u32 lane_slots;
+	u32 logical_pages;
+	u32 provider_limit;
+	u32 unmapped_sentinel;
+	u32 opaque_records;
+	u32 sb_start;
+	u32 user_seq_start;
+	u32 read_count_start;
+	u32 map_batch;
+	u32 map_min;
+	u32 context_names;
+	u32 footer_max;
+};
 
 struct apple_sftl_extent {
 	u32 logical, length, provider;
@@ -29,6 +53,10 @@ struct apple_sftl_snapshot {
 	struct apple_sftl_context_record *opaque;
 	u32 nr_runs, nr_opaque;
 	u64 sequence, checkpoint_sequence, journal_sequence;
+	/* Zero defaults to the 64 GB 13G36 geometry (or the native base tail). */
+	u16 subblocks;
+	u16 stride;
+	u32 logical_pages;
 };
 
 struct apple_sftl_checkpoint {

@@ -10,26 +10,64 @@ maintainers:
   - Shayne Legault <8741557+shaynelegault@users.noreply.github.com>
 
 description:
-  The H2FMI controller drives the Hynix PPN packages used as boot storage on
+  The H2FMI controller drives the PPN packages used as boot storage on
   Apple S5L8940X-family devices. Each of its two buses has separate FMI, FMC
-  and ECC register windows.
+  and ECC register windows. The S5L8950X (A6) controller uses different NAND commands
+  and must not fall back to apple,s5l8940x-fmi.
 
 properties:
   compatible:
-    const: apple,s5l8940x-fmi
+    enum:
+      - apple,s5l8940x-fmi
+      - apple,s5l8950x-fmi
 
   reg:
     minItems: 6
-    maxItems: 6
+    maxItems: 7
 
   interrupts:
     minItems: 2
+    maxItems: 6
+
+  clocks:
+    description:
+      PMGR power-state gates the controller needs (on S5L8950X FMI0,
+      FMI0-BCH, FMI1, FMI1-BCH and FMI-DLL), switched on before any
+      register access.
+    minItems: 1
+    maxItems: 6
+
+  apple,dma-channels:
+    description: CDMA channel and request number for each FMI data FIFO
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    minItems: 2
     maxItems: 2
+    items:
+      minItems: 2
+      maxItems: 2
 
 required:
   - compatible
   - reg
   - interrupts
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: apple,s5l8950x-fmi
+    then:
+      required:
+        - clocks
+    else:
+      properties:
+        reg:
+          maxItems: 6
+        interrupts:
+          maxItems: 2
+        clocks:
+          maxItems: 5
+        apple,dma-channels: false
 
 additionalProperties: false
 
