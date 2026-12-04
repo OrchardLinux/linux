@@ -59,8 +59,7 @@
 		ringer-switch {
 			label = "Ringer Switch";
 			gpios = <&gpio 4 1>;
-			linux,input-type = <5>;
-			linux,code = <14>;
+			linux,code = <113>;	/* KEY_MUTE, held while on silent */
 			debounce-interval = <50>;
 		};
 	};
