@@ -3,6 +3,7 @@
 #define _APPLE_SFTL_LWVM_H
 
 #include <linux/types.h>
+#include <linux/bitmap.h>
 
 #define APPLE_SFTL_LWVM_HEADER_BYTES 4096U
 #define APPLE_SFTL_LWVM_CHUNKS 1024U
@@ -67,5 +68,24 @@ u32 apple_sftl_lwvm_view(const u8 *header, const struct apple_sftl_lwvm *lwvm,
 			 struct apple_sftl_lwvm_view *view);
 enum apple_sftl_lwvm_page apple_sftl_lwvm_view_map(const struct apple_sftl_lwvm_view *view,
 						   u64 offset, u64 *disk_offset);
+
+/*
+ * Immutable write allowlist derived from a verified primary/backup LwVM header
+ * pair. Only chunks owned by contiguous Linux or XBOOTLDR partitions may be
+ * written; chunk 0, HFS+ iOS partitions, free chunks and past-end chunks stay
+ * read-only.
+ */
+struct apple_sftl_lwvm_fence {
+	u8 chunk_shift;
+	u32 chunks;
+	u32 writable_count;
+	DECLARE_BITMAP(writable_chunks, APPLE_SFTL_LWVM_CHUNKS);
+};
+
+u64 apple_sftl_lwvm_ios_end(u64 media_bytes, unsigned int chunk_shift);
+int apple_sftl_lwvm_build_fence(const u8 *primary, const u8 *backup,
+				u64 media_bytes, struct apple_sftl_lwvm_fence *fence);
+bool apple_sftl_lwvm_lba_writable(const struct apple_sftl_lwvm_fence *fence,
+				  u32 logical_page);
 
 #endif
