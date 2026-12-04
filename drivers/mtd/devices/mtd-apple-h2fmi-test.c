@@ -13,6 +13,11 @@ static const u32 ppn_64gb[] = {
 	8, 3, 2088, 12, 128, 64, 7, 1, 2, 16448,
 };
 
+/* iPhone 5 (N42) SanDisk package, from the live 12H321 ADT. */
+static const u32 ppn_n42[] = {
+	2, 4, 1056, 11, 256, 128, 8, 1, 2, 16448,
+};
+
 static void h2fmi_test_params(u8 *params, const u32 *fields)
 {
 	int i;
@@ -40,6 +45,60 @@ static void h2fmi_geometry_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, (u64)g.blocks * g.pages * H2FMI_PAGE_DATA, 4378853376ULL);
 	KUNIT_EXPECT_EQ(test, 2ULL * g.caus * g.blocks * g.pages * H2FMI_PAGE_DATA,
 			70061654016ULL);
+}
+
+/* The N42 profile parses, addresses like the P105 16 GB one, enforces its
+ * 0 / 1046..1055 program+erase fence, and stays read-only.
+ */
+static void h2fmi_n42_geometry_test(struct kunit *test)
+{
+	u8 params[H2FMI_PARAMS_SIZE];
+	struct h2fmi_geometry g;
+	unsigned int b;
+	u32 row;
+
+	h2fmi_test_params(params, ppn_n42);
+	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
+	KUNIT_EXPECT_EQ(test, g.caus, 2U);
+	KUNIT_EXPECT_EQ(test, g.blocks, 1056U);
+	KUNIT_EXPECT_EQ(test, g.slc_pages, 128U);
+	KUNIT_EXPECT_EQ(test, h2fmi_geometry_writable(&g),
+			(bool)IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE));
+	KUNIT_EXPECT_EQ(test, h2fmi_bad_block_bytes(&g), 132U);
+	KUNIT_EXPECT_EQ(test, h2fmi_program_block_limit(&g), 1046U);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_block_limit(&g), 1046U);
+	KUNIT_ASSERT_EQ(test, h2fmi_page_row(&g, 1, 1055, 255, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0xc1fffU);
+	KUNIT_EXPECT_EQ(test, h2fmi_page_row(&g, 0, 1056, 0, &row), -EINVAL);
+	KUNIT_ASSERT_EQ(test, h2fmi_slc_row(&g, 1, 1055, 127, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x8c1f7fU);
+
+	/* Hard N42 fence: block 0 and BFN+VFL tail 1046..1055 refused on program & erase. */
+	row = 0xdeadbeef;
+	KUNIT_EXPECT_EQ(test, h2fmi_program_row(&g, 0, 0, 0, &row), -EPERM);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, 0, &row), -EPERM);
+	for (b = 1046; b <= 1055; b++) {
+		KUNIT_EXPECT_EQ(test, h2fmi_program_row(&g, 0, b, 0, &row), -EPERM);
+		KUNIT_EXPECT_EQ(test, h2fmi_program_row(&g, 1, b, 255, &row), -EPERM);
+		KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, b, &row), -EPERM);
+		KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 1, b, &row), -EPERM);
+	}
+	KUNIT_EXPECT_EQ(test, h2fmi_program_row(&g, 0, 1056, 0, &row), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, 1056, &row), -EINVAL);
+	KUNIT_EXPECT_EQ(test, row, 0xdeadbeefU);
+	KUNIT_ASSERT_EQ(test, h2fmi_program_row(&g, 0, 1, 0, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x100U);
+	KUNIT_ASSERT_EQ(test, h2fmi_program_row(&g, 1, 1045, 255, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0xc15ffU);
+	KUNIT_ASSERT_EQ(test, h2fmi_erase_row(&g, 1, 1045, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0xc1500U);
+
+	h2fmi_test_params(params, ppn_16gb);
+	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
+	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
+	h2fmi_test_params(params, ppn_64gb);
+	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
+	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
 }
 
 static void h2fmi_invalid_geometry_test(struct kunit *test)
@@ -188,9 +247,29 @@ static void h2fmi_raw_page_erased_test(struct kunit *test)
 				status == PPN_ST_ERASED);
 	raw[H2FMI_CHUNK_LO] = 0xfe;
 	KUNIT_EXPECT_FALSE(test, h2fmi_raw_page_erased(PPN_ST_ERASED, raw));
+	/* Bounded SanDisk 0x49 check tolerates isolated erased-cell disturb. */
+	KUNIT_EXPECT_TRUE(test, h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, raw,
+							      H2FMI_CLEAN_MAX_NON_FF_BYTES,
+							      H2FMI_CLEAN_MAX_ZERO_BITS));
+	KUNIT_EXPECT_FALSE(test, h2fmi_raw_page_erased_bounded(PPN_ST_GOOD, raw,
+							       H2FMI_CLEAN_MAX_NON_FF_BYTES,
+							       H2FMI_CLEAN_MAX_ZERO_BITS));
 	raw[H2FMI_CHUNK_LO] = 0xff;
 	raw[H2FMI_PAGE_RAW - 1] = 0x7f;
 	KUNIT_EXPECT_FALSE(test, h2fmi_raw_page_erased(PPN_ST_ERASED, raw));
+	KUNIT_EXPECT_TRUE(test, h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, raw,
+							      H2FMI_CLEAN_MAX_NON_FF_BYTES,
+							      H2FMI_CLEAN_MAX_ZERO_BITS));
+	/* Exceeding bit or byte disturb budget (e.g. programmed/torn page) is rejected. */
+	memset(raw, 0x00, 3); /* 24 zero bits > 16 */
+	KUNIT_EXPECT_FALSE(test, h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, raw,
+							       H2FMI_CLEAN_MAX_NON_FF_BYTES,
+							       H2FMI_CLEAN_MAX_ZERO_BITS));
+	memset(raw, 0xff, 3);
+	memset(raw, 0xfe, H2FMI_CLEAN_MAX_NON_FF_BYTES + 1); /* 9 non-FF bytes > 8 */
+	KUNIT_EXPECT_FALSE(test, h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, raw,
+							       H2FMI_CLEAN_MAX_NON_FF_BYTES,
+							       H2FMI_CLEAN_MAX_ZERO_BITS));
 }
 
 static void h2fmi_status_test(struct kunit *test)
@@ -287,9 +366,61 @@ static void h2fmi_sdr_facts_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, H2FMI_CHUNKS * H2FMI_CHUNK_RAW, H2FMI_PAGE_RAW);
 }
 
+/* The values iBEC 12H321 programs for an FMI page transfer. */
+static void h2fmi_cdma_test(struct kunit *test)
+{
+	__le32 cmds[16];
+	u32 v = 0;
+
+	/* dma_execute_cmd: request << 16, 4-byte words 0x8, burst 32 0x50, TX bit 1 */
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(0, 4, 32, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x58U);
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 1, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x20008U);
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 32, true, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x2005aU);
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(1, 1, 8, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x10030U);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 3, 32, false, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 4, 3, false, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0x40, 4, 32, false, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, CDMA_CSR_START, 0x0b1c0009U);
+
+	/* dma_continue_async: one segment that halts, then a zero command */
+	memset(cmds, 0xa5, sizeof(cmds));
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_commands(cmds, 0x9f000000, 0x80123000,
+						  H2FMI_DMA_BODY, false), 0);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[0]), 0x9f000020U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[1]), 0x06000103U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[2]), 0x80123000U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[3]), 16384U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[8]), 0x9f000040U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[9]), 0U);
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_commands(cmds, 0x9f000000, 0x80123000,
+						  H2FMI_DMA_BODY, true), 0);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[1]), 0x0b000103U);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_commands(cmds, 0, 0, 0, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_commands(cmds, 0, 0, CDMA_SEGMENT_MAX + 1,
+						  false), -EINVAL);
+
+	/* FMI +0x34 in h2fmi_read_raw_page's two forms: sectors, then a short one */
+	KUNIT_EXPECT_EQ(test, H2FMI_DMA_BODY + H2FMI_DMA_TAIL, H2FMI_PAGE_RAW);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(H2FMI_DMA_BODY, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x40010U);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(H2FMI_DMA_TAIL, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x4001U);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(1024, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x40001U);
+	KUNIT_EXPECT_EQ(test, h2fmi_data_size(0, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_data_size(62, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_data_size(1028, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_data_size(256 * 1024, &v), -EINVAL);
+}
+
 static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_raw_write_ownership_test),
 	KUNIT_CASE(h2fmi_geometry_test),
+	KUNIT_CASE(h2fmi_n42_geometry_test),
 	KUNIT_CASE(h2fmi_invalid_geometry_test),
 	KUNIT_CASE(h2fmi_row_test),
 	KUNIT_CASE(h2fmi_erase_row_test),
@@ -298,6 +429,7 @@ static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_slc_row_test),
 	KUNIT_CASE(h2fmi_program_status_test),
 	KUNIT_CASE(h2fmi_sdr_facts_test),
+	KUNIT_CASE(h2fmi_cdma_test),
 	{}
 };
 

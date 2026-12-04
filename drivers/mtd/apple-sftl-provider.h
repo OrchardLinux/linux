@@ -2,7 +2,23 @@
 #ifndef _APPLE_SFTL_PROVIDER_H
 #define _APPLE_SFTL_PROVIDER_H
 
+#include <linux/errno.h>
+#include <linux/mtd/apple-ppn.h>
 #include <linux/types.h>
+
+static inline bool apple_sftl_provider_can_batch(const struct apple_ppn *ppn)
+{
+	return ppn->ops->read_pages && (!ppn->ops->read_pages_enabled ||
+					ppn->ops->read_pages_enabled(ppn->priv));
+}
+
+static inline int apple_sftl_provider_read_pages(struct apple_ppn *ppn,
+						 struct apple_ppn_read *pages, unsigned int n)
+{
+	if (!ppn->ops->read_pages)
+		return -EOPNOTSUPP;
+	return ppn->ops->read_pages(ppn->priv, pages, n);
+}
 
 /* IOFlashStorage-730 provider records from the 64 GB P105. Start zeroed.
  * The provider must serialize updates/snapshots, observe every event since

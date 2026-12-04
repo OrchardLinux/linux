@@ -56,6 +56,7 @@
  * nothing.
  */
 
+#include <linux/debugfs.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
@@ -63,6 +64,7 @@
 #include <linux/iosys-map.h>
 #include <linux/module.h>
 #include <linux/scatterlist.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
@@ -111,8 +113,6 @@ MODULE_PARM_DESC(inflight, "renders on the GPU at once, 2 (default) or 1");
 
 #define SGX_MAX_REKICKS			5
 
-/* The render details are read up to here (+0xa4 is written). */
-#define SGX_DETAILS_SIZE		0xa8
 #define SGX_MAX_BOS			4096
 #define SGX_MAX_IN_SYNCS		256
 #define SGX_MAX_BO_SIZE			SZ_256M
@@ -160,6 +160,11 @@ struct apple_sgx_drm {
 	unsigned int kpb_boots;
 
 	atomic_t submitted, done, timed_out;
+
+	/* (debugfs gpu) the time some render was on the GPU, from its queueing
+	 * to the poll that saw the last one done (job_lock) */
+	ktime_t busy_since;
+	u64 busy_ns;
 };
 
 struct apple_sgx_bo {
@@ -547,7 +552,7 @@ static int sgx_ioctl_get_param(struct drm_device *drm, void *data, struct drm_fi
 		args->value = sgx->ncores;
 		break;
 	case APPLE_SGX_PARAM_CLOCK_KHZ:
-		args->value = SGX_CLOCK_KHZ;
+		args->value = sgx->clock_khz;
 		break;
 	case APPLE_SGX_PARAM_UKERNEL_UP:
 		args->value = apple_sgx_up(sgx);
@@ -752,7 +757,7 @@ static enum hrtimer_restart sgx_poll(struct hrtimer *timer)
 		job = sdrm->active[0];
 		if (!job->ta_done && (s32)(READ_ONCE(*done) - job->seq) >= 0)
 			job->ta_done = true;
-		if (job->ta_done && !READ_ONCE(job->details[0x24 / 4])) {
+		if (job->ta_done && !READ_ONCE(job->details[sdrm->sgx->det_busy / 4])) {
 			fences[nfences++] = job->hw_fence;
 			job->hw_fence = NULL;
 			for (i = 1; i < sdrm->nactive; i++)
@@ -761,6 +766,9 @@ static enum hrtimer_restart sgx_poll(struct hrtimer *timer)
 			/* (the next one the oldest now: left unread from here) */
 			if (sdrm->nactive)
 				sdrm->active[0]->kicked = ktime_get();
+			else
+				sdrm->busy_ns += ktime_to_ns(ktime_sub(ktime_get(),
+								       sdrm->busy_since));
 			continue;
 		}
 		if (!job->ta_done && rekick_ms && job->rekicks < SGX_MAX_REKICKS &&
@@ -908,6 +916,8 @@ static struct dma_fence *sgx_job_run(struct drm_sched_job *sched_job)
 		job->kicked = ktime_get();
 		job->hw_fence = dma_fence_get(fence);
 		first = !sdrm->nactive;
+		if (first)
+			sdrm->busy_since = job->kicked;
 		if (!WARN_ON(sdrm->nactive >= SGX_MAX_INFLIGHT))
 			sdrm->active[sdrm->nactive++] = job;
 		spin_unlock_irqrestore(&sdrm->job_lock, flags);
@@ -950,6 +960,8 @@ static enum drm_gpu_sched_stat sgx_job_timedout(struct drm_sched_job *sched_job)
 		sdrm->active[i]->hw_fence = NULL;
 		sdrm->active[i] = NULL;
 	}
+	if (sdrm->nactive)
+		sdrm->busy_ns += ktime_to_ns(ktime_sub(ktime_get(), sdrm->busy_since));
 	sdrm->nactive = 0;
 	spin_unlock_irqrestore(&sdrm->job_lock, flags);
 
@@ -1139,8 +1151,9 @@ static int sgx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 	job->details_obj = det;
 	for (i = 0; i < job->bo_count; i++)
 		listed |= job->bos[i] == det;
-	if (!listed || det->size < SGX_DETAILS_SIZE ||
-	    args->details_offset > det->size - SGX_DETAILS_SIZE) {
+	/* the render details are read up to the end of entry 1's first word */
+	if (!listed || det->size < sdrm->sgx->det_size ||
+	    args->details_offset > det->size - sdrm->sgx->det_size) {
 		ret = -EINVAL;
 		goto out_job;
 	}
@@ -1181,9 +1194,16 @@ static int sgx_open(struct drm_device *drm, struct drm_file *file)
 	struct apple_sgx_file *fpriv;
 	int ret;
 
-	/* with autoboot off, the first client starts the microkernel */
+	/*
+	 * With autoboot off, the first client starts the microkernel.  So does
+	 * the first client after an autoboot that found no firmware: a built-in
+	 * driver probes before the root filesystem, where the firmware is, is
+	 * mounted.  (Not under other clients: a boot rebuilds the queues.)
+	 */
 	flush_work(&sgx->boot_work);
-	if (!apple_sgx_up(sgx) && !READ_ONCE(sgx->boot_result))
+	if (!apple_sgx_up(sgx) && (!READ_ONCE(sgx->boot_result) ||
+				   (READ_ONCE(sgx->boot_result) == -ENOENT &&
+				    !apple_sgx_drm_busy(sgx))))
 		apple_sgx_restart(sgx);
 
 	fpriv = kzalloc(sizeof(*fpriv), GFP_KERNEL);
@@ -1255,6 +1275,25 @@ void apple_sgx_drm_irq(struct apple_sgx *sgx)
 	if (sdrm && READ_ONCE(sdrm->nactive))
 		hrtimer_start(&sdrm->poll, 0, HRTIMER_MODE_REL_SOFT);
 }
+
+/* debugfs apple-sgx/gpu: renders done and the time the GPU had one, so far
+ * (two reads around a run: GPU ms a frame, and busy %) */
+static int sgx_drm_gpu_show(struct seq_file *m, void *unused)
+{
+	struct apple_sgx_drm *sdrm = m->private;
+	unsigned long flags;
+	u64 ns;
+
+	spin_lock_irqsave(&sdrm->job_lock, flags);
+	ns = sdrm->busy_ns;
+	if (sdrm->nactive)
+		ns += ktime_to_ns(ktime_sub(ktime_get(), sdrm->busy_since));
+	spin_unlock_irqrestore(&sdrm->job_lock, flags);
+	seq_printf(m, "renders %u busy_us %llu now_us %lld\n", atomic_read(&sdrm->done),
+		   div_u64(ns, NSEC_PER_USEC), ktime_to_us(ktime_get()));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sgx_drm_gpu);
 
 bool apple_sgx_drm_busy(struct apple_sgx *sgx)
 {
@@ -1360,6 +1399,8 @@ int apple_sgx_drm_init(struct apple_sgx *sgx)
 		drm_sched_fini(&sdrm->sched);
 		return ret;
 	}
+	if (sgx->debugfs)
+		debugfs_create_file("gpu", 0400, sgx->debugfs, sdrm, &sgx_drm_gpu_fops);
 	drm_info(&sdrm->drm, "render node: buffers at GPU 0x%08x-0x%08x, code base 0x%08x\n",
 		 SGX_USER_VA_START, SGX_USER_VA_END, SGX_CODE_BASE);
 	return 0;
