@@ -151,6 +151,15 @@
 			status = "disabled";
 		};
 
+		cpufreq: cpufreq@f800000 {
+			compatible = "apple,s5l8950x-cpufreq";
+			reg = <0x0f800000 0x1000>;
+			apple,pmgr = <&pmgr>;
+			apple,amc-high-values = <0x20400100 0x100010ff>;
+			clocks = <&refclk24mhz>;
+			status = "disabled";
+		};
+
 		/*
 		 * USB OTG gates (ADT usb-complex clock-gates; device-clocks
 		 * UPERF id 0x04 index 0x21, USB-OTG id 0x35 index 0x22, USBREG
@@ -214,6 +223,59 @@
 			reg = <0xf1010e8 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "spi1_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * H2FMI gates: ADT flash-controller0 clock-gates <0x14 0x16 0x15
+		 * 0x17 0x18>, which the pmgr device-clocks table maps to
+		 * power-state indices 0x32..0x36 ("FMI0", "FMI0-BCH", "FMI1",
+		 * "FMI1-BCH", "FMI-DLL").  Disabled with the flash controller:
+		 * only a board that enables the controller enables these, so
+		 * an unclaimed gate is never switched off by clk_disable_unused.
+		 */
+		fmi0_ps: fmi0-ps@f1010c8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010c8 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi0_ps";
+			status = "disabled";
+		};
+
+		fmi0_bch_ps: fmi0-bch-ps@f1010cc {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010cc 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi0_bch_ps";
+			status = "disabled";
+		};
+
+		fmi1_ps: fmi1-ps@f1010d0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d0 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi1_ps";
+			status = "disabled";
+		};
+
+		fmi1_bch_ps: fmi1-bch-ps@f1010d4 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d4 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi1_bch_ps";
+			status = "disabled";
+		};
+
+		fmi_dll_ps: fmi-dll-ps@f1010d8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d8 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi_dll_ps";
 			status = "disabled";
 		};
 
@@ -299,6 +361,84 @@
 		};
 
 		/*
+		 * HPERF-ISP, the ISP's and dart-rt's power state: the ADT pmgr
+		 * device-clocks give ISP (0x65) and DART-RT (0x64) no state of their
+		 * own, only the parent HPERF-ISP (0x0a), state 0x14 -> 0xf101050.
+		 * Its parent HPERF-RT (0x104c/0x1060) is the display's too, on.
+		 */
+		isp_ps: isp-ps@f101050 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101050 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "isp_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * The H4 ISP (ADT isp, "isp,s5l8940x", IRQ 7) behind
+		 * dart-rt (IRQ 117).  "ps" is the register whose bit
+		 * 31 resets the ISP: HPERF-ISP's own, as on the A5.  The ADT's
+		 * function-device_reset (ARST 0x12) would be 0xf101048 if iOS passes
+		 * it to the PMGR's reset (0x80daf094) unchanged.
+		 */
+		isp: isp@a000000 {
+			compatible = "apple,s5l8950x-isp";
+			reg = <0xa000000 0x100000>, <0xa400000 0x2000>,
+			      <0xf101050 0x4>;
+			reg-names = "isp", "dart", "ps";
+			interrupts = <7>, <117>;
+			interrupt-names = "isp", "dart";
+			clocks = <&isp_ps>;
+			status = "disabled";
+		};
+
+		/*
+		 * The GPU's two power states, GFX_SYS then GFX: ADT pmgr
+		 * device-clocks entry 0x2f, "GFX" (id 0x40, the sgx node's
+		 * clock-gates <0x40 0x41>), lists ps indices 0x09 and 0x0a,
+		 * the same two registers as on the S5L8940X/8942X.  The
+		 * other gate, "GFX-FAST" (0x41), has no power state.
+		 * apple-sgx enables them in this order.
+		 */
+		gfx_sys_ps: gfx-sys-ps@f101024 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101024 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "gfx_sys_ps";
+			status = "disabled";
+		};
+
+		gfx_ps: gfx-ps@f101028 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101028 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "gfx_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * PowerVR SGX543MP3 (ADT /arm-io/sgx, "gpu,s5l8950x", IRQ 0x31;
+		 * the ADT's second window, 0x3f10b000, is left out as on the
+		 * A5).  The A5's register layout: 16 KiB banks, 0 broadcast and
+		 * write-only (a read hangs the bus), 1 the master, 2 + n core
+		 * n.  iOS's driver is another build (SGXDriver543RC2), so the
+		 * microkernel is its own: apple/sgx543-s5l8950x.fw.  No
+		 * brn_31195 in this ADT node, and the A6's initSGX sets no
+		 * erratum bypass bits.
+		 */
+		sgx: gpu@5100000 {
+			compatible = "apple,s5l8950x-sgx";
+			reg = <0x5100000 0x18000>;
+			interrupts = <49>;
+			clocks = <&gfx_sys_ps>, <&gfx_ps>;
+			clock-names = "gfx_sys", "gfx";
+			status = "disabled";
+		};
+
+		/*
 		 * GPIO / pinctrl block (ADT /arm-io/gpio, "gpio,s5l8950x",
 		 * "gpio,s5l8930x"): 29 ports = 232 pins, IRQ 119.
 		 */
@@ -377,6 +517,33 @@
 			interrupts = <27>;
 			clocks = <&uart6_ps>, <&refclk24mhz>;
 			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		/*
+		 * NAND: H2FMI driving two PPN packages, CE0 of each bus (ADT
+		 * ce-bitmap 0x101, channels ce-map 0 and 8).  ADT
+		 * /arm-io/flash-controller0 ("fmi,s5l8950x", "fmi,s5l8920x"):
+		 * FMI, FMC, ECC for bus 0, then bus 1, IRQs 33 and 34.  The
+		 * ADT's seventh window, the FMI DLL at 0x1000000 (0x10 bytes),
+		 * is not used by the driver and not mapped.
+		 *
+		 * Read-only: "apple,s5l8950x-fmi" has no program or erase path
+		 * and never resets the packages to SDR. Never add apple,s5l8940x-fmi as
+		 * a fallback; a driver without the S5L8950X entry would bind it
+		 * writable.
+		 */
+		nand: flash-controller@1200000 {
+			compatible = "apple,s5l8950x-fmi";
+			reg = <0x1200000 0x1000>,	/* FMI0 */
+			      <0x1240000 0x1000>,	/* FMC0 */
+			      <0x1280000 0x1000>,	/* ECC0 */
+			      <0x1300000 0x1000>,	/* FMI1 */
+			      <0x1340000 0x1000>,	/* FMC1 */
+			      <0x1380000 0x1000>;	/* ECC1 */
+			interrupts = <33>, <34>;
+			clocks = <&fmi0_ps>, <&fmi0_bch_ps>, <&fmi1_ps>,
+				 <&fmi1_bch_ps>, <&fmi_dll_ps>;
 			status = "disabled";
 		};
 
