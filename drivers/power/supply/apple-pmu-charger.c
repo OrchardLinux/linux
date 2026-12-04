@@ -40,6 +40,11 @@
  *  - Above 45 C on the battery gauge it drops to 100 mA, and stays there
  *    until below 40 C. Missing/failed temperature also selects this fallback.
  *    iBEC's charge table ends at 45 C. This is derating, not charge inhibition.
+ *    On the D1972 a reading outside -20..+70 C counts as missing, and it
+ *    takes three cool readings in a row to leave the fallback.
+ *
+ * The temperature is the battery gauge's ("battery", POWER_SUPPLY_PROP_TEMP),
+ * on every chip; this driver reads no PMU ADC channel.
  */
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
@@ -58,11 +63,8 @@
 #define PMU_STATUS0_VBUS	BIT(6)
 #define PMU_INSUSP0		0x1b	/* bit 2: input suspend */
 #define PMU_INSUSP1		0x1c	/* bit 7: input suspend */
-#define PMU_ILIM		0x3d	/* the only register written */
 #define PMU_ICHG		0x3f	/* charge current setting */
 
-#define ILIM_MIN_CODE		0x02	/* < 100 mA; also the PMU's own sag value */
-#define ILIM_STEP		8	/* codes per ramp step, 100 mA */
 #define ILIM_STEP_MS		10
 #define ILIM_HARD_MAX_MA	2100
 #define ILIM_DEFAULT_MA		1000
@@ -71,38 +73,37 @@
 #define HOT_DECI_C		450
 #define COOL_DECI_C		400
 
-static bool armed = true;
-module_param(armed, bool, 0644);
-MODULE_PARM_DESC(armed, "write 0x3d (default on; off: log only)");
+/*
+ * temp_guard (D1972 / iPhone 5): the battery temperature is the gauge's, over
+ * HDQ.  A reading outside -20..+70 C is no reading at all, and leaving the
+ * 100 mA fallback takes COOL_SAMPLES cool readings in a row, so neither a
+ * corrupt word nor a single good one between failures moves the limit up.
+ */
+#define GUARD_MIN_DECI_C	(-200)
+#define GUARD_MAX_DECI_C	700
+#define COOL_SAMPLES		3
 
-static int max_input_ma = ILIM_DEFAULT_MA;
-module_param(max_input_ma, int, 0644);
-MODULE_PARM_DESC(max_input_ma, "ceiling for input_current_limit, 100..2100 mA (default 1000)");
-
-struct pmu_chg {
-	struct device *dev;
-	struct regmap *map;
-	struct power_supply *psy;
-	struct delayed_work work;
-	struct mutex lock;		/* everything below */
-	unsigned int req_ma;		/* asked for: default or input_current_limit */
-	u8 probe_code;			/* 0x3d as iBEC left it */
-	u8 last_written;		/* 0 = nothing written while online */
-	u8 ceiling;			/* after a sag, until unplugged; 0xff = none */
-	bool online;
-	bool was_armed;
-	bool hot;
-	u8 logged_code;			/* last "would set" logged, to say it once */
+struct pmu_chg_chip {
+	const char *name;
+	u8 status_reg;
+	u8 vbus_mask;
+	u8 ilim_reg;
+	u8 min_code;		/* < 100 mA; also the PMU's own VBUS-sag drop value */
+	u8 ramp_step;		/* codes per ramp step (~100 mA) */
+	unsigned int max_ma;
+	u8 (*ma_to_code)(unsigned int ma);
+	unsigned int (*code_to_ma)(u8 code);
+	bool temp_guard;
 };
 
-/* iBEC's encoding, 0x9ff0c618..0x9ff0c662 */
-static u8 pmu_chg_ma_to_code(unsigned int ma)
+/* D1946: iBEC's encoding, 0x9ff0c618..0x9ff0c662 (register 0x3d) */
+static u8 d1946_ma_to_code(unsigned int ma)
 {
 	unsigned int code;
 
 	ma = min_t(unsigned int, ma, ILIM_HARD_MAX_MA);
 	if (ma < 100)
-		return ILIM_MIN_CODE;
+		return 0x02;
 	code = (8 * ma - 600) / 100;
 	if (code >= 0x73)
 		return code - 4;
@@ -115,19 +116,98 @@ static u8 pmu_chg_ma_to_code(unsigned int ma)
 	return code;
 }
 
-/* The nominal current of a code, for the log only. */
-static unsigned int pmu_chg_code_to_ma(u8 code)
+static unsigned int d1946_code_to_ma(u8 code)
 {
-	return code <= ILIM_MIN_CODE ? 100 : (code * 100 + 600) / 8;
+	return code <= 0x02 ? 100 : (code * 100 + 600) / 8;
+}
+
+/*
+ * D1972 (iPhone 5, S5L8950X): register 0x3f.
+ * AppleD1972PMUPowerSource (14G61 0x810e9bf4..0x810e9c2f): linear 10 mA/LSB
+ * from 70 mA (code = (mA - 70) / 10; < 70 mA suspends, > 2619 mA clamps to
+ * 0xff).  On VBUS sag the PMU drops 0x3f back to 0x03 (100 mA, checked at
+ * 0x810e99e6).  Online is status register 0x0a bit 6 (0x810e9ec8), as on D1946.
+ */
+static u8 d1972_ma_to_code(unsigned int ma)
+{
+	ma = min_t(unsigned int, ma, ILIM_HARD_MAX_MA);
+	if (ma < 100)
+		return 0x03;
+	return (ma - 70) / 10;
+}
+
+static unsigned int d1972_code_to_ma(u8 code)
+{
+	return code <= 0x03 ? 100 : 70 + code * 10;
+}
+
+static const struct pmu_chg_chip pmu_chg_d1946 = {
+	.name       = "d1946",
+	.status_reg = PMU_STATUS0,
+	.vbus_mask  = PMU_STATUS0_VBUS,
+	.ilim_reg   = 0x3d,
+	.min_code   = 0x02,
+	.ramp_step  = 8,
+	.max_ma     = ILIM_HARD_MAX_MA,
+	.ma_to_code = d1946_ma_to_code,
+	.code_to_ma = d1946_code_to_ma,
+};
+
+static const struct pmu_chg_chip pmu_chg_d1972 = {
+	.name       = "d1972",
+	.status_reg = PMU_STATUS0,
+	.vbus_mask  = PMU_STATUS0_VBUS,
+	.ilim_reg   = 0x3f,
+	.min_code   = 0x03,
+	.ramp_step  = 10,
+	.max_ma     = ILIM_HARD_MAX_MA,
+	.ma_to_code = d1972_ma_to_code,
+	.code_to_ma = d1972_code_to_ma,
+	.temp_guard = true,
+};
+
+static bool d1972_armed;
+module_param(d1972_armed, bool, 0644);
+MODULE_PARM_DESC(d1972_armed, "enable D1972 charger writes (default off)");
+
+static bool armed = true;
+module_param(armed, bool, 0644);
+MODULE_PARM_DESC(armed, "enable D1946 charger writes (default on)");
+
+static int max_input_ma = ILIM_DEFAULT_MA;
+module_param(max_input_ma, int, 0644);
+MODULE_PARM_DESC(max_input_ma, "ceiling for input_current_limit, 100..2100 mA (default 1000)");
+
+struct pmu_chg {
+	struct device *dev;
+	struct regmap *map;
+	const struct pmu_chg_chip *chip;
+	struct power_supply *psy;
+	struct delayed_work work;
+	struct mutex lock;		/* everything below */
+	unsigned int req_ma;		/* asked for: default or input_current_limit */
+	u8 probe_code;			/* ILIM register as iBoot left it */
+	u8 last_written;		/* 0 = nothing written while online */
+	u8 ceiling;			/* after a sag, until unplugged; 0xff = none */
+	bool online;
+	bool was_armed;
+	bool hot;
+	u8 cool_samples;		/* temp_guard: cool readings in a row */
+	u8 logged_code;			/* last "would set" logged, to say it once */
+};
+
+static bool pmu_chg_armed(struct pmu_chg *c)
+{
+	return c->chip == &pmu_chg_d1972 ? READ_ONCE(d1972_armed) : READ_ONCE(armed);
 }
 
 static int pmu_chg_write(struct pmu_chg *c, unsigned int reg, u8 val)
 {
 	int ret;
 
-	if (reg != PMU_ILIM) {
+	if (reg != c->chip->ilim_reg) {
 		dev_err(c->dev, "refusing PMU write 0x%02x = 0x%02x: only 0x%02x is ours\n",
-			reg, val, PMU_ILIM);
+			reg, val, c->chip->ilim_reg);
 		return -EPERM;
 	}
 	ret = regmap_write(c->map, reg, val);
@@ -153,8 +233,10 @@ static void pmu_chg_log_vbus(struct pmu_chg *c, u8 ilim, bool is_armed)
 	int ret;
 	u8 val;
 
-	dev_info(c->dev, "VBUS on: 0x3d = 0x%02x, %s\n", ilim,
+	dev_info(c->dev, "VBUS on: 0x%02x = 0x%02x, %s\n", c->chip->ilim_reg, ilim,
 		 is_armed ? "armed" : "disarmed");
+	if (c->chip != &pmu_chg_d1946)
+		return;
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
 		ret = pmu_chg_read(c, regs[i], &val);
 		if (ret)
@@ -167,42 +249,90 @@ static void pmu_chg_log_vbus(struct pmu_chg *c, u8 ilim, bool is_armed)
 
 static void pmu_chg_sagged(struct pmu_chg *c, u8 at)
 {
-	c->ceiling = max_t(int, ILIM_MIN_CODE, at - ILIM_STEP);
+	c->ceiling = max_t(int, c->chip->min_code, at - c->chip->ramp_step);
 	dev_warn(c->dev, "VBUS sagged at 0x%02x: limiting USB input current to %u mA until unplugged\n",
-		 at, pmu_chg_code_to_ma(c->ceiling));
+		 at, c->chip->code_to_ma(c->ceiling));
 }
 
-/* Ramp 0x3d from cur up to target, 8 codes every 10 ms, watching for a sag. */
+/* Ramp ILIM from cur up to target, ramp_step codes every 10 ms, watching for a sag. */
 static void pmu_chg_ramp(struct pmu_chg *c, u8 cur, u8 target)
 {
 	while (cur < target) {
-		u8 next = min_t(int, cur + ILIM_STEP, target), rb;
+		u8 next = min_t(int, cur + c->chip->ramp_step, target), rb;
 
-		if (pmu_chg_write(c, PMU_ILIM, next))
+		if (pmu_chg_write(c, c->chip->ilim_reg, next))
 			return;
 		msleep(ILIM_STEP_MS);
-		if (pmu_chg_read(c, PMU_ILIM, &rb))
+		if (pmu_chg_read(c, c->chip->ilim_reg, &rb))
 			return;
-		if (rb == ILIM_MIN_CODE && next > ILIM_MIN_CODE) {
+		if (rb == c->chip->min_code && next > c->chip->min_code) {
 			pmu_chg_sagged(c, next);
 			if (c->ceiling < next)
-				pmu_chg_write(c, PMU_ILIM, c->ceiling);
+				pmu_chg_write(c, c->chip->ilim_reg, c->ceiling);
 			return;
 		}
 		if (rb != next) {
-			dev_warn(c->dev, "0x3d reads 0x%02x after writing 0x%02x; stopping the ramp\n",
-				 rb, next);
+			dev_warn(c->dev, "0x%02x reads 0x%02x after writing 0x%02x; stopping the ramp\n",
+				 c->chip->ilim_reg, rb, next);
 			return;
 		}
 		cur = rb;
 	}
 }
 
+static bool pmu_chg_battery_hot_guarded(struct pmu_chg *c)
+{
+	union power_supply_propval t = {};
+	struct power_supply *bat = power_supply_get_by_name("battery");
+	int ret = -ENODEV;
+
+	if (bat) {
+		ret = power_supply_get_property(bat, POWER_SUPPLY_PROP_TEMP, &t);
+		power_supply_put(bat);
+		if (!ret && (t.intval < GUARD_MIN_DECI_C || t.intval > GUARD_MAX_DECI_C))
+			ret = -ERANGE;
+	}
+
+	if (ret) {
+		/* no reading: the 100 mA fallback, and the cool count starts over */
+		if (!c->hot)
+			dev_warn(c->dev, "battery temperature unavailable (%d%s): input limited to 100 mA\n",
+				 ret == -ERANGE ? t.intval : ret,
+				 ret == -ERANGE ? " deci-C, out of range" : "");
+		c->hot = true;
+		c->cool_samples = 0;
+		return true;
+	}
+
+	if (t.intval > HOT_DECI_C) {
+		if (!c->hot)
+			dev_warn(c->dev, "battery at %s%d.%d C: input limited to 100 mA\n",
+				 t.intval < 0 ? "-" : "", abs(t.intval) / 10, abs(t.intval) % 10);
+		c->hot = true;
+		c->cool_samples = 0;
+	} else if (c->hot) {
+		if (t.intval < COOL_DECI_C && ++c->cool_samples >= COOL_SAMPLES) {
+			c->hot = false;
+			c->cool_samples = 0;
+			dev_info(c->dev, "battery back to %s%d.%d C (%d readings in a row)\n",
+				 t.intval < 0 ? "-" : "", abs(t.intval) / 10,
+				 abs(t.intval) % 10, COOL_SAMPLES);
+		} else if (t.intval >= COOL_DECI_C) {
+			c->cool_samples = 0;
+		}
+	}
+	return c->hot;
+}
+
 static bool pmu_chg_battery_hot(struct pmu_chg *c)
 {
 	union power_supply_propval t;
-	struct power_supply *bat = power_supply_get_by_name("battery");
+	struct power_supply *bat;
 
+	if (c->chip->temp_guard)
+		return pmu_chg_battery_hot_guarded(c);
+
+	bat = power_supply_get_by_name("battery");
 	if (!bat) {
 		c->hot = true;
 		return true;
@@ -230,35 +360,37 @@ static bool pmu_chg_battery_hot(struct pmu_chg *c)
 static u8 pmu_chg_target(struct pmu_chg *c)
 {
 	unsigned int ma = min_t(unsigned int, c->req_ma,
-				clamp(READ_ONCE(max_input_ma), 100, ILIM_HARD_MAX_MA));
-	u8 code = pmu_chg_ma_to_code(ma);
+				clamp(READ_ONCE(max_input_ma), 100, (int)c->chip->max_ma));
+	u8 code = c->chip->ma_to_code(ma);
 
 	if (c->ceiling != 0xff)
 		code = min(code, c->ceiling);
 	if (pmu_chg_battery_hot(c))
-		code = ILIM_MIN_CODE;
+		code = c->chip->min_code;
 	return code;
 }
 
 static void pmu_chg_work(struct work_struct *w)
 {
 	struct pmu_chg *c = container_of(to_delayed_work(w), struct pmu_chg, work);
-	bool is_armed = READ_ONCE(armed), online, changed = false;
+	bool is_armed = pmu_chg_armed(c), online, changed = false;
 	u8 st, cur, target;
 
 	mutex_lock(&c->lock);
 	if (c->was_armed && !is_armed) {
-		if (pmu_chg_write(c, PMU_ILIM, c->probe_code))
+		if (pmu_chg_write(c, c->chip->ilim_reg, c->probe_code))
 			goto out; /* Leave restoration pending for the next poll. */
-		dev_info(c->dev, "disarmed: 0x3d back to 0x%02x\n", c->probe_code);
+		dev_info(c->dev, "disarmed: 0x%02x back to 0x%02x\n",
+			 c->chip->ilim_reg, c->probe_code);
 		c->last_written = 0;
 		c->logged_code = 0;
 		c->was_armed = false;
 		goto out;
 	}
-	if (pmu_chg_read(c, PMU_STATUS0, &st) || pmu_chg_read(c, PMU_ILIM, &cur))
+	if (pmu_chg_read(c, c->chip->status_reg, &st) ||
+	    pmu_chg_read(c, c->chip->ilim_reg, &cur))
 		goto out;
-	online = st & PMU_STATUS0_VBUS;
+	online = !!(st & c->chip->vbus_mask);
 	changed = online != c->online;
 	c->online = online;
 	if (changed) {
@@ -276,8 +408,9 @@ static void pmu_chg_work(struct work_struct *w)
 	target = pmu_chg_target(c);
 	if (!is_armed) {
 		if (cur != target && target != c->logged_code) {
-			dev_info(c->dev, "disarmed: would set 0x3d 0x%02x -> 0x%02x (%u mA)\n",
-				 cur, target, pmu_chg_code_to_ma(target));
+			dev_info(c->dev, "disarmed: would set 0x%02x 0x%02x -> 0x%02x (%u mA)\n",
+				 c->chip->ilim_reg, cur, target,
+				 c->chip->code_to_ma(target));
 			c->logged_code = target;
 		}
 		goto out;
@@ -285,14 +418,14 @@ static void pmu_chg_work(struct work_struct *w)
 	c->was_armed = true;
 
 	/* steady state: the PMU dropped what we set, so the source sagged */
-	if (cur == ILIM_MIN_CODE && c->last_written > ILIM_MIN_CODE) {
+	if (cur == c->chip->min_code && c->last_written > c->chip->min_code) {
 		pmu_chg_sagged(c, c->last_written);
 		target = min(target, c->ceiling);
 	}
 	if (cur < target)
 		pmu_chg_ramp(c, cur, target);
 	else if (cur > target)
-		pmu_chg_write(c, PMU_ILIM, target);
+		pmu_chg_write(c, c->chip->ilim_reg, target);
 out:
 	mutex_unlock(&c->lock);
 	if (changed)
@@ -325,7 +458,7 @@ static int pmu_chg_set(struct power_supply *psy, enum power_supply_property psp,
 
 	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
 		return -EINVAL;
-	if (ma < 100 || ma > clamp(READ_ONCE(max_input_ma), 100, ILIM_HARD_MAX_MA))
+	if (ma < 100 || ma > clamp(READ_ONCE(max_input_ma), 100, (int)c->chip->max_ma))
 		return -ERANGE;
 	mutex_lock(&c->lock);
 	c->req_ma = ma;
@@ -360,25 +493,31 @@ static const struct power_supply_desc pmu_chg_desc = {
 static int pmu_chg_probe(struct platform_device *pdev)
 {
 	struct apple_pmu_i2c *pmu = dev_get_drvdata(pdev->dev.parent);
+	const struct pmu_chg_chip *chip = of_device_get_match_data(&pdev->dev);
 	struct power_supply_config cfg = {};
 	struct pmu_chg *c;
 	u8 st;
 	int ret;
+
+	if (!chip)
+		return -ENODEV;
 
 	c = devm_kzalloc(&pdev->dev, sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return -ENOMEM;
 	c->dev = &pdev->dev;
 	c->map = pmu->regmap;
+	c->chip = chip;
 	c->req_ma = ILIM_DEFAULT_MA;
 	c->ceiling = 0xff;
 	mutex_init(&c->lock);
 
-	if (pmu_chg_read(c, PMU_ILIM, &c->probe_code) || pmu_chg_read(c, PMU_STATUS0, &st))
+	if (pmu_chg_read(c, chip->ilim_reg, &c->probe_code) ||
+	    pmu_chg_read(c, chip->status_reg, &st))
 		return -EIO;
-	c->online = st & PMU_STATUS0_VBUS;
+	c->online = !!(st & chip->vbus_mask);
 	if (c->online)
-		pmu_chg_log_vbus(c, c->probe_code, READ_ONCE(armed));
+		pmu_chg_log_vbus(c, c->probe_code, pmu_chg_armed(c));
 
 	cfg.drv_data = c;
 	cfg.of_node = pdev->dev.of_node;
@@ -393,14 +532,16 @@ static int pmu_chg_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	schedule_delayed_work(&c->work, msecs_to_jiffies(POLL_MS));
-	dev_info(&pdev->dev, "0x3d = 0x%02x (%u mA) at probe, VBUS %s, %s\n",
-		 c->probe_code, pmu_chg_code_to_ma(c->probe_code),
-		 c->online ? "on" : "off", armed ? "armed" : "disarmed (log only)");
+	dev_info(&pdev->dev, "%s: 0x%02x = 0x%02x (%u mA) at probe, VBUS %s, %s\n",
+		 chip->name, chip->ilim_reg, c->probe_code,
+		 chip->code_to_ma(c->probe_code),
+		 c->online ? "on" : "off", pmu_chg_armed(c) ? "armed" : "disarmed (log only)");
 	return 0;
 }
 
 static const struct of_device_id pmu_chg_of_match[] = {
-	{ .compatible = "apple,pmu-d1946-charger" },
+	{ .compatible = "apple,pmu-d1946-charger", .data = &pmu_chg_d1946 },
+	{ .compatible = "apple,pmu-d1972-charger", .data = &pmu_chg_d1972 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, pmu_chg_of_match);
@@ -414,5 +555,5 @@ static struct platform_driver pmu_chg_driver = {
 };
 module_platform_driver(pmu_chg_driver);
 
-MODULE_DESCRIPTION("D1946 PMU USB input current limit (iPad mini 1)");
+MODULE_DESCRIPTION("Apple Dialog PMU (D1946/D1972) USB input current limit");
 MODULE_LICENSE("GPL");
