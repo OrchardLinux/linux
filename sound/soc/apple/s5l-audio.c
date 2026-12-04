@@ -59,8 +59,8 @@
  *     clock master and reg 0x12 (pin 2's MCK) = 1 for I2S2's MCLK;
  *   - CDMA is version 5: AppleCDMA ORs 0x0b000000 instead of 0x02000000 into
  *     the channel's CSR and memory-read commands, and sets DCR bit 7.
- * The AE2 MCS lanes are left as they are found (and logged): what they mean
- * on this SoC has not been measured.
+ * The N42 speaker uses NCO2 for MCLK with AE2 MCS selectors 2 for I2S2
+ * and 1 for MCA0.
  */
 
 #include <linux/clk.h>
@@ -191,7 +191,7 @@ struct s5l_variant {
 	unsigned int mclk_port;		/* I2S n: its NCO n, AE2 lane n */
 	unsigned int amp_pin;		/* i2s-switch pin group */
 	bool nco_a6;			/* S5L8950X NCO sequence */
-	bool keep_mcs;			/* leave the AE2 MCS lanes alone */
+	u8 mcs_mclk, mcs_mca;		/* A6 AE2 lane defaults */
 	u32 cdma_attr;			/* CSR and command bits 24-27 */
 	u32 cdma_dcr;			/* extra DCR bits */
 	bool verbose;			/* bring-up: log the registers */
@@ -227,7 +227,24 @@ module_param(speaker_frame, uint, 0644);
 MODULE_PARM_DESC(speaker_frame, "N42: 0=MCA clocks 2x32, 1=MCA clocks 8x16, 2=amp clocks 8x16");
 
 static bool mclk_from_nco;
-module_param(mclk_from_nco, bool, 0644);
+static bool mclk_from_nco_overridden;
+
+static int s5l_set_mclk_from_nco(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret)
+		mclk_from_nco_overridden = true;
+	return ret;
+}
+
+static const struct kernel_param_ops s5l_mclk_from_nco_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = s5l_set_mclk_from_nco,
+	.get = param_get_bool,
+};
+module_param_cb(mclk_from_nco, &s5l_mclk_from_nco_ops, &mclk_from_nco, 0644);
+__MODULE_PARM_TYPE(mclk_from_nco, "bool");
 MODULE_PARM_DESC(mclk_from_nco, "N42: use NCO2 for amp MCLK instead of the I2S2 idle MCLK output");
 
 struct s5l_audio {
@@ -322,23 +339,22 @@ static struct s5l_audio *mclk_to_audio(struct clk_hw *hw)
 }
 
 /*
- * Bring-up (the N42's first flights): which value the A6's AE2 MCS lanes
- * want is unmeasured, so a flight can set the amp port's lane and MCA0's
- * here at run time (-1, the default: leave the lane as it is found).  They
- * apply at the next MCLK enable and stream prepare, while the blocks are
- * powered.  Variants without keep_mcs write 1, as on the A5.
+ * N42 overrides apply at the next MCLK enable and stream prepare,
+ * respectively, while the blocks are powered.
  */
 static int mcs_mclk = -1, mcs_mca = -1;
 module_param(mcs_mclk, int, 0644);
-MODULE_PARM_DESC(mcs_mclk, "A6: AE2 MCS value for the amp MCLK port's lane (-1: leave)");
+MODULE_PARM_DESC(mcs_mclk, "A6: AE2 MCS value for the amp MCLK port's lane (-1: variant default)");
 module_param(mcs_mca, int, 0644);
-MODULE_PARM_DESC(mcs_mca, "A6: AE2 MCS value for MCA0's lane (-1: leave)");
+MODULE_PARM_DESC(mcs_mca, "A6: AE2 MCS value for MCA0's lane (-1: variant default)");
 
 static void s5l_mcs_set(struct s5l_audio *a, unsigned int lane, int val)
 {
-	if (!a->v->keep_mcs)
-		writel(1, a->mcs + AE2_LANE(lane));
-	else if (val >= 0)
+	if (!a->v->nco_a6)
+		val = 1;
+	else if (val == -1)
+		val = lane == AE2_MCA0 ? a->v->mcs_mca : a->v->mcs_mclk;
+	if (val >= 0)
 		writel(val, a->mcs + AE2_LANE(lane));
 }
 
@@ -1138,6 +1154,12 @@ static int s5l_audio_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	a->dev = dev;
 	a->v = device_get_match_data(dev);
+	if (a->v->nco_a6) {
+		kernel_param_lock(THIS_MODULE);
+		if (!mclk_from_nco_overridden)
+			mclk_from_nco = true;
+		kernel_param_unlock(THIS_MODULE);
+	}
 	spin_lock_init(&a->lock);
 	platform_set_drvdata(pdev, a);
 
@@ -1277,7 +1299,8 @@ static const struct s5l_variant s5l8950x_variant = {
 	.mclk_port = 2,
 	.amp_pin = 2,
 	.nco_a6 = true,
-	.keep_mcs = true,
+	.mcs_mclk = 2,
+	.mcs_mca = 1,
 	.cdma_attr = CDMA_ATTR_V5,
 	.cdma_dcr = BIT(7),
 	.verbose = true,
