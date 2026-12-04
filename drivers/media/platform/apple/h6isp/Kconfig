@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_APPLE_H6ISP
+	tristate "Apple S5L8960X/T7000 H6ISP camera subsystem"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on IOMMU_API
+	depends on VIDEO_DEV
+	select FW_LOADER
+	select VIDEOBUF2_V4L2
+	select VIDEOBUF2_VMALLOC
+	help
+	  Support for the Apple H6ISP camera image signal processor found
+	  in Apple A7 (S5L8960X) and A8 (T7000) SoCs.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called apple-h6isp.
