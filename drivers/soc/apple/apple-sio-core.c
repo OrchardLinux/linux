@@ -672,8 +672,12 @@ static void apple_sio_setup_done(void *data, int status, u64 response)
 {
 	struct apple_sio *sio = data;
 
-	(void)response;
 	if (status) {
+		dev_err(sio->dev,
+			"SmartIO setup cmd %u (step %u) failed: status=%d resp=%#llx\n",
+			sio->setup_index < sio->num_setup ?
+				sio->setup[sio->setup_index] : 255,
+			sio->setup_index, status, response);
 		sio->setup_status = status;
 		complete_all(&sio->setup_done);
 		return;
@@ -1221,14 +1225,24 @@ static const struct apple_sio_hw apple_sio_t8010_hw = {
 	.num_dma_ranges = ARRAY_SIZE(apple_sio_t8010_dma_ranges),
 };
 
-/* MCA0 (headset codec) and MCA3 (speakers), as described by the J81 ADT. */
+/*
+ * The A7/A8 (S5L8960X/T7000) firmware takes the general region and the two
+ * descriptor rings only, no SPI or endpoint 3 region (setup commands 0, 1
+ * and 6-9).
+ */
+static const u8 apple_sio_s5l8960x_setup[] = { 0, 1, 6, 7, 8, 9 };
+
+/* MCA0 (headset codec), MCA2 (N61 speaker), and MCA3 (J81 speakers). */
 static const struct apple_sio_dma_range apple_sio_t7000_dma_ranges[] = {
 	{ 0x28, 0x29 },
+	{ 0x2c, 0x2d },
 	{ 0x2e, 0x2f },
 };
 
 static const struct apple_sio_hw apple_sio_t7000_hw = {
 	.regs = &apple_sio_regs_v1,
+	.setup = apple_sio_s5l8960x_setup,
+	.num_setup = ARRAY_SIZE(apple_sio_s5l8960x_setup),
 	.dma_ranges = apple_sio_t7000_dma_ranges,
 	.num_dma_ranges = ARRAY_SIZE(apple_sio_t7000_dma_ranges),
 };
@@ -1241,12 +1255,6 @@ static const struct apple_sio_dma_range apple_sio_s5l8960x_dma_ranges[] = {
 	{ 0x28, 0x29 },
 	{ 0x2a, 0x2a },
 };
-
-/*
- * The A7 firmware takes the general region and the two descriptor rings
- * only, no SPI or endpoint 3 region (setup commands 0, 1 and 6-9).
- */
-static const u8 apple_sio_s5l8960x_setup[] = { 0, 1, 6, 7, 8, 9 };
 
 static const struct apple_sio_hw apple_sio_s5l8960x_hw = {
 	.regs = &apple_sio_regs_s5l8960x,
