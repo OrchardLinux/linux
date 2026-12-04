@@ -8,7 +8,7 @@ struct gc_test_flash {
 	struct apple_sftl_context_record *context;
 	u8 erased[N42_SUBBLOCKS];
 	bool incident;
-	u32 programs, erases, first_host_block;
+	u32 programs, erases, first_host_block, free_last;
 };
 
 static const u32 gc_test_victim[] = { 877, 1000 };
@@ -123,7 +123,7 @@ static int gc_test_erase(void *arg, unsigned int bus, unsigned int cau, unsigned
 	struct gc_test_flash *f = arg;
 	u32 lane = cau * 2 + bus, pg;
 
-	if (b != 2 && (b < 10 || b > 17) && b != 877 && b != 1000)
+	if (b != 2 && (b < 10 || b > f->free_last) && b != 877 && b != 1000)
 		return -EPERM;
 	for (pg = 0; pg < T16_PAGES; pg++)
 		kvfree(xa_erase(&f->rows, gc_test_row(b, lane, pg)));
@@ -132,7 +132,8 @@ static int gc_test_erase(void *arg, unsigned int bus, unsigned int cau, unsigned
 	return 0;
 }
 
-static struct gc_test_flash *gc_test_medium(struct kunit *test, bool incident)
+static struct gc_test_flash *gc_test_medium_free(struct kunit *test, bool incident,
+						u32 free_last)
 {
 	struct gc_test_flash *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
 	struct apple_sftl_context_record *ctx;
@@ -145,6 +146,7 @@ static struct gc_test_flash *gc_test_medium(struct kunit *test, bool incident)
 	KUNIT_ASSERT_NOT_NULL(test, f->context);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, gc_test_release, f), 0);
 	f->incident = incident;
+	f->free_last = free_last;
 	f->t.blocks = N42_BLOCKS;
 	f->t.subblocks = N42_SUBBLOCKS;
 	f->t.vfl_block = N42_BLOCKS - 1;
@@ -161,7 +163,7 @@ static struct gc_test_flash *gc_test_medium(struct kunit *test, bool incident)
 	for (i = 0; i < N42_SUBBLOCKS; i++) {
 		u8 *e = ctx[8 + i / 512].data + (i % 512) * 8;
 
-		e[0] = i == 2 ? 7 : i >= 10 && i <= 17 ? 9 : 8;
+		e[0] = i == 2 ? 7 : i >= 10 && i <= free_last ? 9 : 8;
 		if (i == 877 || (incident && i == 1000)) {
 			e[0] = 3;
 			e[1] = 8;
@@ -191,6 +193,11 @@ static struct gc_test_flash *gc_test_medium(struct kunit *test, bool incident)
 	put_unaligned_le32(T16_UNMAPPED, map + 8 + n * 8);
 	put_unaligned_le32(T16_LPAGES - 4 * n, map + 12 + n * 8);
 	return f;
+}
+
+static struct gc_test_flash *gc_test_medium(struct kunit *test, bool incident)
+{
+	return gc_test_medium_free(test, incident, 17);
 }
 
 static void gc_test_free_ftl(void *arg)
@@ -227,8 +234,114 @@ static void sftl_test_mandatory_gc_empty_save_close(struct kunit *test)
 			get_unaligned_le64(head->oob) >> 16);
 }
 
+#define GC_TEST_REGION 4092U
+#define GC_TEST_ROUNDS 40U
+
+static void gc_test_fill(u8 *buf, u32 lba, u32 round)
+{
+	u32 i;
+
+	for (i = 0; i < 4; i++) {
+		put_unaligned_le32(lba + i, buf + i * 4096);
+		put_unaligned_le32(round, buf + i * 4096 + 4);
+	}
+}
+
+/* A load of @f returns the last round written to every 4-page group. */
+static void gc_test_check(struct kunit *test, struct gc_test_flash *f, u8 *buf,
+			  u8 (*last)[GC_TEST_REGION / 4])
+{
+	struct apple_sftl_btoc_audit audit;
+	struct apple_sftl *cold;
+	u32 r, i, lba;
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->t.provider, &cold), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, gc_test_free_ftl, cold), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_btoc_audit(cold, &audit), 0);
+	KUNIT_EXPECT_EQ(test, audit.flagged, 0U);
+	for (r = 0; r < 2; r++) {
+		for (i = 0; i < GC_TEST_REGION; i += 4) {
+			lba = GC_TEST_HOST + r * 4096 + i + (i / 4) % 4;
+			KUNIT_ASSERT_EQ(test, apple_sftl_read(cold, lba, buf), 0);
+			KUNIT_ASSERT_EQ(test, get_unaligned_le32(buf), lba);
+			KUNIT_ASSERT_EQ(test, get_unaligned_le32(buf + 4), (u32)last[r][i / 4]);
+		}
+	}
+}
+
+/*
+ * The 2026-12-04 gcfrag flight: fill, trim, refill. Every block written
+ * before a save is saved live, so after its trim only a verified
+ * collection checkpoint can release it. With a free pool at the floor each
+ * refill needs a collection round. The writer refused the fifth round
+ * (four collection saves per boot) and the host write failed with ENOSPC.
+ * Collection must continue for as long as writes need space, more rounds
+ * than the eight explicit checkpoints a boot allows, and a cold load must
+ * return the last copy of every page.
+ */
+static void sftl_test_gc_rounds_unbounded(struct kunit *test)
+{
+	struct gc_test_flash *f = gc_test_medium_free(test, false, 23);
+	struct apple_sftl_checkpoint_report rep;
+	struct apple_sftl_btoc_audit audit;
+	struct apple_sftl *s;
+	struct apple_sftl_info info;
+	u8 *buf = kunit_kzalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	u8 (*last)[GC_TEST_REGION / 4] = kunit_kzalloc(test, 2 * GC_TEST_REGION / 4, GFP_KERNEL);
+	u32 round, r, len, lba, i, pages, saves = 0;
+	u64 checkpoint;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, last);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->t.provider, &s), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, gc_test_free_ftl, s), 0);
+	apple_sftl_set_write_fence(s, GC_TEST_HOST, GC_TEST_HOST + 2 * 4096);
+	apple_sftl_get_info(s, &info);
+	checkpoint = info.checkpoint_sequence;
+	for (round = 0; round < GC_TEST_ROUNDS; round++) {
+		/* Every third round rewrites half a region without a trim and
+		 * leaves partly valid donors that collection must copy.
+		 */
+		bool partial = round % 3 == 2;
+
+		r = round % 2;
+		len = partial ? GC_TEST_REGION / 2 : GC_TEST_REGION;
+		if (round >= 2 && !partial)
+			KUNIT_ASSERT_EQ(test, apple_sftl_trim(s, GC_TEST_HOST + r * 4096,
+							      GC_TEST_REGION), 0);
+		for (i = 0; i < len; i += 4) {
+			lba = GC_TEST_HOST + r * 4096 + i;
+			gc_test_fill(buf, lba, round);
+			KUNIT_ASSERT_EQ_MSG(test, apple_sftl_write(s, lba, buf, 4), 0,
+					    "round %u lba %u after %u collection saves", round,
+					    lba, saves);
+			last[r][i / 4] = round;
+		}
+		apple_sftl_get_info(s, &info);
+		if (info.checkpoint_sequence != checkpoint)
+			saves++;
+		checkpoint = info.checkpoint_sequence;
+	}
+	kunit_info(test, "%u collection saves, %u erases\n", saves, f->erases);
+	KUNIT_EXPECT_GE(test, saves, 12U);
+	KUNIT_EXPECT_GE(test, f->erases, saves);
+
+	/* Recovery without a shutdown checkpoint replays the open stream. */
+	gc_test_check(test, f, buf, last);
+
+	/* Shutdown: pad any open block and write the explicit checkpoint. */
+	ret = apple_sftl_pad_open_block(s, GC_TEST_HOST, buf, &pages);
+	KUNIT_ASSERT_TRUE_MSG(test, !ret || ret == -EALREADY, "pad %d", ret);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write_checkpoint(s, &rep), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_btoc_audit(s, &audit), 0);
+	KUNIT_EXPECT_EQ(test, audit.flagged, 0U);
+	gc_test_check(test, f, buf, last);
+}
+
 static struct kunit_case sftl_gc_media_cases[] = {
 	KUNIT_CASE(sftl_test_mandatory_gc_empty_save_close),
+	KUNIT_CASE_SLOW(sftl_test_gc_rounds_unbounded),
 	{}
 };
 
