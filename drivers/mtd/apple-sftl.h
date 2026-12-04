@@ -53,6 +53,7 @@ void apple_sftl_set_checkpoint_ops(struct apple_sftl *sftl,
 				   const struct apple_sftl_checkpoint_ops *ops, void *priv);
 
 struct apple_sftl_info {
+	bool n42_install;
 	bool read_only;
 	u32 logical_pages;
 	u32 disk_pages;
