@@ -65,7 +65,12 @@
 &pcie0 {
 	/* Storage is bus 1, Ethernet bus 2, Wi-Fi bus 3, each behind its own DART. */
 	iommu-map = <0x100 &pcie0_dart0 0 0x0 0x80000000 0x0 0x3c000000 1>,
-		    <0x200 &pcie0_dart2 0 0x0 0x80000000 0x0 0x3ffff000 1>,
+		    /*
+		     * The BCM57762 limits coherent DMA to 31 bits (tg3,
+		     * ASIC_REV_57766), so its DART window sits below 2 GiB
+		     * instead of at iOS's 0x80000000.
+		     */
+		    <0x200 &pcie0_dart2 0 0x0 0x40000000 0x0 0x3ffff000 1>,
 		    <0x300 &pcie0_dart3 0 0x0 0x80000000 0x0 0x3ffff000 1>;
 	iommu-map-mask = <0xff00>;
 	pinctrl-0 = <&storage_clkreq>, <&ethernet_clkreq>, <&wifi_clkreq>;
@@ -114,6 +119,7 @@
 
 		/* ADT uart3/wlan: BCM4357, module-instance dory */
 		wifi: wifi@0,0 {
+			compatible = "pci14e4,440a";
 			reg = <0x30000 0x0 0x0 0x0 0x0>;
 			device-wake-gpios = <&pinctrl_ap 106 GPIO_ACTIVE_HIGH>;
 			vdd-supply = <&wlan_vdd>;
