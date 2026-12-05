@@ -6311,7 +6311,7 @@ static const struct apple_z2_n1_info apple_z2_j81_n1 = {
 
 /* The iPad 5's N1 runtime, SPI timing and power sequence. */
 static const struct apple_z2_chip_info apple_z2_j81_info = {
-	.name = "iPad5,3 Touchscreen",
+	.name = "iPad Air 2 Touchscreen",
 	.variant = APPLE_Z2_VARIANT_J71T,
 	.cs_setup_us = 10,
 	.cs_hold_us = 10,
