@@ -1644,6 +1644,11 @@ struct sep_a9 {
 	struct sep_gl_hdr *gl_table;	/* every slot header as checked */
 	/* A failed write ends writing for the boot; set once, never cleared. */
 	bool gl_demoted;
+	/*
+	 * sepOS was told that a main record was not saved; set once, under
+	 * lock.  See sep_gl_shared_check().
+	 */
+	bool gl_save_refused;
 	bool gl_vwc, gl_fua;		/* what the device reported at accept */
 	u8 gl_main_lost;		/* bit per ns: record unreadable after a failed write */
 	const char *gl_fail;		/* the step the last failed write stopped at */
@@ -3241,6 +3246,7 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 	u16 reply_len = 0, served_len = 0, saved_len;
 	u8 result = SEP_XART_RESULT_OK, ns;
 	bool get, locker_get, writes, rw, crc_ok = true, committed = false;
+	bool save_refused = false;
 	int slot = -1, ret = 0;
 
 	/* Outside lock, and held until the buffers are cleared again. */
@@ -3332,6 +3338,12 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 	}
 
 	mutex_lock(&sep->lock);
+	/* sepOS has the answer by now, whatever became of the responder. */
+	if (committed && request.op == SEP_XART_OP_SAVE &&
+	    result != SEP_XART_RESULT_OK && !sep->gl_save_refused) {
+		sep->gl_save_refused = true;
+		save_refused = true;
+	}
 	if (ret) {
 		if (!sep->xart_stopped) {
 			if (committed)
@@ -3393,6 +3405,13 @@ static void sep_xart_gl_work(struct sep_a9 *sep)
 		dev_err(sep->dev,
 			"xart-gl: STOP-SERIES: main SAVE ns %u len %#x after a served record of %#x bytes\n",
 			ns, request.len, saved_len);
+	if (save_refused) {
+		dev_err(sep->dev,
+			"xart-gl: a main SAVE of ns %u got result %#x: sepOS may hold no record of that namespace now; no further message to its services in this boot\n",
+			ns, result);
+		/* SEP_A9_ST_XART_SAVE_REFUSED is set: EPOLLPRI on /dev/sep-a9. */
+		wake_up_all(&sep_ctrl_wq);
+	}
 
 	memzero_explicit(&request, sizeof(request));
 	memzero_explicit(uuid, sizeof(uuid));
@@ -4463,11 +4482,23 @@ out:
  * On 'sbio' the commands that enrol, delete or save a template move iOS's
  * fingerprints to keys that iOS does not have.
  *
+ * After a main SAVE that was answered with an error nothing is let through
+ * to any service.  sepOS goes back to the copy of the record that it took
+ * before the change.  For a change that a service asked for that is the
+ * record as it was loaded.  But sepOS 14.1 also saves while it loads a
+ * record, to drop lockers whose creation was never finished, and the copy it
+ * goes back to then was taken before the record was parsed: the namespace is
+ * left as if the store held no record.  The next request that stores a locker
+ * there makes sepOS create an empty record, and for that it rolls its nonce
+ * first.  iOS's record does not open afterwards.  The two cases cannot be
+ * told apart from here, and only a service's request can start the second
+ * step, so none is passed on.
+ *
  * Called under cfg_lock, which the store selection holds too.
  */
 static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
 {
-	bool has_name;
+	bool has_name, save_refused;
 	u32 name;
 
 	if (READ_ONCE(sep->gl_mode) == SEP_GL_OFF || ep > SEP_EP_CLIENT_MAX)
@@ -4475,7 +4506,10 @@ static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
 	mutex_lock(&sep->lock);
 	has_name = sep->eps[ep].has_name;
 	name = sep->eps[ep].name;
+	save_refused = sep->gl_save_refused;
 	mutex_unlock(&sep->lock);
+	if (save_refused)
+		return -EPERM;
 	if (!has_name)
 		return 0;
 	if (name == SEP_NAME_XARS)
@@ -4714,7 +4748,7 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 	u32 gl_writes, gl_wipes, gl_deletes, gl_deletes_absent;
 	u32 gl_write_errors, gl_flush_errors, gl_verify_errors, gl_crc_refused;
 	u64 gl_max_generation;
-	bool gt_dead, xart_no_ios, gl_demoted, gl_vwc, gl_fua;
+	bool gt_dead, xart_no_ios, gl_demoted, gl_vwc, gl_fua, gl_save_refused;
 	enum sep_gl_mode gl_mode;
 	int sbio_ep, sbio_ready;
 	char *buf;
@@ -4755,6 +4789,7 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 	gl_crc_refused = sep->gl_crc_refused;
 	gl_vwc = sep->gl_vwc;
 	gl_fua = sep->gl_fua;
+	gl_save_refused = sep->gl_save_refused;
 	mutex_unlock(&sep->lock);
 
 	if (sep->running) {
@@ -4775,7 +4810,7 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 			 "tx=%llu rx=%llu tx_busy=%llu dropped=%llu log=%u\n"
 			 "rx_idle_ms=%u endpoints_complete=%u published=%u\n"
 			 "sbio_ep=%d sbio_ready=%d gt_ok=%u gt_stale=%u gt_dead=%d\n"
-			 "xart_no_ios=%u gl_mode=%s gl_slots=%u gl_used=%u gl_max_generation=%llu gl_refused_saves=%u gl_gets_served=%u gl_demoted=%u gl_writes=%u gl_wipes=%u gl_deletes=%u gl_deletes_absent=%u gl_write_errors=%u gl_flush_errors=%u gl_verify_errors=%u gl_crc_refused=%u gl_vwc=%u gl_fua=%u\n",
+			 "xart_no_ios=%u gl_mode=%s gl_slots=%u gl_used=%u gl_max_generation=%llu gl_refused_saves=%u gl_gets_served=%u gl_demoted=%u gl_writes=%u gl_wipes=%u gl_deletes=%u gl_deletes_absent=%u gl_write_errors=%u gl_flush_errors=%u gl_verify_errors=%u gl_crc_refused=%u gl_vwc=%u gl_fua=%u gl_save_refused=%u\n",
 			 sep->tx_count, sep->rx_count, sep->tx_busy, sep->dropped,
 			 sep->log_count,
 			 sep->rx_count ? jiffies_to_msecs(jiffies - sep->last_rx) : 0,
@@ -4787,7 +4822,7 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 			 gl_gets_served, gl_demoted, gl_writes, gl_wipes,
 			 gl_deletes, gl_deletes_absent, gl_write_errors,
 			 gl_flush_errors, gl_verify_errors, gl_crc_refused,
-			 gl_vwc, gl_fua);
+			 gl_vwc, gl_fua, gl_save_refused);
 
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, ret);
 	kfree(buf);
@@ -5216,6 +5251,9 @@ static int sep_arts_manifest_start(struct sep_a9 *sep)
 	ep = sep_find_named_ep(sep, SEP_NAME_ARTS);
 	if (ep < 0)
 		return ep == -1 ? -ENOENT : ep;
+	ret = sep_gl_shared_check(sep, ep, -1);
+	if (ret)
+		return ret;
 	e = &sep->eps[ep];
 	if (!e->published || !e->send || e->send_len != SEP_ARTS_OOL_SIZE)
 		return -ENODEV;
@@ -5313,6 +5351,9 @@ static int sep_arts_load_start(struct sep_a9 *sep)
 	ep = sep_find_named_ep(sep, SEP_NAME_ARTS);
 	if (ep < 0)
 		return ep == -1 ? -ENOENT : ep;
+	ret = sep_gl_shared_check(sep, ep, -1);
+	if (ret)
+		return ret;
 	e = &sep->eps[ep];
 	if (!e->published || !e->send || e->send_len != SEP_ARTS_OOL_SIZE)
 		return -ENODEV;
@@ -6712,6 +6753,8 @@ static int sep_ctrl_get_status(struct sep_a9 *sep, struct sep_a9_status *st)
 		flags |= SEP_A9_ST_XART_SHARED;
 	if (sep->gl_mode == SEP_GL_RW && !sep->gl_demoted)
 		flags |= SEP_A9_ST_XART_SHARED_RW;
+	if (sep->gl_save_refused)
+		flags |= SEP_A9_ST_XART_SAVE_REFUSED;
 	if (sep->arts_manifest_ok)
 		flags |= SEP_A9_ST_ARTS_MANIFEST_OK;
 	if (sep->arts_loaded)
@@ -6885,6 +6928,9 @@ static int sep_ctrl_arts_init(struct sep_a9 *sep, const struct sep_a9_blob *arg)
 		return -EINVAL;
 	if (sep_xart_blocks_unrelated_io(sep))
 		return -EBUSY;
+	/* Not after a refused record save: see sep_gl_shared_check(). */
+	if (sep_gl_save_refused(sep))
+		return -EPERM;
 
 	im4m = memdup_user(u64_to_user_ptr(arg->data), arg->length);
 	if (IS_ERR(im4m))
@@ -6982,6 +7028,10 @@ static int sep_ctrl_sbio_init(struct sep_a9 *sep)
 		ret = ep == -1 ? -ENOENT : ep;
 		goto out;
 	}
+	/* Not after a refused record save: see sep_gl_shared_check(). */
+	ret = sep_gl_shared_check(sep, ep, SEP_CMD_SBIO_INIT);
+	if (ret)
+		goto out;
 	mutex_lock(&sep->lock);
 	if (sep->sbio_ready && sep->sbio_ep == ep) {
 		mutex_unlock(&sep->lock);
@@ -7092,6 +7142,10 @@ static int sep_ctrl_sks_xfer(struct sep_a9 *sep, struct sep_a9_sks_xfer *arg)
 	}
 	ret = sep_ep_policy_check(sep, sks_ep, arg->in_len > 0,
 				  arg->in_len ? in_buf[0] : 0, false);
+	if (ret)
+		goto out_busy;
+	/* Not after a refused record save: see sep_gl_shared_check(). */
+	ret = sep_gl_shared_check(sep, sks_ep, -1);
 	if (ret)
 		goto out_busy;
 
@@ -7574,6 +7628,10 @@ out_free:
 static int sep_ctrl_art_save_reply(struct sep_a9 *sep,
 				   const struct sep_a9_art_reply *arg)
 {
+	/* Not after a refused record save: see sep_gl_shared_check(). */
+	if (sep_gl_save_refused(sep))
+		return -EPERM;
+
 	switch (arg->action) {
 	case SEP_A9_ART_REPLY_SAVED:
 		if (!arg->generation)
@@ -7622,6 +7680,8 @@ static __poll_t sep_ctrl_poll(struct file *file, poll_table *wait)
 	if (sep_arts_save_blocks_timeout(&sep->arts_save) ||
 	    sep->arts_save.aborted || sep->arts_save.overflow)
 		mask |= EPOLLIN | EPOLLRDNORM;
+	if (sep->gl_save_refused)
+		mask |= EPOLLPRI;
 	mutex_unlock(&sep->lock);
 out:
 	up_read(&sep_ctrl_rwsem);

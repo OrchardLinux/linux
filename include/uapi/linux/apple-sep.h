@@ -194,6 +194,12 @@ struct sep_bio_a9_identities {
 #define SEP_A9_ST_XART_SHARED       (1U << 14)
 /* That store is also written; cleared when a write error ends the writing. */
 #define SEP_A9_ST_XART_SHARED_RW    (1U << 15)
+/*
+ * sepOS was told that a record was not saved.  For the rest of the boot
+ * every request to a service of sepOS fails with EPERM: a further request
+ * could make sepOS replace the record of iOS.  Reboot to leave the state.
+ */
+#define SEP_A9_ST_XART_SAVE_REFUSED (1U << 16)
 
 struct sep_a9_status {
 	__u32 version;
