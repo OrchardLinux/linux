@@ -59,6 +59,7 @@
 #include <linux/workqueue.h>
 
 #include "apple_tristar_accessory.h"
+#include "apple_tristar_idbus.h"
 
 /* PMIC connection state: bit 0 is "connected" on every PMIC */
 #define TRISTAR_CHG_CONNECTED_NOW	BIT(0)
@@ -76,16 +77,20 @@ enum tristar_sag {
 	TRISTAR_SAG_FAULT,	/* outside the safe range: fall back */
 };
 
-static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg);
+static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg,
+					 unsigned int *at_ma);
 
 /* Keep shared charging policy independent of the PMIC input-limit registers. */
 struct tristar_chip_info {
 	/*
 	 * Optional: tell input sag while a grant is above the fallback or
 	 * aims above 1 A. A board with a VBUS ADC reads it; one without
-	 * could report the PMIC's input-collapse state instead.
+	 * could report the PMIC's input-collapse state instead. @at_ma starts
+	 * as the current grant and may be overridden when the chip caught the
+	 * collapse before withdrawal.
 	 */
-	enum tristar_sag (*input_sag)(struct tristar_charger *chg);
+	enum tristar_sag (*input_sag)(struct tristar_charger *chg,
+				      unsigned int *at_ma);
 	int (*prepare)(struct tristar_charger *chg);
 	bool (*pack_allows)(struct tristar_charger *chg, const struct tristar_pack *pack);
 	unsigned int status_size, control_size;
@@ -330,6 +335,8 @@ struct tristar_charger {
 	unsigned int epoch_seen;
 	/* Lightning accessory policy, on boards with a role switch */
 	struct tristar_accessory *acc;
+	/* ID-bus GetID ran for this attachment (boards without chg->acc) */
+	bool id_read;
 	/* USB data is on, but the device controller is held off for a USB host role. */
 	bool usb_held;
 };
@@ -967,6 +974,7 @@ static void tristar_new_attachment(struct tristar_charger *chg, u64 now)
 	chg->source_ma = 0;
 	chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	chg->cable_known = false;
+	chg->id_read = false;
 	chg->epoch_seen = atomic_read(&chg->epoch);
 	WRITE_ONCE(chg->line_ns, 0);
 	if (tristar_set_code(chg, chg->chip->attach_code))
@@ -1061,12 +1069,27 @@ static void tristar_run_identification(struct tristar_charger *chg, u64 now)
 		return;
 	}
 	/*
-	 * iOS measures the data lines only on the USB route that the digital
-	 * ID selects. While the accessory policy reads that ID, leave the mux
-	 * alone, but never beyond the hold.
+	 * iOS reads the cable's digital ID on every attach before touching the
+	 * data lines, then samples only the route the ID selects. Boards with
+	 * an accessory policy do that through chg->acc; on all other boards,
+	 * issue one GetID here so the Tristar's capability window is populated
+	 * before tristar_identify() reads it. Session-time re-reads take the
+	 * tristar_reconfirm() path above and never touch the ID bus.
 	 */
-	if (!expired && tristar_accessory_identifying(chg->acc))
-		return;
+	if (chg->acc) {
+		if (!expired && tristar_accessory_identifying(chg->acc))
+			return;
+	} else if (!chg->id_read) {
+		struct tristar_idbus ib = { .client = chg->tristar };
+		u8 id[TRISTAR_IDBUS_ID_LEN];
+		int id_ret;
+
+		chg->id_read = true;
+		id_ret = tristar_idbus_identify(&ib, id);
+		memzero_explicit(id, sizeof(id));
+		if (id_ret && id_ret != -ENODEV)
+			dev_dbg(chg->dev, "ID-bus GetID before identification: %d\n", id_ret);
+	}
 	ret = tristar_identify(chg, &id);
 	if (ret == -EUCLEAN) {
 		tristar_mux_fault(chg);
@@ -1104,7 +1127,8 @@ static bool tristar_debouncing(struct tristar_charger *chg, u64 now)
  * whose PMIC samples it. A failed read holds the step a few times before it
  * counts as a fault.
  */
-static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg)
+static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg,
+					 unsigned int *at_ma)
 {
 	int mv, ret;
 
@@ -1149,6 +1173,7 @@ static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg)
 static bool tristar_check_sag(struct tristar_charger *chg)
 {
 	unsigned int cur_ma = tristar_code_ma(chg, chg->code);
+	unsigned int sag_ma = cur_ma;
 	unsigned int fallback_ma = tristar_code_ma(chg, chg->chip->fallback_code);
 	enum tristar_sag sag;
 
@@ -1157,7 +1182,7 @@ static bool tristar_check_sag(struct tristar_charger *chg)
 	if (cur_ma <= fallback_ma && tristar_code_ma(chg, chg->target_code) <= 1000)
 		return false;
 
-	sag = chg->chip->input_sag(chg);
+	sag = chg->chip->input_sag(chg, &sag_ma);
 	if (sag == TRISTAR_SAG_DROOP && !chg->sag_seen) {
 		chg->sag_seen = true;
 		return true;
@@ -1175,13 +1200,17 @@ static bool tristar_check_sag(struct tristar_charger *chg)
 		dev_warn(chg->dev, "input guard tripped; holding the fallback\n");
 		return true;
 	case TRISTAR_SAG_DROOP:
-		chg->sag_limit_ma = cur_ma > fallback_ma + TRISTAR_RAMP_STEP_MA ?
-				    cur_ma - TRISTAR_RAMP_STEP_MA : fallback_ma;
+		chg->sag_limit_ma = sag_ma > fallback_ma + TRISTAR_RAMP_STEP_MA ?
+				    sag_ma - TRISTAR_RAMP_STEP_MA : fallback_ma;
 		chg->target_code = tristar_target_code(chg);
-		tristar_withdraw(chg, chg->target_code);
-		chg->phase = TRISTAR_CHARGING;
+		if (chg->code > chg->target_code) {
+			tristar_withdraw(chg, chg->target_code);
+			chg->phase = TRISTAR_CHARGING;
+		} else if (chg->code == chg->target_code) {
+			chg->phase = TRISTAR_CHARGING;
+		}
 		dev_info(chg->dev, "input sags at %u mA; capping input to %u mA\n",
-			 cur_ma, tristar_code_ma(chg, chg->target_code));
+			 sag_ma, tristar_code_ma(chg, chg->target_code));
 		return true;
 	}
 	return false;
@@ -1431,6 +1460,7 @@ static void tristar_poll(struct work_struct *work)
 			chg->sag_limit_ma = 0;
 			chg->vbus_read_errors = 0;
 			chg->sag_seen = false;
+			chg->id_read = false;
 			chg->usb_ma = 0;
 			chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 			if (tristar_set_code(chg, chg->chip->handoff_code))
@@ -1503,7 +1533,7 @@ again:
 		 */
 		if (chg->nirqs > TRISTAR_IRQ_SOURCE &&
 		    (chg->phase == TRISTAR_EMPTY || chg->phase == TRISTAR_CHARGING) &&
-		    !ramp_delay && !READ_ONCE(chg->line_ns))
+		    !ramp_delay && !chg->sag_seen && !READ_ONCE(chg->line_ns))
 			poll_ms = TRISTAR_IDLE_POLL_MS;
 		mod_delayed_work(chg->wq, &chg->poll_work,
 				 msecs_to_jiffies(poll_ms));
