@@ -404,6 +404,15 @@ static int tristar_set_code(struct tristar_charger *chg, unsigned int code)
 	return ret;
 }
 
+static int tristar_set_handoff(struct tristar_charger *chg)
+{
+	int ret = tristar_set_code(chg, chg->chip->handoff_code);
+
+	if (ret && chg->chip->handoff_code && chg->chip->strict_limit_errors)
+		ret = tristar_set_code(chg, 0);
+	return ret;
+}
+
 static void tristar_withdraw(struct tristar_charger *chg, unsigned int code)
 {
 	if (READ_ONCE(chg->code) > code && tristar_set_code(chg, code))
@@ -1433,7 +1442,7 @@ static void tristar_poll(struct work_struct *work)
 			chg->sag_seen = false;
 			chg->usb_ma = 0;
 			chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-			if (tristar_set_code(chg, chg->chip->handoff_code))
+			if (tristar_set_handoff(chg))
 				dev_crit(chg->dev, "Handoff write failed; input limit unverified\n");
 			dev_dbg(chg->dev, "disconnected\n");
 		}
@@ -1809,7 +1818,7 @@ static void tristar_stop(struct tristar_charger *chg, const char *reason)
 	cancel_delayed_work_sync(&chg->poll_work);
 	tristar_accessory_stop(chg->acc);
 	mutex_lock(&chg->lock);
-	if (tristar_set_code(chg, chg->chip->handoff_code))
+	if (tristar_set_handoff(chg))
 		dev_crit(chg->dev, "%s: handoff restore failed\n", reason);
 	/* Without this driver nothing holds USB data off. */
 	tristar_set_usb(chg, true);
@@ -1833,7 +1842,7 @@ static void tristar_abort_probe(void *data)
 	mutex_unlock(&chg->lock);
 	cancel_delayed_work_sync(&chg->poll_work);
 	mutex_lock(&chg->lock);
-	if (tristar_set_code(chg, chg->chip->handoff_code))
+	if (tristar_set_handoff(chg))
 		dev_crit(chg->dev, "probe failure: input handoff failed\n");
 	tristar_set_usb(chg, true);
 	mutex_unlock(&chg->lock);
@@ -2087,7 +2096,7 @@ static int tristar_suspend(struct device *dev)
 	if (!keep) {
 		chg->present = false;
 		chg->phase = TRISTAR_EMPTY;
-		ret = tristar_set_code(chg, chg->chip->handoff_code);
+		ret = tristar_set_handoff(chg);
 		if (ret)
 			chg->stopping = false;
 	}
