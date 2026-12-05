@@ -14,6 +14,38 @@
 	model = "Apple iPad Pro (9.7-inch) (Cellular)";
 };
 
+&i2c2 {
+	status = "okay";
+};
+
+&mca0 {
+	status = "okay";
+};
+
+&mca2 {
+	status = "okay";
+};
+
+&nco {
+	status = "okay";
+};
+
+&sio {
+	status = "okay";
+};
+
+&sound_headphones {
+	status = "okay";
+};
+
+&sound_speakers {
+	status = "okay";
+};
+
+&vxd {
+	status = "okay";
+};
+
 /* ADT uart2/wlan module-instance */
 &wifi {
 	brcm,board-type = "apple,simbab";
