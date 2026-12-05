@@ -33,6 +33,11 @@
  * it streams with the A8's setup. Its cameras (rear channel 0, front
  * channel 1) are V4L2 devices too, NV12 at the firmware's rate, with the
  * rear's torch as the only controls; debugfs is s8000-isp/.
+ *
+ * The A7 (S5L8960X, version 3) runs a firmware of the same generation and
+ * protocol. It has the A8's CPU window and control register, two PMU gate
+ * pairs, no camera rails of its own in the ADT and no flash; debugfs is
+ * s5l8960x-isp/.
  */
 
 #include <linux/bitfield.h>
@@ -84,10 +89,7 @@
 #define ISP_REFCLK_EN(n)	(0xc0214 + 0x20 * (n))
 #define ISP_DOORBELL		0xc0500
 #define ISP_IRQ_CLEAR		0xc050c
-#define ISP_CPU_BASE		0x100008
-#define ISP_CPU_MASK		0x100028
-#define ISP_CPU_CTRL		0x100044	/* 0x30 run, 0 stop */
-#define  CPU_RUN		0x30
+#define ISP_CPU_BASE		0x100008	/* then the CPU's window and control, see isp_cpu */
 #define ISP_CPU_IRQMASK(n)	(0x100a00 + 4 * (n))
 
 #define MAGIC_WAKE		0x8042006
@@ -189,15 +191,28 @@ struct isp_cam {
 	unsigned int n_modes;
 };
 
+/*
+ * The ISP CPU's registers after ISP_CPU_BASE: written 0 (zero), the window's
+ * address mask (mask, 0xfffff000) and the control register (ctrl: run to
+ * start, 0 to stop; it reads 0 while stopped).
+ */
+struct isp_cpu {
+	u32 zero[6];
+	unsigned int n_zero;
+	u32 mask, ctrl, run;
+};
+
 /* what differs between the ISPs this driver runs */
 struct isp_soc {
 	const char *name;		/* the debugfs directory */
 	const char *fw_name;		/* without "firmware-name" */
 	u32 fw_size;			/* the firmware buffer: image + its BSS */
 	u32 lo_end, hi_start;		/* the register windows below and above the DART */
-	const u16 *pmu_gates;		/* written 0xffff to stop the CPU, 0 when parked */
+	const u32 *pmu_gates;		/* written 0xffff to stop the CPU, 0 when parked */
 	unsigned int n_pmu_gates;
 	u16 pmu_busy[2];		/* outstanding transactions */
+	u32 pmu_busy_mask;		/* their bits; 0: the whole register */
+	const struct isp_cpu *cpu;
 	unsigned int n_refclk;		/* the sensors' reference clocks (PMGR) */
 	bool refclk_en;			/* ISP_REFCLK_EN 0 and 2 written 0 at power-on */
 	const char * const *rails;
@@ -1158,6 +1173,7 @@ static void isp_post(struct t8010_isp *isp, struct isp_chan *c, u16 op, u32 len)
  */
 static bool isp_power_down_fw(struct t8010_isp *isp)
 {
+	u32 busy = isp->soc->pmu_busy_mask ?: ~0U;
 	unsigned int i;
 	u32 v;
 
@@ -1172,8 +1188,8 @@ static bool isp_power_down_fw(struct t8010_isp *isp)
 	usleep_range(10000, 11000);
 	for (i = 0; i < isp->soc->n_pmu_gates; i++)
 		isp_wr(isp, isp->soc->pmu_gates[i], 0);
-	if (readl_poll_timeout(isp_reg(isp, isp->soc->pmu_busy[0]), v, !v, 1000, 100000) ||
-	    readl_poll_timeout(isp_reg(isp, isp->soc->pmu_busy[1]), v, !v, 1000, 100000))
+	if (readl_poll_timeout(isp_reg(isp, isp->soc->pmu_busy[0]), v, !(v & busy), 1000, 100000) ||
+	    readl_poll_timeout(isp_reg(isp, isp->soc->pmu_busy[1]), v, !(v & busy), 1000, 100000))
 		dev_warn(isp->dev, "ISP transactions still pending\n");
 	isp_wr(isp, ISP_IRQ_ENABLE, 0);
 	isp_wr(isp, ISP_GPIO(1), MAGIC_WARM);	/* the next boot halts the CPU first */
@@ -1247,7 +1263,7 @@ static int isp_power_on(struct t8010_isp *isp)
 	isp_wr(isp, ISP_IRQ_CLEAR, isp_rd(isp, ISP_IRQ_PENDING));
 	enable_irq(isp->irq);
 	dev_dbg(isp->dev, "on: version %#x, CPU control %#x, refclk %#x %#x %#x\n",
-		isp_rd(isp, ISP_VERSION), isp_rd(isp, ISP_CPU_CTRL), isp_refclk_rd(isp, 0),
+		isp_rd(isp, ISP_VERSION), isp_rd(isp, isp->soc->cpu->ctrl), isp_refclk_rd(isp, 0),
 		isp_refclk_rd(isp, 1), isp_refclk_rd(isp, 2));
 	if (isp->soc->version && isp_rd(isp, ISP_VERSION) >> 16 != isp->soc->version)
 		dev_warn(isp->dev, "ISP version %#x, expected %u\n", isp_rd(isp, ISP_VERSION),
@@ -1278,7 +1294,7 @@ static void isp_stop_cpu(struct t8010_isp *isp)
 	unsigned int i;
 
 	isp_wr(isp, ISP_IRQ_ENABLE, 0);
-	isp_wr(isp, ISP_CPU_CTRL, 0);
+	isp_wr(isp, isp->soc->cpu->ctrl, 0);
 	msleep(50);
 	for (i = 0; i < isp->soc->n_pmu_gates; i++)
 		isp_wr(isp, isp->soc->pmu_gates[i], 0xffff);
@@ -1429,6 +1445,7 @@ static struct isp_chan *isp_find_chan(struct t8010_isp *isp, const char *name)
 
 static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 {
+	const struct isp_cpu *cpu = isp->soc->cpu;
 	u32 fw_size = isp->soc->fw_size;
 	const struct firmware *fw;
 	u32 n_chan, ipc_size, heap_size, rel, heap_rel = 0, table_rel, *args, args_rel;
@@ -1474,7 +1491,7 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	ret = -ENOMEM;
 
 	/* the ISP may still run a previous firmware: stop it */
-	if (isp_rd(isp, ISP_CPU_CTRL) || isp_rd(isp, ISP_GPIO(1)) == MAGIC_WARM)
+	if (isp_rd(isp, cpu->ctrl) || isp_rd(isp, ISP_GPIO(1)) == MAGIC_WARM)
 		isp_stop_cpu(isp);
 	for (i = 0; i < 8; i++)
 		isp_wr(isp, ISP_GPIO(i), 0);
@@ -1484,13 +1501,10 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	/* The DART driver sets the SMMU in front of dart-isp to translate. */
 
 	isp_wr(isp, ISP_CPU_BASE, lower_32_bits(isp->win_iova));
-	isp_wr(isp, 0x100010, 0);
-	isp_wr(isp, 0x100018, 0);
-	isp_wr(isp, 0x100020, 0);
-	isp_wr(isp, ISP_CPU_MASK, 0xfffff000);
-	isp_wr(isp, 0x100030, 0);
-	isp_wr(isp, 0x10003c, 0);
-	isp_wr(isp, ISP_CPU_CTRL, CPU_RUN);
+	for (i = 0; i < cpu->n_zero; i++)
+		isp_wr(isp, cpu->zero[i], 0);
+	isp_wr(isp, cpu->mask, 0xfffff000);
+	isp_wr(isp, cpu->ctrl, cpu->run);
 
 	ret = isp_wait_gpio(isp, 7, MAGIC_WAKE, "wake");
 	if (ret)
@@ -3728,7 +3742,7 @@ static int isp_regs_show(struct seq_file *m, void *unused)
 	seq_putc(m, '\n');
 	if (isp->powered) {
 		seq_printf(m, "version %08x cpu %08x base %08x irq pending %08x enable %08x\n",
-			   isp_rd(isp, ISP_VERSION), isp_rd(isp, ISP_CPU_CTRL),
+			   isp_rd(isp, ISP_VERSION), isp_rd(isp, isp->soc->cpu->ctrl),
 			   isp_rd(isp, ISP_CPU_BASE), isp_rd(isp, ISP_IRQ_PENDING),
 			   isp_rd(isp, ISP_IRQ_ENABLE));
 		seq_puts(m, "gpio");
@@ -4080,7 +4094,19 @@ static int isp_suspend(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(isp_pm_ops, isp_suspend, NULL);
 
-static const u16 isp_t8010_pmu_gates[] = { 0x14, 0x18, 0x20, 0x24 };
+/* the A9's and A10's CPU window */
+static const struct isp_cpu isp_cpu_a9 = {
+	.zero = { 0x100010, 0x100018, 0x100020, 0x100030, 0x10003c }, .n_zero = 5,
+	.mask = 0x100028, .ctrl = 0x100044, .run = 0x30,
+};
+
+/* the A7's (and the A8's), iOS's version 3 and 4 path */
+static const struct isp_cpu isp_cpu_a7 = {
+	.zero = { 0x10000c, 0x100010, 0x100014, 0x10001c }, .n_zero = 4,
+	.mask = 0x100018, .ctrl = 0x100028, .run = 0x10,
+};
+
+static const u32 isp_t8010_pmu_gates[] = { 0x14, 0x18, 0x20, 0x24 };
 static const char * const isp_t8010_rails[] = { "cam-avdd", "cam-avdd2", "cam-avdd3", "cam0" };
 
 /* the telephoto shares the rear camera's modes */
@@ -4105,6 +4131,7 @@ static const struct isp_soc isp_t8010 = {
 	.pmu_gates = isp_t8010_pmu_gates,
 	.n_pmu_gates = ARRAY_SIZE(isp_t8010_pmu_gates),
 	.pmu_busy = { 0x1c, 0x28 },
+	.cpu = &isp_cpu_a9,
 	.n_refclk = 3,
 	.refclk_en = true,
 	.refclk_cfg = REFCLK_CFG,
@@ -4118,7 +4145,7 @@ static const struct isp_soc isp_t8010 = {
 };
 
 /* the A8's layout: 0x24-0x40 and 0x48-0x64, busy at 0x44 and 0x68 */
-static const u16 isp_s8000_pmu_gates[] = {
+static const u32 isp_s8000_pmu_gates[] = {
 	0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x40,
 	0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60, 0x64,
 };
@@ -4147,6 +4174,7 @@ static const struct isp_soc isp_s8000 = {
 	.pmu_gates = isp_s8000_pmu_gates,
 	.n_pmu_gates = ARRAY_SIZE(isp_s8000_pmu_gates),
 	.pmu_busy = { 0x44, 0x68 },
+	.cpu = &isp_cpu_a9,
 	.n_refclk = 2,
 	.refclk_cfg = 0x81000018,	/* ADT byte 0x58: source 1, divider 24 */
 	.rails = isp_s8000_rails,
@@ -4168,9 +4196,87 @@ static const struct isp_soc isp_s8000 = {
 	.meta_size = 0x2c40,
 };
 
+/*
+ * The A7 (S5L8960X, version 3): AppleH6CamIn's other path, the A8's CPU
+ * window, two PMU gate pairs with the busy count in 0x1c's top byte, the
+ * reference clocks lower in the PMGR, no rails in the ADT and a 3 MB firmware
+ * buffer.
+ *
+ * Its presets by CH_CAMERA_CONFIG_GET (iPad mini 2): rear 0 2592x1944
+ * (5 MP), 1 2592x1460, 2 and 6 1296x972 (binned), 3 1296x728, 4 and 5
+ * 640x360; front 0 and 6 1280x960, 1 and 7 1376x776, 2 and 3 640x360, 4
+ * 1376x960, 5 640x480. Each preset's top rate is in that reply (+0x1c,
+ * fps * 256): rear 0 24 fps (it streamed at about 23), 3 60 fps, the others
+ * 29.97; 60 fps is not offered yet. The raw buffers' room is a guess for 16
+ * bits per pixel, as on the A9.
+ */
+static const u32 isp_s5l8960x_pmu_gates[] = { 0x1c, 0x20, 0x1001c, 0x10020 };
+static const struct isp_reg_val isp_s5l8960x_pre_boot[] = {
+	{ 0x21004, 0x404 }, { 0x18, 0x240010 }, { 0x1c, 0x3030 }, { 0x20, 0x4040 },
+};
+
+#define S5L8960X_MODE(w, h, preset, fps, pw, ph, raw, ...)	\
+	{ w, h, preset, fps, 192, raw, ##__VA_ARGS__, .crop_w = pw, .crop_h = ph }
+
+static const struct isp_mode isp_s5l8960x_rear_modes[] = {
+	S5L8960X_MODE(1920, 1080, 1, 30, 2592, 1460, 64),
+	S5L8960X_MODE(1280, 720, 3, 30, 1296, 728, 32),
+	S5L8960X_MODE(640, 360, 3, 30, 1296, 728, 32),
+	S5L8960X_MODE(2592, 1460, 1, 30, 2592, 1460, 64, .unlisted = true),
+	S5L8960X_MODE(1296, 972, 2, 30, 1296, 972, 32),
+	S5L8960X_MODE(1024, 768, 2, 30, 1296, 972, 32),
+	S5L8960X_MODE(640, 480, 2, 30, 1296, 972, 32),
+	S5L8960X_MODE(1600, 1200, 0, 24, 2592, 1944, 80),
+	S5L8960X_MODE(2592, 1944, 0, 24, 2592, 1944, 80),
+};
+
+static const struct isp_mode isp_s5l8960x_front_modes[] = {
+	S5L8960X_MODE(1280, 720, 1, 30, 1376, 776, 32),
+	S5L8960X_MODE(640, 360, 1, 30, 1376, 776, 32),
+	S5L8960X_MODE(1376, 776, 1, 30, 1376, 776, 32, .unlisted = true),
+	S5L8960X_MODE(1280, 960, 0, 30, 1280, 960, 32),
+	S5L8960X_MODE(640, 480, 0, 30, 1280, 960, 32),
+};
+
+static const struct isp_cam isp_s5l8960x_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
+	  .modes = isp_s5l8960x_rear_modes, .n_modes = ARRAY_SIZE(isp_s5l8960x_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2, .front = true,
+	  .modes = isp_s5l8960x_front_modes, .n_modes = ARRAY_SIZE(isp_s5l8960x_front_modes) },
+};
+
+static const struct isp_soc isp_s5l8960x = {
+	.name = "s5l8960x-isp",
+	.fw_name = "apple/isp-s5l8960x.bin",
+	.fw_size = 0x300000,
+	.lo_end = 0x22000,		/* first window: 0..0x22000 */
+	.hi_start = 0x28000,		/* second window: 0x28000..0x140000 */
+	.pmu_gates = isp_s5l8960x_pmu_gates,
+	.n_pmu_gates = ARRAY_SIZE(isp_s5l8960x_pmu_gates),
+	.pmu_busy = { 0x1c, 0x1c },
+	.pmu_busy_mask = 0xff000000,
+	.cpu = &isp_cpu_a7,
+	.n_refclk = 2,
+	.refclk_cfg = 0x80000028,	/* ADT byte 0x28: source 0, divider 40 */
+	.version = 3,
+	.pre_boot = isp_s5l8960x_pre_boot,
+	.n_pre_boot = ARRAY_SIZE(isp_s5l8960x_pre_boot),
+	.stop_drain = 0x10081c,
+	.model = "S5L8960X",
+	.cams = isp_s5l8960x_cams,
+	.n_cams = ARRAY_SIZE(isp_s5l8960x_cams),
+	.a8_stream = true,
+	/* CH_BUFFER_POOL_CONFIG_GET: the A9's numbering */
+	.chan_pools = 15,
+	.meta_pool = 1,
+	.preview_pool = 2,
+	.meta_size = 0x2c40,
+};
+
 static const struct of_device_id isp_of_match[] = {
 	{ .compatible = "apple,t8010-isp", .data = &isp_t8010 },
 	{ .compatible = "apple,s8000-isp", .data = &isp_s8000 },
+	{ .compatible = "apple,s5l8960x-isp", .data = &isp_s5l8960x },
 	{}
 };
 MODULE_DEVICE_TABLE(of, isp_of_match);
@@ -4186,6 +4292,6 @@ static struct platform_driver isp_driver = {
 };
 module_platform_driver(isp_driver);
 
-MODULE_DESCRIPTION("Apple A9 (S8000) and A10 (T8010) camera ISP, bring-up");
+MODULE_DESCRIPTION("Apple A7 (S5L8960X), A9 (S8000) and A10 (T8010) camera ISP, bring-up");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_IMPORT_NS("DMA_BUF");
