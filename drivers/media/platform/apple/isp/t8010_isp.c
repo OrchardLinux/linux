@@ -211,6 +211,7 @@ struct isp_soc {
 	const char *model;		/* in the media devices' model */
 	const struct isp_cam *cams;	/* in video node order */
 	unsigned int n_cams;
+	u16 win_pad_mb;			/* extra window (MB) for larger firmware heap */
 	/*
 	 * What is known on the A10 only: 3A and frame-rate controls,
 	 * set-files, the metadata's layout, YUYV output
@@ -351,7 +352,7 @@ struct t8010_isp {
 	struct device *dev;
 	const struct isp_soc *soc;
 	void __iomem *lo, *hi, *refclk;
-	struct regulator_bulk_data rails[4];
+	struct regulator_bulk_data rails[6];
 	struct gpio_desc *shutdown[3];		/* rear, tele, front */
 	struct gpio_desc *strobe;
 	struct pinctrl *pinctrl;
@@ -1448,7 +1449,8 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		return -EFBIG;
 	}
 
-	isp->win_size = (size_t)(isp->boot_mb ? isp->boot_mb : WIN_MB) << 20;
+	isp->win_size = (size_t)(isp->boot_mb ? isp->boot_mb :
+				 WIN_MB + isp->soc->win_pad_mb) << 20;
 	isp->boot_mb = 0;
 	isp->win = dma_alloc_coherent(isp->dev, isp->win_size, &isp->win_iova, GFP_KERNEL);
 	if (!isp->win) {
@@ -1505,17 +1507,23 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		ret = -EINVAL;
 		goto fail;
 	}
-	if (!isp_alloc(isp, &isp->ipc_heap, ALIGN(ipc_size, 64), &rel))
+	if (!isp_alloc(isp, &isp->ipc_heap, ALIGN(ipc_size, 64), &rel)) {
+		ret = -ENOMEM;
 		goto fail;
+	}
 	if (heap_size) {
 		heap = isp_alloc(isp, &isp->heap, ALIGN(max_t(u32, heap_size, 0x1000), PAGE_SIZE),
 				 &heap_rel);
-		if (!heap)
+		if (!heap) {
+			ret = -ENOMEM;
 			goto fail;
+		}
 	}
 	args = isp_alloc(isp, &isp->ipc_heap, 0x80, &args_rel);
-	if (!args)
+	if (!args) {
+		ret = -ENOMEM;
 		goto fail;
+	}
 	args[0] = lower_32_bits(isp->win_iova);
 	args[1] = rel;
 	args[2] = fw_size;
@@ -1594,8 +1602,10 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	}
 	isp->buf_msgs = isp_alloc(isp, &isp->heap, isp->buf_h2t->num * BUF_MSG_SIZE,
 				  &isp->buf_msgs_rel);
-	if (!isp->buf_msgs)
+	if (!isp->buf_msgs) {
+		ret = -ENOMEM;
 		goto fail;
+	}
 	isp_wr(isp, ISP_IRQ_ENABLE, 0xf);
 	WRITE_ONCE(isp->booted, true);
 	schedule_delayed_work(&isp->poll, msecs_to_jiffies(200));
@@ -1657,7 +1667,8 @@ static void isp_off_later(struct t8010_isp *isp)
 /* the firmware, with a window of at least @mb MB (12 MP raw buffers need more) */
 static int isp_get(struct t8010_isp *isp, unsigned int mb)
 {
-	size_t need = (size_t)mb << 20;
+	unsigned int need_mb = max(mb, WIN_MB) + isp->soc->win_pad_mb;
+	size_t need = (size_t)need_mb << 20;
 	int ret = 0;
 
 	mutex_lock(&isp->lock);
@@ -1671,7 +1682,7 @@ static int isp_get(struct t8010_isp *isp, unsigned int mb)
 	if (!isp->booted) {
 		if (!isp->powered)
 			ret = isp_power_on(isp);
-		isp->boot_mb = max(mb, WIN_MB);
+		isp->boot_mb = need_mb;
 		if (!ret)
 			ret = isp_boot(isp, isp->fw_default);
 		if (ret && !isp->users && !isp->vbufs)
@@ -2631,13 +2642,27 @@ static int isp_queue_setup(struct vb2_queue *q, unsigned int *nbuffers, unsigned
 {
 	struct isp_video *v = vb2_get_drv_priv(q);
 	struct t8010_isp *isp = v->isp;
-	unsigned long size = PAGE_ALIGN(v->fmt.sizeimage), avail, max, reserve;
+	unsigned long fmt_size = PAGE_ALIGN(v->fmt.sizeimage);
+	unsigned long buf_size, avail, max, reserve;
+	unsigned int existing = vb2_get_num_buffers(q);
+	unsigned int min_req = max(2U, q->min_reqbufs_allocation);
 	int ret;
 
 	if (*nplanes && sizes[0] < v->fmt.sizeimage)
 		return -EINVAL;
+	buf_size = PAGE_ALIGN((unsigned long)(*nplanes ? sizes[0] : v->fmt.sizeimage));
 	if (!v->has_ref) {
-		ret = isp_get(isp, v->mode->win_mb);
+		unsigned int win_mb = v->mode->win_mb;
+
+		if (isp_yuyv(v->fmt.pixelformat) && win_mb > WIN_MB) {
+			unsigned long nv12 = PAGE_ALIGN((unsigned long)v->fmt.width *
+							v->fmt.height * 3 / 2);
+
+			if (fmt_size > nv12)
+				win_mb += ALIGN(DIV_ROUND_UP((SPARE_BUFS + min_req) *
+							     (fmt_size - nv12), SZ_1M), 16);
+		}
+		ret = isp_get(isp, win_mb);
 		if (ret)
 			return ret;
 		v->has_ref = true;
@@ -2649,13 +2674,24 @@ static int isp_queue_setup(struct vb2_queue *q, unsigned int *nbuffers, unsigned
 	 * leave room for the raw buffers the firmware asks for at the start (a
 	 * failed allocation hangs it) and for the spare frame buffer
 	 */
-	reserve = ((unsigned long)v->mode->raw_mb << 20) + SPARE_BUFS * size;
-	max = avail > reserve ? (avail - reserve) / size : 0;
-	max = min_t(unsigned long, max, MAX_FRAMES - min(vb2_get_num_buffers(q), MAX_FRAMES));
-	if (max < 2)
-		return -ENOMEM;
-	*nbuffers = min_t(unsigned long, *nbuffers, max);
-	if (!*nplanes) {
+	reserve = ((unsigned long)v->mode->raw_mb << 20) + SPARE_BUFS * fmt_size;
+	max = avail > reserve ? (avail - reserve) / buf_size : 0;
+	max = min_t(unsigned long, max, MAX_FRAMES - min(existing, MAX_FRAMES));
+	if (*nplanes) {
+		if (max < 1)
+			return -ENOMEM;
+		*nbuffers = min_t(unsigned long, *nbuffers, max);
+	} else if (existing) {
+		/* vb2_core_reqbufs() re-checking a partial allocation */
+		if (existing < min_req || avail < reserve)
+			return -ENOMEM;
+		*nbuffers = min(*nbuffers, existing);
+		*nplanes = 1;
+		sizes[0] = v->fmt.sizeimage;
+	} else {
+		if (max < min_req)
+			return -ENOMEM;
+		*nbuffers = min_t(unsigned long, *nbuffers, max);
 		*nplanes = 1;
 		sizes[0] = v->fmt.sizeimage;
 	}
@@ -3946,6 +3982,8 @@ static int isp_probe(struct platform_device *pdev)
 	if (!isp->refclk)
 		return -ENOMEM;
 
+	if (WARN_ON(isp->soc->n_rails > ARRAY_SIZE(isp->rails)))
+		return -EINVAL;
 	for (i = 0; i < isp->soc->n_rails; i++)
 		isp->rails[i].supply = isp->soc->rails[i];
 	ret = devm_regulator_bulk_get(dev, isp->soc->n_rails, isp->rails);
@@ -3978,6 +4016,10 @@ static int isp_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	isp->irq = platform_get_irq(pdev, 0);
+	if (isp->irq < 0)
+		return isp->irq;
+
 	isp->dbg = debugfs_create_dir(isp->soc->name, NULL);
 	debugfs_create_file("power", 0200, isp->dbg, isp, &isp_power_fops);
 	debugfs_create_file("boot", 0200, isp->dbg, isp, &isp_boot_fops);
@@ -3989,9 +4031,6 @@ static int isp_probe(struct platform_device *pdev)
 	debugfs_create_file("frame", 0400, isp->dbg, isp, &isp_frame_fops);
 	debugfs_create_file("setfile", 0200, isp->dbg, isp, &isp_setfile_fops);
 
-	isp->irq = platform_get_irq(pdev, 0);
-	if (isp->irq < 0)
-		return isp->irq;
 	ret = devm_request_threaded_irq(dev, isp->irq, NULL, isp_irq_thread,
 					IRQF_ONESHOT | IRQF_NO_AUTOEN, dev_name(dev), isp);
 	if (ret)
@@ -4117,6 +4156,34 @@ static const struct isp_soc isp_t8010 = {
 	.torch_max = 255,
 };
 
+static const char * const isp_t8011_rails[] = {
+	"cam-avdd", "cam-avdd2", "cam0", "cam1", "focus", "sphere-svdd",
+};
+
+static const struct isp_soc isp_t8011 = {
+	.name = "t8011-isp",
+	.fw_name = "apple/isp-t8011.bin",
+	.fw_size = 0x600000,
+	.lo_end = 0x28000,		/* first window: 0..0x28000 */
+	.hi_start = 0x30000,		/* second window: 0x30000..0x140000 */
+	.pmu_gates = isp_t8010_pmu_gates,
+	.n_pmu_gates = ARRAY_SIZE(isp_t8010_pmu_gates),
+	.pmu_busy = { 0x1c, 0x28 },
+	.n_refclk = 3,
+	.refclk_en = true,
+	.refclk_cfg = REFCLK_CFG,
+	.rails = isp_t8011_rails,
+	.n_rails = ARRAY_SIZE(isp_t8011_rails),
+	.version = 7,
+	.model = "T8011",
+	.cams = isp_t8010_cams,
+	.n_cams = ARRAY_SIZE(isp_t8010_cams),
+	/* Thaos allocates a 68 MB extra heap (111 MB total at boot). */
+	.win_pad_mb = 32,
+	.controls = true,
+	.torch_max = 255,
+};
+
 /* the A8's layout: 0x24-0x40 and 0x48-0x64, busy at 0x44 and 0x68 */
 static const u16 isp_s8000_pmu_gates[] = {
 	0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x40,
@@ -4170,6 +4237,7 @@ static const struct isp_soc isp_s8000 = {
 
 static const struct of_device_id isp_of_match[] = {
 	{ .compatible = "apple,t8010-isp", .data = &isp_t8010 },
+	{ .compatible = "apple,t8011-isp", .data = &isp_t8011 },
 	{ .compatible = "apple,s8000-isp", .data = &isp_s8000 },
 	{}
 };
