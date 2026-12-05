@@ -113,6 +113,8 @@ struct tristar_chip_info {
 static const struct tristar_chip_info tristar_d2365_chip;
 static const struct tristar_chip_info tristar_d2355_chip;
 
+#define TRISTAR_PLUG_EVENTS_MAX		2
+
 struct tristar_pmic {
 	const struct tristar_chip_info *chip;
 	u8 connected;		/* status bank: connection state */
@@ -122,7 +124,9 @@ struct tristar_pmic {
 	u8 adc_start;		/* written to the ADC bank to start a conversion */
 	u8 adc_result;		/* ADC bank: two result bytes */
 	bool adc_rearm;		/* clear the start bit and latch after a read */
-	unsigned int plug_event; /* the event that latches on plug and unplug */
+	/* Events that latch on plug and unplug; all must be armed for sleep wake. */
+	unsigned int plug_events[TRISTAR_PLUG_EVENTS_MAX];
+	unsigned int nplug_events;
 };
 
 /* D2365 (iPad 5, iPad 6), from iOS 16 AppleD2365PMUPowerSource */
@@ -134,7 +138,8 @@ static const struct tristar_pmic tristar_d2365 = {
 	.input_limit = 0x03,
 	.adc_start = 0x01,
 	.adc_result = 0x01,
-	.plug_event = 72,
+	.plug_events = { 72 },
+	.nplug_events = 1,
 };
 
 /*
@@ -153,7 +158,8 @@ static const struct tristar_pmic tristar_d2207 = {
 	.adc_start = TRISTAR_CHG_ADC_START | 6,
 	.adc_result = 0x02,
 	.adc_rearm = true,
-	.plug_event = 0,
+	.plug_events = { 0 },
+	.nplug_events = 1,
 };
 
 /*
@@ -176,15 +182,20 @@ static const struct tristar_pmic tristar_d2089 = {
 	.adc_start = TRISTAR_CHG_ADC_START | 6,
 	.adc_result = 0x02,
 	.adc_rearm = true,
-	.plug_event = 0,
+	.plug_events = { 0 },
+	.nplug_events = 1,
 };
 
-/* D2355 reads connection state via its own status callback and a companion ADC. */
+/*
+ * D2355 reads connection state via its own status callback and a companion ADC.
+ * Events 40 and 42 (status byte 0x85 bits 0 and 2) latch on USB plug and unplug.
+ */
 static const struct tristar_pmic tristar_d2355 = {
 	.chip = &tristar_d2355_chip,
 	.adc_start = 1,
 	.adc_result = 1,
-	.plug_event = 72,
+	.plug_events = { 40, 42 },
+	.nplug_events = 2,
 };
 
 /* Interrupts: the PMU line, ADC completion, then the source-change events. */
@@ -269,8 +280,9 @@ struct tristar_charger {
 	struct completion adc_done;
 	int irqs[TRISTAR_IRQS_MAX];
 	unsigned int nirqs;
-	int plug_irq;			/* wakes the system, 0 without one */
-	bool plug_irq_wake_armed;
+	int plug_irqs[TRISTAR_PLUG_EVENTS_MAX]; /* wake the system */
+	unsigned int nplug_irqs;
+	unsigned int plug_irqs_wake_armed;
 	const struct tristar_pmic *pmic;
 	u32 status_base;
 	u32 control_base;
@@ -401,6 +413,15 @@ static int tristar_set_code(struct tristar_charger *chg, unsigned int code)
 		ret = -EIO;
 	if (!ret)
 		WRITE_ONCE(chg->code, code);
+	return ret;
+}
+
+static int tristar_set_handoff(struct tristar_charger *chg)
+{
+	int ret = tristar_set_code(chg, chg->chip->handoff_code);
+
+	if (ret && chg->chip->handoff_code && chg->chip->strict_limit_errors)
+		ret = tristar_set_code(chg, 0);
 	return ret;
 }
 
@@ -1433,7 +1454,7 @@ static void tristar_poll(struct work_struct *work)
 			chg->sag_seen = false;
 			chg->usb_ma = 0;
 			chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-			if (tristar_set_code(chg, chg->chip->handoff_code))
+			if (tristar_set_handoff(chg))
 				dev_crit(chg->dev, "Handoff write failed; input limit unverified\n");
 			dev_dbg(chg->dev, "disconnected\n");
 		}
@@ -1809,7 +1830,7 @@ static void tristar_stop(struct tristar_charger *chg, const char *reason)
 	cancel_delayed_work_sync(&chg->poll_work);
 	tristar_accessory_stop(chg->acc);
 	mutex_lock(&chg->lock);
-	if (tristar_set_code(chg, chg->chip->handoff_code))
+	if (tristar_set_handoff(chg))
 		dev_crit(chg->dev, "%s: handoff restore failed\n", reason);
 	/* Without this driver nothing holds USB data off. */
 	tristar_set_usb(chg, true);
@@ -1833,10 +1854,36 @@ static void tristar_abort_probe(void *data)
 	mutex_unlock(&chg->lock);
 	cancel_delayed_work_sync(&chg->poll_work);
 	mutex_lock(&chg->lock);
-	if (tristar_set_code(chg, chg->chip->handoff_code))
+	if (tristar_set_handoff(chg))
 		dev_crit(chg->dev, "probe failure: input handoff failed\n");
 	tristar_set_usb(chg, true);
 	mutex_unlock(&chg->lock);
+}
+
+static void tristar_disable_wakeup(void *data)
+{
+	device_init_wakeup(data, false);
+}
+
+static bool tristar_is_plug_event(const struct tristar_pmic *pmic,
+				  irq_hw_number_t hwirq)
+{
+	unsigned int i;
+
+	for (i = 0; i < pmic->nplug_events; i++)
+		if (pmic->plug_events[i] == hwirq)
+			return true;
+	return false;
+}
+
+static bool tristar_has_plug_irq(const struct tristar_charger *chg, int irq)
+{
+	unsigned int i;
+
+	for (i = 0; i < chg->nplug_irqs; i++)
+		if (chg->plug_irqs[i] == irq)
+			return true;
+	return false;
 }
 
 static int tristar_probe(struct platform_device *pdev)
@@ -1930,8 +1977,11 @@ static int tristar_probe(struct platform_device *pdev)
 		if (chg->irqs[i] < 0)
 			return chg->irqs[i];
 		if (i >= TRISTAR_IRQ_SOURCE &&
-		    irqd_to_hwirq(irq_get_irq_data(chg->irqs[i])) == chg->pmic->plug_event)
-			chg->plug_irq = chg->irqs[i];
+		    tristar_is_plug_event(chg->pmic,
+					  irqd_to_hwirq(irq_get_irq_data(chg->irqs[i]))) &&
+		    !tristar_has_plug_irq(chg, chg->irqs[i]) &&
+		    chg->nplug_irqs < ARRAY_SIZE(chg->plug_irqs))
+			chg->plug_irqs[chg->nplug_irqs++] = chg->irqs[i];
 	}
 
 	ret = devm_mutex_init(dev, &chg->lock);
@@ -1988,8 +2038,11 @@ static int tristar_probe(struct platform_device *pdev)
 		return ret;
 	chg->probe_ready = true;
 
-	if (chg->plug_irq) {
+	if (chg->nplug_irqs) {
 		ret = device_init_wakeup(dev, true);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, tristar_disable_wakeup, dev);
 		if (ret)
 			return ret;
 	}
@@ -2065,38 +2118,48 @@ static void tristar_complete(struct device *dev)
  * has until it is identified again on resume. The poll work is frozen by
  * now, so waiting for either would wait forever.
  */
+static void tristar_disarm_plug_wake(struct tristar_charger *chg)
+{
+	while (chg->plug_irqs_wake_armed)
+		disable_irq_wake(chg->plug_irqs[--chg->plug_irqs_wake_armed]);
+}
+
 static int tristar_suspend(struct device *dev)
 {
 	struct tristar_charger *chg = dev_get_drvdata(dev);
+	unsigned int i;
 	bool keep;
 	int wake_ret;
 	int ret = 0;
 
-	if (chg->plug_irq && device_may_wakeup(dev)) {
-		wake_ret = enable_irq_wake(chg->plug_irq);
-		if (!wake_ret)
-			chg->plug_irq_wake_armed = true;
-		else
-			dev_warn(dev, "cannot wake on plug events: %d\n", wake_ret);
+	if (chg->nplug_irqs && device_may_wakeup(dev)) {
+		for (i = 0; i < chg->nplug_irqs; i++) {
+			wake_ret = enable_irq_wake(chg->plug_irqs[i]);
+			if (wake_ret) {
+				dev_warn(dev, "cannot wake on plug events: %d\n", wake_ret);
+				tristar_disarm_plug_wake(chg);
+				break;
+			}
+			chg->plug_irqs_wake_armed++;
+		}
 	}
 
 	mutex_lock(&chg->lock);
-	keep = chg->plug_irq_wake_armed && chg->present &&
+	keep = chg->pmic->nplug_events &&
+	       chg->plug_irqs_wake_armed == chg->pmic->nplug_events &&
+	       chg->present &&
 	       (chg->phase == TRISTAR_RAMPING || chg->phase == TRISTAR_CHARGING);
 	chg->stopping = true;
 	if (!keep) {
 		chg->present = false;
 		chg->phase = TRISTAR_EMPTY;
-		ret = tristar_set_code(chg, chg->chip->handoff_code);
+		ret = tristar_set_handoff(chg);
 		if (ret)
 			chg->stopping = false;
 	}
 	mutex_unlock(&chg->lock);
 	if (ret) {
-		if (chg->plug_irq_wake_armed) {
-			disable_irq_wake(chg->plug_irq);
-			chg->plug_irq_wake_armed = false;
-		}
+		tristar_disarm_plug_wake(chg);
 		return ret;
 	}
 	cancel_delayed_work_sync(&chg->poll_work);
@@ -2109,10 +2172,7 @@ static int tristar_resume(struct device *dev)
 {
 	struct tristar_charger *chg = dev_get_drvdata(dev);
 
-	if (chg->plug_irq_wake_armed) {
-		disable_irq_wake(chg->plug_irq);
-		chg->plug_irq_wake_armed = false;
-	}
+	tristar_disarm_plug_wake(chg);
 	mutex_lock(&chg->lock);
 	chg->stopping = false;
 	mutex_unlock(&chg->lock);
