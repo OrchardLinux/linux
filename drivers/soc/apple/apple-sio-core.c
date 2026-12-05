@@ -152,6 +152,8 @@ struct apple_sio_hw {
 	/* Region setup commands the firmware takes (NULL: all of them) */
 	const u8 *setup;
 	unsigned int num_setup;
+	/* Commands 2-5 (ep0_spi, ep3_aux) may be rejected by older firmware */
+	bool optional_regions;
 	const struct apple_sio_dma_range *dma_ranges;
 	unsigned int num_dma_ranges;
 };
@@ -217,6 +219,7 @@ struct apple_sio {
 	const u8 *setup;
 	unsigned int num_setup;
 	unsigned int setup_index;
+	bool optional_regions;
 	unsigned int irq_count;
 	unsigned int unmatched_count;
 	u32 last_irq_legacy;
@@ -671,12 +674,20 @@ EXPORT_SYMBOL_GPL(apple_sio_request_async_atomic);
 static void apple_sio_setup_done(void *data, int status, u64 response)
 {
 	struct apple_sio *sio = data;
+	u32 cmd = sio->setup_index < sio->num_setup ?
+		  sio->setup[sio->setup_index] : APPLE_SIO_SETUP_COMMANDS;
 
-	(void)response;
 	if (status) {
-		sio->setup_status = status;
-		complete_all(&sio->setup_done);
-		return;
+		if (status == -EIO && sio->optional_regions &&
+		    cmd >= 2 && cmd <= 5) {
+			dev_dbg(sio->dev,
+				"SmartIO optional region cmd %u rejected (%#llx), skipping\n",
+				cmd, response);
+		} else {
+			sio->setup_status = status;
+			complete_all(&sio->setup_done);
+			return;
+		}
 	}
 
 	sio->setup_index++;
@@ -1081,6 +1092,7 @@ static int apple_sio_probe(struct platform_device *pdev)
 	sio->setup = hw->setup ?: apple_sio_setup_all;
 	sio->num_setup = hw->setup ? hw->num_setup :
 				     ARRAY_SIZE(apple_sio_setup_all);
+	sio->optional_regions = hw->optional_regions;
 
 	irq = platform_get_irq(pdev, APPLE_SIO_RX_IRQ_INDEX);
 	if (irq < 0) {
@@ -1221,25 +1233,32 @@ static const struct apple_sio_hw apple_sio_t8010_hw = {
 	.num_dma_ranges = ARRAY_SIZE(apple_sio_t8010_dma_ranges),
 };
 
-/* MCA0 (headset codec) and MCA3 (speakers), as described by the J81 ADT. */
+/*
+ * MCA0 (headset codec), MCA2 (iPhone 6 Plus N56 speaker), and MCA3
+ * (iPad Air 2 J81 speakers), as described by their ADTs.
+ */
 static const struct apple_sio_dma_range apple_sio_t7000_dma_ranges[] = {
 	{ 0x28, 0x29 },
+	{ 0x2c, 0x2d },
 	{ 0x2e, 0x2f },
 };
 
 static const struct apple_sio_hw apple_sio_t7000_hw = {
 	.regs = &apple_sio_regs_v1,
+	.optional_regions = true,
 	.dma_ranges = apple_sio_t7000_dma_ranges,
 	.num_dma_ranges = ARRAY_SIZE(apple_sio_t7000_dma_ranges),
 };
 
 /*
- * MCA0, the codec's link, as described by the J72 ADT, and MCA1 TX, the
- * iPad mini 2's (J85) speaker link, as its ADT describes it
+ * MCA0, the codec's link, as described by the J72 ADT, MCA1 TX, the
+ * iPad mini 2's (J85) speaker link, as its ADT describes it, and MCA2 TX,
+ * the iPhone 5s's (N51) speaker link
  */
 static const struct apple_sio_dma_range apple_sio_s5l8960x_dma_ranges[] = {
 	{ 0x28, 0x29 },
 	{ 0x2a, 0x2a },
+	{ 0x2c, 0x2c },
 };
 
 /*
