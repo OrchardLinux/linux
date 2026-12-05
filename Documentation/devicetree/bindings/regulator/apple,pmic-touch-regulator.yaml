@@ -30,6 +30,9 @@ properties:
       - apple,adelyn-cam0-regulator
       - apple,adelyn-touch-core-regulator
       - apple,amber-touch-core-regulator
+      - apple,angel-cam-avdd-regulator
+      - apple,angel-cam-focus-regulator
+      - apple,angel-cam0-regulator
       - apple,angel-touch-analog-regulator
       - apple,antigua-cam-avdd-regulator
       - apple,antigua-cam0-regulator
