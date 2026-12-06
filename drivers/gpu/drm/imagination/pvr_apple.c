@@ -2363,6 +2363,7 @@ int pvr_apple_reset(struct pvr_device *pvr_dev)
 			msleep(apple->chip->gate_off_ms);
 			return 0;
 		}
+		msleep(apple->chip->gate_off_ms);
 		mutex_lock(&apple->submit_lock);
 	}
 	err = READ_ONCE(apple->stopping) ? -ENODEV :
