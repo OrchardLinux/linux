@@ -197,3 +197,22 @@
 	apple,always-on;
 	apple,manual-pm;
 };
+
+/*
+ * Apple H6ISP camera subsystem (rear 8 MP + front 1.2 MP).
+ * Wiring from ADT /arm-io/isp and /arm-io/dart-isp.
+ */
+&isp_dart {
+	status = "okay";
+};
+
+&isp {
+	pinctrl-0 = <&isp_pins>;
+	pinctrl-names = "default";
+	cam-avdd-gpios = <&pinctrl 198 GPIO_ACTIVE_HIGH>;
+	sensor0-shutdown-gpios = <&pinctrl 190 GPIO_ACTIVE_HIGH>;
+	sensor1-shutdown-gpios = <&pinctrl 196 GPIO_ACTIVE_HIGH>;
+	torch-gpios = <&pinctrl 8 GPIO_ACTIVE_HIGH>;
+	apple,sensor-type = <0x2a>;
+	status = "okay";
+};

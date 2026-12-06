@@ -206,6 +206,36 @@
 			status = "disabled";
 		};
 
+		isp_dart: iommu@205b22000 {
+			compatible = "apple,t7000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x05b22000 0x0 0x2000>,
+			      <0x2 0x05b24000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 95 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart";
+			power-domains = <&ps_isp>;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "disabled";
+		};
+
+		isp: isp@205b00000 {
+			compatible = "apple,t7000-h6isp", "apple,s5l8960x-h6isp";
+			reg = <0x2 0x05b00000 0x0 0x500000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 91 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 92 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 93 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 94 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp>, <&ps_ispsens0>, <&ps_ispsens1>;
+			power-domain-names = "isp", "sens0", "sens1";
+			iommus = <&isp_dart 0>;
+			status = "disabled";
+		};
+
 		cpufreq: performance-controller@202220000 {
 			compatible = "apple,t7000-cluster-cpufreq", "apple,s5l8960x-cluster-cpufreq";
 			reg = <0x2 0x02220000 0 0x1000>;
@@ -509,6 +539,12 @@
 
 			uart5_pins: uart5-pins {
 				pinmux = <APPLE_PINMUX(57, 1)>;
+			};
+
+			isp_pins: isp-pins {
+				/* sensor_extclk (191) and sensor_extclk2 (197) ISP_REF0/1 clocks */
+				pinmux = <APPLE_PINMUX(191, 1)>,
+					 <APPLE_PINMUX(197, 1)>;
 			};
 		};
 
