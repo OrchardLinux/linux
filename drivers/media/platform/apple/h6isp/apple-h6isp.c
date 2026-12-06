@@ -486,6 +486,16 @@ static void h6isp_pool_reset(struct h6isp_dev *isp)
 	mutex_unlock(&isp->pool_lock);
 }
 
+static void h6isp_drain_buf_h2t(struct h6isp_dev *isp)
+{
+	u32 arg0, arg1, arg2;
+
+	if (!isp->ch_buf_h2t)
+		return;
+	while (h6isp_ring_pop(isp->ch_buf_h2t, &arg0, &arg1, &arg2) == 0)
+		;
+}
+
 static int h6isp_submit_slot(struct h6isp_cam *cam, unsigned int slot)
 {
 	struct h6isp_dev *isp = cam->isp;
@@ -496,6 +506,8 @@ static int h6isp_submit_slot(struct h6isp_cam *cam, unsigned int slot)
 
 	if (!isp->ch_buf_h2t || !cam->slot_off[slot] || !cam->preview_pool_id)
 		return -EINVAL;
+
+	h6isp_drain_buf_h2t(isp);
 
 	memset(pkt, 0, sizeof(*pkt));
 	pkt->msg_type = cpu_to_le32(1);
@@ -519,6 +531,8 @@ static int h6isp_submit_meta(struct h6isp_cam *cam, unsigned int slot)
 
 	if (!isp->ch_buf_h2t || !cam->meta_off[slot] || !cam->meta_pool_id)
 		return -EINVAL;
+
+	h6isp_drain_buf_h2t(isp);
 
 	memset(pkt, 0, sizeof(*pkt));
 	pkt->msg_type = cpu_to_le32(1);
@@ -686,6 +700,8 @@ static irqreturn_t h6isp_irq_thread(int irq, void *data)
 		h6isp_handle_terminal(isp);
 	if (isp->ch_sharedmalloc)
 		h6isp_handle_sharedmalloc(isp);
+	if (isp->ch_buf_h2t)
+		h6isp_drain_buf_h2t(isp);
 	if (isp->ch_buf_t2h)
 		h6isp_handle_buf_t2h(isp);
 	if (isp->ch_io_t2h)
@@ -1486,6 +1502,7 @@ static const struct v4l2_ioctl_ops h6isp_ioctl_ops = {
 	.vidioc_querybuf = vb2_ioctl_querybuf,
 	.vidioc_qbuf = vb2_ioctl_qbuf,
 	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+	.vidioc_create_bufs = vb2_ioctl_create_bufs,
 	.vidioc_streamon = vb2_ioctl_streamon,
 	.vidioc_streamoff = vb2_ioctl_streamoff,
 };
