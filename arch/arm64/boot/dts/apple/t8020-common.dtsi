@@ -78,3 +78,21 @@
 	apple,always-on;
 	apple,manual-pm;
 };
+
+/*
+ * USB device mode over sleep: iBoot sets up the USB complex and nothing
+ * restores it once these go off (apple-usbcomplex does not know the A12
+ * yet), so after s2idle the gadget, SSH and the serial console stayed
+ * gone until a reboot. Keep them on until a driver restores them.
+ */
+&ps_usb {
+	apple,always-on;
+};
+
+&ps_usbctlreg {
+	apple,always-on;
+};
+
+&ps_usb2dev {
+	apple,always-on;
+};
