@@ -325,6 +325,12 @@ static const struct apple_pmic_rtc_regs calpe_regs = {
 static const struct of_device_id apple_pmic_id_table[] = {
 	{ .compatible = "apple,adi-pmic-rtc", .data = &adi_regs },
 	{ .compatible = "apple,amber-pmic-rtc", .data = &amber_regs },
+	/*
+	 * D2207 (Arabela): iOS 15.8 AppleD2207PMU programs the alarm as
+	 * AppleD2186PMU does, at the same registers, and unmasks the same
+	 * PMU event 0x58 after arming it.
+	 */
+	{ .compatible = "apple,arabela-pmic-rtc", .data = &adi_regs },
 	{ .compatible = "apple,antigua-pmic-rtc", .data = &antigua_regs },
 	{ .compatible = "apple,calpe-pmic-rtc", .data = &calpe_regs },
 	{ },
