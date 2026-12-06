@@ -252,6 +252,10 @@
 			reg = <0x5c0 0x10>;
 			nvmem-cells = <&rtc_offset>;
 			nvmem-cell-names = "rtc_offset";
+			/* PMU event 88, the alarm; iOS AppleD2207PMU unmasks it after arming. */
+			interrupt-parent = <&pmu_gpio>;
+			interrupts = <88 IRQ_TYPE_EDGE_RISING>;
+			wakeup-source;
 		};
 
 		pmic_bl: backlight@600 {
