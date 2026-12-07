@@ -1095,6 +1095,8 @@
 				  <&tempsensor 3>, <&tempsensor 4>, <&tempsensor 5>;
 		apple,cpu = <&cpu0>;
 		apple,gpu = <&gpu>;
+		apple,gpu-max-power-mw = <5160>;
+		apple,failsafe-target-millicelsius = <100000>;
 		apple,target-millicelsius = <100000>;	/* alarm-temp */
 		apple,release-millicelsius = <80000>;	/* loop-release-temp */
 		apple,loop-interval-ms = <10>;		/* loop-interval */
