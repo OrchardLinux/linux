@@ -259,6 +259,10 @@ struct pvr_apple {
 	struct pvr_apple_stat irq_recheck_to_signal_us;
 
 	ktime_t stat_since;
+#define PVR_APPLE_LOAD_WINDOWS_MAX 32
+	u16 load_hist[PVR_APPLE_LOAD_WINDOWS_MAX];
+	u8 load_pos;
+	u16 load_peak_permille;
 
 	/* Backs GPU VA 0 in userspace VMs: the end-of-render writes there */
 	struct pvr_gem_object *zero_obj;

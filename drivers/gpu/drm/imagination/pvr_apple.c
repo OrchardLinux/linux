@@ -129,6 +129,11 @@ struct pvr_apple_vm_scenes {
 
 static void pvr_apple_gate_work(struct work_struct *work);
 
+static unsigned int pvr_apple_devfreq_hold_windows;
+module_param_named(apple_devfreq_hold_windows, pvr_apple_devfreq_hold_windows, uint, 0644);
+MODULE_PARM_DESC(apple_devfreq_hold_windows,
+		 "Apple: report the peak busy share over the last N 20 ms devfreq windows so 30 fps frame gaps do not step the GPU clock down (0 = off, max 32, suggested 8 = 160 ms)");
+
 static struct pvr_apple *to_apple(struct pvr_device *pvr_dev)
 {
 	return pvr_dev->apple;
@@ -247,7 +252,9 @@ static int pvr_apple_devfreq_status(struct device *dev, struct devfreq_dev_statu
 	struct pvr_apple *apple = pvr_apple_from_dev(dev);
 	ktime_t now = ktime_get();
 	unsigned long flags;
-	u64 busy;
+	unsigned int windows;
+	u64 busy, total;
+	u16 permille, peak;
 
 	spin_lock_irqsave(&apple->fence_lock, flags);
 	busy = apple->busy_ns;
@@ -258,9 +265,30 @@ static int pvr_apple_devfreq_status(struct device *dev, struct devfreq_dev_statu
 	apple->busy_ns = 0;
 	spin_unlock_irqrestore(&apple->fence_lock, flags);
 
-	status->busy_time = busy;
-	status->total_time = ktime_to_ns(ktime_sub(now, apple->stat_since));
+	total = ktime_to_ns(ktime_sub(now, apple->stat_since));
 	apple->stat_since = now;
+	permille = total ? min_t(u64, div64_u64(min(busy, total) * 1000u, total), 1000u) : 0;
+	apple->load_hist[apple->load_pos] = permille;
+	apple->load_pos = (apple->load_pos + 1) % PVR_APPLE_LOAD_WINDOWS_MAX;
+
+	windows = min_t(unsigned int, READ_ONCE(pvr_apple_devfreq_hold_windows),
+			PVR_APPLE_LOAD_WINDOWS_MAX);
+	peak = permille;
+	if (windows > 1) {
+		unsigned int i;
+
+		for (i = 1; i < windows; i++) {
+			unsigned int idx = (apple->load_pos + PVR_APPLE_LOAD_WINDOWS_MAX - 1 - i) %
+					   PVR_APPLE_LOAD_WINDOWS_MAX;
+
+			peak = max(peak, apple->load_hist[idx]);
+		}
+		busy = div64_u64(total * peak, 1000u);
+	}
+	WRITE_ONCE(apple->load_peak_permille, peak);
+
+	status->busy_time = busy;
+	status->total_time = total;
 	status->current_frequency = apple->devfreq ? apple->devfreq->previous_freq : 0;
 	return 0;
 }
@@ -325,6 +353,9 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 
 	profile.initial_freq = freq;
 	apple->stat_since = ktime_get();
+	memset(apple->load_hist, 0, sizeof(apple->load_hist));
+	apple->load_pos = 0;
+	WRITE_ONCE(apple->load_peak_permille, 0);
 	apple->devfreq = devm_devfreq_add_device(dev, &profile, DEVFREQ_GOV_SIMPLE_ONDEMAND,
 						 &pvr_apple_ondemand);
 	if (IS_ERR(apple->devfreq)) {
@@ -413,6 +444,9 @@ static void pvr_apple_devfreq_resume(struct pvr_apple *apple)
 {
 	mutex_lock(&apple->devfreq_lock);
 	if (apple->devfreq && apple->devfreq_suspended) {
+		memset(apple->load_hist, 0, sizeof(apple->load_hist));
+		apple->load_pos = 0;
+		WRITE_ONCE(apple->load_peak_permille, 0);
 		devfreq_resume_device(apple->devfreq);
 		WRITE_ONCE(apple->devfreq_suspended, false);
 	}
@@ -911,6 +945,10 @@ static int pvr_apple_jobs_show(struct seq_file *s, void *unused)
 		   fair_engaged ? "" : " (never used)",
 		   READ_ONCE(pvr_apple_fair_tripped) ? " TRIPPED: arm order" : "",
 		   fair_waits, fair_yields, fair_switches, fair_input_waits, fair_unpaired, fair_trips);
+	seq_printf(s, "devfreq_hold windows %u peak_permille %u\n",
+		   min_t(unsigned int, READ_ONCE(pvr_apple_devfreq_hold_windows),
+			 PVR_APPLE_LOAD_WINDOWS_MAX),
+		   READ_ONCE(apple->load_peak_permille));
 	pvr_apple_stat_show(s, "irq_recheck_to_signal_us", &irq_recheck_to_signal_us);
 	pvr_apple_stat_show(s, "irq_to_check_us", &irq_to_check_us);
 
