@@ -532,6 +532,19 @@ config APPLE_S8003_THERMAL
 
 	  If built as a module, it will be called apple_s8003_thermal.
 
+config APPLE_DIETEMPCTL
+	tristate "Apple A9 and A10 die temperature controller"
+	depends on APPLE_S8003_THERMAL
+	depends on CPU_FREQ
+	help
+	  The die temperature control loop of the Apple A9 and A10 SoCs, as
+	  iOS runs it: once a die sensor reaches its target (100 C), one
+	  proportional-integral loop holds the hottest sensor there by
+	  limiting the CPU frequency and the GPU together, every 10 ms,
+	  until the die has cooled below the release temperature (80 C).
+
+	  If built as a module, it will be called apple_dietempctl.
+
 config LOONGSON2_THERMAL
 	tristate "Loongson-2 SoC series thermal driver"
 	depends on LOONGARCH || COMPILE_TEST
