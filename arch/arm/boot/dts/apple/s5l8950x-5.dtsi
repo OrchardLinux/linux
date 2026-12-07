@@ -365,6 +365,8 @@
 		compatible = "apple,n42-z2-multitouch";
 		reg = <0>;
 		spi-max-frequency = <5000000>;
+		spi-cs-setup-delay-ns = <10000>;
+		spi-cs-hold-delay-ns = <10000>;
 		generation = <1>;
 		firmware-name = "apple/z2-n42.bin";
 		apple,fll-mval = <0x17d3>;
@@ -404,6 +406,35 @@
 
 /* The bq27540 gas gauge on UART5's HDQ (live ADT uart5/gas-gauge). */
 &hdq {
+	status = "okay";
+};
+
+/*
+ * SanDisk 1Xnm64GeX2 PPN 1.5.5, 2 buses x 2 CAUs x 1056 blocks (12H321
+ * ADT flash-controller0/disk), driven read-only.  The boot chain lives in
+ * the same NAND (boot-from-nand 1), so nothing may write it blindly.
+ */
+&fmi0_ps {
+	status = "okay";
+};
+
+&fmi0_bch_ps {
+	status = "okay";
+};
+
+&fmi1_ps {
+	status = "okay";
+};
+
+&fmi1_bch_ps {
+	status = "okay";
+};
+
+&fmi_dll_ps {
+	status = "okay";
+};
+
+&nand {
 	status = "okay";
 };
 
