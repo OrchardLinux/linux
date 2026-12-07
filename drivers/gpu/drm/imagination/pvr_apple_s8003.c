@@ -2116,15 +2116,15 @@ static int pvr_apple_s8003_vm_init(struct pvr_apple *apple, struct pvr_vm_contex
  * second: a VM with a second set takes one on demand, as the second, so a
  * deep VM never costs another VM its first scene.
  */
-static unsigned int s8003_pm_scenes = 2;
+static unsigned int s8003_pm_scenes = 4;
 module_param_named(apple_pm_scenes, s8003_pm_scenes, uint, 0644);
 MODULE_PARM_DESC(apple_pm_scenes,
-		 "Apple A9: PM sets (scenes in the firmware) one VM may hold, 2 to 4 (default 2)");
+		 "Apple A9: PM sets (scenes in the firmware) one VM may hold, 2 to 4 (default 4)");
 
-static unsigned int s8003_records = 2;
+static unsigned int s8003_records = 4;
 module_param_named(apple_records, s8003_records, uint, 0644);
 MODULE_PARM_DESC(apple_records,
-		 "Apple A9: record slots per render channel, 2 to 4: jobs of one engine the firmware may hold; taken at the next firmware start (default 2)");
+		 "Apple A9: record slots per render channel, 2 to 4: jobs of one engine the firmware may hold; taken at the next firmware start (default 4); keep it >= apple_pm_scenes");
 
 static bool s8003_pm_idle(struct pvr_apple *apple, const struct s8003_pm *pm);
 
