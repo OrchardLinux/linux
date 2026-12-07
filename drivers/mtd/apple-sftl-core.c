@@ -86,6 +86,7 @@ struct sftl_geometry {
 					 * the device: it is read-only, while a 64 GB
 					 * checkpoint would persist a wrong acceptance.
 					 */
+	bool equal_sequences;	/* replay a record that repeats the previous sequence */
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -161,11 +162,33 @@ static const struct sftl_geometry sftl_64gb_8k = {
 	.older_epoch_subtype1 = true,
 };
 
+/*
+ * iPhone 5 (N42) 16 GB SanDisk PPN, 12H321 on the media: the P105 16 GB
+ * layout (same 12H321 FTL) with 1056 instead of 1064 blocks
+ * per CAU. Read-only. Only buses, caus, blocks and pages are measured
+ * (live ADT flash-controller0/disk). subblocks, vfl_first, bootstrap and
+ * lpages are NOT measured: they assume the P105 tail (two VFL blocks at
+ * the top, seven blocks between them and the last superblock) moves down
+ * with the block count and that the exported size is the same 16 GB. The
+ * loader checks each against the media (VFL header +12/+14, member list,
+ * context cursor) and refuses on a mismatch, logging the media's value.
+ */
+static const struct sftl_geometry sftl_16gb_n42 = {
+	.lpp = 4,
+	.buses = 2, .caus = 2, .lanes = 4, .blocks = 1056, .pages = 256,
+	.subblocks = 1046, .vfl_pages = 128, .vfl_first = 1054,
+	.bootstrap = { 1055, 1054 }, .nr_bootstrap = 2,
+	.map_batch = 16,
+	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
+	.equal_sequences = true,
+};
+
 static const struct sftl_geometry *const sftl_geometries[] = {
 	&sftl_64gb,
 	&sftl_16gb,
 	&sftl_32gb,
 	&sftl_64gb_8k,
+	&sftl_16gb_n42,
 };
 
 struct sftl_run {
@@ -233,6 +256,7 @@ struct apple_sftl {
 	u8 stage_oob[APPLE_PPN_OOB_SIZE], move_oob[APPLE_PPN_OOB_SIZE];
 	struct mutex lock; /* serializes reads and the shared page buffer */
 	bool failed;
+	u32 nr_equal;	/* journal records that repeated the previous sequence */
 };
 
 static u32 sftl_stride(const struct apple_sftl *sftl)
@@ -577,8 +601,13 @@ static int sftl_vfl_members(struct apple_sftl *sftl)
 		members[i].lane = row[2];
 		if (members[i].block < sftl->geo->vfl_first ||
 		    members[i].block >= sftl->geo->blocks ||
-		    members[i].lane >= sftl->geo->lanes || row[3])
+		    members[i].lane >= sftl->geo->lanes || row[3]) {
+			dev_dbg(sftl->ppn->dev,
+				"VFL member %u: block %u lane %u (%02x), profile expects blocks %u..%u\n",
+				i, members[i].block, members[i].lane, row[3],
+				sftl->geo->vfl_first, sftl->geo->blocks - 1);
 			return -EBADMSG;
+		}
 		for (j = 0; j < i; j++)
 			if (members[j].block == members[i].block && members[j].lane == members[i].lane)
 				return -EBADMSG;
@@ -729,8 +758,14 @@ static int sftl_vfl_load_refs(struct apple_sftl *sftl, struct sftl_vfl_scan *sca
 	 */
 	if (get_unaligned_le16(scan->sample + 10) != 16 ||
 	    get_unaligned_le16(scan->sample + 12) != sftl->geo->subblocks ||
-	    get_unaligned_le16(scan->sample + 14) != sftl->geo->subblocks)
+	    get_unaligned_le16(scan->sample + 14) != sftl->geo->subblocks) {
+		dev_dbg(sftl->ppn->dev,
+			"VFL header +10 %u, FTL superblocks %u, VFL superblocks %u; profile expects 16, %u\n",
+			get_unaligned_le16(scan->sample + 10),
+			get_unaligned_le16(scan->sample + 12),
+			get_unaligned_le16(scan->sample + 14), sftl->geo->subblocks);
 		return -EOPNOTSUPP;
+	}
 	for (lane = 0; lane < sftl->geo->lanes; lane++) {
 		const struct sftl_vfl_slot *table;
 		u16 ref = get_unaligned_le16(scan->sample + 0x200 + 32 * lane);
@@ -1112,6 +1147,9 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 	 */
 	if (cursor != sftl->geo->lpages || !map_records ||
 	    (native && map_records % sftl->geo->map_batch)) {
+		dev_dbg(sftl->ppn->dev,
+			"context covers %u logical pages in %u records (native %d); profile expects %u in batches of %u\n",
+			cursor, map_records, native, sftl->geo->lpages, sftl->geo->map_batch);
 		if (short_range)
 			return -EBADMSG;
 		/* A partial program or a native aggregate that lost its tail does
@@ -1742,6 +1780,45 @@ static bool sftl_context_gap(const struct apple_sftl *sftl, const struct sftl_re
 		(journal->items[low + count - 1].stamp & SFTL_SEQUENCE) == next - 1;
 }
 
+/* The first sequence of the block that holds a record: the order iOS
+ * replays blocks in.
+ */
+static u64 sftl_record_head(const struct apple_sftl *sftl, const u8 *heads,
+			    const struct sftl_record *record)
+{
+	return sftl_sequence(heads + record->address / sftl_stride(sftl) * SFTL_META);
+}
+
+static bool sftl_record_after(const struct apple_sftl *sftl, const u8 *heads,
+			      const struct sftl_record *a, const struct sftl_record *b)
+{
+	u64 head_a = sftl_record_head(sftl, heads, a), head_b = sftl_record_head(sftl, heads, b);
+
+	return head_a > head_b || (head_a == head_b && a->address > b->address);
+}
+
+/*
+ * Records that share a sequence are put in the order iOS replays them:
+ * by the first sequence of their block, then by position in it, so the
+ * later block's record is applied last. sort() is not stable; the runs
+ * are short, so an insertion pass over the sorted array is enough.
+ */
+static void sftl_order_equal(const struct apple_sftl *sftl, const u8 *heads,
+			     struct sftl_records *journal)
+{
+	u32 i, j;
+
+	for (i = 1; i < journal->count; i++) {
+		struct sftl_record record = journal->items[i];
+		u64 sequence = record.stamp & SFTL_SEQUENCE;
+
+		for (j = i; j && (journal->items[j - 1].stamp & SFTL_SEQUENCE) == sequence &&
+			    sftl_record_after(sftl, heads, &journal->items[j - 1], &record); j--)
+			journal->items[j] = journal->items[j - 1];
+		journal->items[j] = record;
+	}
+}
+
 static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_records *journal)
 {
 	u64 floor = sftl->checkpoint_sequence, expected = floor + 1;
@@ -1851,14 +1928,20 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		}
 	}
 	sort(journal->items, journal->count, sizeof(*journal->items), sftl_record_compare, NULL);
+	if (sftl->geo->equal_sequences)
+		sftl_order_equal(sftl, heads, journal);
 	for (i = 0; i < journal->count; i++) {
 		const struct sftl_record *record = &journal->items[i];
+		const struct sftl_record *prev = i ? &journal->items[i - 1] : NULL;
 		u64 sequence = record->stamp & SFTL_SEQUENCE;
 
 		ret = -EBADMSG;
 		if (sequence == expected + sftl->lpp && sftl_take_torn(sftl, expected - 1))
 			expected = sequence;
-		if (sequence != expected++)
+		if (sftl->geo->equal_sequences && prev &&
+		    sequence == (prev->stamp & SFTL_SEQUENCE))
+			sftl->nr_equal++;
+		else if (sequence != expected++)
 			goto out;
 		/* Context and summary chunks, and padding, map nothing. */
 		if (sftl_kind(record) == 0x1f || sftl_kind(record) == 0x1c ||
