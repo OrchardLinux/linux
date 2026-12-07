@@ -152,11 +152,20 @@ struct pvr_apple {
 	/* The last geometry job pushed: the next fragment job consumes its scene */
 	struct dma_fence *last_geom;
 	/*
-	 * Chips with &pvr_apple_chip.scenes of 2: the fragment job before
-	 * @last_frag, and the VM @last_frag runs in.
+	 * Chips with &pvr_apple_chip.scenes above 1: the fragment jobs before
+	 * @last_frag, latest first, with the VMs they run in, and the VM
+	 * @last_frag runs in.
 	 */
-	struct dma_fence *prev_frag;
+#define PVR_APPLE_FRAG_HIST 3
+	struct dma_fence *frag_hist[PVR_APPLE_FRAG_HIST];
+	const struct pvr_vm_context *frag_hist_vm[PVR_APPLE_FRAG_HIST];
 	const struct pvr_vm_context *last_frag_vm;
+	/*
+	 * Fragment jobs the firmware may hold at once (the chip's record
+	 * slots), at most PVR_APPLE_FRAG_HIST + 1; 0: the chip orders them
+	 * itself. A fragment job waits for the one that many back.
+	 */
+	unsigned int frag_records;
 
 	/*
 	 * Performance state (Fender power state) and its scaling: perf_lock

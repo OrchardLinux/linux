@@ -1787,10 +1787,15 @@ void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence)
 /* No job is ordered after the scenes submitted so far any more */
 static void pvr_apple_forget_scenes(struct pvr_apple *apple)
 {
+	unsigned int i;
+
 	dma_fence_put(apple->last_frag);
 	apple->last_frag = NULL;
-	dma_fence_put(apple->prev_frag);
-	apple->prev_frag = NULL;
+	for (i = 0; i < PVR_APPLE_FRAG_HIST; i++) {
+		dma_fence_put(apple->frag_hist[i]);
+		apple->frag_hist[i] = NULL;
+		apple->frag_hist_vm[i] = NULL;
+	}
 	dma_fence_put(apple->last_geom);
 	apple->last_geom = NULL;
 }
@@ -2190,8 +2195,8 @@ struct dma_fence *pvr_apple_submit_job(struct pvr_job *job)
 int pvr_apple_job_add_deps(struct pvr_job *job)
 {
 	struct pvr_apple *apple = to_apple(job->pvr_dev);
-	struct dma_fence *last, *last_sched = NULL;
-	unsigned int scenes = 1;
+	struct dma_fence *last, *last_sched = NULL, *slot = NULL;
+	unsigned int scenes = 1, records;
 	int err;
 
 	if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY && job->type != DRM_PVR_JOB_TYPE_FRAGMENT)
@@ -2202,9 +2207,28 @@ int pvr_apple_job_add_deps(struct pvr_job *job)
 		scenes = apple->chip->vm_scenes(apple, job->ctx->vm_ctx);
 	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT) {
 		last = apple->last_geom;
+		/*
+		 * Its record slot: the fragment job that many back is done.
+		 * The chip waits for it too when it submits, with its lock
+		 * held; this keeps that wait off the lock.
+		 */
+		records = READ_ONCE(apple->frag_records);
+		if (records >= 2 && records <= PVR_APPLE_FRAG_HIST + 1)
+			slot = dma_fence_get(apple->frag_hist[records - 2]);
 	} else if (apple->chip->scenes > 1 && apple->last_frag_vm == job->ctx->vm_ctx &&
 		   scenes > 1) {
-		last = apple->prev_frag;
+		unsigned int depth = 0;
+
+		/*
+		 * With @scenes scenes this VM may have scenes - 1 in the
+		 * firmware when this one is added: wait for the fragment job
+		 * that many back, or for an earlier VM's last one if that
+		 * comes first.
+		 */
+		while (depth + 2 < scenes && depth + 1 < PVR_APPLE_FRAG_HIST &&
+		       apple->frag_hist[depth] && apple->frag_hist_vm[depth] == job->ctx->vm_ctx)
+			depth++;
+		last = apple->frag_hist[depth];
 		/*
 		 * Keep the previous pair's fragment job scheduled before this
 		 * geometry job runs, even across contexts in the same VM or
@@ -2223,6 +2247,12 @@ int pvr_apple_job_add_deps(struct pvr_job *job)
 	last = dma_fence_get(last);
 	spin_unlock_irq(&apple->fence_lock);
 	err = last ? drm_sched_job_add_dependency(&job->base, last) : 0;
+	if (err) {
+		dma_fence_put(last_sched);
+		dma_fence_put(slot);
+		return err;
+	}
+	err = slot ? drm_sched_job_add_dependency(&job->base, slot) : 0;
 	if (err) {
 		dma_fence_put(last_sched);
 		return err;
@@ -2454,9 +2484,19 @@ void pvr_apple_job_armed(struct pvr_job *job, struct dma_fence *finished)
 	old = *last;
 	*last = dma_fence_get(finished);
 	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT) {
+		if (joint) {
+			struct dma_fence *oldest = apple->frag_hist[PVR_APPLE_FRAG_HIST - 1];
+			unsigned int i;
+
+			for (i = PVR_APPLE_FRAG_HIST - 1; i; i--) {
+				apple->frag_hist[i] = apple->frag_hist[i - 1];
+				apple->frag_hist_vm[i] = apple->frag_hist_vm[i - 1];
+			}
+			apple->frag_hist[0] = old;
+			apple->frag_hist_vm[0] = apple->last_frag_vm;
+			old = oldest;
+		}
 		apple->last_frag_vm = job->ctx->vm_ctx;
-		if (joint)
-			swap(old, apple->prev_frag);
 	}
 	spin_unlock_irq(&apple->fence_lock);
 	dma_fence_put(old);
