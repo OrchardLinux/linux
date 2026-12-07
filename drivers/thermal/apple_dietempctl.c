@@ -56,6 +56,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_opp.h>
 #include <linux/pm_qos.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -116,6 +117,12 @@ struct apple_dtc {
 	unsigned int cpu_nfreqs;
 	u32 cpu_factor;
 	unsigned int cpu_cap;		/* kHz, 0 = none */
+
+	/* GPU: the frequency ceiling of a power cap, a devfreq QoS request */
+	struct device *gpu;
+	struct dev_pm_qos_request gpu_req;
+	unsigned int gpu_pct;
+	s32 gpu_cap;			/* kHz */
 };
 
 static s32 dtc_read_hottest(struct apple_dtc *dtc)
@@ -159,6 +166,48 @@ static unsigned int dtc_cpu_cap(struct apple_dtc *dtc, u32 factor)
 	return cap;
 }
 
+/* Dynamic power at full load, up to a constant: f * V^2 */
+static u64 dtc_opp_power(unsigned long hz, unsigned long uv)
+{
+	u64 mv = uv ? uv / 1000 : 1;
+
+	return (u64)(hz / 1000) * mv * mv;
+}
+
+/*
+ * The fastest GPU operating point whose full-load power is at most @pct
+ * percent of the fastest one's, or the slowest. The GPU driver adds the
+ * operating points when it probes, so they are looked up each time.
+ */
+static s32 dtc_gpu_cap(struct apple_dtc *dtc, unsigned int pct)
+{
+	unsigned long freq = ULONG_MAX, cap = 0;
+	struct dev_pm_opp *opp;
+	u64 budget;
+
+	if (pct >= 100)
+		return PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE;
+
+	opp = dev_pm_opp_find_freq_floor(dtc->gpu, &freq);
+	if (IS_ERR(opp))
+		return PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE;
+	budget = dtc_opp_power(freq, dev_pm_opp_get_voltage(opp)) * pct;
+	dev_pm_opp_put(opp);
+
+	for (freq = 0; ; freq++) {
+		opp = dev_pm_opp_find_freq_ceil(dtc->gpu, &freq);
+		if (IS_ERR(opp))
+			break;
+		if (!cap ||
+		    dtc_opp_power(freq, dev_pm_opp_get_voltage(opp)) * 100 <= budget)
+			cap = freq;
+		dev_pm_opp_put(opp);
+	}
+
+	/* Rounded up, so that devfreq's floor lookup keeps this point */
+	return DIV_ROUND_UP(cap, 1000);
+}
+
 /* applyMitigations: an actuator changes only when its value changes */
 static void dtc_apply(struct apple_dtc *dtc)
 {
@@ -174,6 +223,22 @@ static void dtc_apply(struct apple_dtc *dtc)
 						cap ?: FREQ_QOS_MAX_DEFAULT_VALUE);
 			dtc->cpu_cap = cap;
 			acted = true;
+		}
+	}
+
+	/* AppleDieTempController_setGPUMaxPower_SetMaxGPUUtilization */
+	if (dtc->gpu) {
+		unsigned int pct = (100 * factor) >> 16;
+
+		if (pct != dtc->gpu_pct) {
+			s32 cap = dtc_gpu_cap(dtc, pct);
+
+			dtc->gpu_pct = pct;
+			if (cap != dtc->gpu_cap) {
+				dev_pm_qos_update_request(&dtc->gpu_req, cap);
+				dtc->gpu_cap = cap;
+				acted = true;
+			}
 		}
 	}
 
@@ -271,6 +336,10 @@ static int dtc_status_show(struct seq_file *m, void *unused)
 	if (dtc->cpu_nfreqs)
 		seq_printf(m, "cpu_factor: 0x%x\ncpu_cap_khz: %u\n",
 			   dtc->cpu_factor, dtc->cpu_cap);
+	if (dtc->gpu)
+		seq_printf(m, "gpu_pct: %u\ngpu_cap_khz: %d\n", dtc->gpu_pct,
+			   dtc->gpu_cap == PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE ?
+			   0 : dtc->gpu_cap);
 	mutex_unlock(&dtc->lock);
 
 	return 0;
@@ -396,6 +465,48 @@ static int dtc_get_cpu(struct apple_dtc *dtc)
 	return devm_add_action_or_reset(dev, dtc_cpu_remove, dtc);
 }
 
+static void dtc_gpu_remove(void *data)
+{
+	struct apple_dtc *dtc = data;
+
+	dev_pm_qos_remove_request(&dtc->gpu_req);
+	put_device(dtc->gpu);
+}
+
+static int dtc_get_gpu(struct apple_dtc *dtc)
+{
+	struct device *dev = dtc->dev;
+	struct platform_device *pdev;
+	struct device_node *gpu_np;
+	int ret;
+
+	gpu_np = of_parse_phandle(dev->of_node, "apple,gpu", 0);
+	if (!gpu_np)
+		return 0;
+	if (!of_device_is_available(gpu_np)) {
+		of_node_put(gpu_np);
+		return 0;
+	}
+	pdev = of_find_device_by_node(gpu_np);
+	of_node_put(gpu_np);
+	if (!pdev)
+		return dev_err_probe(dev, -EPROBE_DEFER, "no GPU device\n");
+
+	/* devfreq applies it once the GPU driver adds its devfreq device */
+	ret = dev_pm_qos_add_request(&pdev->dev, &dtc->gpu_req,
+				     DEV_PM_QOS_MAX_FREQUENCY,
+				     PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
+	if (ret < 0) {
+		put_device(&pdev->dev);
+		return dev_err_probe(dev, ret, "GPU frequency request\n");
+	}
+	dtc->gpu = &pdev->dev;
+	dtc->gpu_pct = 100;
+	dtc->gpu_cap = PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE;
+
+	return devm_add_action_or_reset(dev, dtc_gpu_remove, dtc);
+}
+
 static int apple_dtc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -432,6 +543,9 @@ static int apple_dtc_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ret = dtc_get_cpu(dtc);
+	if (ret)
+		return ret;
+	ret = dtc_get_gpu(dtc);
 	if (ret)
 		return ret;
 
