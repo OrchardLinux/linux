@@ -2,6 +2,7 @@
 /* Block frontend for Apple's VFL/SwissPPNFTL logical medium. */
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
+#include <linux/capability.h>
 #include <linux/highmem.h>
 #include <linux/idr.h>
 #include <linux/jiffies.h>
@@ -11,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 
 #include "apple-sftl.h"
 #include "apple-sftl-lwvm.h"
@@ -30,8 +32,15 @@ struct sftl_disk {
 	unsigned int id;
 	unsigned int lpp;
 	bool dead;
+	bool program_ready;
+	bool journal_ready;
+	bool mutation_capable;
+	bool fenced_write;
+	bool update_consumed;
 	bool writable;
 	bool fenced;
+	u32 backup_lba;
+	u64 media_bytes;
 	struct apple_sftl_lwvm_fence fence;
 	struct sftl_view *view;
 };
@@ -287,7 +296,220 @@ static const struct blk_mq_ops sftl_view_mq_ops = {
 	.queue_rq = sftl_view_queue_rq,
 };
 
+static int sftl_lwvm_read(void *priv, u32 logical_page, u8 *data)
+{
+	struct sftl_disk *sftl = priv;
+
+	return apple_sftl_read(sftl->ftl, logical_page, data);
+}
+
+static int sftl_lwvm_write(void *priv, u32 logical_page, const u8 *data)
+{
+	struct sftl_disk *sftl = priv;
+
+	return apple_sftl_write(sftl->ftl, logical_page, data, 1);
+}
+
+static int sftl_lwvm_flush(void *priv)
+{
+	struct sftl_disk *sftl = priv;
+
+	return apple_sftl_flush(sftl->ftl);
+}
+
+static int sftl_lwvm_consume(void *priv)
+{
+	struct sftl_disk *sftl = priv;
+
+	lockdep_assert_held(&sftl->io_lock);
+	if (sftl->update_consumed)
+		return -EALREADY;
+	sftl->update_consumed = true;
+	return 0;
+}
+
+static const struct apple_sftl_lwvm_update_io sftl_lwvm_update_io = {
+	.read = sftl_lwvm_read,
+	.write = sftl_lwvm_write,
+	.flush = sftl_lwvm_flush,
+	.consume = sftl_lwvm_consume,
+};
+
+static int sftl_lwvm_update_caps(struct sftl_disk *sftl,
+				 struct apple_sftl_lwvm_update_caps *caps)
+{
+	struct apple_sftl_lwvm_fence primary_fence, backup_fence;
+	unsigned int noio_flags;
+	u8 *primary, *backup;
+	bool primary_valid = false, backup_valid = false;
+	int ret = 0;
+
+	memset(caps, 0, sizeof(*caps));
+	caps->abi_version = APPLE_SFTL_LWVM_UPDATE_ABI_VERSION;
+	caps->struct_bytes = sizeof(*caps);
+	caps->header_bytes = APPLE_SFTL_LWVM_HEADER_BYTES;
+	caps->request_bytes = sizeof(struct apple_sftl_lwvm_update_headers);
+	caps->logical_block_bytes = SFTL_LOGICAL_BYTES;
+	caps->primary_lba = 0;
+	caps->backup_lba = sftl->backup_lba;
+	caps->supported_transitions =
+		APPLE_SFTL_LWVM_TRANSITION_IOS_DATA_TO_LINUX_P3 |
+		APPLE_SFTL_LWVM_TRANSITION_LINUX_P3_TO_XBOOTLDR_P4;
+	if (sftl->program_ready)
+		caps->flags |= APPLE_SFTL_LWVM_CAP_PROGRAM_READY;
+	if (sftl->journal_ready)
+		caps->flags |= APPLE_SFTL_LWVM_CAP_JOURNAL_READY;
+
+	primary = kmalloc(APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
+	backup = kmalloc(APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
+	if (!primary || !backup) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	mutex_lock(&sftl->io_lock);
+	noio_flags = memalloc_noio_save();
+	if (sftl->dead) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	if (sftl->update_consumed)
+		caps->flags |= APPLE_SFTL_LWVM_CAP_UPDATE_CONSUMED;
+	ret = apple_sftl_read(sftl->ftl, 0, primary);
+	if (!ret)
+		ret = apple_sftl_read(sftl->ftl, sftl->backup_lba, backup);
+	if (ret) {
+		ret = 0;
+		goto unlock;
+	}
+	caps->flags |= APPLE_SFTL_LWVM_CAP_HEADERS_READABLE;
+	if (!memcmp(primary, backup, APPLE_SFTL_LWVM_HEADER_BYTES))
+		caps->flags |= APPLE_SFTL_LWVM_CAP_HEADERS_IDENTICAL;
+	primary_valid = !apple_sftl_lwvm_build_fence(primary, primary,
+						     sftl->media_bytes,
+						     &primary_fence);
+	backup_valid = !apple_sftl_lwvm_build_fence(backup, backup,
+						   sftl->media_bytes,
+						   &backup_fence);
+	if (primary_valid && backup_valid) {
+		caps->flags |= APPLE_SFTL_LWVM_CAP_HEADERS_VALID;
+		if (apple_sftl_lwvm_same_media(primary, backup))
+			caps->flags |= APPLE_SFTL_LWVM_CAP_HEADERS_SAME_MEDIA;
+	}
+	if (sftl->mutation_capable && sftl->fenced_write && !sftl->update_consumed &&
+	    sftl->media_bytes == 64000000000ULL && sftl->backup_lba == 16383U &&
+	    (caps->flags & (APPLE_SFTL_LWVM_CAP_HEADERS_READABLE |
+			    APPLE_SFTL_LWVM_CAP_HEADERS_VALID |
+			    APPLE_SFTL_LWVM_CAP_HEADERS_SAME_MEDIA)) ==
+	    (APPLE_SFTL_LWVM_CAP_HEADERS_READABLE |
+	     APPLE_SFTL_LWVM_CAP_HEADERS_VALID |
+	     APPLE_SFTL_LWVM_CAP_HEADERS_SAME_MEDIA))
+		caps->flags |= APPLE_SFTL_LWVM_CAP_UPDATE_AVAILABLE;
+unlock:
+	memalloc_noio_restore(noio_flags);
+	mutex_unlock(&sftl->io_lock);
+out:
+	kfree(backup);
+	kfree(primary);
+	return ret;
+}
+
+static int sftl_ioctl(struct block_device *bdev, blk_mode_t mode,
+		      unsigned int cmd, unsigned long arg)
+{
+	struct sftl_disk *sftl = bdev->bd_disk->private_data;
+	struct apple_sftl_lwvm_update_caps caps;
+	struct apple_sftl_lwvm_update_gate gate;
+	struct apple_sftl_lwvm_update update;
+	struct apple_sftl_lwvm_update_headers *request;
+	struct apple_sftl_lwvm_fence new_fence;
+	unsigned int noio_flags;
+	bool whole_disk = !bdev_is_partition(bdev);
+	int ret;
+
+	if (cmd == APPLE_SFTL_IOC_GET_LWVM_UPDATE_CAPS) {
+		if (!whole_disk)
+			return -ENOTTY;
+		ret = sftl_lwvm_update_caps(sftl, &caps);
+		if (ret)
+			return ret;
+		return copy_to_user((void __user *)arg, &caps, sizeof(caps)) ?
+			-EFAULT : 0;
+	}
+	if (cmd != APPLE_SFTL_IOC_UPDATE_LWVM)
+		return -ENOTTY;
+	gate = (struct apple_sftl_lwvm_update_gate) {
+		.whole_disk = whole_disk,
+		.admin = capable(CAP_SYS_ADMIN),
+		.read_open = mode & BLK_OPEN_READ,
+		.write_open = mode & BLK_OPEN_WRITE,
+		.write_ioctl = mode & BLK_OPEN_WRITE_IOCTL,
+		.exclusive = mode & BLK_OPEN_EXCL,
+		.effective_read_only = bdev_read_only(bdev),
+		.local_read_only = bdev_test_flag(bdev, BD_READ_ONLY),
+		.mutation_capable = sftl->mutation_capable,
+		.fenced_write = sftl->fenced_write,
+		.media_bytes = sftl->media_bytes,
+		.backup_lba = sftl->backup_lba,
+	};
+	ret = apple_sftl_lwvm_update_admit(&gate);
+	if (ret)
+		return ret;
+	if (copy_from_user(&update, (void __user *)arg, sizeof(update)))
+		return -EFAULT;
+	ret = apple_sftl_lwvm_update_envelope(&update);
+	if (ret)
+		return ret;
+	request = memdup_user(u64_to_user_ptr(update.headers_ptr), sizeof(*request));
+	if (IS_ERR(request))
+		return PTR_ERR(request);
+
+	mutex_lock(&sftl->io_lock);
+	noio_flags = memalloc_noio_save();
+	if (sftl->dead) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	if (sftl->update_consumed) {
+		ret = -EALREADY;
+		goto unlock;
+	}
+	ret = apple_sftl_lwvm_update(request, sftl->media_bytes,
+				     sftl->backup_lba, &sftl_lwvm_update_io,
+				     sftl, &new_fence);
+	switch (apple_sftl_lwvm_update_result(ret, sftl->update_consumed)) {
+	case APPLE_SFTL_LWVM_UPDATE_INSTALL:
+		sftl->fence = new_fence;
+		sftl->fenced = true;
+		sftl->writable = sftl->mutation_capable && new_fence.writable_count;
+		/* set_disk_ro() clears only GD_READ_ONLY. The exclusive descriptor's
+		 * BD_READ_ONLY latch remains set, so bdev_read_only() stays true while
+		 * userspace rereads partitions and gives each child its own latch.
+		 * A later authorized BLKROSET(false) opens ordinary writes through the
+		 * new immutable fence without exposing either header LBA.
+		 */
+		set_disk_ro(sftl->disk, false);
+		break;
+	case APPLE_SFTL_LWVM_UPDATE_FAIL_CLOSED:
+		sftl->writable = false;
+		set_disk_ro(sftl->disk, true);
+		break;
+	case APPLE_SFTL_LWVM_UPDATE_UNCHANGED:
+		break;
+	}
+unlock:
+	memalloc_noio_restore(noio_flags);
+	mutex_unlock(&sftl->io_lock);
+	kfree(request);
+	return ret;
+}
+
 static const struct block_device_operations sftl_block_ops = {
+	.owner = THIS_MODULE,
+	.ioctl = sftl_ioctl,
+	.compat_ioctl = blkdev_compat_ptr_ioctl,
+};
+
+static const struct block_device_operations sftl_view_block_ops = {
 	.owner = THIS_MODULE,
 };
 
@@ -386,7 +608,7 @@ static void sftl_add_view(struct platform_device *pdev, struct sftl_disk *sftl,
 	}
 	view->disk = disk;
 	/* No major and no minors: dynamic device numbers for it and its partitions. */
-	disk->fops = &sftl_block_ops;
+	disk->fops = &sftl_view_block_ops;
 	disk->private_data = view;
 	snprintf(disk->disk_name, DISK_NAME_LEN, "applesftl%ulwvm", sftl->id);
 	set_capacity(disk, media >> SECTOR_SHIFT);
@@ -458,7 +680,8 @@ static int sftl_init_fence(struct platform_device *pdev, struct sftl_disk *sftl,
 	if (!sftl->fence.writable_count) {
 		dev_info(&pdev->dev,
 			 "no contiguous Linux or XBOOTLDR LwVM partitions found, read-only\n");
-		return -EROFS;
+		sftl->fenced = true;
+		return 0;
 	}
 	sftl->fenced = true;
 	dev_info(&pdev->dev, "LwVM write fence active: %u Linux-owned chunks\n",
@@ -512,22 +735,32 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	sftl->lpp = info.lpp ? info.lpp : 4;
 	/* Appending continues the journal; it must end where the map does. */
 	journal_current = info.sequence == info.journal_sequence;
-	sftl->writable = provider->ops->program_page && !info.read_only &&
-			 journal_current;
+	sftl->program_ready = !!provider->ops->program_page;
+	sftl->journal_ready = !info.read_only && journal_current;
+	sftl->mutation_capable = sftl->program_ready && sftl->journal_ready;
+	sftl->fenced_write = info.fenced_write;
+	sftl->media_bytes = (u64)info.disk_pages * SFTL_LOGICAL_BYTES;
+	if (apple_sftl_lwvm_chunk_shift(sftl->media_bytes) > 12)
+		sftl->backup_lba =
+			(1U << (apple_sftl_lwvm_chunk_shift(sftl->media_bytes) - 12)) - 1;
+	sftl->writable = sftl->mutation_capable;
 	if (sftl->writable && info.fenced_write) {
-		u64 media = (u64)info.disk_pages * SFTL_LOGICAL_BYTES;
-
-		if (sftl_init_fence(pdev, sftl, media))
+		if (sftl_init_fence(pdev, sftl, sftl->media_bytes) ||
+		    !sftl->fence.writable_count)
 			sftl->writable = false;
 	}
-	if (sftl->writable && provider->ops->erase_block && provider->checkpoint_ops)
+	/* A before/after LwVM pair blocks queue writes, while its recovery ioctl
+	 * still needs checkpointed reclamation to finish publication.
+	 */
+	if (sftl->mutation_capable && provider->ops->erase_block &&
+	    provider->checkpoint_ops)
 		apple_sftl_set_checkpoint_ops(sftl->ftl, provider->checkpoint_ops,
 					      provider->priv);
 	if (info.read_only)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
 	else if (provider->ops->program_page && !journal_current)
 		dev_warn(&pdev->dev, "journal ends before the allocation floor, read-only\n");
-	if (sftl->writable) {
+	if (sftl->mutation_capable) {
 		limits.features |= BLK_FEAT_FUA;
 		limits.max_hw_discard_sectors =
 			round_down(UINT_MAX >> SECTOR_SHIFT,
@@ -548,7 +781,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	/* First use verifies every page in a candidate block. Leave time for
 	 * the bounded 500-second scan and synchronous data/footer programs.
 	 */
-	if (sftl->writable)
+	if (sftl->mutation_capable)
 		sftl->tags.timeout = 600U * HZ;
 	disk = blk_mq_alloc_disk(&sftl->tags, &limits, sftl);
 	if (IS_ERR(disk)) {

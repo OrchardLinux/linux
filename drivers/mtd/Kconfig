@@ -245,6 +245,7 @@ config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS
 	depends on KUNIT && MTD_APPLE_SFTL
 	default KUNIT_ALL_TESTS
+	select CRYPTO_LIB_SHA256
 	help
 	  Synthesize complete VFL/SFTL media and exercise checkpoint recovery,
 	  native block summaries, open-block journal replay, checkpoint encoding

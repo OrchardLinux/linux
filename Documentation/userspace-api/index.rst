@@ -50,6 +50,7 @@ Devices and I/O
    dcdbas
    vduse
    isapnp
+   apple-sftl
 
 Everything else
 ===============
