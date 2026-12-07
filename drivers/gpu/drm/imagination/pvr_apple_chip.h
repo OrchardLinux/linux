@@ -27,6 +27,7 @@
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
+#include <linux/xarray.h>
 
 struct devfreq;
 struct drm_gpu_scheduler;
@@ -166,6 +167,37 @@ struct pvr_apple {
 	 * itself. A fragment job waits for the one that many back.
 	 */
 	unsigned int frag_records;
+	/*
+	 * Dispatch-time ordering of scenes across VMs (apple_cross_vm_fair,
+	 * pvr_apple_prepare_sched_job()), under fence_lock.
+	 *
+	 * @fair_engaged is set by the first job armed for it and stays set:
+	 * until then none of this is used. @fair_barrier is the fragment job
+	 * armed last before that; jobs armed for dispatch-time ordering wait
+	 * for it, so every scene ordered at arm time only has left the
+	 * firmware before the first of them enters. From then on @vm_scenes
+	 * (struct pvr_apple_vm_scenes, by vm_ctx pointer) keeps each VM's
+	 * scene history, @fair_active the scenes in the firmware, all of
+	 * @fair_active_vm, and @fair_wait_vm the VM that takes the next turn.
+	 */
+	bool fair_engaged;
+	struct dma_fence *fair_barrier;
+	struct xarray vm_scenes;
+	const struct pvr_vm_context *fair_active_vm;
+	struct dma_fence *fair_active[PVR_APPLE_FRAG_HIST + 1];
+	const struct pvr_vm_context *fair_wait_vm;
+	struct dma_fence *fair_wait_fence;
+	u64 fair_waits, fair_yields, fair_switches, fair_input_waits, fair_trips, fair_unpaired;
+	/*
+	 * Jobs the gate holds wait on a fence of its own (struct
+	 * pvr_apple_gate_wait), on @gate_waiters under @gate_lock, oldest
+	 * first; @gate_work releases them when one is held too long.
+	 */
+	spinlock_t gate_lock;
+	struct list_head gate_waiters;
+	struct delayed_work gate_work;
+	u64 gate_context;
+	atomic64_t gate_seq;
 
 	/*
 	 * Performance state (Fender power state) and its scaling: perf_lock

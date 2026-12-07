@@ -37,6 +37,11 @@ static void pvr_job_release(struct kref *kref)
 	WARN_ON(job->paired_job);
 
 	pvr_queue_job_cleanup(job);
+	dma_fence_put(job->apple_pair_done);
+	dma_fence_put(job->apple_fifo_prev);
+	xa_for_each(&job->apple_pair_inputs, index, fence)
+		dma_fence_put(fence);
+	xa_destroy(&job->apple_pair_inputs);
 	xa_for_each(&job->apple_fw_deps, index, fence)
 		dma_fence_put(fence);
 	xa_destroy(&job->apple_fw_deps);
@@ -450,6 +455,7 @@ create_job(struct pvr_device *pvr_dev,
 
 	kref_init(&job->ref_count);
 	xa_init_flags(&job->apple_fw_deps, XA_FLAGS_ALLOC);
+	xa_init_flags(&job->apple_pair_inputs, XA_FLAGS_ALLOC);
 	job->type = args->type;
 	job->pvr_dev = pvr_dev;
 
@@ -716,6 +722,8 @@ pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
 
 		geom_job->paired_job = frag_job;
 		frag_job->paired_job = geom_job;
+		if (pvr_device_is_apple(geom_job->pvr_dev))
+			pvr_apple_job_paired(geom_job, frag_job);
 
 		/* The geometry job pvr_job structure is used when the fragment
 		 * job is being prepared by the GPU scheduler. Have the fragment
@@ -727,6 +735,10 @@ pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
 		/* Skip the fragment job we just paired to the geometry job. */
 		i++;
 	}
+
+	for (u32 i = 0; i < *job_count; i++)
+		if (pvr_device_is_apple(job_data[i].job->pvr_dev))
+			pvr_apple_job_linked(job_data[i].job);
 
 	return 0;
 }
