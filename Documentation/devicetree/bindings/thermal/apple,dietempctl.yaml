@@ -10,7 +10,7 @@ maintainers:
   - Berkay Kösebay <brkosebay@users.noreply.github.com>
 
 description: |
-  Apple's A9 and A10 SoCs keep the hottest on-die temperature sensor at a
+  Apple's A8, A9 and A10 SoCs keep the hottest on-die temperature sensor at a
   target with one proportional-integral loop that limits the CPU and GPU
   together ("dietempctl,t8010" in the Apple device tree). The loop runs
   only while the die is hot: it starts when a sensor reaches the target and
@@ -28,7 +28,11 @@ description: |
 properties:
   compatible:
     items:
-      - const: apple,t8010-dietempctl
+      - enum:
+          - apple,t7000-dietempctl
+          - apple,s8000-dietempctl
+          - apple,s8003-dietempctl
+          - apple,t8010-dietempctl
       - const: apple,dietempctl
 
   thermal-sensors:
@@ -52,6 +56,15 @@ properties:
     description:
       The GPU the loop limits. The loop caps its power to the fraction of
       the maximum that the CPU limit leaves.
+
+  apple,gpu-max-power-mw:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description: Full-load GPU power in milliwatts at its fastest operating point.
+
+  apple,failsafe-target-millicelsius:
+    description: Die temperature target after the userspace heartbeat expires.
+    default: 100000
 
   apple,target-millicelsius:
     description:
