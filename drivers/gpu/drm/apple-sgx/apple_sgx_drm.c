@@ -1020,8 +1020,12 @@ static int sgx_job_in_syncs(struct apple_sgx_job *job, struct drm_file *file,
 
 /* Into the scheduler, behind every render that touches one of its buffers;
  * its fence goes on all of them (as a write: the uAPI does not say which
- * are only read). */
-static int sgx_job_push(struct apple_sgx_job *job)
+ * are only read) and on SYNC_OUT.
+ *
+ * Once pushed the job is the scheduler's: it can run, end and be freed
+ * before the push returns (a failed dependency ends it at once), so
+ * nothing of it is used after the push. */
+static int sgx_job_push(struct apple_sgx_job *job, struct drm_syncobj *sync_out)
 {
 	struct apple_sgx_drm *sdrm = job->sdrm;
 	struct ww_acquire_ctx ctx;
@@ -1045,17 +1049,20 @@ static int sgx_job_push(struct apple_sgx_job *job)
 	}
 	if (ret) {
 		mutex_unlock(&sdrm->sched_lock);
-		goto unlock;
+		drm_gem_unlock_reservations(job->bos, job->bo_count, &ctx);
+		return ret;
 	}
-	atomic_inc(&sdrm->submitted);
-	drm_sched_entity_push_job(&job->base);
-	mutex_unlock(&sdrm->sched_lock);
 
 	for (i = 0; i < job->bo_count; i++)
 		dma_resv_add_fence(job->bos[i]->resv, job->done_fence, DMA_RESV_USAGE_WRITE);
-unlock:
+	if (sync_out)
+		drm_syncobj_replace_fence(sync_out, job->done_fence);
 	drm_gem_unlock_reservations(job->bos, job->bo_count, &ctx);
-	return ret;
+
+	atomic_inc(&sdrm->submitted);
+	drm_sched_entity_push_job(&job->base);
+	mutex_unlock(&sdrm->sched_lock);
+	return 0;
 }
 
 static int sgx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
@@ -1167,13 +1174,11 @@ static int sgx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 		goto out_job;
 	ret = sgx_job_in_syncs(job, file, args);
 	if (!ret)
-		ret = sgx_job_push(job);
+		ret = sgx_job_push(job, sync_out);
 	if (ret) {
 		drm_sched_job_cleanup(&job->base);
 		goto out_job;
 	}
-	if (sync_out)
-		drm_syncobj_replace_fence(sync_out, job->done_fence);
 	goto out_sync;		/* the scheduler owns the job now */
 
 out_job:
