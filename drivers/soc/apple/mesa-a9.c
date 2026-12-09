@@ -3700,6 +3700,7 @@ static int mesa_t7000_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32 *len)
 {
 	struct mesa_a9 *mesa = priv;
+	u32 capacity = *len;
 	u8 key[24] = {};
 	size_t length;
 	u32 status;
@@ -3727,9 +3728,13 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 	put_unaligned_le32(kind == SEP_BIO_A9_GLOBAL ? U32_MAX : MESA_A9_USER_ID, key);
 	switch (cmd) {
 	case SEP_BIO_A9_CATACOMB_PREPARE:
-		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, SEP_BIO_A9_BLOB_MAX,
+		if (capacity < SEP_BIO_A9_BLOB_MAX || capacity > SEP_BIO_A9_LOAD_MAX) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, capacity,
 					&length, &status);
-		if (!ret && (length < 0x40 || length > SEP_BIO_A9_BLOB_MAX))
+		if (!ret && (length < 0x40 || length > capacity))
 			ret = -EPROTO;
 		if (!ret)
 			*len = length;
