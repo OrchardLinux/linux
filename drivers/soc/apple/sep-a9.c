@@ -4543,6 +4543,12 @@ static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
  *
  * Written under sep_bio_lock.  The SBIO gate reads it from inside an ioctl
  * on that file, which holds the lock.
+ *
+ * The file may ask for one enrolment in place of, or after, the removes.
+ * That runs in the worker of the Touch ID driver, outside any ioctl: the
+ * state says so from before the worker is queued until the worker itself
+ * reports the end, which is the one write without the lock.  In this mode
+ * the first error ends write-back.
  */
 enum sep_bio_wb {
 	SEP_BIO_WB_OFF,
@@ -4551,15 +4557,33 @@ enum sep_bio_wb {
 	SEP_BIO_WB_USER_PREPARED,
 	SEP_BIO_WB_USER_CONFIRMED,
 	SEP_BIO_WB_GLOBAL_PREPARED,
+	SEP_BIO_WB_ENROLLING,
+	SEP_BIO_WB_ENROLLED,
 };
 
 static enum sep_bio_wb bio_wb;
+/* Armed for an enrolment; read only while bio_wb is not off */
+static bool bio_wb_enrol;
 
 bool apple_sep_a9_bio_writeback(void)
 {
 	return READ_ONCE(bio_wb) != SEP_BIO_WB_OFF;
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_bio_writeback);
+
+bool apple_sep_a9_bio_enrolling(void)
+{
+	return READ_ONCE(bio_wb) == SEP_BIO_WB_ENROLLING;
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_bio_enrolling);
+
+void apple_sep_a9_bio_enrol_done(bool stored)
+{
+	/* Not if the file was closed or write-back ended in the meantime */
+	cmpxchg(&bio_wb, SEP_BIO_WB_ENROLLING,
+		stored ? SEP_BIO_WB_ENROLLED : SEP_BIO_WB_OFF);
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_bio_enrol_done);
 
 /* The SBIO command that the armed file may send at this step, and no other. */
 static bool sep_bio_wb_allows(u8 command)
@@ -4573,7 +4597,11 @@ static bool sep_bio_wb_allows(u8 command)
 	case SEP_BIO_WB_GLOBAL_PREPARED:
 		return command == 0x37;
 	case SEP_BIO_WB_USER_CONFIRMED:
+	case SEP_BIO_WB_ENROLLED:
 		return command == 0x6c;
+	case SEP_BIO_WB_ENROLLING:
+		/* EnrollMode, and the step that stores the template */
+		return command == 0x03 || command == 0x08;
 	default:
 		return false;
 	}
@@ -5908,6 +5936,7 @@ static bool sep_bio_shared_refuses(unsigned int cmd)
 	case SEP_BIO_A9_CATACOMB_PREPARE:
 	case SEP_BIO_A9_CATACOMB_PREPARE_SIZED:
 	case SEP_BIO_A9_CATACOMB_CONFIRM:
+	case SEP_BIO_A9_ENROL_START:
 		return apple_sep_a9_xart_shared();
 	default:
 		return false;
@@ -5929,7 +5958,7 @@ static bool sep_bio_store_writable(void)
 
 static int sep_bio_wb_arm(u32 on)
 {
-	if (on > 1)
+	if (on > 2)
 		return -EINVAL;
 	if (!on) {
 		WRITE_ONCE(bio_wb, SEP_BIO_WB_OFF);
@@ -5942,9 +5971,10 @@ static int sep_bio_wb_arm(u32 on)
 		return -EROFS;
 	if (bio_wb != SEP_BIO_WB_OFF)
 		return -EALREADY;
+	bio_wb_enrol = on == 2;
 	WRITE_ONCE(bio_wb, SEP_BIO_WB_ARMED);
-	pr_info("sep-a9: shared write-back armed by %s[%d]\n", current->comm,
-		task_pid_nr(current));
+	pr_info("sep-a9: shared write-back armed by %s[%d]%s\n", current->comm,
+		task_pid_nr(current), bio_wb_enrol ? " for an enrolment" : "");
 	return 0;
 }
 
@@ -5968,11 +5998,26 @@ static int sep_bio_wb_step(unsigned int cmd, u32 kind, enum sep_bio_wb *next)
 			return -EBADFD;
 		*next = SEP_BIO_WB_DELETED;
 		return 0;
-	case SEP_BIO_A9_CATACOMB_PREPARE:
-		if (now != (kind == SEP_BIO_A9_GLOBAL ? SEP_BIO_WB_USER_CONFIRMED :
-						       SEP_BIO_WB_DELETED))
+	case SEP_BIO_A9_ENROL_START:
+		/* The mode for removes alone never enrols */
+		if (!bio_wb_enrol)
+			return -EPERM;
+		if (now != SEP_BIO_WB_ARMED && now != SEP_BIO_WB_DELETED)
 			return -EBADFD;
-		*next = now + 1;
+		*next = SEP_BIO_WB_ENROLLING;
+		return 0;
+	case SEP_BIO_A9_CATACOMB_PREPARE:
+		if (kind == SEP_BIO_A9_GLOBAL) {
+			if (now != SEP_BIO_WB_USER_CONFIRMED)
+				return -EBADFD;
+			*next = SEP_BIO_WB_GLOBAL_PREPARED;
+			return 0;
+		}
+		/* What is saved is the enrolment, once it is there */
+		if (now != (bio_wb_enrol ? SEP_BIO_WB_ENROLLED :
+					   SEP_BIO_WB_DELETED))
+			return -EBADFD;
+		*next = SEP_BIO_WB_USER_PREPARED;
 		return 0;
 	case SEP_BIO_A9_CATACOMB_CONFIRM:
 		if (kind != SEP_BIO_A9_GLOBAL) {
@@ -5995,11 +6040,12 @@ static int sep_bio_wb_step(unsigned int cmd, u32 kind, enum sep_bio_wb *next)
 
 static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 {
+	struct sep_bio_a9_enrol_start *enrol_token = buf;
 	struct sep_bio_enrol_start *enrol = buf;
 	struct sep_bio_verify_start *verify = buf;
 	struct sep_bio_info *info = buf;
 	struct sep_bio_verify_poll *match = buf;
-	enum sep_bio_wb next;
+	enum sep_bio_wb next, was;
 	u32 len = 0;
 	int ret;
 
@@ -6036,6 +6082,27 @@ static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 		if (enrol->flags || enrol->reserved)
 			return -EINVAL;
 		return bio_ops->enrol(bio_priv, enrol);
+	case SEP_BIO_A9_ENROL_START:
+		if (enrol_token->flags || enrol_token->reserved)
+			return -EINVAL;
+		if (!apple_sep_a9_xart_shared())
+			return -ENXIO;
+		was = bio_wb;
+		ret = sep_bio_wb_step(cmd, 0, &next);
+		/* Without write-back the step decides nothing: refused */
+		if (!ret && next != SEP_BIO_WB_ENROLLING)
+			ret = -EPERM;
+		if (!ret && !bio_ops->enrol_token)
+			ret = -ENOSYS;
+		if (ret)
+			break;
+		/* Before the worker exists: it may end before this returns */
+		WRITE_ONCE(bio_wb, SEP_BIO_WB_ENROLLING);
+		ret = bio_ops->enrol_token(bio_priv, enrol_token);
+		/* No worker was queued then, so the state is still ours */
+		if (ret)
+			WRITE_ONCE(bio_wb, ret == -EBUSY ? was : SEP_BIO_WB_OFF);
+		return ret;
 	case SEP_BIO_VERIFY_START:
 		if (verify->flags || verify->reserved)
 			return -EINVAL;
@@ -6074,6 +6141,9 @@ static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 	}
 	if (!ret)
 		WRITE_ONCE(bio_wb, next);
+	else if (bio_wb != SEP_BIO_WB_OFF && bio_wb_enrol && ret != -EBUSY)
+		/* An enrolment is not carried past an error */
+		WRITE_ONCE(bio_wb, SEP_BIO_WB_OFF);
 	return ret;
 }
 
@@ -6111,6 +6181,7 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	case SEP_BIO_A9_IDENTITIES_GET5:
 	case SEP_BIO_A9_IDENTITIES_SET5:
 	case SEP_BIO_A9_SHARED_WRITEBACK:
+	case SEP_BIO_A9_ENROL_START:
 		admin = true;
 		break;
 	case SEP_BIO_GET_INFO:
@@ -6130,6 +6201,7 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		goto out;
 	}
 	if (!bio_ops && (cmd == SEP_BIO_ENROL_START || cmd == SEP_BIO_VERIFY_START ||
+			 cmd == SEP_BIO_A9_ENROL_START ||
 			 cmd == SEP_BIO_DELETE || cmd == SEP_BIO_DELETE_ALL || cmd == SEP_BIO_ATTEST)) {
 		ret = sep_bio_shared_refuses(cmd) ? -EPERM : -ENOSYS;
 		goto out;

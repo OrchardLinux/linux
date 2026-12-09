@@ -63,6 +63,7 @@ struct apple_sep_a9_bio_ops {
 	/* PREPARE: *len comes in as the size of @data */
 	int (*blob)(void *priv, unsigned int cmd, u32 kind, void *data, u32 *len);
 	int (*identities)(void *priv, struct sep_bio_a9_identities5 *ids, bool set);
+	int (*enrol_token)(void *priv, const struct sep_bio_a9_enrol_start *req);
 };
 
 int apple_sep_a9_bio_register(const struct apple_sep_a9_bio_ops *ops, void *priv,
@@ -79,6 +80,10 @@ void apple_sep_a9_bio_sensor_ready(void);
 bool apple_sep_a9_xart_shared(void);
 /* True while the open sep-bio file may delete and save in shared mode. */
 bool apple_sep_a9_bio_writeback(void);
+/* True while the enrolment that the open sep-bio file started may run. */
+bool apple_sep_a9_bio_enrolling(void);
+/* That enrolment ended; @stored: the enclave holds the new template. */
+void apple_sep_a9_bio_enrol_done(bool stored);
 
 /* The SBIO commands that enrol, delete or save a template. */
 static inline bool apple_sep_a9_sbio_changes_templates(u8 command)

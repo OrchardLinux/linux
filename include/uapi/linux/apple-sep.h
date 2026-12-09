@@ -136,6 +136,8 @@ struct sep_bio_attest {
 #define SEP_BIO_A9_BLOB_MAX    65536U
 /* A catacomb to load may be one that iOS saved, with five fingers. */
 #define SEP_BIO_A9_LOAD_MAX    131072U
+/* The token that the keystore gives for the passcode of a keybag. */
+#define SEP_BIO_A9_AUTH_TOKEN_LEN 16
 #define SEP_BIO_A9_USER        0U
 #define SEP_BIO_A9_GLOBAL      1U
 #define SEP_BIO_A9_CAPACITY    3U
@@ -146,6 +148,13 @@ struct sep_bio_a9_blob {
 	__u32 kind;		/* PREPARE selector, zero for LOAD */
 	__u32 length;		/* output on PREPARE, input on LOAD (up to LOAD_MAX) */
 	__aligned_u64 data;	/* userspace buffer, BLOB_MAX bytes for PREPARE */
+};
+
+struct sep_bio_a9_enrol_start {
+	__u32 flags;
+	__u32 reserved;
+	__u8  label[SEP_BIO_LABEL_LEN];
+	__u8  token[SEP_BIO_A9_AUTH_TOKEN_LEN];
 };
 
 struct sep_bio_a9_identities {
@@ -180,8 +189,22 @@ struct sep_bio_a9_identities5 {
  * CONFIRM global.  The last one ends it and is refused with EROFS when the
  * store of iOS can no longer be written.  Enrolling and DELETE_ALL stay
  * refused.  ENXIO outside shared mode, EROFS without a writable store.
+ *
+ * 2 is the same for one enrolment: DELETE (none or more), A9_ENROL_START
+ * until its poll reports that it is done, then the two PREPAREs and CONFIRMs
+ * as above.  Here the first request that fails, or an enrolment that does,
+ * ends the mode; EBUSY alone, after which nothing was sent, does not.
  */
 #define SEP_BIO_A9_SHARED_WRITEBACK _IOW(SEP_BIO_IOC_MAGIC, 0x44, __u32)
+/*
+ * ENROL_START for the fingers of iOS, whose keybag has a passcode: the token
+ * is what the keystore gave for it.  Only at its step of
+ * SEP_BIO_A9_SHARED_WRITEBACK 2 (EPERM without, EBADFD out of order), with
+ * both catacombs of iOS loaded and a finger in them (ENODATA).  ENXIO outside
+ * shared mode.  ENROL_POLL and CANCEL work as for ENROL_START.
+ */
+#define SEP_BIO_A9_ENROL_START \
+	_IOW(SEP_BIO_IOC_MAGIC, 0x45, struct sep_bio_a9_enrol_start)
 /*
  * CATACOMB_PREPARE into a buffer of 'length' bytes, BLOB_MAX to LOAD_MAX:
  * a catacomb with more than three used fingers is longer than BLOB_MAX.
