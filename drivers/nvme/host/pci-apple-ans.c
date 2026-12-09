@@ -8,6 +8,7 @@
 
 #include <linux/apple-ans.h>
 #include <linux/bitmap.h>
+#include <linux/bitops.h>
 #include <linux/capability.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
@@ -15,6 +16,7 @@
 #include <linux/gfp.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
+#include <linux/math64.h>
 #include <linux/mempool.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
@@ -28,6 +30,7 @@
 #include <linux/srcu.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <uapi/linux/apple-ans.h>
 
 #include "pci-internal.h"
@@ -875,7 +878,8 @@ static int nvme_pci_apple_ans_keyed_rw(struct nvme_dev *dev,
 		goto out_free;
 
 	iod = blk_mq_rq_to_pdu(req);
-	iod->crypt = crypt;
+	/* The NVMMU's keyed slots write nothing without a key: an ordinary write */
+	iod->crypt = crypt->write && !crypt->key_len ? NULL : crypt;
 	status = blk_execute_rq(req, false);
 	iod->crypt = NULL;
 
@@ -1058,8 +1062,33 @@ module_param(apple_ans_keyed_write, bool, 0600);
 MODULE_PARM_DESC(apple_ans_keyed_write,
 		 "Apple ANS: let root rewrite blocks that the NVMMU encrypts with a given key (default: off)");
 
+static bool apple_ans_keyed_meta;
+module_param(apple_ans_keyed_meta, bool, 0600);
+MODULE_PARM_DESC(apple_ans_keyed_meta,
+		 "Apple ANS: let root also rewrite APFS metadata blocks and blocks of a file after its first (default: off)");
+
 static_assert(sizeof(struct apple_ans_keyed_bind) == 24);
 static_assert(sizeof(struct apple_ans_keyed_rewrite) == 128);
+
+#define APPLE_ANS_KEYED_WRITE_KINDS \
+	(APPLE_ANS_KEYED_WRITE_META | APPLE_ANS_KEYED_WRITE_TAIL | \
+	 APPLE_ANS_KEYED_WRITE_PLAIN)
+
+/* An APFS object: its header, and what a B-tree node has right after it */
+#define APPLE_ANS_APFS_OID		0x08
+#define APPLE_ANS_APFS_TYPE		0x18
+#define APPLE_ANS_APFS_SUBTYPE		0x1c
+#define APPLE_ANS_APFS_BTN_FLAGS	0x20
+#define APPLE_ANS_APFS_BTN_END		0x24
+#define APPLE_ANS_APFS_TYPE_MASK	0xffff
+#define APPLE_ANS_APFS_PHYSICAL		0x40000000
+#define APPLE_ANS_APFS_BTREE		2
+#define APPLE_ANS_APFS_BTREE_NODE	3
+#define APPLE_ANS_APFS_SPACEMAN		5
+#define APPLE_ANS_APFS_SPACEMAN_CIB	7
+#define APPLE_ANS_APFS_FS		0xd
+#define APPLE_ANS_APFS_FSTREE		0xe
+#define APPLE_ANS_APFS_BLOCKREFTREE	0xf
 
 /*
  * What a file of the misc device may rewrite: @nblocks 4 KiB blocks from
@@ -1183,11 +1212,12 @@ out_free:
 /*
  * The fence of a rewrite, under apple_ans_crypt_lock: the blocks lie in what
  * the file was bound to, as that partition is now, and the kind of key is the
- * one the binding is for.
+ * one the binding is for. @part gets the first block of the partition.
  */
 static int nvme_pci_apple_ans_bound(const struct apple_ans_crypt_bind *bind,
 				    const struct apple_ans_crypt_io *io,
-				    const struct apple_ans_keyed_rewrite *rw)
+				    const struct apple_ans_keyed_rewrite *rw,
+				    u64 *part)
 {
 	struct block_device *bdev;
 	u64 start, blocks;
@@ -1207,6 +1237,7 @@ static int nvme_pci_apple_ans_bound(const struct apple_ans_crypt_bind *bind,
 	/* The partition may have shrunk since */
 	if (bind->first >= blocks || bind->nblocks > blocks - bind->first)
 		return -EXDEV;
+	*part = start;
 	start += bind->first;
 	if (rw->slba < start || rw->slba - start >= bind->nblocks ||
 	    rw->nblocks > bind->nblocks - (rw->slba - start))
@@ -1228,12 +1259,163 @@ static void nvme_pci_apple_ans_invalidate(struct block_device *bdev, u64 slba,
 				      end >> PAGE_SHIFT);
 }
 
+/* The Fletcher-64 checksum of a 4 KiB APFS object is the one in its header */
+static bool nvme_pci_apple_ans_apfs_valid(const u8 *block)
+{
+	u64 sum1 = 0, sum2 = 0, c1, c2;
+	unsigned int i;
+	u32 rem;
+
+	/* 1022 words: neither sum can leave 64 bits before it is reduced */
+	for (i = sizeof(u64); i < APPLE_ANS_NVMMU_PAGE_SIZE; i += sizeof(u32)) {
+		sum1 += get_unaligned_le32(block + i);
+		sum2 += sum1;
+	}
+	div_u64_rem(sum1, U32_MAX, &rem);
+	sum1 = rem;
+	div_u64_rem(sum2, U32_MAX, &rem);
+	sum2 = rem;
+	div_u64_rem(sum1 + sum2, U32_MAX, &rem);
+	c1 = U32_MAX - rem;
+	div_u64_rem(sum1 + c1, U32_MAX, &rem);
+	c2 = U32_MAX - rem;
+	return get_unaligned_le64(block) == (c2 << 32 | c1);
+}
+
+/*
+ * Why the object @old at block @addr of its partition may not become @new, or
+ * NULL. Both are plaintext. @plain: the block is not encrypted on the disk,
+ * which a node of the file-system tree always is.
+ */
+static const char *nvme_pci_apple_ans_apfs_refuses(const u8 *old,
+						   const u8 *new, u64 addr,
+						   bool plain)
+{
+	u32 type = get_unaligned_le32(old + APPLE_ANS_APFS_TYPE);
+	u32 subtype = get_unaligned_le32(old + APPLE_ANS_APFS_SUBTYPE);
+	bool node;
+
+	if (!nvme_pci_apple_ans_apfs_valid(old))
+		return "the block is no valid object";
+	if (!nvme_pci_apple_ans_apfs_valid(new))
+		return "the new block is no valid object";
+	switch (type & APPLE_ANS_APFS_TYPE_MASK) {
+	case APPLE_ANS_APFS_BTREE:
+	case APPLE_ANS_APFS_BTREE_NODE:
+		if (subtype != APPLE_ANS_APFS_BLOCKREFTREE &&
+		    (plain || subtype != APPLE_ANS_APFS_FSTREE))
+			return "the block is a node of another tree";
+		node = true;
+		break;
+	case APPLE_ANS_APFS_SPACEMAN:
+	case APPLE_ANS_APFS_SPACEMAN_CIB:
+	case APPLE_ANS_APFS_FS:
+		if (!plain)
+			return "the block is no node of a tree";
+		node = false;
+		break;
+	default:
+		return "the block is an object of another type";
+	}
+	/* Identifier, transaction, type and subtype */
+	if (memcmp(old + APPLE_ANS_APFS_OID, new + APPLE_ANS_APFS_OID,
+		   APPLE_ANS_APFS_BTN_FLAGS - APPLE_ANS_APFS_OID))
+		return "the new block is another object";
+	if (node && memcmp(old + APPLE_ANS_APFS_BTN_FLAGS,
+			   new + APPLE_ANS_APFS_BTN_FLAGS,
+			   APPLE_ANS_APFS_BTN_END - APPLE_ANS_APFS_BTN_FLAGS))
+		return "the new block is another kind of node";
+	if (type & APPLE_ANS_APFS_PHYSICAL &&
+	    get_unaligned_le64(old + APPLE_ANS_APFS_OID) != addr)
+		return "the object belongs at another address";
+	return NULL;
+}
+
+/* An allocation bitmap only gains bits, and few at a time */
+static const char *nvme_pci_apple_ans_bitmap_refuses(const u8 *old,
+						     const u8 *new)
+{
+	unsigned int i, bits = 0;
+
+	for (i = 0; i < APPLE_ANS_NVMMU_PAGE_SIZE; i += sizeof(u64)) {
+		u64 was = get_unaligned_le64(old + i);
+		u64 is = get_unaligned_le64(new + i);
+
+		if (was & ~is)
+			return "the new bitmap frees a block";
+		bits += hweight64(was ^ is);
+	}
+	if (bits > APPLE_ANS_KEYED_WRITE_BITMAP_MAX_BITS)
+		return "the new bitmap takes too many blocks";
+	return NULL;
+}
+
+/*
+ * What a rewrite with one of APPLE_ANS_KEYED_WRITE_KINDS must pass before it
+ * writes, after the disk was found to hold what the caller expects: @tmp has
+ * that as a plain read and is scratch. @part is the first block of the
+ * partition and @head the block that APPLE_ANS_KEYED_WRITE_TAIL names.
+ */
+static int nvme_pci_apple_ans_kind_fence(const struct apple_ans_crypt_io *io,
+					 struct apple_ans_keyed_rewrite *rw,
+					 struct apple_ans_crypt *crypt,
+					 const void *new, void *tmp, u64 part,
+					 u64 head)
+{
+	static const char magic[8] = "bplist00";
+	u64 addr = rw->slba - part;
+	const char *why;
+	u64 iv;
+	int ret;
+
+	switch (rw->flags & APPLE_ANS_KEYED_WRITE_KINDS) {
+	case APPLE_ANS_KEYED_WRITE_META:
+		/* A node is encrypted with its address in the container */
+		if (rw->iv != addr)
+			return -EXDEV;
+		ret = nvme_pci_apple_ans_keyed_rw(io->dev, io->ns, rw->slba, 1,
+						  crypt, tmp);
+		if (ret)
+			return ret;
+		why = nvme_pci_apple_ans_apfs_refuses(tmp, new, addr, false);
+		break;
+	case APPLE_ANS_KEYED_WRITE_TAIL:
+		/* The key is that of a property list, as it is for its head */
+		iv = crypt->iv;
+		crypt->iv = 0;
+		ret = nvme_pci_apple_ans_keyed_rw(io->dev, io->ns, head, 1,
+						  crypt, tmp);
+		crypt->iv = iv;
+		if (ret)
+			return ret;
+		why = memcmp(tmp, magic, sizeof(magic)) ?
+		      "the head block is no property list under this key" :
+		      NULL;
+		break;
+	default:
+		if (rw->flags & APPLE_ANS_KEYED_WRITE_BITMAP)
+			why = nvme_pci_apple_ans_bitmap_refuses(tmp, new);
+		else
+			why = nvme_pci_apple_ans_apfs_refuses(tmp, new, addr,
+							      true);
+		break;
+	}
+	if (!why)
+		return 0;
+	dev_warn(io->dev->dev,
+		 "ANS keyed write refused: %u blocks at %llu, flags %#x: %s\n",
+		 rw->nblocks, rw->slba, rw->flags, why);
+	rw->result = APPLE_ANS_REWRITE_REFUSED;
+	return -EBADMSG;
+}
+
 /*
  * Compare and rewrite: @cur comes in as the ciphertext the caller expects on
  * the disk and goes out as the ciphertext that is there after the write.
  * Nothing is written unless the disk has what the caller expects and, with a
  * wrapped key, both the old and the new plaintext begin a binary property
- * list. @tmp is scratch. Every step that can fail sets rw->result first.
+ * list, or what the kind of the rewrite asks for holds. @tmp is scratch.
+ * Every step that can fail sets rw->result first.
  */
 static int nvme_pci_apple_ans_rewrite(struct file *file,
 				      struct apple_ans_keyed_rewrite *rw,
@@ -1245,15 +1427,27 @@ static int nvme_pci_apple_ans_rewrite(struct file *file,
 	size_t len = rw->nblocks * APPLE_ANS_NVMMU_PAGE_SIZE;
 	struct nvme_command flush = { };
 	struct apple_ans_crypt_io io;
+	u64 part, head = 0;
 	int ret;
 
 	ret = nvme_pci_apple_ans_crypt_begin(&io, &apple_ans_keyed_write,
 					     rw->nsid, rw->slba, rw->nblocks);
 	if (ret)
 		return ret;
-	ret = nvme_pci_apple_ans_bound(file->private_data, &io, rw);
+	ret = nvme_pci_apple_ans_bound(file->private_data, &io, rw, &part);
 	if (ret)
 		goto out;
+	if (rw->flags & APPLE_ANS_KEYED_WRITE_TAIL) {
+		const struct apple_ans_crypt_bind *bind = file->private_data;
+
+		/* In the binding, and not one of the blocks to write */
+		head = part + bind->first + rw->head;
+		if (rw->head >= bind->nblocks ||
+		    (head >= rw->slba && head - rw->slba < rw->nblocks)) {
+			ret = -EXDEV;
+			goto out;
+		}
+	}
 
 	rw->result = APPLE_ANS_REWRITE_FAILED;
 	ret = nvme_pci_apple_ans_keyed_rw(io.dev, io.ns, rw->slba, rw->nblocks,
@@ -1265,7 +1459,12 @@ static int nvme_pci_apple_ans_rewrite(struct file *file,
 		ret = -ESTALE;
 		goto out;
 	}
-	if (crypt->wrapped) {
+	if (rw->flags & APPLE_ANS_KEYED_WRITE_KINDS) {
+		ret = nvme_pci_apple_ans_kind_fence(&io, rw, crypt, new, tmp,
+						    part, head);
+		if (ret)
+			goto out;
+	} else if (crypt->wrapped) {
 		ret = nvme_pci_apple_ans_keyed_rw(io.dev, io.ns, rw->slba,
 						  rw->nblocks, crypt, tmp);
 		if (ret)
@@ -1329,6 +1528,39 @@ out:
 	return ret;
 }
 
+/* The arguments of a rewrite with one of APPLE_ANS_KEYED_WRITE_KINDS */
+static int nvme_pci_apple_ans_kind_args(const struct apple_ans_keyed_rewrite *rw)
+{
+	u32 kind = rw->flags & APPLE_ANS_KEYED_WRITE_KINDS;
+
+	if (!READ_ONCE(apple_ans_keyed_meta))
+		return -EOPNOTSUPP;
+	if (rw->flags & ~(APPLE_ANS_KEYED_WRITE_KINDS |
+			  APPLE_ANS_KEYED_WRITE_BITMAP) ||
+	    !rw->nblocks || rw->nblocks > APPLE_ANS_KEYED_READ_MAX_BLOCKS)
+		return -EINVAL;
+	if (rw->flags & APPLE_ANS_KEYED_WRITE_BITMAP &&
+	    kind != APPLE_ANS_KEYED_WRITE_PLAIN)
+		return -EINVAL;
+	switch (kind) {
+	case APPLE_ANS_KEYED_WRITE_META:
+		if (rw->key_len != 64 || rw->nblocks != 1 || rw->reserved)
+			return -EINVAL;
+		return 0;
+	case APPLE_ANS_KEYED_WRITE_TAIL:
+		if (rw->key_len != 64 || !rw->iv)
+			return -EINVAL;
+		return 0;
+	case APPLE_ANS_KEYED_WRITE_PLAIN:
+		if (rw->key_len || rw->iv || rw->nblocks != 1 || rw->reserved)
+			return -EINVAL;
+		return 0;
+	default:
+		/* None, or more than one */
+		return -EINVAL;
+	}
+}
+
 static long nvme_pci_apple_ans_ioctl_rewrite(struct file *file,
 					     unsigned long arg)
 {
@@ -1344,6 +1576,13 @@ static long nvme_pci_apple_ans_ioctl_rewrite(struct file *file,
 		return -EFAULT;
 
 	raw = rw.flags & APPLE_ANS_KEYED_WRITE_RAW_KEY;
+	if (rw.flags & (APPLE_ANS_KEYED_WRITE_KINDS |
+			APPLE_ANS_KEYED_WRITE_BITMAP)) {
+		ret = nvme_pci_apple_ans_kind_args(&rw);
+		if (ret)
+			goto out_rw;
+		goto checked;
+	}
 	ret = -EINVAL;
 	if (rw.flags & ~APPLE_ANS_KEYED_WRITE_RAW_KEY || rw.reserved ||
 	    rw.key_len != (raw ? 32 : 64) ||
@@ -1352,6 +1591,7 @@ static long nvme_pci_apple_ans_ioctl_rewrite(struct file *file,
 	/* A wrapped key is the key of a file, rewritten from its first block */
 	if (!raw && rw.iv)
 		goto out_rw;
+checked:
 
 	len = rw.nblocks * APPLE_ANS_NVMMU_PAGE_SIZE;
 	ret = -ENOMEM;
@@ -1363,7 +1603,7 @@ static long nvme_pci_apple_ans_ioctl_rewrite(struct file *file,
 		goto out_free;
 	crypt->iv = rw.iv;
 	crypt->key_len = rw.key_len;
-	crypt->wrapped = !raw;
+	crypt->wrapped = !raw && rw.key_len;
 	memcpy(crypt->key, rw.key, rw.key_len);
 
 	ret = -EFAULT;
