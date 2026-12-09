@@ -54,27 +54,32 @@
 #include "mtd-apple-h2fmi.h"
 
 /*
- * Per-SoC policy.  read_only: no program, erase or mutation-status command
- * is ever sent, no MTD is writable and SFTL gets no program or erase
- * callback.  no_sdr_reset: the packages are never reset to SDR (NAND
- * reset 0xff, set feature 0xef), neither at probe nor to recover from a
- * failed transaction. The driver only
- * runs on the DDR interface iBoot leaves.
+ * Per-SoC policy.  Whether a package is programmed and erased at all is
+ * its geometry's (h2fmi_geometry_writable()).  sftl_only: program and
+ * erase reach the package only through the SFTL provider, whose writer
+ * fences them; the raw MTDs stay read-only.  no_sdr_reset: the packages
+ * are never reset to SDR (NAND reset 0xff, set feature 0xef), neither at
+ * probe nor to recover from a failed transaction. The driver only runs on
+ * the DDR interface iBoot leaves, and a failed transaction stops it.
+ * ibec_erase_status: an erase is judged by the ready and failure bits of
+ * its queue and completion statuses, as the 12H321 iBEC judges them.
  */
 struct h2fmi_soc {
-	bool read_only;
+	bool sftl_only;
 	bool no_sdr_reset;
-	bool clean_by_status;	/* status 49 alone means erased (read-only only) */
+	bool clean_by_status;	/* status 49 means erased, within bounded disturb */
+	bool ibec_erase_status;
 };
 
 /* A5 (P105): the measured platform, writes and SDR recovery as before. */
 static const struct h2fmi_soc h2fmi_s5l8940x = { };
 
-/* A6 (iPhone 5, N42): read-only bring-up. */
+/* A6 (iPhone 5, N42). */
 static const struct h2fmi_soc h2fmi_s5l8950x = {
-	.read_only = true,
+	.sftl_only = true,
 	.no_sdr_reset = true,
 	.clean_by_status = true,
+	.ibec_erase_status = true,
 };
 
 #define H2FMI_BUSES		2
@@ -209,8 +214,10 @@ struct h2fmi {
 	bool reset_needed;	/* a transaction failed; reset before the next */
 	unsigned int resets;
 	bool read_only;		/* no program/erase command ever reaches a package */
+	bool raw_read_only;	/* the raw MTDs never program */
 	bool sdr_allowed;	/* the packages may be reset to SDR */
-	bool clean_by_status;	/* a 49 page is erased whatever its data phase held */
+	bool clean_by_status;	/* a 49 page is erased within bounded disturb */
+	bool ibec_erase_status;	/* erase statuses judged by bits 6 and 4 */
 	unsigned int clean_logged;
 };
 
@@ -1063,6 +1070,16 @@ static void h2fmi_join_page(u8 *raw, const u8 *data, const u8 *oob)
 	}
 }
 
+/* Erased as this controller reads it: see h2fmi_clean_by_status(). */
+static bool h2fmi_page_erased(const struct h2fmi *fmi, u8 status, const u8 *raw)
+{
+	if (!fmi->clean_by_status)
+		return h2fmi_raw_page_erased(status, raw);
+	return h2fmi_raw_page_erased_bounded(status, raw,
+					     H2FMI_CLEAN_MAX_NON_FF_BYTES,
+					     H2FMI_CLEAN_MAX_ZERO_BITS);
+}
+
 /* Canonical data and metadata form one complete PPN program unit. */
 static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 			      unsigned int cau, unsigned int block,
@@ -1076,16 +1093,18 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 		return -EROFS;
 	if (!data || !oob)
 		return -EINVAL;
-	ret = h2fmi_page_row(&b->geometry, cau, block, page, &row);
+	/* The boot block and the package's reserved tail stay as they are. */
+	ret = h2fmi_program_row(&b->geometry, cau, block, page, &row);
 	if (ret)
 		return ret;
-	/* Preserve the boot block and both package-reserved tail blocks. */
-	if (!block || block >= b->geometry.blocks - 2)
-		return -EPERM;
 	expected = kmalloc(H2FMI_PAGE_RAW, GFP_KERNEL);
 	if (!expected)
 		return -ENOMEM;
 	h2fmi_join_page(expected, data, oob);
+	/* Long SFTL jobs reach the NAND page by page: let the scheduler (and
+	 * the watchdog's pinger) run between pages on a non-preemptible kernel.
+	 */
+	cond_resched();
 	ret = h2fmi_lock(fmi, b);
 	if (ret) {
 		kfree(expected);
@@ -1095,7 +1114,7 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 				     b->page, H2FMI_PAGE_RAW, &status);
 	if (ret)
 		goto out;
-	if (!h2fmi_raw_page_erased(status, b->page)) {
+	if (!h2fmi_page_erased(fmi, status, b->page)) {
 		ret = -EEXIST;
 		goto out;
 	}
@@ -1169,25 +1188,40 @@ static int h2fmi_mtd_write_oob(struct mtd_info *mtd, loff_t to,
  * block the VFL lists.  iBEC (N42 12H321, single-page PPN read at
  * 0xbff09810, status switch at 0xbff09914) never looks at the data of a 49
  * page: 40 is good, 42 good with a refresh note, 43..45 an error, 49
- * "clean".  Where clean_by_status is set (read-only S5L8950X only), do the
- * same: the page is erased and its data and metadata read as FF.  The first
- * few such pages are logged with what the data phase really held.
+ * "clean".  Where clean_by_status is set (S5L8950X), take a 49 page as
+ * erased when its data phase is within the bounded read disturb of
+ * h2fmi_raw_page_erased_bounded(), and its data and metadata read as FF.
+ * A 49 page with more than that is a programmed or torn page and is
+ * refused, since this driver also programs and erases.  The first few
+ * accepted pages and every refused one are logged with what the data
+ * phase really held.
  * Caller holds b->lock.
  */
 static bool h2fmi_clean_by_status(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row)
 {
 	unsigned int i, ff = 0, zero = 0;
+	bool bounded;
 
 	if (!fmi->clean_by_status)
 		return false;
-	if (fmi->clean_logged < 8) {
-		fmi->clean_logged++;
+	bounded = h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, b->page,
+						H2FMI_CLEAN_MAX_NON_FF_BYTES,
+						H2FMI_CLEAN_MAX_ZERO_BITS);
+	if (!bounded || fmi->clean_logged < 8) {
 		for (i = 0; i < H2FMI_PAGE_RAW; i++) {
 			ff += b->page[i] == 0xff;
 			zero += !b->page[i];
 		}
+		if (!bounded) {
+			dev_err(fmi->dev,
+				"row %08x status 49 refused: %u FF, %u 00 of %u bytes, data %16ph meta %16ph\n",
+				row, ff, zero, H2FMI_PAGE_RAW, b->page,
+				b->page + H2FMI_CHUNK_LO);
+			return false;
+		}
+		fmi->clean_logged++;
 		dev_dbg(fmi->dev,
-			"row %08x status 49 with data: %u FF, %u 00 of %u bytes, data %16ph meta %16ph; taken as erased (%u/8)\n",
+			"row %08x status 49 with bounded disturb: %u FF, %u 00 of %u bytes, data %16ph meta %16ph; taken as erased (%u/8)\n",
 			row, ff, zero, H2FMI_PAGE_RAW, b->page, b->page + H2FMI_CHUNK_LO,
 			fmi->clean_logged);
 	}
@@ -1259,6 +1293,7 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 	/* Retired pages have no data phase. Never return a stale page buffer. */
 	memset(data, 0, H2FMI_PAGE_DATA);
 	memset(oob, 0, H2FMI_PAGE_OOB);
+	cond_resched();
 	ret = h2fmi_lock(fmi, b);
 	if (ret)
 		return ret;
@@ -1335,7 +1370,22 @@ static int h2fmi_erase_transaction(struct h2fmi *fmi, struct h2fmi_bus *b, u32 r
 	writel(0, b->fmc + FMC_CE_CTRL);
 	h2fmi_device_reset(b, on, if_ctrl);
 done:
-	if (!ret && (queued != PPN_ST_GOOD || completed != PPN_ST_GOOD)) {
+	if (!ret && fmi->ibec_erase_status) {
+		/*
+		 * As the 12H321 iBEC's erase queue judges it (0xbff08204,
+		 * 0xbff079a4): a status counts once ready (40) is set, and
+		 * the erase failed only if bit 4 (10) is set in the queue or
+		 * the completion status. The iPhone 5's package answers the
+		 * queue with 44 on almost every erase, a pass there. Every
+		 * erased page is still read back afterwards.
+		 */
+		if (!(queued & PPN_ST_GOOD) || (queued & 0x10) ||
+		    !(completed & PPN_ST_GOOD) || (completed & 0x10)) {
+			dev_err(fmi->dev, "PPN erase row %08x: queue %02x, completion %02x\n",
+				row, queued, completed);
+			ret = -EIO;
+		}
+	} else if (!ret && (queued != PPN_ST_GOOD || completed != PPN_ST_GOOD)) {
 		dev_err(fmi->dev, "PPN erase row %08x: queue %02x, completion %02x\n",
 			row, queued, completed);
 		ret = -EIO;
@@ -1366,6 +1416,7 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 		dev_warn(fmi->dev, "PPN erase row %08x: injected failure\n", row);
 		return -EIO;
 	}
+	cond_resched();
 	ret = h2fmi_lock(fmi, b);
 	if (ret)
 		return ret;
@@ -1373,7 +1424,7 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	for (page = 0; !ret && page < b->geometry.pages; page++) {
 		ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row + page, 4,
 					     b->page, H2FMI_PAGE_RAW, &status);
-		if (!ret && !h2fmi_raw_page_erased(status, b->page)) {
+		if (!ret && !h2fmi_page_erased(fmi, status, b->page)) {
 			dev_err(fmi->dev, "PPN erase readback row %08x: status %02x\n",
 				row + page, status);
 			ret = -EIO;
@@ -1586,7 +1637,7 @@ static int h2fmi_setup_mtd(struct h2fmi *fmi, int idx)
 	/* Page metadata is MTD OOB.  Pages are programmed whole, data and OOB
 	 * together; there is no erase.  A read-only instance has no write
 	 * method at all, so the MTD core answers every write with an error. */
-	mtd->flags = fmi->read_only ? MTD_NO_ERASE : MTD_WRITEABLE | MTD_NO_ERASE;
+	mtd->flags = fmi->raw_read_only ? MTD_NO_ERASE : MTD_WRITEABLE | MTD_NO_ERASE;
 	mtd->erasesize = g->pages * H2FMI_PAGE_DATA;
 	mtd->size = (u64)g->blocks * mtd->erasesize;
 	mtd->writesize = H2FMI_PAGE_DATA;
@@ -1604,7 +1655,7 @@ static int h2fmi_setup_mtd(struct h2fmi *fmi, int idx)
 
 	/* _read_oob only: add_mtd_device() rejects a driver that has both. */
 	mtd->_read_oob = h2fmi_mtd_read_oob;
-	if (!fmi->read_only)
+	if (!fmi->raw_read_only)
 		mtd->_write_oob = h2fmi_mtd_write_oob;
 	mtd->_block_isbad = h2fmi_mtd_block_isbad;
 
@@ -1659,11 +1710,12 @@ static int h2fmi_probe(struct platform_device *pdev)
 	if (!fmi)
 		return -ENOMEM;
 	fmi->dev = &pdev->dev;
-	/* Both guards hold from the first command on. */
-	fmi->read_only = soc->read_only;
+	/* Both guards hold from the first command on: nothing is programmed
+	 * or erased before the geometry table has said the package may be. */
+	fmi->read_only = true;
 	fmi->sdr_allowed = !soc->no_sdr_reset;
-	/* Only a driver that can never program may take the status alone. */
-	fmi->clean_by_status = soc->clean_by_status && fmi->read_only;
+	fmi->clean_by_status = soc->clean_by_status;
+	fmi->ibec_erase_status = soc->ibec_erase_status;
 	apple_ppn_access_init(&fmi->access);
 
 	ret = h2fmi_clocks(fmi);
@@ -1723,8 +1775,8 @@ static int h2fmi_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev, -EINVAL,
 					     "PPN package geometries disagree\n");
 	}
-	if (!h2fmi_geometry_writable(&fmi->bus[0].geometry))
-		fmi->read_only = true;
+	fmi->read_only = !h2fmi_geometry_writable(&fmi->bus[0].geometry);
+	fmi->raw_read_only = fmi->read_only || soc->sftl_only;
 	fmi->ndies = H2FMI_BUSES * fmi->bus[0].geometry.caus;
 	fmi->mtd = devm_kcalloc(&pdev->dev, fmi->ndies, sizeof(*fmi->mtd), GFP_KERNEL);
 	fmi->die = devm_kcalloc(&pdev->dev, fmi->ndies, sizeof(*fmi->die), GFP_KERNEL);
@@ -1753,7 +1805,8 @@ static int h2fmi_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "%u CAUs, %u blocks of %u KiB each%s\n",
 		 fmi->ndies, fmi->bus[0].geometry.blocks,
 		 fmi->mtd[0].erasesize / 1024,
-		 fmi->read_only ? ", read-only" : "");
+		 fmi->read_only ? ", read-only" :
+		 fmi->raw_read_only ? ", program and erase for the SFTL only" : "");
 	return 0;
 }
 

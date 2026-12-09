@@ -2,6 +2,7 @@
 #ifndef MTD_APPLE_H2FMI_H
 #define MTD_APPLE_H2FMI_H
 
+#include <linux/bitops.h>
 #include <linux/bits.h>
 #include <linux/math.h>
 #include <linux/errno.h>
@@ -84,8 +85,7 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 	 * address layout with 1056 instead of 1064 blocks per CAU (live
 	 * 12H321 ADT flash-controller0/disk: caus 2, cau-bits 4,
 	 * blocks-per-cau 1056, block-bits 11, page-address-bits 8, 256 MLC
-	 * and 128 SLC pages, page-size 16448). Read-only: see
-	 * h2fmi_geometry_writable().
+	 * and 128 SLC pages, page-size 16448).
 	 */
 	if (g.caus == 2 && g.cau_bits == 4 && g.blocks == 1056 &&
 	    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
@@ -97,14 +97,17 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 }
 
 /*
- * Program and erase are offered only on the two P105 profiles they were
- * measured on. Any other accepted profile is read-only whatever the
- * platform compatible says.
+ * Program and erase are offered only on the profiles they were measured on:
+ * the two P105 packages and the iPhone 5's SanDisk package (1056 blocks),
+ * whose single-page program and single-row erase were run with read-back
+ * through several Linux installs and iOS 8.4.1 round trips. Any other
+ * accepted profile is read-only whatever the platform compatible says.
  */
 static inline bool h2fmi_geometry_writable(const struct h2fmi_geometry *g)
 {
 	return (g->caus == 2 && g->blocks == 1064) ||
-	       (g->caus == 8 && g->blocks == 2088);
+	       (g->caus == 8 && g->blocks == 2088) ||
+	       (g->caus == 2 && g->blocks == 1056);
 }
 
 static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
@@ -120,6 +123,46 @@ static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
 
 /* SLC-view bootstrap members may occupy any of the last 32 blocks. */
 #define H2FMI_BOOTSTRAP_BLOCKS	32
+
+/*
+ * The iPhone 5's SanDisk package (1056 blocks a CAU) keeps a different
+ * tail: blocks 1046..1053 are the 8-block BFN area (effaceable storage,
+ * NVRAM, syscfg and firmware) and 1054..1055 hold the VFL, as the 12H321
+ * FTL's 1046 superblocks and the VFL member list on the medium say.
+ * Everything below 1046 may be a superblock, so the P105's 32-block
+ * bootstrap window would refuse erases the FTL needs.
+ */
+#define H2FMI_SANDISK_BLOCKS	1056U
+#define H2FMI_SANDISK_TAIL	10U
+
+/* Exclusive upper bound on the blocks a page program may address. */
+static inline u32 h2fmi_program_block_limit(const struct h2fmi_geometry *g)
+{
+	if (g->caus == 2 && g->blocks == H2FMI_SANDISK_BLOCKS)
+		return g->blocks - H2FMI_SANDISK_TAIL;
+	/* The boot block and both package-reserved tail blocks stay. */
+	return g->blocks > 2 ? g->blocks - 2 : 0;
+}
+
+/* Exclusive upper bound on the blocks a single-row erase may address. */
+static inline u32 h2fmi_erase_block_limit(const struct h2fmi_geometry *g)
+{
+	if (g->caus == 2 && g->blocks == H2FMI_SANDISK_BLOCKS)
+		return g->blocks - H2FMI_SANDISK_TAIL;
+	return g->blocks > H2FMI_BOOTSTRAP_BLOCKS ?
+	       g->blocks - H2FMI_BOOTSTRAP_BLOCKS : 0;
+}
+
+static inline int h2fmi_program_row(const struct h2fmi_geometry *g,
+				    unsigned int cau, unsigned int block,
+				    unsigned int page, u32 *row)
+{
+	if (cau >= g->caus || block >= g->blocks || page >= g->pages)
+		return -EINVAL;
+	if (!block || block >= h2fmi_program_block_limit(g))
+		return -EPERM;
+	return h2fmi_page_row(g, cau, block, page, row);
+}
 
 /*
  * A single-row erase clears one block of one CAU: the row of its first
@@ -147,7 +190,7 @@ static inline int h2fmi_erase_row(const struct h2fmi_geometry *g,
 		return -EOPNOTSUPP;
 	if (cau >= g->caus || block >= g->blocks)
 		return -EINVAL;
-	if (!block || block >= g->blocks - H2FMI_BOOTSTRAP_BLOCKS)
+	if (!block || block >= h2fmi_erase_block_limit(g))
 		return -EPERM;
 	return h2fmi_page_row(g, cau, block, 0, row);
 }
@@ -189,6 +232,40 @@ static inline int h2fmi_page_status(u8 status)
 static inline bool h2fmi_raw_page_erased(u8 status, const u8 *raw)
 {
 	return status == PPN_ST_ERASED && !memchr_inv(raw, 0xff, H2FMI_PAGE_RAW);
+}
+
+/*
+ * The iPhone 5's SanDisk package (PPN 1.5.5) reports an erased page by
+ * status 49, and iBEC 12H321 (0xbff09908) and AppleSwissPPNFTL (s_read.c,
+ * 0x80dd52ba) take the status without scanning the data. Its erased pages
+ * can show read disturb: once in more than 2,500 status-49 reads, 16,447
+ * of 16,448 bytes were FF. Where a controller takes status 49 as erased,
+ * allow that much disturb and no more, so that a programmed or torn page
+ * that reports 49 is still refused.
+ */
+#define H2FMI_CLEAN_MAX_NON_FF_BYTES	8U
+#define H2FMI_CLEAN_MAX_ZERO_BITS	16U
+
+static inline bool h2fmi_raw_page_erased_bounded(u8 status, const u8 *raw,
+						 unsigned int max_non_ff,
+						 unsigned int max_zero_bits)
+{
+	unsigned int i, non_ff = 0, zero_bits = 0;
+
+	if (status != PPN_ST_ERASED)
+		return false;
+	if (!max_non_ff)
+		return !memchr_inv(raw, 0xff, H2FMI_PAGE_RAW);
+	for (i = 0; i < H2FMI_PAGE_RAW; i++) {
+		if (raw[i] == 0xff)
+			continue;
+		if (++non_ff > max_non_ff)
+			return false;
+		zero_bits += hweight8((u8)~raw[i]);
+		if (zero_bits > max_zero_bits)
+			return false;
+	}
+	return true;
 }
 
 /*
