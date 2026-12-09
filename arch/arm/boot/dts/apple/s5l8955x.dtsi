@@ -119,7 +119,7 @@
 		};
 	};
 
-	uart_clk: clock-24000000 {
+	refclk24mhz: uart_clk: clock-24000000 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <24000000>;
@@ -167,6 +167,90 @@
 		};
 
 		/*
+		 * H2FMI gates: ADT flash-controller0 clock-gates <0x14 0x16 0x15
+		 * 0x17 0x18>, which the pmgr device-clocks table maps to
+		 * power-state indices 0x32..0x36 ("FMI0", "FMI0-BCH", "FMI1",
+		 * "FMI1-BCH", "FMI-DLL"), the same as on the S5L8950X.  On with
+		 * the flash controller on every iPad 4 (P101, P102, P103): the
+		 * controller claims them, so clk_disable_unused never switches
+		 * them off under it.
+		 */
+		fmi0_ps: fmi0-ps@f1010c8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010c8 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi0_ps";
+			status = "okay";
+		};
+
+		fmi0_bch_ps: fmi0-bch-ps@f1010cc {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010cc 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi0_bch_ps";
+			status = "okay";
+		};
+
+		fmi1_ps: fmi1-ps@f1010d0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d0 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi1_ps";
+			status = "okay";
+		};
+
+		fmi1_bch_ps: fmi1-bch-ps@f1010d4 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d4 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi1_bch_ps";
+			status = "okay";
+		};
+
+		fmi_dll_ps: fmi-dll-ps@f1010d8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d8 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi_dll_ps";
+			status = "okay";
+		};
+
+		/*
+		 * NAND: ADT /arm-io/flash-controller0 ("fmi,s5l8955x",
+		 * "fmi,s5l8950x", "fmi,s5l8920x"), the A6's controller at the same
+		 * windows: FMI, FMC, ECC for bus 0, then bus 1, IRQs 33 and 34.
+		 * The ADT's seventh window, the FMI DLL at 0x1000000 (0x10 bytes),
+		 * is not used by the driver and not mapped.
+		 *
+		 * Read-only through the S5L8950X entry: no program or erase path,
+		 * and the packages are never reset to SDR.  Never add
+		 * apple,s5l8940x-fmi as a fallback; a driver without the S5L8950X
+		 * entry would bind it writable.  Only CE0 of each bus is
+		 * addressed; the package geometry is read from the package and a
+		 * geometry the driver does not know registers nothing.  The boot
+		 * chain lives in the same NAND (boot-from-nand 1), so nothing may
+		 * write it.
+		 */
+		nand: flash-controller@1200000 {
+			compatible = "apple,s5l8955x-fmi", "apple,s5l8950x-fmi";
+			reg = <0x1200000 0x1000>,	/* FMI0 */
+			      <0x1240000 0x1000>,	/* FMC0 */
+			      <0x1280000 0x1000>,	/* ECC0 */
+			      <0x1300000 0x1000>,	/* FMI1 */
+			      <0x1340000 0x1000>,	/* FMC1 */
+			      <0x1380000 0x1000>;	/* ECC1 */
+			interrupts = <33>, <34>;
+			clocks = <&fmi0_ps>, <&fmi0_bch_ps>, <&fmi1_ps>,
+				 <&fmi1_bch_ps>, <&fmi_dll_ps>;
+			status = "okay";
+		};
+
+		/*
 		 * ADT /arm-io/uart6: uart-1,samsung, IRQ 27, boot-console.  Not
 		 * reachable through the Lightning connector without an accessory,
 		 * so off; the console is the USB gadget.
@@ -188,6 +272,8 @@
 			compatible = "apple,s5l8955x-otgphy";
 			reg = <0x6000000 0x1000>,
 			      <0xf108000 0x1000>;
+			clocks = <&refclk24mhz>;
+			clock-names = "ref";
 			#phy-cells = <1>;
 			status = "okay";
 		};
@@ -197,8 +283,8 @@
 		 * s5l8900x, IRQ 11, num-of-eps 14, fifo-depth 0x820, as the A5's.
 		 */
 		dwc2: usb@6100000 {
-			compatible = "apple,s5l8955x-dwc2", "apple,s5l8940x-dwc2",
-				     "snps,dwc2";
+			compatible = "apple,s5l8955x-dwc2", "apple,s5l8942x-dwc2",
+				     "apple,s5l8940x-dwc2", "snps,dwc2";
 			reg = <0x6100000 0x10000>;
 			interrupts = <11>;
 			phys = <&otgphy 0>;
