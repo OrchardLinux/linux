@@ -255,9 +255,31 @@ enum { T_6D8, T_6E0, T_6E8, T_6F0, T_6F8, T_704, T_NUM };
  * for BIF_MMU_CTRL (3 where the A5 has 2) and the SLC bypass (no erratum
  * 31195 bits).  The iOS addresses each value comes from are with it.
  */
+/* The block the microkernel finds through its LIMM at +0x18 (the 740
+ * buffer): where its fields are.  0: not there. */
+struct sgx_ctl_layout {
+	u16 duty;	/* the ten duty and timing words iOS writes by default */
+	u16 ticks;	/* sgx-ticks-per-timer's default */
+	u16 ten;	/* the word iOS sets to 0x10 */
+	u16 ccb;	/* the kernel CCB (750) */
+	u16 pd;		/* the page directory */
+	u16 b768;	/* the 768 buffer */
+};
+
+/* A transfer command's words the kernel writes (sgx_tq_cmd()), as offsets
+ * into its 0x140 bytes. */
+struct sgx_tq_layout {
+	u16 size;	/* the command's size */
+	u16 flags;	/* SGXMKIF_TQFLAGS_* (the payload's word 1, which it must
+			 * leave 0) */
+	u16 done;	/* {address, value} the microkernel writes when done */
+	u16 magic;	/* 0x01800000 */
+};
+
 struct sgx_variant {
 	const char *fw_name;
 	const char *kext;		/* for messages */
+	const char *build;		/* the iOS build the firmware's header names */
 	u32 data_size, const_size;	/* kext __DATA,__data and __TEXT,__const */
 	u32 code_off, code_size;	/* the microkernel, in __data */
 	u32 code2_off, code2_size;	/* more USSE code, a buffer of its own */
@@ -276,6 +298,9 @@ struct sgx_variant {
 					 * +0x18 by one with the 6f8 program's
 					 * address >> 4 */
 	u32 bif_mmu_ctrl;		/* (MASTER_)BIF_MMU_CTRL; 0: not written */
+	u8 code_base_last;		/* initSGX zeroes USE_CODE_BASE 2 to this */
+	struct sgx_ctl_layout ctl;
+	struct sgx_tq_layout tq;
 	bool tables;			/* the A5's tables and buffers 794-7a0 */
 	u32 clock_khz;			/* the core's, measured (apple_sgx.h) */
 	u32 details_entry;		/* the render details' entry 0; entry 1 is
@@ -300,10 +325,16 @@ struct sgx_variant {
 	bool bringup;
 };
 
+/* The A5's and the A6's 12H321 kexts: SGXDriver543's fill (0x80bfa884) */
+#define SGX_CTL_12H321	{ .duty = 0xb0, .ten = 0xe0, .ccb = 0xf4, .pd = 0xf8, .b768 = 0x154 }
+/* and IMGSGXTQChannel's command (0x80bfd19c) */
+#define SGX_TQ_12H321	{ .size = 0xa0, .flags = 0xa4, .done = 0xac, .magic = 0x108 }
+
 /* SGXDriver543: loader 0x80bf9754, setup 0x80bfa080, fill 0x80bfa884. */
 static const struct sgx_variant sgx_a5 = {
 	.fw_name	= "apple/sgx543.fw",
 	.kext		= "SGXDriver543 (S5L8940X) 12H321",
+	.build		= "12H321",
 	.data_size	= 0x16094,
 	.const_size	= 0x730,
 	.code_off	= 0x60,
@@ -326,6 +357,9 @@ static const struct sgx_variant sgx_a5 = {
 	.limm_n_val	= 7,
 	.limm_pair	= { 0x7f98, 0x86c8 },
 	.bif_mmu_ctrl	= 2,
+	.code_base_last	= 14,
+	.ctl		= SGX_CTL_12H321,
+	.tq		= SGX_TQ_12H321,
 	.tables		= true,
 	.clock_khz	= 256500,
 	.details_entry	= 0x20,		/* 0x80bf74f4; the TA command's +0x58 */
@@ -343,6 +377,7 @@ static const struct sgx_variant sgx_a5 = {
 static const struct sgx_variant sgx_a6 = {
 	.fw_name	= "apple/sgx543-s5l8950x.fw",
 	.kext		= "SGXDriver543RC2 (S5L8950X) 12H321",
+	.build		= "12H321",
 	.data_size	= 0x14eb4,
 	.const_size	= 0x300,
 	.code_off	= 0x60,
@@ -365,6 +400,9 @@ static const struct sgx_variant sgx_a6 = {
 	.limm_n_val	= 6,
 	.limm_pair	= { 0x7998, 0x80c8 },
 	.bif_mmu_ctrl	= 3,
+	.code_base_last	= 14,
+	.ctl		= SGX_CTL_12H321,
+	.tq		= SGX_TQ_12H321,
 	.tables		= false,
 	.irq_completion	= true,
 	/* Told 256500, the timer ticked 6461 times in 5.02 s (flight
@@ -789,7 +827,7 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	const struct sgx_variant *v = sgx->var;
 	struct sgx_buf *b = sgx->buf;
 	u32 *code = b[B_CODE].cpu, *uk = code + UK_START / 4;
-	u32 *pds, *t, i;
+	u32 *pds, *t, *d, i;
 	const struct { u32 off; u32 imm; } consts[] = {
 		{ 0x0000, 0x01001000 }, { 0x0058, 0x00800900 },
 		{ v->limm_n, v->limm_n_val },
@@ -904,9 +942,10 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	}
 
 	/* The block the microkernel finds through the LIMM at +0x18: the other
-	 * buffers and the page directory (0x80bfa898-).  The timing and duty
-	 * cycle parameters iOS puts at +0xb0..+0xd8 come from ADT properties;
-	 * they stay zero here, but for the 0.8 iOS always writes. */
+	 * buffers and the page directory (0x80bfa898-, its fields where v->ctl
+	 * says).  The timing and duty cycle parameters
+	 * iOS puts in the duty words come from ADT properties; they stay zero
+	 * here, but for the 0.8 iOS always writes. */
 	t = b[B_740].cpu;
 	t[0] = b[B_740].va;
 	t[1] = b[B_HOST].va;
@@ -915,20 +954,23 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	/* iOS's defaults when the ADT has no sgx-duty-* / sgx-*-scale /
 	 * sgx-ticks-per-timer properties, which this one has not
 	 * (SGXDriver543::start 0x80bf1e32-, copied here at 0x80bfa908-). */
-	t[0xb0 / 4] = 0x3aba40d9;	/* this+0x84c */
-	t[0xb4 / 4] = 0x44af0000;	/* this+0x850, 1400.0 */
-	t[0xb8 / 4] = 0x3f628c7a;	/* this+0x854 */
-	t[0xbc / 4] = 0x42451141;	/* this+0x844 */
-	t[0xc0 / 4] = 0x41c2f9f9;	/* this+0x840 */
-	t[0xc4 / 4] = 0x428c79f8;	/* this+0x83c */
-	t[0xc8 / 4] = 0x3a3b3ee7;	/* 1 / 1400.0 */
-	t[0xcc / 4] = 0x3f4ccccd;
-	t[0xd0 / 4] = 0x3f7f9724;	/* this+0x858 */
-	t[0xd4 / 4] = 0x3ad1b717;	/* this+0x85c */
-	t[0xe0 / 4] = 0x10;
-	t[0xf4 / 4] = b[B_750].va;
-	t[0xf8 / 4] = lower_32_bits(sgx->pd_dma);
-	t[0x154 / 4] = b[B_768].va;
+	d = &t[v->ctl.duty / 4];
+	d[0] = 0x3aba40d9;	/* this+0x84c */
+	d[1] = 0x44af0000;	/* this+0x850, 1400.0 */
+	d[2] = 0x3f628c7a;	/* this+0x854 */
+	d[3] = 0x42451141;	/* this+0x844 */
+	d[4] = 0x41c2f9f9;	/* this+0x840 */
+	d[5] = 0x428c79f8;	/* this+0x83c */
+	d[6] = 0x3a3b3ee7;	/* 1 / 1400.0 */
+	d[7] = 0x3f4ccccd;
+	d[8] = 0x3f7f9724;	/* this+0x858 */
+	d[9] = 0x3ad1b717;	/* this+0x85c */
+	if (v->ctl.ticks)
+		t[v->ctl.ticks / 4] = 0x3e80;
+	t[v->ctl.ten / 4] = 0x10;
+	t[v->ctl.ccb / 4] = b[B_750].va;
+	t[v->ctl.pd / 4] = lower_32_bits(sgx->pd_dma);
+	t[v->ctl.b768 / 4] = b[B_768].va;
 
 	/* The transfer queue's hardware context (0x80bfd074): valid, the
 	 * channel's number (this+0x34, set by the base class; 0 here), the
@@ -1033,7 +1075,7 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_ENABLE, SGX_EVENT_SW_EVENT);
 	sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_ENABLE2, 0);
 	sgx_write(sgx, SGX_BCAST + SGX_REG_13C, 0);
-	for (i = 2; i <= 14; i++)
+	for (i = 2; i <= sgx->var->code_base_last; i++)
 		sgx_write(sgx, SGX_BCAST + SGX_USE_CODE_BASE(i), 0);
 	sgx_write(sgx, SGX_BCAST + SGX_USE_CODE_BASE(0),
 		  0x0c000000 | (b[B_CODE].va >> 6));
@@ -1075,7 +1117,7 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 	    le32_to_cpu(h->const_size) != v->const_size ||
 	    le32_to_cpu(h->data_off) + v->data_size > fw->size ||
 	    le32_to_cpu(h->const_off) + v->const_size > fw->size ||
-	    strncmp(h->build, "12H321", sizeof(h->build))) {
+	    strncmp(h->build, v->build, sizeof(h->build))) {
 		dev_err(sgx->dev, "%s is not %s's microkernel\n", v->fw_name, v->kext);
 		ret = -EINVAL;
 		goto out;
@@ -1376,7 +1418,8 @@ static int sgx_power_cmd(struct apple_sgx *sgx, u32 powercmd)
  * "tq FLAGS VAL" sends one with no register words and no dependencies, its
  * completion written to the scratch buffer, and waits for VAL there.  With
  * FLAGS = 0x20 (DUMMYTRANSFER in the DDK: "uKernel only updates syncobjects
- * / status values") that is all the microkernel does. */
+ * / status values") that is all the microkernel does.  (These offsets
+ * are the 12H321 kexts', struct sgx_tq_layout.) */
 #define SGX_TQ_CMD_SIZE			0x140
 #define SGX_TQ_CCB_SIZE			0x10000
 
@@ -1400,11 +1443,11 @@ static int sgx_tq_cmd(struct apple_sgx *sgx, u32 flags, u32 val)
 
 	cmd = sgx->buf[B_TQ_CCB].cpu + wo / 4;
 	memset(cmd, 0, SGX_TQ_CMD_SIZE);
-	cmd[0xa0 / 4] = SGX_TQ_CMD_SIZE;
-	cmd[0xa4 / 4] = flags;
-	cmd[0xac / 4] = sva;
-	cmd[0xb0 / 4] = val;
-	cmd[0x108 / 4] = 0x01800000;
+	cmd[sgx->var->tq.size / 4] = SGX_TQ_CMD_SIZE;
+	cmd[sgx->var->tq.flags / 4] = flags;
+	cmd[sgx->var->tq.done / 4] = sva;
+	cmd[sgx->var->tq.done / 4 + 1] = val;
+	cmd[sgx->var->tq.magic / 4] = 0x01800000;
 	WRITE_ONCE(scratch[0], 0);
 	wmb();
 	WRITE_ONCE(ctl[0], wo + SGX_TQ_CMD_SIZE);
@@ -2091,10 +2134,10 @@ static int __sgx_blt_submit(struct apple_sgx *sgx, const struct sgx_surf *src, u
 	c[0x2c / 4] = 0x4000;
 	c[0x34 / 4] = ((dst->w - 1) / 32) << 16 | (dst->h - 1) / 32;	/* region box */
 	c[0x38 / 4] = 0x80;
-	c[0xa0 / 4] = size;
-	c[0xac / 4] = sgx->buf[B_SCRATCH].va;		/* completion */
-	c[0xb0 / 4] = seq;
-	c[0x108 / 4] = 0x01800000;
+	c[sgx->var->tq.size / 4] = size;
+	c[sgx->var->tq.done / 4] = sgx->buf[B_SCRATCH].va;	/* completion */
+	c[sgx->var->tq.done / 4 + 1] = seq;
+	c[sgx->var->tq.magic / 4] = 0x01800000;
 	WRITE_ONCE(scratch[0], 0);
 	wmb();
 	WRITE_ONCE(ctl[0], (wo + size) & (SGX_TQ_CCB_SIZE - 1));
