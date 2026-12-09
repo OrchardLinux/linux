@@ -166,6 +166,8 @@ struct apple_sgx {
 	unsigned int ncores;
 	u32 core_id, core_rev;
 	bool brn_31195;
+	bool a6x_up;			/* (A6X) every core answered after "init" */
+	u32 a6x_seq;			/* (A6X) the last debugfs transfer's value */
 	struct dentry *debugfs;
 	struct mutex lock;
 
