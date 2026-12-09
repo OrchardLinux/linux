@@ -442,6 +442,57 @@ static void h2fmi_ppn13_64gb_test(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, oob_out, oob_in, H2FMI_J2A_PAGE_OOB);
 }
 
+/* The values iBEC 12H321 programs for an FMI page transfer. */
+static void h2fmi_cdma_test(struct kunit *test)
+{
+	__le32 cmds[16];
+	u32 v = 0;
+
+	/* dma_execute_cmd: request << 16, 4-byte words 0x8, burst 32 0x50, TX bit 1 */
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(0, 4, 32, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x58U);
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 1, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x20008U);
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 32, true, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x2005aU);
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(1, 1, 8, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x10030U);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 3, 32, false, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 4, 3, false, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0x40, 4, 32, false, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, CDMA_CSR_START, 0x0b1c0009U);
+
+	/* dma_continue_async: one segment that halts, then a zero command */
+	memset(cmds, 0xa5, sizeof(cmds));
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_commands(cmds, 0x9f000000, 0x80123000,
+						  H2FMI_DMA_BODY, false), 0);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[0]), 0x9f000020U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[1]), 0x06000103U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[2]), 0x80123000U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[3]), 16384U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[8]), 0x9f000040U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[9]), 0U);
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_commands(cmds, 0x9f000000, 0x80123000,
+						  H2FMI_DMA_BODY, true), 0);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[1]), 0x0b000103U);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_commands(cmds, 0, 0, 0, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_commands(cmds, 0, 0, CDMA_SEGMENT_MAX + 1,
+						  false), -EINVAL);
+
+	/* FMI +0x34 in h2fmi_read_raw_page's two forms: sectors, then a short one */
+	KUNIT_EXPECT_EQ(test, H2FMI_DMA_BODY + H2FMI_DMA_TAIL, H2FMI_PAGE_RAW);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(H2FMI_DMA_BODY, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x40010U);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(H2FMI_DMA_TAIL, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x4001U);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(1024, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x40001U);
+	KUNIT_EXPECT_EQ(test, h2fmi_data_size(0, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_data_size(62, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_data_size(1028, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_data_size(256 * 1024, &v), -EINVAL);
+}
+
 static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_raw_write_ownership_test),
 	KUNIT_CASE(h2fmi_geometry_test),
@@ -455,6 +506,7 @@ static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_program_status_test),
 	KUNIT_CASE(h2fmi_sdr_facts_test),
 	KUNIT_CASE(h2fmi_ppn13_64gb_test),
+	KUNIT_CASE(h2fmi_cdma_test),
 	{}
 };
 
