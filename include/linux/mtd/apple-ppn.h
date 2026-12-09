@@ -39,6 +39,10 @@ struct apple_ppn {
 	/* Data and OOB bytes per page; 0 means 16384 and 64 (the P105 layouts). */
 	u16 page_size;
 	u16 oob_size;
+	/* read_page may run for one bus while another thread reads another
+	 * bus: the provider keeps each bus to one operation by itself.
+	 */
+	bool parallel_buses;
 	/* Shared by all raw writers on media also exposed through SFTL. */
 	struct apple_ppn_access *access;
 };

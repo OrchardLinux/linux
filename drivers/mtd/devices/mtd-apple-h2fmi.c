@@ -1668,6 +1668,11 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 		.caus = g->caus,
 		.blocks = g->blocks,
 		.pages = g->pages,
+		/*
+		 * Each bus has its own lock, page buffer, registers and CDMA
+		 * channel, and recovery takes both locks.
+		 */
+		.parallel_buses = true,
 	};
 
 	/* The recovery supports the measured 64 GB and 16 GB profiles. */
