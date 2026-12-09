@@ -725,6 +725,12 @@ enum sep_gl_mode {
  * a little less than this; requests above 19,668 bytes are unproven.
  */
 #define SEP_GT_MAX_REQUEST	0x20000
+/*
+ * A reply to a caller that brought the room for it: the same catacomb, saved.
+ * The caller's capacity is the bound that counts; replies above 64 KiB are
+ * unproven.
+ */
+#define SEP_GT_MAX_REPLY	0x20000
 #define SEP_GT_MAX_CHUNKS	8
 #define SEP_GT_TIMEOUT_MS	10000
 #define SEP_GT_QUIET_MS		100	/* quarantine after a timeout/-EPROTO */
@@ -1115,7 +1121,7 @@ static int sep_gt_xact_rx_chunk(struct sep_gt_xact *x, const u8 *ool,
 		return sep_gt_fail(x, -EPROTO);
 	if (h.flags & SEP_GT_FLAGS_ALLOC)
 		return sep_gt_fail(x, -EPROTO);
-	if (h.total > SEP_GT_MAX_TOTAL)
+	if (h.total > SEP_GT_MAX_REPLY)
 		return sep_gt_fail(x, -EMSGSIZE);
 	if (h.chunk > h.total)
 		return sep_gt_fail(x, -EPROTO);
@@ -5847,6 +5853,7 @@ static int sep_bio_blob(unsigned int cmd, struct sep_bio_a9_blob *req)
 {
 	void __user *user = u64_to_user_ptr(req->data);
 	bool load = cmd == SEP_BIO_A9_CATACOMB_LOAD;
+	size_t size;
 	void *buf;
 	int ret;
 
@@ -5862,17 +5869,29 @@ static int sep_bio_blob(unsigned int cmd, struct sep_bio_a9_blob *req)
 		return -EINVAL;
 	if (!load && req->kind > SEP_BIO_A9_GLOBAL)
 		return -EINVAL;
-	buf = kvmalloc(load ? req->length : SEP_BIO_A9_BLOB_MAX, GFP_KERNEL);
+	if (cmd == SEP_BIO_A9_CATACOMB_PREPARE_SIZED) {
+		if (req->length < SEP_BIO_A9_BLOB_MAX ||
+		    req->length > SEP_BIO_A9_LOAD_MAX)
+			return -EINVAL;
+		cmd = SEP_BIO_A9_CATACOMB_PREPARE;
+	} else if (!load) {
+		/* The size of the buffer that the caller of old has */
+		req->length = SEP_BIO_A9_BLOB_MAX;
+	}
+	size = req->length;
+	buf = kvmalloc(size, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 	if (load && copy_from_user(buf, user, req->length))
 		ret = -EFAULT;
 	else {
 		ret = bio_ops->blob(bio_priv, cmd, req->kind, buf, &req->length);
+		if (!ret && !load && req->length > size)
+			ret = -EPROTO;
 		if (!ret && !load && copy_to_user(user, buf, req->length))
 			ret = -EFAULT;
 	}
-	kvfree_sensitive(buf, load ? req->length : SEP_BIO_A9_BLOB_MAX);
+	kvfree_sensitive(buf, size);
 	return ret;
 }
 
@@ -5887,6 +5906,7 @@ static bool sep_bio_shared_refuses(unsigned int cmd)
 	case SEP_BIO_DELETE:
 	case SEP_BIO_DELETE_ALL:
 	case SEP_BIO_A9_CATACOMB_PREPARE:
+	case SEP_BIO_A9_CATACOMB_PREPARE_SIZED:
 	case SEP_BIO_A9_CATACOMB_CONFIRM:
 		return apple_sep_a9_xart_shared();
 	default:
@@ -6036,7 +6056,9 @@ static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 			ret = bio_ops->blob(bio_priv, cmd, *(u32 *)buf, NULL, &len);
 		break;
 	case SEP_BIO_A9_CATACOMB_PREPARE:
-		ret = sep_bio_wb_step(cmd, ((struct sep_bio_a9_blob *)buf)->kind, &next);
+	case SEP_BIO_A9_CATACOMB_PREPARE_SIZED:
+		ret = sep_bio_wb_step(SEP_BIO_A9_CATACOMB_PREPARE,
+				      ((struct sep_bio_a9_blob *)buf)->kind, &next);
 		if (!ret)
 			ret = sep_bio_blob(cmd, buf);
 		break;
@@ -6083,6 +6105,7 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	case SEP_BIO_DELETE:
 	case SEP_BIO_DELETE_ALL:
 	case SEP_BIO_A9_CATACOMB_PREPARE:
+	case SEP_BIO_A9_CATACOMB_PREPARE_SIZED:
 	case SEP_BIO_A9_CATACOMB_CONFIRM:
 	case SEP_BIO_A9_CATACOMB_LOAD:
 	case SEP_BIO_A9_IDENTITIES_GET5:

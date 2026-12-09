@@ -182,6 +182,12 @@ struct sep_bio_a9_identities5 {
  * refused.  ENXIO outside shared mode, EROFS without a writable store.
  */
 #define SEP_BIO_A9_SHARED_WRITEBACK _IOW(SEP_BIO_IOC_MAGIC, 0x44, __u32)
+/*
+ * CATACOMB_PREPARE into a buffer of 'length' bytes, BLOB_MAX to LOAD_MAX:
+ * a catacomb with more than three used fingers is longer than BLOB_MAX.
+ */
+#define SEP_BIO_A9_CATACOMB_PREPARE_SIZED \
+	_IOWR(SEP_BIO_IOC_MAGIC, 0x46, struct sep_bio_a9_blob)
 
 /*
  * Userspace control interface for the Apple A8/A9/A10 Secure Enclave

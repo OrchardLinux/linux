@@ -60,6 +60,7 @@ struct apple_sep_a9_bio_ops {
 	bool (*ready)(void *priv);
 	void (*cancel)(void *priv, bool closing);
 	int (*delete)(void *priv, const struct sep_bio_delete *req); /* NULL = all */
+	/* PREPARE: *len comes in as the size of @data */
 	int (*blob)(void *priv, unsigned int cmd, u32 kind, void *data, u32 *len);
 	int (*identities)(void *priv, struct sep_bio_a9_identities5 *ids, bool set);
 };
