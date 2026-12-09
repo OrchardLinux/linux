@@ -62,7 +62,9 @@
 #include <linux/dma-resv.h>
 #include <linux/hrtimer.h>
 #include <linux/iosys-map.h>
+#include <linux/cpufreq.h>
 #include <linux/module.h>
+#include <linux/pm_qos.h>
 #include <linux/scatterlist.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -116,6 +118,24 @@ MODULE_PARM_DESC(pb_restart, "start the microkernel again for a new parameter bu
 static unsigned int inflight = 2;
 module_param(inflight, uint, 0444);
 MODULE_PARM_DESC(inflight, "renders on the GPU at once, 1 to 4 (default 2)");
+
+/*
+ * The CPUs' clock while the GPU is busy.  A client that waits for each
+ * frame (glFinish, a swap) sleeps through the GPU's part of it, so a load
+ * governor sees the CPUs ~60 % idle and clocks them down, and the CPU's
+ * part of every frame -- building the next render -- runs slower; the GPU
+ * then waits on it.  (ondemand to performance: glmark2 build +5 %.)
+ *
+ * iOS has no vote from the GPU here (12H321: nothing in IMGSGX543 reaches
+ * AppleARMPerformanceController's PerfAdvise); its CPU controller boosts
+ * fast and relaxes on timeouts.  This is the Linux form of the same: every
+ * SGX_CPU_BOOST_MS while renders come, the GPU's busy share over that
+ * window is sampled; at SGX_CPU_BOOST_UTIL % or more a cpufreq floor of the
+ * CPUs' maximum clock is held, and it is let go at the first window below
+ * it.  A desktop at 60 fps (~10 % busy) never holds it.
+ */
+#define SGX_CPU_BOOST_UTIL		50	/* % GPU busy */
+#define SGX_CPU_BOOST_MS		20	/* the sampling window */
 
 #define SGX_MAX_REKICKS			5
 
@@ -172,6 +192,14 @@ struct apple_sgx_drm {
 	/* (debugfs gpu) the time some render was on the GPU, from its queueing
 	 * to the poll that saw the last one done (job_lock) */
 	ktime_t busy_since;
+
+	/* the CPU floor while the GPU is busy (sgx_boost_work) */
+	struct delayed_work boost_work;
+	struct freq_qos_request boost_req;
+	bool boost_added, boosted;
+	unsigned int boost_khz;		/* the floor: the CPUs' maximum */
+	u64 boost_busy_ns;		/* busy_ns at the last sample */
+	ktime_t boost_t;		/* and when it was taken */
 	u64 busy_ns;
 };
 
@@ -828,6 +856,61 @@ static enum hrtimer_restart sgx_poll(struct hrtimer *timer)
 	return HRTIMER_RESTART;
 }
 
+/* The GPU's busy time so far, the render on it now included (job_lock) */
+static u64 sgx_busy_ns(struct apple_sgx_drm *sdrm, ktime_t now)
+{
+	u64 ns = sdrm->busy_ns;
+
+	if (sdrm->nactive)
+		ns += ktime_to_ns(ktime_sub(now, sdrm->busy_since));
+	return ns;
+}
+
+/* One sample of the CPU floor (see SGX_CPU_BOOST_UTIL): process context, for
+ * freq_qos.  Sampling goes on while renders come or the floor is held. */
+static void sgx_boost_work(struct work_struct *work)
+{
+	struct apple_sgx_drm *sdrm = container_of(to_delayed_work(work), struct apple_sgx_drm,
+						  boost_work);
+	unsigned long flags;
+	ktime_t now = ktime_get();
+	u64 busy, span;
+	bool want, more;
+
+	spin_lock_irqsave(&sdrm->job_lock, flags);
+	busy = sgx_busy_ns(sdrm, now) - sdrm->boost_busy_ns;
+	span = ktime_to_ns(ktime_sub(now, sdrm->boost_t));
+	sdrm->boost_busy_ns += busy;
+	sdrm->boost_t = now;
+	more = sdrm->nactive > 0;
+	spin_unlock_irqrestore(&sdrm->job_lock, flags);
+
+	/* the first sample after a quiet spell measures nothing */
+	want = span && span < 4ULL * SGX_CPU_BOOST_MS * NSEC_PER_MSEC &&
+	       busy * 100 >= (u64)SGX_CPU_BOOST_UTIL * span;
+	if (!sdrm->boost_added) {
+		struct cpufreq_policy *policy = cpufreq_cpu_get(0);
+
+		if (!policy)
+			return;
+		sdrm->boost_khz = policy->cpuinfo.max_freq;
+		sdrm->boost_added = freq_qos_add_request(&policy->constraints, &sdrm->boost_req,
+							 FREQ_QOS_MIN,
+							 FREQ_QOS_MIN_DEFAULT_VALUE) >= 0;
+		cpufreq_cpu_put(policy);
+		if (!sdrm->boost_added)
+			return;
+	}
+	if (want != sdrm->boosted) {
+		freq_qos_update_request(&sdrm->boost_req,
+					want ? sdrm->boost_khz : FREQ_QOS_MIN_DEFAULT_VALUE);
+		sdrm->boosted = want;
+	}
+	if (more || sdrm->boosted)
+		queue_delayed_work(system_wq, &sdrm->boost_work,
+				   msecs_to_jiffies(SGX_CPU_BOOST_MS));
+}
+
 /* (M46) Until no render is on the GPU (a start of the microkernel empties
  * its queues; with inflight 2 the last render may still run). */
 static void sgx_wait_idle(struct apple_sgx_drm *sdrm)
@@ -973,6 +1056,9 @@ static struct dma_fence *sgx_job_run(struct drm_sched_job *sched_job)
 		if (first)
 			hrtimer_start(&sdrm->poll, sgx_check_interval(sgx),
 				      HRTIMER_MODE_REL_SOFT);
+		/* (a no-op while a sample is pending) */
+		queue_delayed_work(system_wq, &sdrm->boost_work,
+				   msecs_to_jiffies(SGX_CPU_BOOST_MS));
 		/* The IRQ may have arrived before the job was published. */
 		if (sgx->irq_completion && READ_ONCE(sgx->irq_on))
 			sgx_check_jobs(sdrm);
@@ -1452,6 +1538,7 @@ int apple_sgx_drm_init(struct apple_sgx *sgx)
 	hrtimer_init(&sdrm->poll, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
 	sdrm->poll.function = sgx_poll;
 	INIT_WORK(&sdrm->rekick, sgx_rekick_work);
+	INIT_DELAYED_WORK(&sdrm->boost_work, sgx_boost_work);
 
 	drm_mm_init(&sdrm->va, SGX_USER_VA_START, SGX_USER_VA_END - SGX_USER_VA_START);
 	ret = drmm_add_action_or_reset(&sdrm->drm, sgx_drm_release, sdrm);
@@ -1502,4 +1589,7 @@ void apple_sgx_drm_fini(struct apple_sgx *sgx)
 	drm_sched_fini(&sdrm->sched);
 	hrtimer_cancel(&sdrm->poll);
 	cancel_work_sync(&sdrm->rekick);
+	cancel_delayed_work_sync(&sdrm->boost_work);
+	if (sdrm->boost_added)
+		freq_qos_remove_request(&sdrm->boost_req);
 }
