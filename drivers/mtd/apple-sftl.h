@@ -54,6 +54,7 @@ void apple_sftl_set_checkpoint_ops(struct apple_sftl *sftl,
 
 struct apple_sftl_info {
 	bool read_only;
+	bool fenced_write;
 	u8 lpp;			/* 4 KiB chunks a page */
 	u32 logical_pages;
 	u32 disk_pages;
@@ -68,6 +69,7 @@ void apple_sftl_free(struct apple_sftl *sftl);
 int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data);
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
+int apple_sftl_seal(struct apple_sftl *sftl);
 int apple_sftl_flush(struct apple_sftl *sftl);
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info);
 bool apple_sftl_block_has_live_mapping(struct apple_sftl *sftl, u32 block);
