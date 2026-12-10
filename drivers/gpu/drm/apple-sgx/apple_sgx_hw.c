@@ -280,6 +280,9 @@ struct sgx_variant {
 	u32 clock_khz;			/* the core's, measured (apple_sgx.h) */
 	u32 details_entry;		/* the render details' entry 0; entry 1 is
 					 * 0x84 bytes on */
+	bool irq_completion;		/* its SW_EVENT marks renders done: take
+					 * the interrupt by default and check
+					 * renders from it */
 };
 
 /* SGXDriver543: loader 0x80bf9754, setup 0x80bfa080, fill 0x80bfa884. */
@@ -343,6 +346,7 @@ static const struct sgx_variant sgx_a6 = {
 	.limm_pair	= { 0x7998, 0x80c8 },
 	.bif_mmu_ctrl	= 3,
 	.tables		= false,
+	.irq_completion	= true,
 	/* Told 256500, the timer ticked 6461 times in 5.02 s (flight
 	 * sgx2d0, 2026-11-29): 1287 a second x 256500 clocks = 330.1 MHz. */
 	.clock_khz	= 330000,
@@ -468,14 +472,12 @@ static unsigned int clock_mode = 1;
 module_param(clock_mode, uint, 0444);
 MODULE_PARM_DESC(clock_mode, "SGX clock gating: 1 = always on (default), 2 = automatic");
 
-/* The interrupt is taken only when asked for, from the next microkernel
- * boot on.  It is the microkernel's SW_EVENT, two a render (2026-11-12),
- * and the render node looks at its render on each (apple_sgx_drm_irq):
- * a render of nothing 0.47 -> 0.35-0.45 ms against the 200 us poll, which
- * a game did not show, so it stays off by default. */
-static bool use_irq;
-module_param_named(irq, use_irq, bool, 0644);
-MODULE_PARM_DESC(irq, "take the SGX interrupt (AIC 49) from the next microkernel boot");
+/* Default to interrupt completion on A6. An explicit setting applies at
+ * the next microkernel boot, including on A5 where polling is the default.
+ */
+static int use_irq = -1;
+module_param_named(irq, use_irq, bint, 0644);
+MODULE_PARM_DESC(irq, "take the SGX interrupt from the next microkernel boot (default on A6)");
 
 /* Start the microkernel at probe and put fbcon's copies and fills on the
  * GPU (the 2D engine); off leaves both to debugfs. */
@@ -943,7 +945,7 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_CLEAR, ~0u);
 	sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_CLEAR2, ~0u);
 	sgx_write(sgx, SGX_BCAST + SGX_REG_140, ~0u);
-	sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_ENABLE, 0x4000);
+	sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_ENABLE, SGX_EVENT_SW_EVENT);
 	sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_ENABLE2, 0);
 	sgx_write(sgx, SGX_BCAST + SGX_REG_13C, 0);
 	for (i = 2; i <= 14; i++)
@@ -1008,7 +1010,7 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 	/* Quiet while the GPU is reset under it; back on once it is up. */
 	if (sgx->irq_on) {
 		disable_irq(sgx->irq);
-		sgx->irq_on = false;
+		WRITE_ONCE(sgx->irq_on, false);
 	}
 
 	/* From a clean GPU: clocks and master reset again, then load. */
@@ -1071,7 +1073,7 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 		sgx_write(sgx, SGX_BCAST + SGX_USE_CODE_BASE(5), SGX_CODE_BASE >> 6);
 		if (use_irq && sgx->irq > 0) {
 			sgx->irq_run = 0;
-			sgx->irq_on = true;
+			WRITE_ONCE(sgx->irq_on, true);
 			enable_irq(sgx->irq);
 			dev_info(sgx->dev, "interrupt %d on\n", sgx->irq);
 		}
@@ -1103,14 +1105,17 @@ static irqreturn_t sgx_irq_handler(int irq, void *data)
 	ms = sgx_read(sgx, SGX_MASTER_EVENT_STATUS) & SGX_EVENT_SW_EVENT;
 	if (ms) {
 		sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_CLEAR, ms | BIT(31));
-		if (sgx_read(sgx, SGX_MASTER_EVENT_STATUS) & ms)
+		if (sgx_read(sgx, SGX_MASTER_EVENT_STATUS) & ms) {
 			sgx_write(sgx, SGX_MASTER_EVENT_HOST_CLEAR, ms | BIT(31));
+			if (sgx_read(sgx, SGX_MASTER_EVENT_STATUS) & ms)
+				cleared = false;
+		}
 		sgx->irq_events_master |= ms;
 		handled = true;
-		if (sgx_read(sgx, SGX_MASTER_EVENT_STATUS) & ms)
-			cleared = false;
 	}
-	for (n = 0; n < sgx->ncores; n++) {
+	/* the cores' banks only when the master's has nothing: they have
+	 * never held the event, and each is two reads more per interrupt */
+	for (n = 0; !handled && n < sgx->ncores; n++) {
 		u32 base = SGX_CORE(n), st;
 
 		st = sgx_read(sgx, base + SGX_EVENT_STATUS) &
@@ -1130,7 +1135,7 @@ static irqreturn_t sgx_irq_handler(int irq, void *data)
 	if (!handled || !cleared) {
 		if (++sgx->irq_run >= SGX_IRQ_STORM) {
 			disable_irq_nosync(irq);
-			sgx->irq_on = false;
+			WRITE_ONCE(sgx->irq_on, false);
 			dev_err(sgx->dev, "interrupt: %u in a row %s, switched off\n",
 				sgx->irq_run, handled ? "with an event that does not clear" :
 				"with no core event");
@@ -1150,16 +1155,20 @@ static irqreturn_t sgx_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-/* One command through the kernel CCB, the way 0x80bfb104 does it, then wait
- * for the microkernel to take it (its read offset reaches ours). */
-static int sgx_send_cmd(struct apple_sgx *sgx, enum sgx_cmd_type type,
-			u32 cache_control, u32 data0, u32 data1)
+/* One command through the kernel CCB, the way 0x80bfb104 (N42 0x80ad732c)
+ * does it.  WAIT: then wait for the microkernel to take it (its read offset
+ * reaches ours), for the commands whose answer is read right after; iOS
+ * does not wait for any.  Without it, a full CCB is waited on before the
+ * command goes in, as iOS does (it sleeps 1 ms at a time; this may run in
+ * atomic context, fbcon, so it spins). */
+static int sgx_send_cmd_wait(struct apple_sgx *sgx, enum sgx_cmd_type type,
+			     u32 cache_control, u32 data0, u32 data1, bool wait)
 {
 	u32 *ctl = sgx->buf[B_758].cpu, *kicker = sgx->buf[B_KICKER].cpu;
 	struct sgx_ccb_cmd *cmd;
 	u32 wo, ro, val;
 	ktime_t start;
-	int ret;
+	int ret = 0;
 
 	unsigned long flags;
 
@@ -1175,8 +1184,20 @@ static int sgx_send_cmd(struct apple_sgx *sgx, enum sgx_cmd_type type,
 		return -EIO;
 	}
 	if (((wo + 1) & (SGX_CCB_SIZE - 1)) == ro) {
-		spin_unlock_irqrestore(&sgx->ccb_lock, flags);
-		return -EBUSY;
+		if (wait) {
+			spin_unlock_irqrestore(&sgx->ccb_lock, flags);
+			return -EBUSY;
+		}
+		start = ktime_get();
+		ret = read_poll_timeout_atomic(READ_ONCE, ro,
+					       ((wo + 1) & (SGX_CCB_SIZE - 1)) != ro,
+					       1, 500000, false, ctl[1]);
+		if (ret) {
+			spin_unlock_irqrestore(&sgx->ccb_lock, flags);
+			dev_err(sgx->dev, "command %s: the kernel CCB stays full (write %u read %u)\n",
+				uk_handler_names[type], wo, ro);
+			return -EBUSY;
+		}
 	}
 
 	cmd = (struct sgx_ccb_cmd *)sgx->buf[B_750].cpu + wo;
@@ -1195,18 +1216,25 @@ static int sgx_send_cmd(struct apple_sgx *sgx, enum sgx_cmd_type type,
 	sgx_write(sgx, SGX_CORE(0) + SGX_EVENT_KICK, 1);
 
 	/* taken in tens of microseconds; never sleeps (fbcon) */
-	ret = read_poll_timeout_atomic(READ_ONCE, val, val == wo, 1, 500000, false,
-				       ctl[1]);
+	if (wait)
+		ret = read_poll_timeout_atomic(READ_ONCE, val, val == wo, 1, 500000, false,
+					       ctl[1]);
 	spin_unlock_irqrestore(&sgx->ccb_lock, flags);
 	if (!sgx->quiet || ret)
 	dev_info(sgx->dev,
 		 "command %s (cc 0x%x, data 0x%x 0x%x): %s after %lld us, CCB write %u read %u, "
 		 "core0 EVENT_STATUS 0x%08x\n",
 		 uk_handler_names[type], cache_control, data0, data1,
-		 ret ? "NOT TAKEN" : "taken",
+		 ret ? "NOT TAKEN" : wait ? "taken" : "sent",
 		 ktime_us_delta(ktime_get(), start), wo, READ_ONCE(ctl[1]),
 		 sgx_read(sgx, SGX_CORE(0) + SGX_EVENT_STATUS));
 	return ret;
+}
+
+static int sgx_send_cmd(struct apple_sgx *sgx, enum sgx_cmd_type type,
+			u32 cache_control, u32 data0, u32 data1)
+{
+	return sgx_send_cmd_wait(sgx, type, cache_control, data0, data1, true);
 }
 
 /* POWER, and for power-off and idle the answer in the power status
@@ -1573,7 +1601,8 @@ int apple_sgx_render_queue(struct apple_sgx *sgx, const u32 *src, u32 len, u32 p
 	if (atomic_xchg(&sgx->mmu_dirty, 0))
 		cache_control |= mmu_inval_cc;
 	sgx->quiet = true;
-	ret = sgx_send_cmd(sgx, SGX_CMD_TA, cache_control, 0, cva);
+	/* kicked and left, as iOS does (0x80ad732c) */
+	ret = sgx_send_cmd_wait(sgx, SGX_CMD_TA, cache_control, 0, cva, false);
 	sgx->quiet = false;
 	return ret;
 }
@@ -2574,6 +2603,9 @@ static int apple_sgx_probe(struct platform_device *pdev)
 	spin_lock_init(&sgx->blt_lock);
 	INIT_WORK(&sgx->boot_work, sgx_boot_work);
 	sgx->var = device_get_match_data(dev);
+	sgx->irq_completion = sgx->var->irq_completion;
+	if (use_irq < 0)
+		use_irq = sgx->irq_completion;
 	sgx->clock_khz = sgx->var->clock_khz;
 	sgx->det_ctx0 = sgx->var->details_entry;
 	sgx->det_busy = sgx->det_ctx0 + 4;

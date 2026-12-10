@@ -34,9 +34,9 @@
  *     the 3D register block's address when the TA starts and clears when
  *     the 3D pass ends (found for sgx2d's frame fence, p105-gpu.md M6).
  *
- * Both are polled, by an hrtimer that runs only while a render is on the
- * GPU -- and looked at on the SGX's interrupt too, when it is taken
- * (apple_sgx.irq=1).  A render that does not finish in render_timeout_ms
+ * A6 checks both on the SGX interrupt and uses a timer to catch a missed
+ * event or a render in need of a rekick. With the interrupt off, the
+ * timer polls at poll_us.  A render that does not finish in render_timeout_ms
  * restarts the microkernel.
  *
  * Two things the microkernel does that the render node works around, both
@@ -72,6 +72,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 
 #include <drm/apple_sgx_drm.h>
 #include <drm/drm_device.h>
@@ -110,15 +111,21 @@ MODULE_PARM_DESC(pb_restart, "start the microkernel again for a new parameter bu
  * runs while the last one's 3D pass does, and the GPU does not wait for
  * the host between them.  Mesa takes another set of render target data
  * for a render of the last one's size then (they hold the region headers
- * the 3D pass reads).  1: one at a time, as before M46. */
-#define SGX_MAX_INFLIGHT		2
+ * the 3D pass reads).  1: one at a time, as before M46.
+ *
+ * The scheduler is given room for SGX_MAX_INFLIGHT; the depth in use is
+ * inflight, which sgx_job_prepare holds renders back to.  A render that
+ * names the render details of one still on the GPU waits for that one, not
+ * for every render on it. */
+#define SGX_MAX_INFLIGHT		4
 static unsigned int inflight = 2;
 module_param(inflight, uint, 0444);
-MODULE_PARM_DESC(inflight, "renders on the GPU at once, 2 (default) or 1");
+MODULE_PARM_DESC(inflight, "renders on the GPU at once, 1 to 4 (default 2)");
 
 #define SGX_MAX_REKICKS			5
 
 #define SGX_MAX_BOS			4096
+#define SGX_BO_KWIN			4	/* details windows kept per buffer */
 #define SGX_MAX_IN_SYNCS		256
 #define SGX_MAX_BO_SIZE			SZ_256M
 
@@ -165,6 +172,7 @@ struct apple_sgx_drm {
 	unsigned int kpb_boots;
 
 	atomic_t submitted, done, timed_out;
+	struct mutex kwin_lock;		/* every buffer's kwin[] */
 
 	/* (debugfs gpu) the time some render was on the GPU, from its queueing
 	 * to the poll that saw the last one done (job_lock) */
@@ -185,6 +193,12 @@ struct apple_sgx_bo {
 	u32 flags;			/* APPLE_SGX_BO_* */
 	u32 mapped;			/* bytes the PTEs cover */
 	u64 serial;			/* one per buffer object ever made */
+	/* (shmem) the pages renders' details lie in, mapped for the kernel
+	 * once and kept until the buffer goes (sdrm->kwin_lock) */
+	struct sgx_kwin {
+		u32 first, n;		/* page index, pages */
+		void *vaddr;
+	} kwin[SGX_BO_KWIN];
 };
 
 struct apple_sgx_file {
@@ -202,7 +216,7 @@ struct apple_sgx_job {
 	bool kernel_pb;			/* it is the kernel's */
 
 	struct drm_gem_object *details_obj;
-	struct iosys_map details_map;
+	struct iosys_map details_map;	/* set: mapped whole for this job */
 	u32 *details;			/* the render details, in details_obj */
 
 	struct drm_gem_object **bos;	/* everything the render touches */
@@ -238,7 +252,12 @@ static void sgx_gem_free(struct drm_gem_object *obj)
 {
 	struct apple_sgx_drm *sdrm = to_sgx_drm(obj->dev);
 	struct apple_sgx_bo *bo = to_sgx_bo(obj);
+	unsigned int i;
 
+	/* (no job holds the buffer any more: each holds a reference) */
+	for (i = 0; i < SGX_BO_KWIN; i++)
+		if (bo->kwin[i].vaddr)
+			vunmap(bo->kwin[i].vaddr);
 	if (drm_mm_node_allocated(&bo->node)) {
 		apple_sgx_mmu_unmap(sdrm->sgx, bo->node.start, bo->mapped);
 		mutex_lock(&sdrm->va_lock);
@@ -784,7 +803,7 @@ static void sgx_job_release(struct apple_sgx_job *job)
 {
 	unsigned int i;
 
-	if (job->details)
+	if (!iosys_map_is_null(&job->details_map))
 		drm_gem_vunmap_unlocked(job->details_obj, &job->details_map);
 	if (job->details_obj)
 		drm_gem_object_put(job->details_obj);
@@ -805,9 +824,8 @@ static void sgx_job_release(struct apple_sgx_job *job)
  * done: renders end in order, so the oldest's TA is done once it has
  * reached its sequence number (M46: two on the GPU, the next one's may
  * be done first). */
-static enum hrtimer_restart sgx_poll(struct hrtimer *timer)
+static bool sgx_check_jobs(struct apple_sgx_drm *sdrm)
 {
-	struct apple_sgx_drm *sdrm = container_of(timer, struct apple_sgx_drm, poll);
 	u32 *done = sdrm->sgx->buf[B_SCRATCH].cpu + SGX_SCRATCH_RENDER / 4;
 	struct dma_fence *fences[SGX_MAX_INFLIGHT];
 	unsigned int nfences = 0, i;
@@ -851,9 +869,25 @@ static enum hrtimer_restart sgx_poll(struct hrtimer *timer)
 		dma_fence_signal(fences[i]);
 		dma_fence_put(fences[i]);
 	}
-	if (!more)
+	return more;
+}
+
+static ktime_t sgx_check_interval(struct apple_sgx *sgx)
+{
+	unsigned int ms = READ_ONCE(rekick_ms);
+
+	if (sgx->irq_completion && READ_ONCE(sgx->irq_on))
+		return ms_to_ktime(ms ? ms : 20);
+	return ns_to_ktime((u64)max(READ_ONCE(poll_us), 1U) * NSEC_PER_USEC);
+}
+
+static enum hrtimer_restart sgx_poll(struct hrtimer *timer)
+{
+	struct apple_sgx_drm *sdrm = container_of(timer, struct apple_sgx_drm, poll);
+
+	if (!sgx_check_jobs(sdrm))
 		return HRTIMER_NORESTART;
-	hrtimer_forward_now(timer, ns_to_ktime((u64)poll_us * NSEC_PER_USEC));
+	hrtimer_forward_now(timer, sgx_check_interval(sdrm->sgx));
 	return HRTIMER_RESTART;
 }
 
@@ -902,21 +936,40 @@ static void sgx_rekick_work(struct work_struct *work)
 	mutex_unlock(&sgx->lock);
 }
 
-/* (M46) Whether a render on the GPU names the same render details as job
- * -- the same render target data, whose region headers the job's TA would
- * write while that one's 3D pass reads them (a Mesa that does not take
- * another set for it) */
-static bool sgx_shares_details(struct apple_sgx_drm *sdrm, struct apple_sgx_job *job)
+/* What a render waits for before it is given to the microkernel, beyond its
+ * own dependencies (the scheduler asks again once the fence returned has
+ * signalled):
+ *
+ *   - (M46) the newest render on the GPU with the same render details --
+ *     the same render target data, whose region headers the job's TA would
+ *     write while that one's 3D pass reads them (a Mesa that does not take
+ *     another set for it).  Renders end in order, so that one and the ones
+ *     before it; the ones after it stay on the GPU;
+ *   - the depth: with inflight renders on the GPU, the oldest one that has
+ *     to end to make room. */
+static struct dma_fence *sgx_job_prepare(struct drm_sched_job *sched_job,
+					 struct drm_sched_entity *s_entity)
 {
+	struct apple_sgx_job *job = to_sgx_job(sched_job);
+	struct apple_sgx_drm *sdrm = job->sdrm;
+	unsigned int depth = clamp(READ_ONCE(inflight), 1u, (unsigned int)SGX_MAX_INFLIGHT);
+	struct apple_sgx_job *wait = NULL;
+	struct dma_fence *fence = NULL;
 	unsigned long flags;
 	unsigned int i;
-	bool same = false;
 
 	spin_lock_irqsave(&sdrm->job_lock, flags);
-	for (i = 0; i < sdrm->nactive; i++)
-		same |= sdrm->active[i]->details == job->details;
+	for (i = sdrm->nactive; i-- > 0;)
+		if (sdrm->active[i]->details == job->details) {
+			wait = sdrm->active[i];
+			break;
+		}
+	if (!wait && sdrm->nactive >= depth)
+		wait = sdrm->active[sdrm->nactive - depth];
+	if (wait && wait->hw_fence)
+		fence = dma_fence_get(wait->hw_fence);
 	spin_unlock_irqrestore(&sdrm->job_lock, flags);
-	return same;
+	return fence;
 }
 
 static struct dma_fence *sgx_job_run(struct drm_sched_job *sched_job)
@@ -947,10 +1000,6 @@ static struct dma_fence *sgx_job_run(struct drm_sched_job *sched_job)
 		sgx_wait_idle(sdrm);
 		apple_sgx_restart(sgx);
 	}
-	/* one render at a time after all, for one with the running one's
-	 * render target data */
-	if (sgx_shares_details(sdrm, job))
-		sgx_wait_idle(sdrm);
 
 	mutex_lock(&sgx->lock);
 	if (!apple_sgx_up(sgx)) {
@@ -985,8 +1034,11 @@ static struct dma_fence *sgx_job_run(struct drm_sched_job *sched_job)
 			sdrm->active[sdrm->nactive++] = job;
 		spin_unlock_irqrestore(&sdrm->job_lock, flags);
 		if (first)
-			hrtimer_start(&sdrm->poll, ns_to_ktime((u64)poll_us * NSEC_PER_USEC),
+			hrtimer_start(&sdrm->poll, sgx_check_interval(sgx),
 				      HRTIMER_MODE_REL_SOFT);
+		/* The IRQ may have arrived before the job was published. */
+		if (sgx->irq_completion && READ_ONCE(sgx->irq_on))
+			sgx_check_jobs(sdrm);
 	}
 	mutex_unlock(&sgx->lock);
 
@@ -1055,6 +1107,7 @@ static void sgx_job_free(struct drm_sched_job *sched_job)
 }
 
 static const struct drm_sched_backend_ops sgx_sched_ops = {
+	.prepare_job = sgx_job_prepare,
 	.run_job = sgx_job_run,
 	.timedout_job = sgx_job_timedout,
 	.free_job = sgx_job_free,
@@ -1079,6 +1132,40 @@ static int sgx_job_in_syncs(struct apple_sgx_job *job, struct drm_file *file,
 		ret = drm_sched_job_add_syncobj_dependency(&job->base, file, handles[i], 0);
 	kvfree(handles);
 	return ret;
+}
+
+/* The render details at OFFSET in a shmem buffer, through a mapping of only
+ * the pages they lie in, made the first time and kept with the buffer: a
+ * buffer's details sit at the same place render after render (Mesa's render
+ * target sets), so the map and unmap of the whole buffer that every render
+ * paid -- vmalloc space, PTEs, and a TLB flush at the unmap -- happens once.
+ * The job's reference on the buffer keeps the mapping.  NULL: none (a
+ * contiguous buffer, pages not there, or no window left), map it whole. */
+static u32 *sgx_details_kept(struct apple_sgx_drm *sdrm, struct apple_sgx_bo *bo, u32 offset)
+{
+	u32 first = offset >> PAGE_SHIFT;
+	u32 n = ((offset + sdrm->sgx->det_size - 1) >> PAGE_SHIFT) - first + 1;
+	void *vaddr = NULL;
+	unsigned int i;
+
+	if (bo->contig || !bo->base.pages)
+		return NULL;
+	mutex_lock(&sdrm->kwin_lock);
+	for (i = 0; i < SGX_BO_KWIN && bo->kwin[i].vaddr; i++)
+		if (bo->kwin[i].first == first && bo->kwin[i].n == n) {
+			vaddr = bo->kwin[i].vaddr;
+			break;
+		}
+	if (!vaddr && i < SGX_BO_KWIN) {
+		vaddr = vmap(&bo->base.pages[first], n, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
+		if (vaddr) {
+			bo->kwin[i].first = first;
+			bo->kwin[i].n = n;
+			bo->kwin[i].vaddr = vaddr;
+		}
+	}
+	mutex_unlock(&sdrm->kwin_lock);
+	return vaddr ? vaddr + offset_in_page(offset) : NULL;
 }
 
 /* Into the scheduler, behind every render that touches one of its buffers;
@@ -1227,10 +1314,13 @@ static int sgx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 		ret = -EINVAL;
 		goto out_job;
 	}
-	ret = drm_gem_vmap_unlocked(det, &job->details_map);
-	if (ret)
-		goto out_job;
-	job->details = job->details_map.vaddr + args->details_offset;
+	job->details = sgx_details_kept(sdrm, to_sgx_bo(det), args->details_offset);
+	if (!job->details) {
+		ret = drm_gem_vmap_unlocked(det, &job->details_map);
+		if (ret)
+			goto out_job;
+		job->details = job->details_map.vaddr + args->details_offset;
+	}
 
 	ret = drm_sched_job_init(&job->base, &fpriv->entity, 1, NULL);
 	if (ret)
@@ -1343,7 +1433,11 @@ void apple_sgx_drm_irq(struct apple_sgx *sgx)
 {
 	struct apple_sgx_drm *sdrm = sgx->drm;
 
-	if (sdrm && READ_ONCE(sdrm->nactive))
+	if (!sdrm || !READ_ONCE(sdrm->nactive))
+		return;
+	if (sgx->irq_completion)
+		sgx_check_jobs(sdrm);
+	else
 		hrtimer_start(&sdrm->poll, 0, HRTIMER_MODE_REL_SOFT);
 }
 
@@ -1431,6 +1525,7 @@ int apple_sgx_drm_init(struct apple_sgx *sgx)
 	mutex_init(&sdrm->va_lock);
 	mutex_init(&sdrm->sched_lock);
 	mutex_init(&sdrm->kpb_lock);
+	mutex_init(&sdrm->kwin_lock);
 	spin_lock_init(&sdrm->fence_lock);
 	spin_lock_init(&sdrm->job_lock);
 	sdrm->fence_context = dma_fence_context_alloc(1);
@@ -1457,7 +1552,7 @@ int apple_sgx_drm_init(struct apple_sgx *sgx)
 		return ret;
 
 	ret = drm_sched_init(&sdrm->sched, &sgx_sched_ops, NULL, DRM_SCHED_PRIORITY_COUNT,
-			     clamp(inflight, 1u, (unsigned int)SGX_MAX_INFLIGHT), 0,
+			     SGX_MAX_INFLIGHT, 0,
 			     msecs_to_jiffies(render_timeout_ms), NULL, NULL,
 			     "apple-sgx-render", sgx->dev);
 	if (ret)
