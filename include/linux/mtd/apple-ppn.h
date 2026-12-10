@@ -10,6 +10,14 @@ struct apple_ppn_access;
 #define APPLE_PPN_PAGE_SIZE 16384
 #define APPLE_PPN_OOB_SIZE 64
 
+/* One normal-view page of a read_pages call, and its result as read_page gives it. */
+struct apple_ppn_read {
+	unsigned int bus, cau, block, page;
+	u8 *data, *oob;
+	u8 status;
+	int ret;
+};
+
 /* All buffers have canonical data/OOB layout, including context reads. */
 struct apple_ppn_ops {
 	/* Success means the complete page and metadata passed exact readback. */
@@ -19,6 +27,13 @@ struct apple_ppn_ops {
 	int (*read_page)(void *priv, unsigned int bus, unsigned int cau,
 			 unsigned int block, unsigned int page, bool context,
 			 u8 *data, u8 *oob, u8 *status);
+	/* Optional. Read each of @reads as read_page reads a normal page, into
+	 * its own buffers, with its own status and return value (ret). Pages
+	 * on different buses may be read at the same time; the pages of one
+	 * bus are read in their order. After a page fails, pages not yet
+	 * started are not read and end with -ECANCELED.
+	 */
+	void (*read_pages)(void *priv, struct apple_ppn_read *reads, unsigned int n);
 	/* Optional. Caller owns the complete physical erase extent in all views.
 	 * Success means one normal-view CAU/block was erased and every byte
 	 * of data and OOB read back blank. On failure the extent may have

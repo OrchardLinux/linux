@@ -358,13 +358,14 @@ static int h2fmi_cmd_addr_cmd(struct h2fmi *fmi, struct h2fmi_bus *b,
 /*
  * h2fmi_ppn_get_operation_status + h2fmi_get_nand_status: 77 7D, then let the
  * FMC poll the status byte until it is ready.  iBEC waits on the interrupt;
- * this polls FMC_STATUS bit 5, as the userspace tool does.
+ * this polls FMC_STATUS bit 5, as the userspace tool does.  The FMC polls
+ * the package by itself, so the start, the wait and the end are apart: a
+ * caller can start the poll on both buses and wait for both at once.
  */
-static int h2fmi_poll_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
-{
-	int ret;
-	u32 v;
+#define H2FMI_STATUS_TIMEOUT_US	2000000
 
+static void h2fmi_poll_start(struct h2fmi_bus *b)
+{
 	h2fmi_clear_irqs(b);
 	writel(0x100, b->fmi + FMI_INTEN);
 	writel(readl(b->fmc + FMC_IF_CTRL) & ~0x100000u, b->fmc + FMC_IF_CTRL);
@@ -372,8 +373,11 @@ static int h2fmi_poll_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
 	writel(0, b->fmc + FMC_DATANUM);
 	writel(0x20, b->fmc + FMC_INTMASK);
 	writel(0x50, b->fmc + FMC_RW_CTRL);
+}
 
-	ret = readl_poll_timeout(b->fmc + FMC_STATUS, v, v & 0x20, 0, 2000000);
+/* After the wait (@ret, with FMC_STATUS last read as @v): the status byte. */
+static int h2fmi_poll_end(struct h2fmi *fmi, struct h2fmi_bus *b, u32 v, int ret, u8 *st)
+{
 	if (ret) {
 		dev_err(fmi->dev, "status timeout: FMC+0x44 0x%08x FMI+0xc 0x%08x byte 0x%02x\n",
 			v, readl(b->fmi + FMI_STATUS),
@@ -389,7 +393,24 @@ static int h2fmi_poll_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
 	return 0;
 }
 
-static int h2fmi_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
+static int h2fmi_poll_wait(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
+{
+	int ret;
+	u32 v;
+
+	ret = readl_poll_timeout(b->fmc + FMC_STATUS, v, v & 0x20, 0,
+				 H2FMI_STATUS_TIMEOUT_US);
+	return h2fmi_poll_end(fmi, b, v, ret, st);
+}
+
+static int h2fmi_poll_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
+{
+	h2fmi_poll_start(b);
+	return h2fmi_poll_wait(fmi, b, st);
+}
+
+/* 77 7D, and the FMC's status poll started. */
+static int h2fmi_status_start(struct h2fmi *fmi, struct h2fmi_bus *b)
 {
 	int ret = h2fmi_cmd_write(fmi, b, 0x77, 0x7d);
 
@@ -399,7 +420,15 @@ static int h2fmi_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
 	ret = h2fmi_wait(fmi, b->fmc, FMC_STATUS, 3, 3);
 	if (ret)
 		return ret;
-	return h2fmi_poll_status(fmi, b, st);
+	h2fmi_poll_start(b);
+	return 0;
+}
+
+static int h2fmi_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
+{
+	int ret = h2fmi_status_start(fmi, b);
+
+	return ret ? ret : h2fmi_poll_wait(fmi, b, st);
 }
 
 static int h2fmi_pio_read(struct h2fmi *fmi, struct h2fmi_bus *b,
@@ -1012,44 +1041,47 @@ static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row
 	return ret ? ret : end_ret;
 }
 
-/*
- * Caller holds b->lock. All exits release CE and restore inherited state.
- * by_dma: a whole raw page read in DDR moves by CDMA.  -EAGAIN: the CDMA
- * data phase failed but the operation still ended cleanly (77), so the
- * package is not suspect and no reset is asked for; the caller reads the
- * page again by PIO.
- */
-static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
-				  u8 op, u8 op2, u32 address, int naddr,
-				  u8 *buffer, u32 length, u8 *status, bool by_dma)
-{
-	bool page = op == 0x0a && length == H2FMI_PAGE_RAW;
-	ktime_t start = ktime_get(), wait;
-	u32 on, if_ctrl;
-	int ret, end_ret;
+/* A DDR read transaction between its two halves. */
+struct h2fmi_xfer {
+	ktime_t start, wait;	/* the transaction's start, and the array read's */
+	u32 on, if_ctrl;	/* the interface state to restore */
+};
 
-	*status = 0;
-	if (b->failed)
-		return -EIO;
-	if (b->sdr) {
-		ret = h2fmi_sdr_read(fmi, b, op, address, buffer, length, status);
-		if (ret)
-			h2fmi_fail(fmi);
-		return ret;
-	}
-	on = readl(b->fmc + FMC_ON);
-	if_ctrl = readl(b->fmc + FMC_IF_CTRL);
-	if (on != 5)
-		return -EIO;
+/*
+ * The first half of a DDR read transaction: CE, the command and its
+ * address, then 77 7D and the FMC's status poll started.  Caller holds
+ * b->lock and has read x->on and x->if_ctrl.  Whatever this returns, the
+ * transaction ends in h2fmi_read_end.
+ */
+static int h2fmi_read_start(struct h2fmi *fmi, struct h2fmi_bus *b,
+			    u8 op, u8 op2, u32 address, int naddr,
+			    struct h2fmi_xfer *x)
+{
+	int ret;
 
 	writel(1u << H2FMI_CE, b->fmc + FMC_CE_CTRL);
 	h2fmi_clear_irqs(b);
 	ret = h2fmi_cmd_addr_cmd(fmi, b, op, op2, address, naddr);
-	wait = ktime_get();
+	x->wait = ktime_get();
 	if (!ret)
-		ret = h2fmi_status(fmi, b, status);
+		ret = h2fmi_status_start(fmi, b);
+	return ret;
+}
+
+/*
+ * The second half, after the status poll ended (h2fmi_poll_end) or
+ * something before it failed (@ret): the data phase where the status
+ * allows one, then 77, CE released and the inherited state restored.
+ */
+static int h2fmi_read_end(struct h2fmi *fmi, struct h2fmi_bus *b,
+			  const struct h2fmi_xfer *x, int ret, u8 op,
+			  u8 *buffer, u32 length, u8 *status, bool by_dma)
+{
+	bool page = op == 0x0a && length == H2FMI_PAGE_RAW;
+	int end_ret;
+
 	if (!ret && page)
-		h2fmi_count(&xfer_wait_us, &xfer_waits, wait);
+		h2fmi_count(&xfer_wait_us, &xfer_waits, x->wait);
 	/* An error status has no data phase. Device parameters require GOOD;
 	 * normal pages also admit REFRESH and ERASED. Keep the status for the
 	 * MTD reader and bad-block query without copying a stale page buffer.
@@ -1062,7 +1094,7 @@ static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 	writel(6, b->fmi + FMI_CONTROL);
 	end_ret = h2fmi_cmd1(fmi, b, 0x77);
 	writel(0, b->fmc + FMC_CE_CTRL);
-	h2fmi_device_reset(b, on, if_ctrl);
+	h2fmi_device_reset(b, x->on, x->if_ctrl);
 	if (ret == -EAGAIN) {
 		if (!end_ret)
 			return -EAGAIN;
@@ -1073,8 +1105,42 @@ static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 		return ret ? ret : end_ret;
 	}
 	if (page)
-		h2fmi_count(&xfer_page_us, &xfer_pages, start);
+		h2fmi_count(&xfer_page_us, &xfer_pages, x->start);
 	return 0;
+}
+
+/*
+ * Caller holds b->lock. All exits release CE and restore inherited state.
+ * by_dma: a whole raw page read in DDR moves by CDMA.  -EAGAIN: the CDMA
+ * data phase failed but the operation still ended cleanly (77), so the
+ * package is not suspect and no reset is asked for; the caller reads the
+ * page again by PIO.
+ */
+static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
+				  u8 op, u8 op2, u32 address, int naddr,
+				  u8 *buffer, u32 length, u8 *status, bool by_dma)
+{
+	struct h2fmi_xfer x = { .start = ktime_get() };
+	int ret;
+
+	*status = 0;
+	if (b->failed)
+		return -EIO;
+	if (b->sdr) {
+		ret = h2fmi_sdr_read(fmi, b, op, address, buffer, length, status);
+		if (ret)
+			h2fmi_fail(fmi);
+		return ret;
+	}
+	x.on = readl(b->fmc + FMC_ON);
+	x.if_ctrl = readl(b->fmc + FMC_IF_CTRL);
+	if (x.on != 5)
+		return -EIO;
+
+	ret = h2fmi_read_start(fmi, b, op, op2, address, naddr, &x);
+	if (!ret)
+		ret = h2fmi_poll_wait(fmi, b, status);
+	return h2fmi_read_end(fmi, b, &x, ret, op, buffer, length, status, by_dma);
 }
 
 static bool h2fmi_dma_on(struct h2fmi *fmi, struct h2fmi_bus *b)
@@ -1094,23 +1160,18 @@ static void h2fmi_dma_disable(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row,
 }
 
 /*
- * Caller holds b->lock. A normal page read into b->page, by CDMA where it
- * is on.  A CDMA transfer that fails, or one of the first verify_left good
- * pages that differs from the same page read again by PIO, turns CDMA off
- * until reboot; the PIO read is then the answer.  A PIO read that fails
- * is a failed transaction as before.
+ * Caller holds b->lock, after a normal page read into b->page by CDMA that
+ * returned @ret.  A CDMA transfer that fails, or one of the first
+ * verify_left good pages that differs from the same page read again by PIO,
+ * turns CDMA off until reboot; the PIO read is then the answer.  A PIO read
+ * that fails is a failed transaction as before.
  */
-static int h2fmi_read_raw_page(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row, u8 *st)
+static int h2fmi_dma_checked(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row,
+			     u8 *st, int ret)
 {
 	bool fallback = false;
 	u8 first_st;
-	int ret;
 
-	if (!h2fmi_dma_on(fmi, b))
-		return h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-					      b->page, H2FMI_PAGE_RAW, st, false);
-	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-				     b->page, H2FMI_PAGE_RAW, st, true);
 	if (ret == -EAGAIN) {
 		h2fmi_dma_disable(fmi, b, row, "a CDMA transfer failed");
 		/* What an aborted run leaves in the FMI is not known: the page
@@ -1145,6 +1206,19 @@ static int h2fmi_read_raw_page(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row, 
 		(unsigned int)(b - fmi->bus), row);
 	h2fmi_fail(fmi);
 	return -EIO;
+}
+
+/* Caller holds b->lock. A normal page read into b->page, by CDMA where it is on. */
+static int h2fmi_read_raw_page(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row, u8 *st)
+{
+	int ret;
+
+	if (!h2fmi_dma_on(fmi, b))
+		return h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
+					      b->page, H2FMI_PAGE_RAW, st, false);
+	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
+				     b->page, H2FMI_PAGE_RAW, st, true);
+	return h2fmi_dma_checked(fmi, b, row, st, ret);
 }
 
 static int h2fmi_read_geometry(struct h2fmi *fmi, struct h2fmi_bus *b)
@@ -1499,6 +1573,37 @@ static int h2fmi_read_page_at(struct mtd_info *mtd, loff_t from,
 	return ret;
 }
 
+/*
+ * Caller holds b->lock, after h2fmi_read_raw_page returned @ret with
+ * @status for the page at @bus, @cau, @block, @page (@context: SLC): the
+ * page in canonical layout, as read_page returns it, or why it is not.
+ */
+static int h2fmi_ppn_deliver(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row,
+			     unsigned int bus, unsigned int cau,
+			     unsigned int block, unsigned int page, bool context,
+			     int ret, u8 status, u8 *data, u8 *oob)
+{
+	if (!ret && h2fmi_page_status(status) >= 0) {
+		if (status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
+		    !h2fmi_clean_by_status(fmi, b, row)) {
+			dev_warn_ratelimited(fmi->dev,
+					     "bus %u CAU %u block %u page %u%s: status 49 with data that is not erased\n",
+					     bus, cau, block, page, context ? " (SLC)" : "");
+			ret = -EIO;
+		} else {
+			h2fmi_split_page(b->page, data, oob);
+		}
+	} else if (!ret && status != PPN_ST_RETIRED) {
+		dev_warn_ratelimited(fmi->dev, "bus %u CAU %u block %u page %u%s: page status %#04x\n",
+				     bus, cau, block, page, context ? " (SLC)" : "", status);
+		ret = -EIO;
+	} else if (ret) {
+		dev_warn_ratelimited(fmi->dev, "bus %u CAU %u block %u page %u%s: read failed (%d)\n",
+				     bus, cau, block, page, context ? " (SLC)" : "", ret);
+	}
+	return ret;
+}
+
 /* Canonical normal/context reads share the same complete transaction lock. */
 static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 			unsigned int block, unsigned int page, bool context,
@@ -1526,26 +1631,172 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 	if (ret)
 		return ret;
 	ret = h2fmi_read_raw_page(fmi, b, row, status);
-	if (!ret && h2fmi_page_status(*status) >= 0) {
-		if (*status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
-		    !h2fmi_clean_by_status(fmi, b, row)) {
-			dev_warn_ratelimited(fmi->dev,
-					     "bus %u CAU %u block %u page %u%s: status 49 with data that is not erased\n",
-					     bus, cau, block, page, context ? " (SLC)" : "");
-			ret = -EIO;
-		} else {
-			h2fmi_split_page(b->page, data, oob);
-		}
-	} else if (!ret && *status != PPN_ST_RETIRED) {
-		dev_warn_ratelimited(fmi->dev, "bus %u CAU %u block %u page %u%s: page status %#04x\n",
-				     bus, cau, block, page, context ? " (SLC)" : "", *status);
-		ret = -EIO;
-	} else if (ret) {
-		dev_warn_ratelimited(fmi->dev, "bus %u CAU %u block %u page %u%s: read failed (%d)\n",
-				     bus, cau, block, page, context ? " (SLC)" : "", ret);
-	}
+	ret = h2fmi_ppn_deliver(fmi, b, row, bus, cau, block, page, context,
+				ret, *status, data, oob);
 	mutex_unlock(&b->lock);
 	return ret;
+}
+
+/*
+ * read_pages: the pages h2fmi_ppn_read would read one after another, with
+ * both buses at work from this one CPU.  Most of a page read is the
+ * package's array read, and the FMC polls the package's status byte by
+ * itself, so while one bus waits this starts and serves the other: each
+ * page still runs h2fmi_read_transaction's register sequence on its bus,
+ * CDMA pages are still checked (h2fmi_dma_checked), and the pages of one
+ * bus keep their order.  Both bus locks are held throughout, taken in the
+ * order recovery takes them.  After any page fails, no other page starts.
+ * Only offered where the packages stay in DDR (no SDR reset).
+ */
+struct h2fmi_flight {
+	struct apple_ppn_read *r;	/* the page on the bus, NULL: none */
+	struct h2fmi_xfer x;
+	ktime_t deadline;		/* of its status poll */
+	u32 row;
+	bool by_dma;
+	unsigned int next;		/* the next request to consider */
+};
+
+/*
+ * Caller holds b->lock: h2fmi_ppn_read's preparation and
+ * h2fmi_read_transaction's start, up to its status poll.  0: the page is on
+ * the bus; else it has ended with that error.
+ */
+static int h2fmi_flight_start(struct h2fmi *fmi, struct h2fmi_bus *b,
+			      struct h2fmi_flight *f, struct apple_ppn_read *r)
+{
+	int ret;
+
+	ret = h2fmi_page_row(&b->geometry, r->cau, r->block, r->page, &f->row);
+	if (ret)
+		return ret;
+	/* Retired pages have no data phase. Never return a stale page buffer. */
+	memset(r->data, 0, H2FMI_PAGE_DATA);
+	memset(r->oob, 0, H2FMI_PAGE_OOB);
+	f->x.start = ktime_get();
+	if (b->failed || b->sdr)
+		return -EIO;
+	f->x.on = readl(b->fmc + FMC_ON);
+	f->x.if_ctrl = readl(b->fmc + FMC_IF_CTRL);
+	if (f->x.on != 5)
+		return -EIO;
+	f->by_dma = h2fmi_dma_on(fmi, b);
+	ret = h2fmi_read_start(fmi, b, 0x0a, 0x37, f->row, 4, &f->x);
+	if (ret)
+		return h2fmi_read_end(fmi, b, &f->x, ret, 0x0a, b->page,
+				      H2FMI_PAGE_RAW, &r->status, f->by_dma);
+	f->deadline = ktime_add_us(ktime_get(), H2FMI_STATUS_TIMEOUT_US);
+	return 0;
+}
+
+/* Caller holds both locks: start @bus on its next page, if it has one. */
+static void h2fmi_flight_next(struct h2fmi *fmi, struct apple_ppn_read *reads,
+			      unsigned int n, unsigned int bus,
+			      struct h2fmi_flight *f, bool *stop)
+{
+	struct apple_ppn_read *r;
+	int ret;
+
+	f->r = NULL;
+	while (!*stop && f->next < n) {
+		r = &reads[f->next++];
+		if (r->bus != bus || r->ret != -ECANCELED)
+			continue;
+		ret = h2fmi_flight_start(fmi, &fmi->bus[bus], f, r);
+		if (!ret) {
+			f->r = r;
+			return;
+		}
+		r->ret = ret;
+		*stop = true;
+	}
+}
+
+/* Caller holds both locks: @f's status poll ended (@ret, @v); finish its page. */
+static void h2fmi_flight_end(struct h2fmi *fmi, unsigned int bus,
+			     struct h2fmi_flight *f, u32 v, int ret, bool *stop)
+{
+	struct h2fmi_bus *b = &fmi->bus[bus];
+	struct apple_ppn_read *r = f->r;
+
+	ret = h2fmi_poll_end(fmi, b, v, ret, &r->status);
+	ret = h2fmi_read_end(fmi, b, &f->x, ret, 0x0a, b->page, H2FMI_PAGE_RAW,
+			     &r->status, f->by_dma);
+	if (f->by_dma)
+		ret = h2fmi_dma_checked(fmi, b, f->row, &r->status, ret);
+	r->ret = h2fmi_ppn_deliver(fmi, b, f->row, r->bus, r->cau, r->block,
+				   r->page, false, ret, r->status, r->data, r->oob);
+	if (r->ret)
+		*stop = true;
+	f->r = NULL;
+}
+
+static void h2fmi_ppn_read_pages(void *priv, struct apple_ppn_read *reads,
+				 unsigned int n)
+{
+	struct h2fmi_flight flight[H2FMI_BUSES] = {};
+	struct h2fmi *fmi = priv;
+	unsigned int i, bus, used = 0;
+	bool stop = false, busy;
+	int ret;
+
+	for (i = 0; i < n; i++) {
+		struct apple_ppn_read *r = &reads[i];
+
+		r->status = 0;
+		r->ret = -ECANCELED;
+		if (r->bus >= H2FMI_BUSES || !r->data || !r->oob)
+			r->ret = -EINVAL;
+		else
+			used |= BIT(r->bus);
+	}
+	if (READ_ONCE(fmi->reset_needed)) {
+		ret = h2fmi_recover(fmi);
+		if (ret) {
+			for (i = 0; i < n; i++)
+				if (reads[i].ret == -ECANCELED)
+					reads[i].ret = ret;
+			return;
+		}
+	}
+	if (used & BIT(0))
+		mutex_lock(&fmi->bus[0].lock);
+	if (used & BIT(1))
+		mutex_lock_nested(&fmi->bus[1].lock, SINGLE_DEPTH_NESTING);
+
+	/* Start the buses in the order of their first pages: reads[0] first. */
+	for (i = 0; i < n; i++) {
+		bus = reads[i].bus;
+		if (reads[i].ret == -ECANCELED && !flight[bus].next)
+			h2fmi_flight_next(fmi, reads, n, bus, &flight[bus], &stop);
+	}
+	do {
+		busy = false;
+		for (bus = 0; bus < H2FMI_BUSES; bus++) {
+			struct h2fmi_flight *f = &flight[bus];
+			void __iomem *status = fmi->bus[bus].fmc + FMC_STATUS;
+			u32 v;
+
+			if (!f->r)
+				continue;
+			busy = true;
+			v = readl(status);
+			if (!(v & 0x20)) {
+				if (!ktime_after(ktime_get(), f->deadline))
+					continue;
+				/* As readl_poll_timeout: one last look. */
+				v = readl(status);
+			}
+			h2fmi_flight_end(fmi, bus, f, v, v & 0x20 ? 0 : -ETIMEDOUT, &stop);
+			h2fmi_flight_next(fmi, reads, n, bus, f, &stop);
+		}
+		cpu_relax();
+	} while (busy);
+
+	if (used & BIT(1))
+		mutex_unlock(&fmi->bus[1].lock);
+	if (used & BIT(0))
+		mutex_unlock(&fmi->bus[0].lock);
 }
 
 static int h2fmi_ppn_program(void *priv, unsigned int bus, unsigned int cau,
@@ -1682,6 +1933,9 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 	      (g->caus == 2 && g->blocks == 1056 && g->pages == 256 && g->slc_pages == 128)))
 		return 0;
 	fmi->ppn_ops.read_page = h2fmi_ppn_read;
+	/* Several pages at once only where no SDR reset can change the interface. */
+	if (!fmi->sdr_allowed)
+		fmi->ppn_ops.read_pages = h2fmi_ppn_read_pages;
 	/* A read-only provider has neither program nor erase: SFTL stays read-only. */
 	if (fmi->read_only)
 		goto publish;
