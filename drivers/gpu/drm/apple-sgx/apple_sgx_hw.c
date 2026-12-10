@@ -2012,6 +2012,17 @@ struct sgx_surf {		/* a rectangle of a linear BGRA8888 surface */
 	u32 w, h, stride;	/* pixels */
 };
 
+/* The pixel back end's first state word for a linear BGRA8888 target.  The
+ * A5's GL driver (sgx2d's capture) has 0x00110000.  The A6X's, iOS 10.2.1's
+ * IMGSGX554GLDriver (the function at 0x2c81aad6 in the iPad 4's shared
+ * cache, called for its render targets' end-of-tile programs), builds it as
+ * 0x8000 for a linear target -- 0x04008000 and 0x08008000 for its two other
+ * memory layouts -- or'd with the format's word from its table (0x00100000
+ * for GL_BGRA / GL_UNSIGNED_BYTE, 0 for GL_RGBA) and with 0x02000000 for
+ * sRGB: 0x00108000.  The other five words it builds as the A5's are. */
+#define SGX_PBE0_BGRA_LINEAR		0x00110000
+#define SGX_PBE0_BGRA_LINEAR_A6X	0x00108000
+
 /* the overlay's quad's ISP word: every transfer's, 0x01d80000, and bit 25,
  * blending, as sgx2d's translucent quads have it.  Without it the ISP keeps
  * only the front object at each pixel (it is a deferred renderer): the
@@ -2167,7 +2178,8 @@ static int __sgx_blt_submit(struct apple_sgx *sgx, const struct sgx_surf *src, u
 	emit[1] = 0x488b0281a00c0000ull;
 	emit[2] = 0xe9a30084a0000000ull;
 	emit[3] = 0xf920000000000000ull;
-	emit[4] = usse_limm(0, 0, 0x00110000, false);
+	emit[4] = usse_limm(0, 0, sgx->var == &sgx_a6x ? SGX_PBE0_BGRA_LINEAR_A6X :
+			    SGX_PBE0_BGRA_LINEAR, false);
 	emit[5] = usse_limm(0, 1, dst->va, false);
 	emit[6] = usse_limm(0, 2, dst->stride / 2 - 1, false);
 	emit[7] = usse_limm(0, 3, 0, false);
