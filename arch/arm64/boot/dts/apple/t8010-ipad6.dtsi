@@ -352,6 +352,12 @@
 	};
 };
 
+/* The J71b, J171 and J172 device trees' dietempctl0 gains */
+&dietempctl {
+	apple,loop-kp = <0x140000>;
+	apple,loop-kits = <0x1c28>;
+};
+
 &i2s_switch {
 	status = "okay";
 };

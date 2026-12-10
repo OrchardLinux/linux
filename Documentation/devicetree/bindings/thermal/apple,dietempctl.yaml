@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/apple,dietempctl.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple SoC die temperature controller
+
+maintainers:
+  - Berkay Kösebay <brkosebay@users.noreply.github.com>
+
+description: |
+  Apple's A8, A9 and A10 SoCs keep the hottest on-die temperature sensor at a
+  target with one proportional-integral loop that limits the CPU and GPU
+  together ("dietempctl,t8010" in the Apple device tree). The loop runs
+  only while the die is hot: it starts when a sensor reaches the target and
+  stops once its output and integral are zero and every sensor is below the
+  release temperature.
+
+  The gains are the loop's fixed-point values from the Apple device tree of
+  the board: the effort is 2^32 at full scale, temperatures are in
+  hundredths of a degree Celsius, and loop-kp and loop-kits are 16.16
+  fixed-point numbers, so that kp times the error in hundredths of a degree
+  is an effort. loop-kits is the integral gain multiplied by the loop
+  interval, per loop iteration. A property that is absent takes the value
+  the Apple firmware uses when its device tree lacks it.
+
+properties:
+  compatible:
+    items:
+      - enum:
+          - apple,t7000-dietempctl
+          - apple,s8000-dietempctl
+          - apple,s8003-dietempctl
+          - apple,t8010-dietempctl
+      - const: apple,dietempctl
+
+  thermal-sensors:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description:
+      The die temperature sensors the loop takes the maximum of.
+    minItems: 1
+    maxItems: 8
+    items:
+      maxItems: 2
+
+  apple,cpu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      A CPU of the frequency domain the loop limits. The loop sets the
+      highest frequency of the domain linearly between its lowest and
+      highest operating point.
+
+  apple,gpu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The GPU the loop limits. The loop caps its power to the fraction of
+      the maximum that the CPU limit leaves.
+
+  apple,gpu-max-power-mw:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description: Full-load GPU power in milliwatts at its fastest operating point.
+
+  apple,failsafe-target-millicelsius:
+    description: Die temperature target after the userspace heartbeat expires.
+    default: 100000
+
+  apple,target-millicelsius:
+    description:
+      The temperature the loop holds the hottest sensor at, the sensors'
+      alarm temperature (alarm-temp) in the Apple device tree.
+    default: 100000
+
+  apple,release-millicelsius:
+    description:
+      With no output and no integral left, the loop stops once every sensor
+      is below this temperature (loop-release-temp).
+    default: 80000
+
+  apple,loop-interval-ms:
+    description: The loop period while it runs (loop-interval).
+    default: 10
+
+  apple,loop-kp:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: The proportional gain, 16.16 fixed point (loop-kp).
+    default: 0x80000
+
+  apple,loop-kits:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      The integral gain times the loop interval, 16.16 fixed point
+      (loop-kits).
+    default: 0x10000
+
+required:
+  - compatible
+  - thermal-sensors
+
+additionalProperties: false
+
+examples:
+  - |
+    dietempctl {
+        compatible = "apple,t8010-dietempctl", "apple,dietempctl";
+        thermal-sensors = <&tempsensor 0>, <&tempsensor 1>, <&tempsensor 2>,
+                          <&tempsensor 3>, <&tempsensor 4>, <&tempsensor 5>;
+        apple,cpu = <&cpu0>;
+        apple,gpu = <&gpu>;
+        apple,target-millicelsius = <100000>;
+        apple,release-millicelsius = <80000>;
+        apple,loop-interval-ms = <10>;
+        apple,loop-kp = <0x103333>;
+        apple,loop-kits = <0x1687>;
+    };

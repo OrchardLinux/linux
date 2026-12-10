@@ -13,6 +13,12 @@
 	model = "Apple iPhone 7 (Intel)";
 };
 
+/* The D101 device tree's dietempctl0 gains */
+&dietempctl {
+	apple,loop-kp = <0x103333>;
+	apple,loop-kits = <0x1687>;
+};
+
 /*
  * The D101 has the touch controller, battery gauge and Wi-Fi power
  * sequence of the iPhone 7 Plus with the same baseband (D111), whose driver
