@@ -266,6 +266,7 @@ struct apple_sftl {
 	u8 ra_oob[APPLE_PPN_OOB_SIZE];
 	u32 ra_addr, ra_next;
 	struct workqueue_struct *ra_wq;
+	struct workqueue_struct *ra_cpu_wq;	/* per-CPU, for read_ahead_cpu; may be NULL */
 	struct work_struct ra_work;
 	struct completion ra_done;
 	unsigned int ra_bus, ra_cau, ra_block, ra_pg;
@@ -2178,7 +2179,9 @@ static void sftl_ra_work(struct work_struct *work)
  * A page read waits for the package by polling, so a second read overlaps
  * the reader's own only on another CPU: an unbound worker, at high priority
  * so that a busy task there does not hold it back, and with a rescuer since
- * block reads wait for it.  Without the memory there is no read-ahead.
+ * block reads wait for it.  Without the memory there is no read-ahead.  The
+ * per-CPU queue for read_ahead_cpu is optional: without it the worker stays
+ * unbound.
  */
 static void sftl_ra_init(struct apple_sftl *sftl)
 {
@@ -2195,6 +2198,8 @@ static void sftl_ra_init(struct apple_sftl *sftl)
 		sftl->ra_page = NULL;
 		return;
 	}
+	sftl->ra_cpu_wq = alloc_workqueue("apple-sftl-ra-cpu",
+					  WQ_HIGHPRI | WQ_MEM_RECLAIM, 1);
 	INIT_WORK(&sftl->ra_work, sftl_ra_work);
 	init_completion(&sftl->ra_done);
 }
@@ -2333,6 +2338,8 @@ void apple_sftl_free(struct apple_sftl *sftl)
 	kvfree(sftl->live_refs);
 	if (sftl->ra_wq)
 		destroy_workqueue(sftl->ra_wq);
+	if (sftl->ra_cpu_wq)
+		destroy_workqueue(sftl->ra_cpu_wq);
 	kfree(sftl->ra_page);
 	kfree(sftl->rcache);
 	kfree(sftl->page);
@@ -2379,6 +2386,23 @@ module_param(read_ahead_pages, ulong, 0444);
 module_param(read_ahead_hits, ulong, 0444);
 
 /*
+ * The unbound worker most likely never reaches the other CPU here.  An
+ * unbound workqueue runs work in the queueing CPU's own pod, by default the
+ * CPUs that share its last-level cache in the scheduler's view; without
+ * CONFIG_SCHED_MC no two CPUs share one there, so each pod is one CPU and
+ * the worker is woken on the reader's CPU.  The reader polls without
+ * sleeping, and with PREEMPT_NONE the worker only runs once the reader waits
+ * for it: the two page reads follow each other, which is what the iPad 4
+ * measured (no gain at 96% read-ahead hits, one CPU busy).  read_ahead_cpu
+ * queues the work instead on a per-CPU workqueue on another online CPU than
+ * the reader's.  The reads, their checks and the cache are the same.
+ */
+static bool read_ahead_cpu;
+module_param(read_ahead_cpu, bool, 0644);
+MODULE_PARM_DESC(read_ahead_cpu,
+		 "read_ahead: run the worker on another CPU than the reader's (0: unbound worker)");
+
+/*
  * Caller holds sftl->lock.  For a cache miss of @logical at provider
  * @address in @run: the first provider address of the NAND page to read
  * ahead, else U32_MAX.
@@ -2400,7 +2424,7 @@ static u32 sftl_ra_address(struct apple_sftl *sftl, const struct sftl_run *run,
 /* Caller holds sftl->lock.  Start reading @ahead if it is not on @bus. */
 static bool sftl_ra_start(struct apple_sftl *sftl, u32 ahead, unsigned int bus)
 {
-	unsigned int chunk;
+	unsigned int chunk, cpu = nr_cpu_ids;
 
 	if (sftl_translate(sftl, ahead, &sftl->ra_bus, &sftl->ra_cau,
 			   &sftl->ra_block, &sftl->ra_pg, &chunk) ||
@@ -2408,7 +2432,13 @@ static bool sftl_ra_start(struct apple_sftl *sftl, u32 ahead, unsigned int bus)
 		return false;
 	sftl->ra_addr = U32_MAX;
 	reinit_completion(&sftl->ra_done);
-	queue_work(sftl->ra_wq, &sftl->ra_work);
+	/* The reader only leaves this CPU if it sleeps before its own read. */
+	if (sftl->ra_cpu_wq && READ_ONCE(read_ahead_cpu))
+		cpu = cpumask_any_but(cpu_online_mask, raw_smp_processor_id());
+	if (cpu < nr_cpu_ids)
+		queue_work_on(cpu, sftl->ra_cpu_wq, &sftl->ra_work);
+	else
+		queue_work(sftl->ra_wq, &sftl->ra_work);
 	return true;
 }
 
