@@ -51,6 +51,27 @@ bool apple_sftl_layout_for(u32 subblocks, u8 lpp, struct apple_sftl_layout *out)
 		layout.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH;
 		layout.map_min = APPLE_SFTL_64GB_8K_MAP_MIN;
 		layout.footer_max = 32;
+	} else if (subblocks == APPLE_SFTL_N42_SUBBLOCKS && (!lpp || lpp == 4)) {
+		/* 12H321 on the iPhone 5: 4096 slots a superblock, unmapped
+		 * runs at 0x7fffff, 32 or more range records in batches of 16,
+		 * summaries of 4 to 16 chunks (linux#69's measurements).
+		 */
+		layout.subblocks = subblocks;
+		layout.lpp = 4;
+		layout.stride = APPLE_SFTL_16GB_STRIDE;
+		layout.lane_slots = 1024;
+		layout.logical_pages = APPLE_SFTL_16GB_LOGICAL_PAGES;
+		layout.unmapped_sentinel = 0x7fffffU;
+		layout.map_batch = APPLE_SFTL_16GB_MAP_BATCH;
+		layout.map_min = APPLE_SFTL_16GB_MAP_MIN;
+		layout.footer_max = 16;
+		/* 12H321 copies its live valid total into stat 9 only after a
+		 * host write or trim (s_stats_refresh_cached, 0x80dd777c). Its
+		 * save (s_cxt_save, 0x80dd10e0) first flushes queued trims and
+		 * its callers drain the streams, so the saved stat 9 can lie on
+		 * either side of the table's sum. Its boot reads neither.
+		 */
+		layout.cached_stats = true;
 	} else {
 		return false;
 	}
@@ -605,6 +626,25 @@ int apple_sftl_account_refresh(struct apple_sftl_checkpoint *image,
 }
 EXPORT_SYMBOL_GPL(apple_sftl_account_refresh);
 
+int apple_sftl_account_stat(struct apple_sftl_checkpoint *image, u32 id, u64 *value)
+{
+	struct apple_sftl_layout layout;
+	u8 *stats;
+	int ret;
+
+	if (!image || !image->records || !value || !id || id > 43)
+		return -EINVAL;
+	ret = sftl_account_layout(image, &layout);
+	if (ret)
+		return ret;
+	stats = sftl_stats(image, &layout, NULL);
+	if (!stats)
+		return -EOPNOTSUPP;
+	*value = get_unaligned_le64(sftl_stat(stats, id));
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_account_stat);
+
 static int sftl_account_runs(const struct apple_sftl_snapshot *map,
 			     const struct apple_sftl_layout *layout,
 			     u16 *counts, u32 *total)
@@ -665,12 +705,14 @@ static int sftl_update_map_counts(struct apple_sftl_checkpoint *image,
 			return -EBADMSG;
 		old_total += n;
 	}
-	if (preserve_cache) {
+	if (preserve_cache || layout.cached_stats) {
 		u32 id;
 
+		/* A cache holds no more than the counters it copies can. */
 		if (get_unaligned_le64(valid) > layout.logical_pages)
 			return -EBADMSG;
-		for (id = 10; id <= 13; id++)
+		/* Kept as they are; a refreshing layout's policy rewrites them. */
+		for (id = 10; preserve_cache && id <= 13; id++)
 			if (get_unaligned_le64(sftl_stat(stats, id)) > layout.subblocks)
 				return -EBADMSG;
 	} else if (get_unaligned_le64(valid) != old_total) {

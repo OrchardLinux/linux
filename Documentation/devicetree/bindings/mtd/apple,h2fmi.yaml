@@ -12,8 +12,9 @@ maintainers:
 description:
   The H2FMI controller drives the PPN packages used as boot storage on
   Apple S5L8940X-family devices. Each of its two buses has separate FMI, FMC
-  and ECC register windows. The S5L8950X (A6) controller is driven
-  read-only and must not fall back to apple,s5l8940x-fmi. The S5L8955X
+  and ECC register windows. On the S5L8950X (A6) the page data can move by
+  the SoC's CDMA engine, on one channel for each bus. The S5L8950X
+  controller must not fall back to apple,s5l8940x-fmi. The S5L8955X
   (A6X) controller is the A6's, as its ADT says ("fmi,s5l8955x",
   "fmi,s5l8950x"), and falls back to it.
 
@@ -28,20 +29,40 @@ properties:
           - const: apple,s5l8950x-fmi
 
   reg:
+    description:
+      FMI, FMC and ECC of bus 0, then of bus 1, then optionally the CDMA
+      engine's window, which other controllers on the SoC also use.
     minItems: 6
-    maxItems: 6
+    maxItems: 7
 
   interrupts:
+    description:
+      The FMC interrupts of bus 0 and bus 1, then optionally the CDMA
+      interrupts of bus 0's data and metadata channels and of bus 1's.
     minItems: 2
-    maxItems: 2
+    maxItems: 6
 
   clocks:
     description:
       PMGR power-state gates the controller needs (on S5L8950X FMI0,
-      FMI0-BCH, FMI1, FMI1-BCH and FMI-DLL), switched on before any
-      register access.
+      FMI0-BCH, FMI1, FMI1-BCH and FMI-DLL, and CDMA when it moves the
+      page data), switched on before any register access.
     minItems: 1
-    maxItems: 5
+    maxItems: 6
+
+  apple,dma-channels:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description:
+      For bus 0 and then bus 1, the CDMA channel that serves the bus's data
+      FIFO and its request line. The next channel serves the bus's
+      metadata. Without it, or without the CDMA window, page data moves by
+      PIO.
+    items:
+      items:
+        - description: CDMA channel
+        - description: request line
+    minItems: 2
+    maxItems: 2
 
 required:
   - compatible
@@ -71,4 +92,19 @@ examples:
               <0x1340000 0x1000>,
               <0x1380000 0x1000>;
         interrupts = <33>, <34>;
+    };
+  - |
+    flash-controller@1200000 {
+        compatible = "apple,s5l8950x-fmi";
+        reg = <0x1200000 0x1000>,
+              <0x1240000 0x1000>,
+              <0x1280000 0x1000>,
+              <0x1300000 0x1000>,
+              <0x1340000 0x1000>,
+              <0x1380000 0x1000>,
+              <0x7000000 0x2d000>;
+        interrupts = <33>, <34>, <55>, <56>, <57>, <58>;
+        clocks = <&fmi0_ps>, <&fmi0_bch_ps>, <&fmi1_ps>,
+                 <&fmi1_bch_ps>, <&fmi_dll_ps>, <&cdma_ps>;
+        apple,dma-channels = <5 0>, <7 2>;
     };

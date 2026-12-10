@@ -8,6 +8,7 @@
 #include "apple-sftl-reclaim.h"
 
 struct apple_sftl;
+struct apple_sftl_save;
 
 enum apple_sftl_retired_phase {
 	APPLE_SFTL_PREPARE_RETIRED,
@@ -47,10 +48,44 @@ struct apple_sftl_checkpoint_ops {
 	int (*reserve)(void *priv, u32 *blocks, u32 *nr_blocks);
 	int (*install)(void *priv, const struct apple_sftl_checkpoint *image,
 		       struct apple_sftl_checkpoint **readback);
+	/* With account_retired only: a native save that moves no data into a
+	 * single site (names = 1). The core has built the image from the live
+	 * map, valid counts included, and owns site choice, I/O, the cold
+	 * verification and the erase of the previous site. The policy completes
+	 * the saved block table, read counts and user sequences, or refuses.
+	 */
+	int (*prepare_save)(void *priv, struct apple_sftl_checkpoint *image,
+			    const struct apple_sftl_save *save);
+};
+
+/* What the core knows of one superblock when it saves (prepare_save). */
+struct apple_sftl_save_block {
+	u16 wear;		/* runtime wear, after the writer's erases */
+	u8 summary;		/* flags byte of its summary, 0 when it has none */
+	bool fixed;		/* not a data superblock the writer may own */
+	bool written;		/* opened by the writer since the selected save */
+	bool closed;		/* ... and closed with a summary */
+	bool erased;		/* erased and verified by the writer since then */
+	bool blank_head;	/* first page blank at load and not written since */
+};
+
+struct apple_sftl_save {
+	const struct apple_sftl_save_block *blocks;
+	u32 nr_blocks;
+	u32 site;		/* the new generation's only site */
+	u32 old_site;		/* the selected generation's, erased after the save */
+	/* Set by a policy that refuses with -EBADMSG: the block whose entry it
+	 * cannot save, and that entry's type. Either may be NULL.
+	 */
+	u32 *refused_block;
+	u8 *refused_type;
 };
 
 void apple_sftl_set_checkpoint_ops(struct apple_sftl *sftl,
 				   const struct apple_sftl_checkpoint_ops *ops, void *priv);
+/* The layout's own policy for media whose provider brings none. */
+const struct apple_sftl_checkpoint_ops *apple_sftl_layout_checkpoint_ops(struct apple_sftl *sftl);
+extern const struct apple_sftl_checkpoint_ops apple_sftl_12h321_checkpoint_ops;
 
 struct apple_sftl_info {
 	bool read_only;
@@ -60,6 +95,14 @@ struct apple_sftl_info {
 	u32 disk_pages;
 	u32 nr_runs;
 	u32 trim_pinned;
+	bool blank_reuse;	/* blank dirty-free blocks are erased and reused */
+	u32 free_clean;		/* blank blocks the writer may open as they are */
+	u32 free_dirty;		/* dirty-free blocks with a blank head, for blank reuse */
+	u32 saves;		/* checkpoints this writer published */
+	u32 reclaimed;		/* retired blocks it erased and reused */
+	u32 gc_victims;		/* partly live blocks it compacted */
+	u32 gc_moved;		/* logical pages those compactions moved */
+	bool native_trim;	/* the layout's own FTL replays the TRIM records Linux writes */
 	u64 checkpoint_sequence;
 	u64 sequence;
 	u64 journal_sequence;
@@ -68,10 +111,12 @@ struct apple_sftl_info {
 int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out);
 void apple_sftl_free(struct apple_sftl *sftl);
 int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data);
+void apple_sftl_prefetch(struct apple_sftl *sftl, const u32 *logical, unsigned int count);
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
 int apple_sftl_trim(struct apple_sftl *sftl, u32 logical_page, unsigned int count);
 int apple_sftl_seal(struct apple_sftl *sftl);
+int apple_sftl_check_save(struct apple_sftl *sftl);
 int apple_sftl_flush(struct apple_sftl *sftl);
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info);
 bool apple_sftl_block_has_live_mapping(struct apple_sftl *sftl, u32 block);
