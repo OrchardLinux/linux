@@ -59,6 +59,7 @@ enum sftl_block_role {
 #define SFTL_CLAIM_TIMEOUT (500U * HZ)
 #define SFTL_FOOTER_BYTES (SFTL_FOOTER_CHUNKS * SFTL_CHUNK)
 #define SFTL_GC_MAP_BYTES (8U * 1024 * 1024) /* per map, on the measured 512 MiB P105 */
+#define SFTL_BATCH_MAX 8U	/* NAND pages of one read_batch read */
 
 /*
  * One measured package and the storage format on it. A lane is one CAU of
@@ -271,6 +272,17 @@ struct apple_sftl {
 	struct completion ra_done;
 	unsigned int ra_bus, ra_cau, ra_block, ra_pg;
 	int ra_ret;
+	/* read_batch: the NAND pages read together on a sequential reader's
+	 * miss, the first one being the page it asked for.  bc_addr[i] is page
+	 * i's first provider address, U32_MAX when it holds nothing; bc_count
+	 * pages were read last.  Allocated beside rcache, and only for a
+	 * provider with read_pages.
+	 */
+	u8 *bc_page[SFTL_BATCH_MAX];
+	u8 bc_oob[SFTL_BATCH_MAX][APPLE_PPN_OOB_SIZE];
+	u32 bc_addr[SFTL_BATCH_MAX];
+	unsigned int bc_count;
+	struct apple_ppn_read bc_reads[SFTL_BATCH_MAX];
 	u32 lpp, psize, osize;	/* from the geometry: chunks, data and OOB bytes per page */
 	/* Blocks given up after a failed program in this session. Their live
 	 * data moves to the append point; they are never programmed again.
@@ -391,15 +403,12 @@ static bool sftl_read_only(const struct apple_sftl *sftl)
 	return !sftl->ppn->ops->program_page && !sftl->ppn->ops->erase_block;
 }
 
-static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
-			  unsigned int cau, unsigned int block,
-			  unsigned int page, bool context, u8 *data, u8 *oob)
+/* A provider read of this page that returned @ret with @status: usable or not. */
+static int sftl_page_check(struct apple_sftl *sftl, int ret, u8 status,
+			   unsigned int bus, unsigned int cau,
+			   unsigned int block, unsigned int page,
+			   bool context, const u8 *data, const u8 *oob)
 {
-	u8 status;
-	int ret;
-
-	ret = sftl->ppn->ops->read_page(sftl->ppn->priv, bus, cau, block,
-					 page, context, data, oob, &status);
 	if (ret)
 		return ret;
 	/* Refresh requires a writer. A reader must not hide that requirement
@@ -425,6 +434,19 @@ static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
 			       !sftl_erased(oob, sftl->osize)))
 		return -EBADMSG;
 	return 0;
+}
+
+static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
+			  unsigned int cau, unsigned int block,
+			  unsigned int page, bool context, u8 *data, u8 *oob)
+{
+	u8 status = 0;
+	int ret;
+
+	ret = sftl->ppn->ops->read_page(sftl->ppn->priv, bus, cau, block,
+					 page, context, data, oob, &status);
+	return sftl_page_check(sftl, ret, status, bus, cau, block, page,
+			       context, data, oob);
 }
 
 static int sftl_translate(struct apple_sftl *sftl, u32 address,
@@ -2204,6 +2226,31 @@ static void sftl_ra_init(struct apple_sftl *sftl)
 	init_completion(&sftl->ra_done);
 }
 
+static void sftl_batch_free(struct apple_sftl *sftl)
+{
+	unsigned int i;
+
+	for (i = 0; i < SFTL_BATCH_MAX; i++) {
+		kfree(sftl->bc_page[i]);
+		sftl->bc_page[i] = NULL;
+	}
+}
+
+/* read_batch's pages; without all of them there is no read_batch. */
+static void sftl_batch_init(struct apple_sftl *sftl)
+{
+	unsigned int i;
+
+	for (i = 0; i < SFTL_BATCH_MAX; i++) {
+		sftl->bc_addr[i] = U32_MAX;
+		sftl->bc_page[i] = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+		if (!sftl->bc_page[i]) {
+			sftl_batch_free(sftl);
+			return;
+		}
+	}
+}
+
 int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 {
 	struct apple_sftl *sftl;
@@ -2259,6 +2306,8 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 		sftl->rcache = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
 		if (sftl->rcache && provider->parallel_buses && provider->buses > 1)
 			sftl_ra_init(sftl);
+		if (sftl->rcache && provider->ops->read_pages)
+			sftl_batch_init(sftl);
 	}
 	heads = kcalloc(geo->blocks, SFTL_META, GFP_KERNEL);
 	if (!sftl->live_refs || !sftl->page || !heads) {
@@ -2341,6 +2390,7 @@ void apple_sftl_free(struct apple_sftl *sftl)
 	if (sftl->ra_cpu_wq)
 		destroy_workqueue(sftl->ra_cpu_wq);
 	kfree(sftl->ra_page);
+	sftl_batch_free(sftl);
 	kfree(sftl->rcache);
 	kfree(sftl->page);
 	kfree(sftl);
@@ -2457,6 +2507,123 @@ static void sftl_ra_finish(struct apple_sftl *sftl, u32 ahead)
 }
 
 /*
+ * read_batch, a read-ahead on one CPU: with the read cache, a sequential
+ * reader's cache miss reads the NAND page it needs and the run's next
+ * pages, read_batch pages in all, in one provider call (read_pages), which
+ * has both buses at work at once, and keeps them as read_batch cached
+ * pages.  Consecutive pages of a block alternate between the two buses, so
+ * a batch of 2n pages takes about as long as n pages read one by one.
+ * Only this run's pages, as for read_ahead, and a random reader still reads
+ * one page.  A page read ahead that fails is dropped with a ratelimited
+ * warning, and is read again if it is asked for; only the page asked for
+ * can fail the reader.  Every logical page served from a batch is still
+ * checked against its own metadata.  0 or 1: off (the read cache and
+ * read_ahead as before); at most SFTL_BATCH_MAX; it takes the place of
+ * read_ahead when both are set.  Only for a provider with read_pages.
+ * read_batch_pages counts the pages read ahead this way, read_batch_hits
+ * the logical pages served from them (also counted in read_cache_hits).
+ */
+static unsigned int read_batch;
+module_param(read_batch, uint, 0644);
+MODULE_PARM_DESC(read_batch,
+		 "Read cache on: NAND pages a sequential reader's miss reads at once, both buses at work (0, 1: off; at most 8)");
+static ulong read_batch_pages, read_batch_hits;
+module_param(read_batch_pages, ulong, 0444);
+module_param(read_batch_hits, ulong, 0444);
+
+/* Caller holds sftl->lock.  Forget the batch's pages. */
+static void sftl_batch_drop(struct apple_sftl *sftl)
+{
+	unsigned int i;
+
+	for (i = 0; i < sftl->bc_count; i++)
+		sftl->bc_addr[i] = U32_MAX;
+	sftl->bc_count = 0;
+}
+
+/*
+ * Caller holds sftl->lock, with the read cache on and @batch (read_batch)
+ * above 1.  As sftl_read_cached: the NAND page holding provider @address,
+ * which maps @logical in @run, from the last batch or from a new one.
+ */
+static int sftl_read_batched(struct apple_sftl *sftl, const struct sftl_run *run,
+			     u32 logical, u32 address, unsigned int batch,
+			     unsigned int *chunk, const u8 **page, const u8 **oob)
+{
+	u32 base = address - address % sftl->lpp, next;
+	unsigned int i, n, want, unused;
+	struct apple_ppn_read *r;
+	int ret;
+
+	sftl->rcache_addr = U32_MAX;
+	sftl->ra_addr = U32_MAX;
+	*chunk = address % sftl->lpp;
+	for (i = 0; i < sftl->bc_count; i++) {
+		if (sftl->bc_addr[i] != base)
+			continue;
+		*page = sftl->bc_page[i];
+		*oob = sftl->bc_oob[i];
+		read_cache_hits++;
+		if (i)
+			read_batch_hits++;
+		return 0;
+	}
+
+	sftl_batch_drop(sftl);
+	want = logical == sftl->ra_next ? min(batch, SFTL_BATCH_MAX) : 1;
+	for (n = 0; n < want; n++) {
+		r = &sftl->bc_reads[n];
+		next = base + n * sftl->lpp;
+		/* Only this run's next pages: never one the map does not point to. */
+		if (n && next - run->provider >= run->end - run->start)
+			break;
+		ret = sftl_translate(sftl, next, &r->bus, &r->cau, &r->block,
+				     &r->page, &unused);
+		if (ret) {
+			if (!n)
+				return ret;
+			break;
+		}
+		r->data = sftl->bc_page[n];
+		r->oob = sftl->bc_oob[n];
+	}
+
+	r = &sftl->bc_reads[0];
+	if (n == 1) {
+		ret = sftl_read_page(sftl, r->bus, r->cau, r->block, r->page, false,
+				     r->data, r->oob);
+	} else {
+		sftl->ppn->ops->read_pages(sftl->ppn->priv, sftl->bc_reads, n);
+		ret = sftl_page_check(sftl, r->ret, r->status, r->bus, r->cau,
+				      r->block, r->page, false, r->data, r->oob);
+	}
+	if (ret)
+		return ret;
+	sftl->bc_addr[0] = base;
+	sftl->bc_count = n;
+	read_cache_misses++;
+	for (i = 1; i < n; i++) {
+		r = &sftl->bc_reads[i];
+		next = base + i * sftl->lpp;
+		ret = sftl_page_check(sftl, r->ret, r->status, r->bus, r->cau,
+				      r->block, r->page, false, r->data, r->oob);
+		if (ret) {
+			/* Pages after a failure are not read: one warning. */
+			if (ret != -ECANCELED)
+				dev_warn_ratelimited(sftl->ppn->dev,
+						     "batch read of %#x failed (%d), dropped\n",
+						     next, ret);
+			continue;
+		}
+		sftl->bc_addr[i] = next;
+		read_batch_pages++;
+	}
+	*page = sftl->bc_page[0];
+	*oob = sftl->bc_oob[0];
+	return 0;
+}
+
+/*
  * Caller holds sftl->lock. The NAND page holding provider @address, which
  * maps @logical in @run: in the read cache where there is one, else in
  * sftl->page.
@@ -2465,7 +2632,7 @@ static int sftl_read_cached(struct apple_sftl *sftl, const struct sftl_run *run,
 			    u32 logical, u32 address, unsigned int *chunk,
 			    const u8 **page, const u8 **oob)
 {
-	unsigned int bus, cau, block, pg;
+	unsigned int bus, cau, block, pg, batch;
 	u32 base = address - address % sftl->lpp, ahead;
 	bool ra = false;
 	int ret;
@@ -2473,10 +2640,16 @@ static int sftl_read_cached(struct apple_sftl *sftl, const struct sftl_run *run,
 	if (!sftl->rcache) {
 		sftl->rcache_addr = U32_MAX;
 		sftl->ra_addr = U32_MAX;
+		sftl_batch_drop(sftl);
 		*page = sftl->page;
 		*oob = sftl->oob;
 		return sftl_read_address(sftl, address, chunk);
 	}
+	batch = READ_ONCE(read_batch);
+	if (sftl->bc_page[0] && batch > 1)
+		return sftl_read_batched(sftl, run, logical, address, batch,
+					 chunk, page, oob);
+	sftl_batch_drop(sftl);
 	*page = sftl->rcache;
 	*oob = sftl->rcache_oob;
 	if (sftl->rcache_addr == base) {
@@ -2548,6 +2721,7 @@ int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data)
 failed:
 	sftl->rcache_addr = U32_MAX;
 	sftl->ra_addr = U32_MAX;
+	sftl_batch_drop(sftl);
 	sftl->failed = true;
 out:
 	if (!ret)
