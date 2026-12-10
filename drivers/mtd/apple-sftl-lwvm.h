@@ -3,8 +3,8 @@
 #define _APPLE_SFTL_LWVM_H
 
 #include <linux/types.h>
+#include <uapi/linux/apple-sftl.h>
 
-#define APPLE_SFTL_LWVM_HEADER_BYTES 4096U
 #define APPLE_SFTL_LWVM_CHUNKS 1024U
 #define APPLE_SFTL_LWVM_MAX_PARTS 8U
 #define APPLE_SFTL_LWVM_NO_CHUNK 0xffffU
@@ -67,5 +67,72 @@ u32 apple_sftl_lwvm_view(const u8 *header, const struct apple_sftl_lwvm *lwvm,
 			 struct apple_sftl_lwvm_view *view);
 enum apple_sftl_lwvm_page apple_sftl_lwvm_view_map(const struct apple_sftl_lwvm_view *view,
 						   u64 offset, u64 *disk_offset);
+
+/*
+ * Immutable write allowlist derived from a verified primary/backup LwVM header
+ * pair. Exact 4 KiB ranges owned by contiguous Linux or XBOOTLDR partitions
+ * may be written. Partial-chunk padding, HFS+ partitions and unowned chunks
+ * stay read-only.
+ */
+struct apple_sftl_lwvm_fence {
+	u8 chunk_shift;
+	u8 nr_extents;
+	u32 chunks;
+	u32 writable_count;
+	struct {
+		u32 first_page;
+		u32 nr_pages;
+	} extent[APPLE_SFTL_LWVM_MAX_PARTS];
+};
+
+int apple_sftl_lwvm_build_fence(const u8 *primary, const u8 *backup,
+				u64 media_bytes, struct apple_sftl_lwvm_fence *fence);
+bool apple_sftl_lwvm_same_media(const u8 *primary, const u8 *backup);
+bool apple_sftl_lwvm_lba_writable(const struct apple_sftl_lwvm_fence *fence,
+				  u32 logical_page);
+bool apple_sftl_lwvm_range_writable(const struct apple_sftl_lwvm_fence *fence,
+				    u32 logical_page, u32 pages);
+
+struct apple_sftl_lwvm_update_io {
+	int (*read)(void *priv, u32 logical_page, u8 *data);
+	int (*write)(void *priv, u32 logical_page, const u8 *data);
+	int (*flush)(void *priv);
+	int (*consume)(void *priv);
+};
+
+struct apple_sftl_lwvm_update_gate {
+	bool whole_disk;
+	bool admin;
+	bool read_open;
+	bool write_open;
+	bool write_ioctl;
+	bool exclusive;
+	bool effective_read_only;
+	bool local_read_only;
+	bool mutation_capable;
+	bool fenced_write;
+	u64 media_bytes;
+	u32 backup_lba;
+};
+
+enum apple_sftl_lwvm_update_result {
+	APPLE_SFTL_LWVM_UPDATE_UNCHANGED,
+	APPLE_SFTL_LWVM_UPDATE_INSTALL,
+	APPLE_SFTL_LWVM_UPDATE_FAIL_CLOSED,
+};
+
+int apple_sftl_lwvm_update_admit(const struct apple_sftl_lwvm_update_gate *gate);
+int apple_sftl_lwvm_update_envelope(const struct apple_sftl_lwvm_update *update);
+enum apple_sftl_lwvm_update_result apple_sftl_lwvm_update_result(int ret,
+								 bool consumed);
+
+int apple_sftl_lwvm_validate_update(const struct apple_sftl_lwvm_update_headers *request,
+				    u64 media_bytes,
+				    struct apple_sftl_lwvm_fence *new_fence,
+				    u32 *transition);
+int apple_sftl_lwvm_update(const struct apple_sftl_lwvm_update_headers *request,
+			   u64 media_bytes, u32 backup_lba,
+			   const struct apple_sftl_lwvm_update_io *io, void *priv,
+			   struct apple_sftl_lwvm_fence *new_fence);
 
 #endif
