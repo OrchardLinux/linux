@@ -92,7 +92,7 @@ module_param_named(apple_fw_deps, pvr_apple_fw_deps_param, bool, 0644);
 MODULE_PARM_DESC(apple_fw_deps,
 		 "Apple A9: order a render job behind earlier render jobs in the firmware (stamp waits) instead of on the CPU; read when a job is armed (default 1)");
 
-static bool pvr_apple_cross_vm_fair;
+static bool pvr_apple_cross_vm_fair = true;
 /* The gate held a job too long and fell back to arm order (pvr_apple_gate_work()) */
 static bool pvr_apple_fair_tripped;
 
@@ -112,7 +112,7 @@ static const struct kernel_param_ops pvr_apple_cross_vm_fair_ops = {
 };
 module_param_cb(apple_cross_vm_fair, &pvr_apple_cross_vm_fair_ops, &pvr_apple_cross_vm_fair, 0644);
 MODULE_PARM_DESC(apple_cross_vm_fair,
-		 "Apple: order render scenes of different VMs when they are dispatched instead of when they are armed, so a ready client does not wait behind another VM's queue; read when a job is armed; a write also ends a fallback to arm order (default 0)");
+		 "Apple: order render scenes of different VMs when they are dispatched instead of when they are armed, so a ready client does not wait behind another VM's queue; read when a job is armed; a write also ends a fallback to arm order (default 1)");
 
 static unsigned int pvr_apple_cross_vm_fair_hold_ms = 500;
 module_param_named(apple_cross_vm_fair_hold_ms, pvr_apple_cross_vm_fair_hold_ms, uint, 0644);
