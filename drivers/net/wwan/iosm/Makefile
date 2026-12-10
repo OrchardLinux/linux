@@ -21,6 +21,8 @@ iosm-y = \
 	iosm_ipc_mux_codec.o		\
 	iosm_ipc_devlink.o		\
 	iosm_ipc_flash.o		\
+	iosm_ipc_hbi.o			\
+	iosm_ipc_rti.o			\
 	iosm_ipc_coredump.o
 
 iosm-$(CONFIG_WWAN_DEBUGFS) += \

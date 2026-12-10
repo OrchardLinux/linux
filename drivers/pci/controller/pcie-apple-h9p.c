@@ -1002,6 +1002,13 @@ struct apple_h9p_pcie {
 	u32 manual_dart_sid[H9P_MAX_PORTS];
 	struct gpio_desc *perst[H9P_MAX_PORTS];
 	struct gpio_desc *clkreq[H9P_MAX_PORTS];
+	/* T8010 baseband rail controls, acquired once and retained. */
+	struct gpio_desc *bb_exton;
+	struct gpio_desc *bb_ldo;
+	struct gpio_desc *bb_on;
+	struct gpio_desc *bb_sdn;
+	struct gpio_desc *bb_rst;
+	bool bb_gpios_requested;
 	struct apple_h9p_port_irq port_irq[H9P_MAX_PORTS];
 	u8 phy_lane[H9P_MAX_PORTS];
 	u8 max_link_speed[H9P_MAX_PORTS];
@@ -2300,9 +2307,9 @@ static bool apple_h9p_link_up(struct apple_h9p_pcie *pcie, unsigned int port)
 }
 
 static int apple_h9p_wait_link(struct apple_h9p_pcie *pcie, unsigned int port,
-			       u32 *last_linksts)
+			       u32 timeout_us, u32 *last_linksts)
 {
-	ktime_t timeout = ktime_add_us(ktime_get(), 500000);
+	ktime_t timeout = ktime_add_us(ktime_get(), timeout_us);
 
 	do {
 		u32 linksts = readl(pcie->base_port[port] + H9P_PORT_LINKSTS);
@@ -2510,6 +2517,227 @@ static void apple_h9p_program_phy_port(struct apple_h9p_pcie *pcie,
 	       H9P_PHY_IP_PORT(phy_lane, H9P_PHY_IP_PORT_CLEAR2));
 }
 
+static void apple_t8010_log_reset_det(struct apple_h9p_pcie *pcie, const char *when);
+
+static void apple_t8010_baseband_power_on(struct apple_h9p_pcie *pcie)
+{
+	struct gpio_desc *exton, *ldo, *on, *sdn, *rst;
+	int i;
+
+	/* Request once and retain for the controller lifetime.  Re-requesting
+	 * on a port retry or resume fails with -EBUSY and silently skips the
+	 * whole power sequence.
+	 */
+	if (!pcie->bb_gpios_requested) {
+		pcie->bb_exton = devm_gpiod_get_optional(pcie->dev,
+							 "baseband-exton",
+							 GPIOD_OUT_LOW);
+		pcie->bb_ldo = devm_gpiod_get_optional(pcie->dev,
+						       "baseband-ldo",
+						       GPIOD_OUT_LOW);
+		pcie->bb_on = devm_gpiod_get_optional(pcie->dev,
+						      "baseband-on",
+						      GPIOD_OUT_LOW);
+		pcie->bb_sdn = devm_gpiod_get_optional(pcie->dev,
+						       "baseband-sw-sdn",
+						       GPIOD_OUT_LOW);
+		pcie->bb_rst = devm_gpiod_get_optional(pcie->dev,
+						       "baseband-rst",
+						       GPIOD_OUT_LOW);
+		if (IS_ERR(pcie->bb_exton) || IS_ERR(pcie->bb_ldo) ||
+		    IS_ERR(pcie->bb_on) || IS_ERR(pcie->bb_sdn) ||
+		    IS_ERR(pcie->bb_rst)) {
+			dev_info(pcie->dev,
+				 "baseband power unavailable: %pe %pe %pe %pe %pe\n",
+				 pcie->bb_exton, pcie->bb_ldo, pcie->bb_on,
+				 pcie->bb_sdn, pcie->bb_rst);
+			return;
+		}
+		pcie->bb_gpios_requested = true;
+	}
+	exton = pcie->bb_exton;
+	ldo = pcie->bb_ldo;
+	on = pcie->bb_on;
+	sdn = pcie->bb_sdn;
+	rst = pcie->bb_rst;
+	if (!ldo || !on) {
+		dev_info(pcie->dev, "baseband power: no enable lines in the tree\n");
+		return;
+	}
+
+	apple_t8010_log_reset_det(pcie, "before exton");
+	if (exton) {
+		gpiod_set_value_cansleep(exton, 1);
+		usleep_range(2000, 3000);
+		apple_t8010_log_reset_det(pcie, "after exton");
+	}
+	gpiod_set_value_cansleep(ldo, 1);
+	usleep_range(1000, 2000);
+	apple_t8010_log_reset_det(pcie, "after ldo");
+	gpiod_set_value_cansleep(on, 1);
+	usleep_range(10000, 12000);
+	apple_t8010_log_reset_det(pcie, "after on");
+	/*
+	 * sw_sdn is the modem's active-low software shutdown. The boot chain
+	 * leaves it asserted, which holds the whole baseband (including its
+	 * PCIe block) powered down even when the rails are enabled.
+	 */
+	if (sdn) {
+		gpiod_set_value_cansleep(sdn, 0);
+		usleep_range(2000, 3000);
+		apple_t8010_log_reset_det(pcie, "after sw_sdn release");
+	}
+	if (rst) {
+		gpiod_set_value_cansleep(rst, 1);
+		usleep_range(10000, 12000);
+		gpiod_set_value_cansleep(rst, 0);
+		apple_t8010_log_reset_det(pcie, "after reset pulse");
+	}
+	for (i = 0; i < 50; i++)
+		usleep_range(1000, 2000);
+
+	dev_info(pcie->dev,
+		 "baseband power: exton/ldo/on raised, sw_sdn released, reset pulsed\n");
+}
+
+static struct apple_h9p_pcie *apple_h9p_bb_pcie;
+
+static int apple_h9p_baseband_reset_set(const char *val,
+					const struct kernel_param *kp)
+{
+	int v, ret;
+
+	ret = kstrtoint(val, 0, &v);
+	if (ret)
+		return ret;
+	if (!apple_h9p_bb_pcie)
+		return -ENODEV;
+
+	if (v == 1) {
+		/* Warm reset: pulse the baseband reset line with rails up. */
+		if (!apple_h9p_bb_pcie->bb_rst)
+			return -ENODEV;
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_sdn, 0);
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_rst, 1);
+		usleep_range(10000, 12000);
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_rst, 0);
+		usleep_range(10000, 12000);
+		return 0;
+	}
+	if (v == 2) {
+		/* Cold fallback: drop the rails, then replay power-on. */
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_sdn, 1);
+		usleep_range(2000, 3000);
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_on, 0);
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_ldo, 0);
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_exton, 0);
+		usleep_range(10000, 12000);
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_exton, 1);
+		usleep_range(2000, 3000);
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_ldo, 1);
+		usleep_range(1000, 2000);
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_on, 1);
+		usleep_range(10000, 12000);
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_sdn, 0);
+		usleep_range(2000, 3000);
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_rst, 1);
+		usleep_range(10000, 12000);
+		gpiod_set_value_cansleep(apple_h9p_bb_pcie->bb_rst, 0);
+		usleep_range(10000, 12000);
+		return 0;
+	}
+	return -EINVAL;
+}
+
+static const struct kernel_param_ops apple_h9p_baseband_reset_ops = {
+	.set = apple_h9p_baseband_reset_set,
+};
+
+module_param_cb(baseband_reset, &apple_h9p_baseband_reset_ops, NULL, 0200);
+MODULE_PARM_DESC(baseband_reset,
+		 "Pulse the T8010 baseband reset (1=warm, 2=cold)");
+
+static int apple_h9p_baseband_recover_set(const char *val,
+					  const struct kernel_param *kp)
+{
+	struct apple_h9p_pcie *pcie = apple_h9p_bb_pcie;
+	enum apple_h9p_port_result result;
+	struct pci_dev *rp, *ep, *tmp;
+	int v, ret;
+
+	ret = kstrtoint(val, 0, &v);
+	if (ret)
+		return ret;
+	if (!pcie || !pcie->bridge || !pcie->bb_rst ||
+	    IS_ERR(pcie->bb_rst))
+		return -ENODEV;
+	if (v != 1)
+		return -EINVAL;
+
+	flush_work(&pcie->recover_work);
+	pci_lock_rescan_remove();
+	rp = pci_get_slot(pcie->bridge->bus, PCI_DEVFN(3, 0));
+	if (!rp) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	/* Drain the endpoint driver while BARs and DMA are still accessible. */
+	dev_info(pcie->dev, "baseband recover: removing endpoint before reset\n");
+	if (rp->subordinate)
+		list_for_each_entry_safe(ep, tmp, &rp->subordinate->devices,
+					 bus_list)
+			pci_stop_and_remove_bus_device(ep);
+
+	/* Keep modem rails up and leave other ports' power controls alone. */
+	WRITE_ONCE(pcie->enabled_ports, pcie->enabled_ports & ~BIT(3));
+	pcie->hw->port_down(pcie, 3);
+	ret = pcie->hw->setup_port(pcie, 3, &result);
+	if (!ret && result != APPLE_H9P_PORT_READY)
+		ret = -ENOLINK;
+	if (ret) {
+		pcie->hw->port_down(pcie, 3);
+		dev_err(pcie->dev, "baseband recover: port setup failed: %d\n", ret);
+		goto put_port;
+	}
+
+	msleep(PCIE_RESET_CONFIG_WAIT_MS);
+	WRITE_ONCE(pcie->enabled_ports, pcie->enabled_ports | BIT(3));
+	pci_stop_and_remove_bus_device(rp);
+	pci_rescan_bus(pcie->bridge->bus);
+	dev_info(pcie->dev, "baseband recover: port reinitialized and rescanned\n");
+put_port:
+	pci_dev_put(rp);
+unlock:
+	pci_unlock_rescan_remove();
+	return ret;
+}
+
+static const struct kernel_param_ops apple_h9p_baseband_recover_ops = {
+	.set = apple_h9p_baseband_recover_set,
+};
+
+module_param_cb(baseband_recover, &apple_h9p_baseband_recover_ops, NULL, 0200);
+MODULE_PARM_DESC(baseband_recover,
+		 "Warm-reset and re-enumerate only the T8010 baseband port (1=run)");
+
+static void apple_t8010_log_reset_det(struct apple_h9p_pcie *pcie, const char *when)
+{
+	struct gpio_desc *gpio;
+	int val;
+
+	gpio = gpiod_get_optional(pcie->dev, "baseband-reset-det", GPIOD_IN);
+	if (!gpio)
+		return;
+	if (IS_ERR(gpio)) {
+		dev_info(pcie->dev, "reset_det: %pe\n", gpio);
+		return;
+	}
+	val = gpiod_get_value(gpio);
+	dev_info(pcie->dev, "port 3: reset_det %d %s\n", val, when);
+	gpiod_put(gpio);
+}
+
 static int apple_t8010_setup_port(struct apple_h9p_pcie *pcie, unsigned int port,
 				  enum apple_h9p_port_result *result)
 {
@@ -2522,6 +2750,11 @@ static int apple_t8010_setup_port(struct apple_h9p_pcie *pcie, unsigned int port
 	int ret;
 
 	*result = APPLE_H9P_PORT_READY;
+	if (port == 3) {
+		apple_t8010_baseband_power_on(pcie);
+		apple_h9p_bb_pcie = pcie;
+		apple_t8010_log_reset_det(pcie, "before port setup");
+	}
 	if (apple_h9p_link_up(pcie, port))
 		return 0;
 
@@ -2631,11 +2864,13 @@ static int apple_t8010_setup_port(struct apple_h9p_pcie *pcie, unsigned int port
 		pcie->pwrctrl_powered = true;
 	}
 	if (port == 3) {
+		/*
+		 * T8010's port 3 carries the baseband, and bit 3 reads set on
+		 * an idle port there as well, so it cannot mean what it means
+		 * on the A11 Wi-Fi port. Log it and let link training decide.
+		 */
 		linksts = readl(pcie->base_port[port] + H9P_PORT_LINKSTS);
-		if (linksts & H9P_PORT_LINKSTS_LINK_PRESENT) {
-			ret = -ETIMEDOUT;
-			goto disable_port;
-		}
+		dev_info(dev, "port 3: linksts %#x before training\n", linksts);
 	}
 	if (port != 3)
 		apple_h9p_restore_bridge_header(config, bridge_header);
@@ -2654,7 +2889,15 @@ static int apple_t8010_setup_port(struct apple_h9p_pcie *pcie, unsigned int port
 
 	h9p_rmw(pcie->base_port[port] + H9P_PORT_LTSSMCTL, 0,
 		H9P_PORT_LTSSM_ENABLE);
-	ret = apple_h9p_wait_link(pcie, port, &linksts);
+	/*
+	 * The baseband needs about a second to bring its PCIe block up after
+	 * sw_sdn is released, longer than the 500 ms a permanently-wired
+	 * endpoint needs.
+	 */
+	ret = apple_h9p_wait_link(pcie, port,
+				  port == 3 ? 2000000 : 500000, &linksts);
+	if (port == 3)
+		apple_t8010_log_reset_det(pcie, "after link training");
 	if (ret) {
 		dev_warn(dev,
 			 "port %u link did not reach L0 (linksts=%#x)\n",
@@ -2880,7 +3123,7 @@ static int apple_t8011_setup_port(struct apple_h9p_pcie *pcie, unsigned int port
 		return ret;
 
 	h9p_rmw(base + H9P_PORT_LTSSMCTL, 0, H9P_PORT_LTSSM_ENABLE);
-	ret = apple_h9p_wait_link(pcie, port, &linksts);
+	ret = apple_h9p_wait_link(pcie, port, 500000, &linksts);
 	if (ret) {
 		dev_warn(dev, "port %u link did not reach L0 (linksts=%#x)\n",
 			 port, linksts);
@@ -3234,7 +3477,7 @@ static int apple_t8015_setup_port(struct apple_h9p_pcie *pcie, unsigned int port
 				     port);
 
 	h9p_rmw(base + H9P_PORT_LTSSMCTL, 0, H9P_PORT_LTSSM_ENABLE);
-	ret = apple_h9p_wait_link(pcie, port, &linksts);
+	ret = apple_h9p_wait_link(pcie, port, 500000, &linksts);
 	if (ret) {
 		dev_warn(dev,
 			 "port %u link did not reach L0 (linksts=%#x)\n",

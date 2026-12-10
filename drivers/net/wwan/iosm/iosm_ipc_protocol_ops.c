@@ -3,8 +3,20 @@
  * Copyright (C) 2020-21 Intel Corporation.
  */
 
+#include <linux/module.h>
+
+#include "iosm_ipc_chnl_cfg.h"
 #include "iosm_ipc_protocol.h"
 #include "iosm_ipc_protocol_ops.h"
+
+/* Apple ICE16 packs its "oc" property into bit 5 of OPEN_PIPE word 0x0c.
+ * D111 rejected generic AT opens even with Apple's ring depth. Keep the
+ * single-bit serialization experiment separate from the generic IRQ index.
+ */
+static bool probe_apple_at_oc;
+module_param(probe_apple_at_oc, bool, 0644);
+MODULE_PARM_DESC(probe_apple_at_oc,
+		 "Encode Apple's oc bit on RUN AT pipes 8/9 with 32 TDs (bring-up)");
 
 /* Get the next free message element.*/
 static union ipc_mem_msg_entry *
@@ -59,6 +71,7 @@ static int ipc_protocol_msg_prepipe_open(struct iosm_protocol *ipc_protocol,
 	struct ipc_pipe *pipe = args->pipe_open.pipe;
 	struct ipc_protocol_td *tdr;
 	struct sk_buff **skbr;
+	u32 irq_flags;
 
 	if (!msg) {
 		dev_err(ipc_protocol->dev, "failed to get free message");
@@ -97,7 +110,28 @@ static int ipc_protocol_msg_prepipe_open(struct iosm_protocol *ipc_protocol,
 	msg->open_pipe.tdr_entries = cpu_to_le16(pipe->nr_of_entries);
 	msg->open_pipe.accumulation_backoff =
 				cpu_to_le32(pipe->accumulation_backoff);
-	msg->open_pipe.irq_vector = cpu_to_le32(pipe->irq);
+	irq_flags = pipe->irq;
+	if (READ_ONCE(iosm_probe_apple_ari) &&
+	    READ_ONCE(ipc_protocol->imem->phase) == IPC_P_RUN &&
+	    pipe->nr_of_entries == 32 &&
+	    (pipe->pipe_nr == IPC_MEM_PIPE_2 || pipe->pipe_nr == IPC_MEM_PIPE_3)) {
+		irq_flags |= BIT(5) | BIT(6);
+		dev_info(ipc_protocol->dev,
+			 "probe: Apple ARI OPEN_PIPE pipe %u entries %u irq_flags %#x backoff %u\n",
+			 pipe->pipe_nr, pipe->nr_of_entries, irq_flags,
+			 pipe->accumulation_backoff);
+	}
+	if (READ_ONCE(probe_apple_at_oc) &&
+	    READ_ONCE(ipc_protocol->imem->phase) == IPC_P_RUN &&
+	    pipe->nr_of_entries == 32 &&
+	    (pipe->pipe_nr == IPC_MEM_PIPE_8 || pipe->pipe_nr == IPC_MEM_PIPE_9)) {
+		irq_flags |= BIT(5);
+		dev_info(ipc_protocol->dev,
+			 "probe: Apple AT OPEN_PIPE pipe %u entries %u irq_flags %#x backoff %u\n",
+			 pipe->pipe_nr, pipe->nr_of_entries, irq_flags,
+			 pipe->accumulation_backoff);
+	}
+	msg->open_pipe.irq_vector = cpu_to_le32(irq_flags);
 
 	return index;
 }
@@ -197,6 +231,27 @@ bool ipc_protocol_msg_process(struct iosm_imem *ipc_imem, int irq)
 		dev_dbg(ipc_protocol->dev, "msg[%d]: type=%u status=%d", i,
 			msg->common.type_of_message,
 			msg->common.completion_status);
+		if (READ_ONCE(iosm_probe_apple_ari) &&
+		    msg->common.type_of_message == IPC_MEM_MSG_OPEN_PIPE &&
+		    le16_to_cpu(msg->open_pipe.tdr_entries) == 32 &&
+		    (msg->open_pipe.pipe_nr == IPC_MEM_PIPE_2 ||
+		     msg->open_pipe.pipe_nr == IPC_MEM_PIPE_3) &&
+		    (le32_to_cpu(msg->open_pipe.irq_vector) & (BIT(5) | BIT(6))) ==
+		    (BIT(5) | BIT(6)))
+			dev_info(ipc_protocol->dev,
+				 "probe: Apple ARI OPEN_PIPE completion pipe %u status %u\n",
+				 msg->open_pipe.pipe_nr,
+				 le32_to_cpu(msg->common.completion_status));
+		if (READ_ONCE(probe_apple_at_oc) &&
+		    msg->common.type_of_message == IPC_MEM_MSG_OPEN_PIPE &&
+		    le16_to_cpu(msg->open_pipe.tdr_entries) == 32 &&
+		    (msg->open_pipe.pipe_nr == IPC_MEM_PIPE_8 ||
+		     msg->open_pipe.pipe_nr == IPC_MEM_PIPE_9) &&
+		    (le32_to_cpu(msg->open_pipe.irq_vector) & BIT(5)))
+			dev_info(ipc_protocol->dev,
+				 "probe: Apple AT OPEN_PIPE completion pipe %u status %u\n",
+				 msg->open_pipe.pipe_nr,
+				 le32_to_cpu(msg->common.completion_status));
 
 		/* Update response with status and wake up waiting requestor */
 		if (rsp_ring[i]) {
@@ -422,6 +477,11 @@ struct sk_buff *ipc_protocol_dl_td_process(struct iosm_protocol *ipc_protocol,
 		skb = NULL;
 		goto ret;
 	}
+
+	/* The payload buffer was mapped for the device; make the completed
+	 * write visible to the CPU before the stack reads it.
+	 */
+	ipc_pcie_sync_single_for_cpu(ipc_protocol->pcie, skb);
 
 	/* Set the length field in skbuf. */
 	skb_put(skb, le32_to_cpu(p_td->scs) & SIZE_MASK);

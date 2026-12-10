@@ -10,8 +10,9 @@ maintainers:
   - Dugs <dugahol@protonmail.com>
 
 description:
-  The Touch ID sensor of the A11 iPhones, on its own SPI bus in SPI mode 2,
-  with a 1.8 V and a 3 V supply.
+  The Touch ID sensor of the A10 and A11 iPhones, on its own SPI bus,
+  with a 1.8 V and a 3 V supply. SPI mode 2 is verified on the A11;
+  the A10 uses that mode provisionally during bring-up.
 
 allOf:
   - $ref: /schemas/spi/spi-peripheral-props.yaml#
@@ -21,6 +22,9 @@ properties:
     const: apple,mesa
 
   reg:
+    maxItems: 1
+
+  interrupts:
     maxItems: 1
 
   vdd18-supply:

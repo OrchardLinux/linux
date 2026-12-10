@@ -208,6 +208,18 @@ properties:
       - "#clock-cells"
     additionalProperties: false
 
+  aop-button:
+    type: object
+    description:
+      The iPhone 7 firmware's Home button service. It emits a HID report
+      whose Consumer/Menu field represents the solid-state Home button.
+    properties:
+      compatible:
+        const: apple,t8010-aop-button
+    required:
+      - compatible
+    additionalProperties: false
+
   spuapp:
     type: object
     description:
@@ -254,7 +266,7 @@ properties:
     additionalProperties: false
 
 patternProperties:
-  "^(accel|gyro|compass|pressure|als)$":
+  "^(accel|gyro|compass|pressure|als|turtle)$":
     type: object
     description:
       A sensor served by the AOP firmware, named like the firmware's service.
@@ -270,6 +282,7 @@ patternProperties:
               - apple,t8010-aop-gyro
               - apple,t8010-aop-compass
               - apple,t8010-aop-pressure
+              - apple,t8010-aop-turtle
               - apple,t8015-aop-compass
               - apple,t8020-aop-als
           - items:
@@ -303,7 +316,7 @@ patternProperties:
             apple,als-calibration: false
 
     patternProperties:
-      "^apple,(low-temp-accel-offset|(accel|gyro)-(sensitivity|interrupt)-calibration|(accel|gyro)-range-sensitivity-cal|gyro-trim-calibration|pressure-(offset-calibration|accel-sensitivity|heater-resistance)|compass-(calibration|orientation|sens-calibration))$":
+      "^apple,(low-temp-accel-offset|(accel|gyro)-(sensitivity|interrupt)-calibration|(accel|gyro)-range-sensitivity-cal|gyro-trim-calibration|pressure-(offset-calibration|accel-sensitivity|heater-resistance)|compass-(calibration|orientation|sens-calibration)|module-revision|bt-pico-cal|orb-offset-cal|bt-inverse-filter-cal|turtle-(temperature|hot-probe)-cal)$":
         $ref: /schemas/types.yaml#/definitions/uint8-array
         maxItems: 64
         description:

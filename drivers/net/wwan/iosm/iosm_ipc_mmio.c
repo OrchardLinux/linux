@@ -182,6 +182,18 @@ enum rom_exit_code ipc_mmio_get_rom_exit_code(struct iosm_mmio *ipc_mmio)
 					    ipc_mmio->offset.rom_exit_code);
 }
 
+/*
+ * The 64-bit MMIO registers are not naturally aligned (psi_address is at
+ * 0x54), and on arm64 a single 8-byte store to Device memory faults with an
+ * alignment abort. Write the two halves separately, which is also what the
+ * little-endian bus expects.
+ */
+static void ipc_mmio_write64(struct iosm_mmio *ipc_mmio, u64 value, int offset)
+{
+	iowrite32(lower_32_bits(value), ipc_mmio->base + offset);
+	iowrite32(upper_32_bits(value), ipc_mmio->base + offset + 4);
+}
+
 void ipc_mmio_config(struct iosm_mmio *ipc_mmio)
 {
 	if (!ipc_mmio)
@@ -190,11 +202,11 @@ void ipc_mmio_config(struct iosm_mmio *ipc_mmio)
 	/* AP memory window (full window is open and active so that modem checks
 	 * each AP address) 0 means don't check on modem side.
 	 */
-	iowrite64(0, ipc_mmio->base + ipc_mmio->offset.ap_win_base);
-	iowrite64(0, ipc_mmio->base + ipc_mmio->offset.ap_win_end);
+	ipc_mmio_write64(ipc_mmio, 0, ipc_mmio->offset.ap_win_base);
+	ipc_mmio_write64(ipc_mmio, 0, ipc_mmio->offset.ap_win_end);
 
-	iowrite64(ipc_mmio->context_info_addr,
-		  ipc_mmio->base + ipc_mmio->offset.context_info);
+	ipc_mmio_write64(ipc_mmio, ipc_mmio->context_info_addr,
+			 ipc_mmio->offset.context_info);
 }
 
 void ipc_mmio_set_psi_addr_and_size(struct iosm_mmio *ipc_mmio, dma_addr_t addr,
@@ -203,7 +215,7 @@ void ipc_mmio_set_psi_addr_and_size(struct iosm_mmio *ipc_mmio, dma_addr_t addr,
 	if (!ipc_mmio)
 		return;
 
-	iowrite64(addr, ipc_mmio->base + ipc_mmio->offset.psi_address);
+	ipc_mmio_write64(ipc_mmio, addr, ipc_mmio->offset.psi_address);
 	iowrite32(size, ipc_mmio->base + ipc_mmio->offset.psi_size);
 }
 

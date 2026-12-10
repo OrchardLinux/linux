@@ -6,6 +6,7 @@
 #ifndef IOSM_IPC_IMEM_H
 #define IOSM_IPC_IMEM_H
 
+#include <linux/mutex.h>
 #include <linux/skbuff.h>
 
 #include "iosm_ipc_mmio.h"
@@ -15,6 +16,9 @@
 #include "iosm_ipc_task_queue.h"
 
 struct ipc_chnl_cfg;
+
+/* Apple ARI runtime-profile experiment; select before entering RUN. */
+extern bool iosm_probe_apple_ari;
 
 /* IRQ moderation in usec */
 #define IRQ_MOD_OFF 0
@@ -245,6 +249,17 @@ struct ipc_mem_channel {
 	enum ipc_channel_state state;
 	struct completion ul_sem;
 	struct sk_buff_head ul_list;
+	/* Serializes the bring-up blocking sends and their private
+	 * completion.  A timed-out send is drained before the next one.
+	 */
+	struct mutex probe_lock;
+	struct completion probe_ul_sem;
+	bool probe_ul_stale;
+	/* Set before a probe skb is queued; cleared by the UL loop only
+	 * after it has signalled probe_ul_sem.  The drain waits for this
+	 * to clear so reinit_completion() cannot discard a late wakeup.
+	 */
+	bool probe_ul_pending;
 };
 
 /**
@@ -331,6 +346,10 @@ enum ipc_phase {
  * @debugfs_wwan_dir:		WWAN Debug FS directory entry
  * @debugfs_dir:		Debug FS directory for driver-specific entries
  */
+struct iosm_hbi;
+
+struct iosm_rti;
+
 struct iosm_imem {
 	struct iosm_mmio *mmio;
 	struct iosm_protocol *ipc_protocol;
@@ -346,6 +365,8 @@ struct iosm_imem {
 	enum ipc_mem_device_ipc_state ipc_requested_state;
 	struct ipc_mem_channel channels[IPC_MEM_MAX_CHANNELS];
 	struct iosm_devlink *ipc_devlink;
+	struct iosm_hbi *hbi;
+	struct iosm_rti *rti;
 	u32 ipc_status;
 	u32 nr_of_channels;
 	struct hrtimer startup_timer;
@@ -365,6 +386,8 @@ struct iosm_imem {
 	int cp_version;
 	int device_sleep;
 	struct work_struct run_state_worker;
+	struct delayed_work auto_flash_work;
+	struct delayed_work probe_work;
 	u8 ev_irq_pending[IPC_IRQ_VECTORS];
 	unsigned long flag;
 	u8 td_update_timer_suspended:1,
@@ -395,6 +418,7 @@ struct iosm_imem *ipc_imem_init(struct iosm_pcie *pcie, unsigned int device_id,
  * @ipc_imem:	Pointer to imem data-struct
  * @sleep:	Set PM Variable to sleep/active
  */
+int ipc_imem_probe_dl_poll(struct iosm_imem *ipc_imem);
 void ipc_imem_pm_s2idle_sleep(struct iosm_imem *ipc_imem, bool sleep);
 
 /**

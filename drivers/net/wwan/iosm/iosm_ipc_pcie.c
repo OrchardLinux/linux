@@ -490,6 +490,8 @@ struct sk_buff *ipc_pcie_alloc_local_skb(struct iosm_pcie *ipc_pcie,
 
 	IPC_CB(skb)->op_type = (u8)UL_DEFAULT;
 	IPC_CB(skb)->mapping = 0;
+	IPC_CB(skb)->probe_completion = false;
+	IPC_CB(skb)->coherent = false;
 
 	return skb;
 }
@@ -521,13 +523,37 @@ struct sk_buff *ipc_pcie_alloc_skb(struct iosm_pcie *ipc_pcie, size_t size,
 	return skb;
 }
 
+void ipc_pcie_sync_single_for_device(struct iosm_pcie *ipc_pcie,
+				     struct sk_buff *skb)
+{
+	if (ipc_pcie && ipc_pcie->pci && IPC_CB(skb)->mapping &&
+	    !IPC_CB(skb)->coherent)
+		dma_sync_single_for_device(&ipc_pcie->pci->dev,
+					   IPC_CB(skb)->mapping,
+					   IPC_CB(skb)->len,
+					   IPC_CB(skb)->direction);
+}
+
+void ipc_pcie_sync_single_for_cpu(struct iosm_pcie *ipc_pcie,
+				  struct sk_buff *skb)
+{
+	if (ipc_pcie && ipc_pcie->pci && IPC_CB(skb)->mapping &&
+	    !IPC_CB(skb)->coherent)
+		dma_sync_single_for_cpu(&ipc_pcie->pci->dev,
+					IPC_CB(skb)->mapping,
+					IPC_CB(skb)->len,
+					IPC_CB(skb)->direction);
+}
+
 void ipc_pcie_kfree_skb(struct iosm_pcie *ipc_pcie, struct sk_buff *skb)
 {
 	if (!skb)
 		return;
 
-	ipc_pcie_addr_unmap(ipc_pcie, IPC_CB(skb)->len, IPC_CB(skb)->mapping,
-			    IPC_CB(skb)->direction);
+	if (!IPC_CB(skb)->coherent)
+		ipc_pcie_addr_unmap(ipc_pcie, IPC_CB(skb)->len,
+				    IPC_CB(skb)->mapping,
+				    IPC_CB(skb)->direction);
 	IPC_CB(skb)->mapping = 0;
 	dev_kfree_skb(skb);
 }

@@ -105,7 +105,7 @@ static int ipc_devlink_flash_update(struct devlink *devlink,
 		rc = ipc_flash_boot_psi(ipc_devlink, params->fw);
 		break;
 	case FLASH_COMP_TYPE_EBL:
-		rc = ipc_flash_boot_ebl(ipc_devlink, params->fw);
+		rc = ipc_flash_boot_ebl(ipc_devlink, params->fw, false);
 		if (rc)
 			break;
 		rc = ipc_flash_boot_set_capabilities(ipc_devlink, mdm_rsp);

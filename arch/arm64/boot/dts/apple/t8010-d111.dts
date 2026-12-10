@@ -20,9 +20,20 @@
 
 &pcie0 {
 	iommu-map = <0x100 &pcie0_dart0 0 0x0 0x80000000 0x0 0x3c000000 1>,
-		    <0x200 &pcie0_dart2 0 0x0 0x80000000 0x0 0x3ffff000 1>;
-	pinctrl-0 = <&wifi_clkreq>;
+		    <0x200 &pcie0_dart2 0 0x0 0x80000000 0x0 0x3ffff000 1>,
+		    <0x300 &pcie0_dart3 0 0x0 0x80000000 0x0 0x3ffff000 1>;
+	pinctrl-0 = <&wifi_clkreq>, <&bb_clkreq>;
 	pinctrl-names = "default";
+	/*
+	 * Bring-up: the baseband's power enables and reset, so the modem can
+	 * be started by Linux. PMU lines 1, 2 and 14 are normally reserved.
+	 */
+	baseband-reset-det-gpios = <&pinctrl_ap 38 GPIO_ACTIVE_HIGH>;
+	baseband-exton-gpios = <&pmu_gpio 1 GPIO_ACTIVE_HIGH>;
+	baseband-ldo-gpios = <&pmu_gpio 14 GPIO_ACTIVE_HIGH>;
+	baseband-on-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
+	baseband-rst-gpios = <&pinctrl_ap 25 GPIO_ACTIVE_LOW>;
+	baseband-sw-sdn-gpios = <&pinctrl_ap 170 GPIO_ACTIVE_LOW>;
 
 	pci@2,0 {
 		device_type = "pci";
@@ -47,15 +58,41 @@
 			brcm,ccode-map-trivial;
 		};
 	};
+
+	pci@3,0 {
+		device_type = "pci";
+		reg = <0x1800 0x0 0x0 0x0 0x0>;
+		bus-range = <3 3>;
+		max-link-speed = <1>;
+		apple,manual-availability-iommu = <&pcie0_dart3 0>;
+		reset-gpios = <&pinctrl_ap 15 GPIO_ACTIVE_LOW>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+	};
+};
+
+&pmu_gpio {
+	/* Free the baseband's power enables (1, 2, 14) for the port driver. */
+	gpio-reserved-ranges = <0 1>, <3 5>, <9 1>, <12 2>, <15 6>;
 };
 
 &pcie0_dart2 {
 	status = "okay";
 };
 
+&pcie0_dart3 {
+	status = "okay";
+};
+
 &pinctrl_ap {
 	wifi_clkreq: wifi-clkreq-pins {
 		pinmux = <APPLE_PINMUX(18, 1)>;
+	};
+
+	bb_clkreq: bb-clkreq-pins {
+		pinmux = <APPLE_PINMUX(19, 1)>;
 	};
 };
 

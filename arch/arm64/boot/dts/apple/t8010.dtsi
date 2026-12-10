@@ -1058,6 +1058,42 @@
 			#mbox-cells = <0>;
 			status = "disabled";
 		};
+
+		/*
+		 * SEP mailbox. Window and IRQs from the D111 live ADT
+		 * (/device-tree/arm-io/sep: reg 0x0da00000+0x10000, IRQs
+		 * 115 114 117 116); the +0x4000 base and DT IRQ order are
+		 * calibrated against the AOP and GPU precedents, whose
+		 * mailboxes both sit at +0x4000 in their IOP windows.
+		 * ps_sep is always-on, so no power-domains, like aop_mbox.
+		 * Stays disabled until a driver bring-up is approved.
+		 */
+		sep_mbox: mbox@20da04000 {
+			compatible = "apple,t8010-a7iop-mailbox";
+			reg = <0x2 0x0da04000 0x0 0x1000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 114 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 115 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 116 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 117 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * SEP generic-transfer client (sbio). Binds to sep_mbox;
+		 * owns two 0x4000 DMA windows and speaks gt_packet_t with
+		 * the sequence-matched doorbell. Disabled: enabling starts
+		 * mailbox traffic to a running SEP and needs a device go.
+		 */
+		sep: sep {
+			compatible = "apple,t8010-sep";
+			mboxes = <&sep_mbox>;
+			mbox-names = "mbox";
+			status = "disabled";
+		};
 	};
 
 	timer {

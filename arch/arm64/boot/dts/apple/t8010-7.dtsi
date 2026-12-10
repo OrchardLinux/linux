@@ -165,6 +165,16 @@
 			regulator-name = "touch-core";
 		};
 
+		mesa_3v0: regulator-mesa-3v0 {
+			compatible = "apple,adelyn-mesa-3v0-regulator";
+			regulator-name = "mesa-3v0";
+		};
+
+		mesa_1v8: regulator-mesa-1v8 {
+			compatible = "apple,adelyn-mesa-1v8-regulator";
+			regulator-name = "mesa-1v8";
+		};
+
 		cam_avdd: regulator-cam-avdd {
 			compatible = "apple,adelyn-cam-avdd-regulator";
 			regulator-name = "cam-avdd";
@@ -313,6 +323,18 @@
 	apple,has-baseband;
 	status = "okay";
 
+	aop-button {
+		compatible = "apple,t8010-aop-button";
+	};
+
+	turtle {
+		compatible = "apple,t8010-aop-turtle";
+	};
+
+	mesa {
+		compatible = "apple,t8010-aop-mesa";
+	};
+
 	/*
 	 * The loudspeaker service: the MCLK and enable of the top amplifier
 	 * and the Maggie FPGA, and the AOP's own amplifiers. Their
@@ -335,6 +357,20 @@
 };
 
 &aop_mbox {
+	status = "okay";
+};
+
+/*
+ * SEP mailbox + client for the generic-transfer skeleton. The driver
+ * is probe-only (no mailbox start, no traffic); enabling here lets the
+ * platform devices instantiate so insmod can bind and prove the DT,
+ * mailbox lookup and DMA windows.
+ */
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
 	status = "okay";
 };
 
@@ -446,6 +482,26 @@
 			compatible = "ti,bq27545-hdq";
 			monitored-battery = <&battery_info>;
 		};
+	};
+};
+
+/*
+ * D111 ADT: native CS0, 8 MHz, AP GPIO 85 interrupt. Reset is owned by
+ * aop-mesa; this node does not assert a guessed AP reset GPIO. Mode 2
+ * follows the A11 Mesa transport provisionally; A10 validation is pending.
+ */
+&spi3 {
+	status = "okay";
+
+	touch-id@0 {
+		compatible = "apple,mesa";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		spi-cpol;
+		interrupt-parent = <&pinctrl_ap>;
+		interrupts = <85 IRQ_TYPE_EDGE_BOTH>;
+		vdd18-supply = <&mesa_1v8>;
+		vdd30-supply = <&mesa_3v0>;
 	};
 };
 

@@ -10,6 +10,7 @@
 #include "iosm_ipc_imem.h"
 #include "iosm_ipc_imem_ops.h"
 #include "iosm_ipc_port.h"
+#include "iosm_ipc_protocol.h"
 #include "iosm_ipc_task_queue.h"
 
 /* Open a packet data online channel between the network layer and CP. */
@@ -603,6 +604,7 @@ int ipc_imem_sys_devlink_write(struct iosm_devlink *ipc_devlink,
 	}
 
 	skb_put_data(skb, buf, count);
+	ipc_pcie_sync_single_for_device(ipc_devlink->pcie, skb);
 
 	IPC_CB(skb)->op_type = UL_USR_OP_BLOCKED;
 
@@ -614,10 +616,12 @@ int ipc_imem_sys_devlink_write(struct iosm_devlink *ipc_devlink,
 		ret = wait_for_completion_interruptible(&channel->ul_sem);
 
 		if (ret < 0) {
+			/* The tasklet may already have posted this skb.  Do not
+			 * free it here; the UL completion path owns it now.
+			 */
 			dev_err(ipc_imem->dev,
-				"ch[%d] no CP confirmation, status = %d",
+				"ch[%d] no CP confirmation, status = %d\n",
 				channel->channel_id, ret);
-			ipc_pcie_kfree_skb(ipc_devlink->pcie, skb);
 			goto out;
 		}
 	}
@@ -625,6 +629,297 @@ int ipc_imem_sys_devlink_write(struct iosm_devlink *ipc_devlink,
 out:
 	return ret;
 }
+
+int ipc_imem_sys_devlink_write_nowait(struct iosm_devlink *ipc_devlink,
+				      unsigned char *buf, int count)
+{
+	struct iosm_imem *ipc_imem = ipc_devlink->pcie->imem;
+	struct ipc_mem_channel *channel;
+	struct sk_buff *skb;
+	dma_addr_t mapping;
+
+	if (ipc_imem->phase == IPC_P_ROM)
+		return -EAGAIN;
+
+	channel = ipc_imem->ipc_devlink->devlink_sio.channel;
+
+	skb = ipc_pcie_alloc_skb(ipc_devlink->pcie, count, GFP_KERNEL, &mapping,
+				 DMA_TO_DEVICE, 0);
+	if (!skb)
+		return -ENOMEM;
+
+	skb_put_data(skb, buf, count);
+	ipc_pcie_sync_single_for_device(ipc_devlink->pcie, skb);
+	IPC_CB(skb)->op_type = UL_DEFAULT;
+	skb_queue_tail(&channel->ul_list, skb);
+	ipc_imem_call_cdev_write(ipc_imem);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ipc_imem_sys_devlink_write_nowait);
+
+/* Wait until every posted bring-up UL TD has been consumed.  The private
+ * probe completion is signalled by the same UL loop that drains the ring, so
+ * once this returns the next send cannot be woken by a stale completion.
+ */
+static int ipc_imem_probe_drain_ul(struct iosm_imem *ipc_imem,
+				   struct ipc_mem_channel *channel,
+				   unsigned int timeout_ms)
+{
+	struct ipc_protocol_ap_shm *shm = ipc_imem->ipc_protocol->p_ap_shm;
+	unsigned long timeout;
+	u32 p;
+
+	if (!shm)
+		return -EINVAL;
+
+	p = channel->ul_pipe.pipe_nr;
+	timeout = jiffies + msecs_to_jiffies(timeout_ms);
+	do {
+		if (!skb_queue_len(&channel->ul_list) &&
+		    !channel->ul_pipe.nr_of_queued_entries &&
+		    !smp_load_acquire(&channel->probe_ul_pending) &&
+		    le32_to_cpu(shm->tail_array[p]) ==
+			    le32_to_cpu(shm->head_array[p]))
+			return 0;
+		ipc_imem_call_cdev_write(ipc_imem);
+		msleep(5);
+	} while (time_before(jiffies, timeout));
+
+	return -ETIMEDOUT;
+}
+
+static bool sticky_close;
+
+static int ipc_imem_sys_devlink_send_cmd_common(struct iosm_devlink *ipc_devlink,
+						 unsigned char *buf, int count,
+						 int pad, bool zero_extend,
+						 bool repeat, bool coherent,
+						 unsigned int timeout_ms)
+{
+	struct iosm_imem *ipc_imem = ipc_devlink->pcie->imem;
+	struct device *dev = ipc_devlink->pcie->dev;
+	struct ipc_mem_channel *channel;
+	void *coherent_buf = NULL;
+	struct sk_buff *skb;
+	dma_addr_t mapping;
+	int ret, i;
+
+	if (ipc_imem->phase == IPC_P_ROM)
+		return -EAGAIN;
+
+	channel = ipc_imem->ipc_devlink->devlink_sio.channel;
+
+	mutex_lock(&channel->probe_lock);
+
+	if (channel->probe_ul_stale) {
+		ret = ipc_imem_probe_drain_ul(ipc_imem, channel, timeout_ms);
+		if (ret) {
+			dev_err(ipc_devlink->dev,
+				"previous UL send did not drain, ret %d\n",
+				ret);
+			goto out_unlock;
+		}
+		channel->probe_ul_stale = false;
+	}
+
+	if (coherent) {
+		int alloc_len = count + ((zero_extend || repeat) ? pad : 0);
+
+		/* Phase 5: the TD payload lives in uncached coherent memory.
+		 * The descriptor publishes the real TD length (2, or 8 with
+		 * zero_extend for the Phase 5b short-TD test).
+		 */
+		coherent_buf = dma_alloc_coherent(dev, alloc_len, &mapping,
+						  GFP_KERNEL);
+		if (!coherent_buf) {
+			ret = -ENOMEM;
+			goto out_unlock;
+		}
+		memcpy(coherent_buf, buf, count);
+		if (zero_extend)
+			memset(coherent_buf + count, 0, pad);
+		else if (repeat)
+			for (i = 0; i < pad; i++)
+				((u8 *)coherent_buf)[count + i] =
+					buf[i % count];
+		wmb();
+
+		skb = ipc_pcie_alloc_local_skb(ipc_devlink->pcie, GFP_KERNEL,
+					       alloc_len);
+		if (!skb) {
+			dma_free_coherent(dev, alloc_len, coherent_buf,
+					  mapping);
+			ret = -ENOMEM;
+			goto out_unlock;
+		}
+		skb_put_data(skb, buf, count);
+		if (zero_extend)
+			skb_put_zero(skb, pad);
+		IPC_CB(skb)->mapping = mapping;
+		IPC_CB(skb)->direction = DMA_TO_DEVICE;
+		IPC_CB(skb)->len = alloc_len;
+		IPC_CB(skb)->coherent = true;
+	} else {
+		skb = ipc_pcie_alloc_skb(ipc_devlink->pcie, count + pad,
+					 GFP_KERNEL, &mapping, DMA_TO_DEVICE,
+					 0);
+		if (!skb) {
+			ret = -ENOMEM;
+			goto out_unlock;
+		}
+		skb_put_data(skb, buf, count);
+		if (zero_extend) {
+			skb_put_zero(skb, pad);
+		} else if (repeat) {
+			/* Keep skb->len (and the TD SCS length) at count, but
+			 * fill the mapped tail with the payload pattern so a
+			 * source-address round/shift still reads C1 0E.
+			 */
+			u8 *tail = skb_tail_pointer(skb);
+
+			for (i = 0; i < pad; i++)
+				tail[i] = buf[i % count];
+		}
+		ipc_pcie_sync_single_for_device(ipc_devlink->pcie, skb);
+	}
+	IPC_CB(skb)->op_type = UL_USR_OP_BLOCKED;
+	IPC_CB(skb)->probe_completion = true;
+
+	reinit_completion(&channel->probe_ul_sem);
+	smp_store_release(&channel->probe_ul_pending, true);
+	skb_queue_tail(&channel->ul_list, skb);
+
+	ret = ipc_imem_call_cdev_write(ipc_imem);
+	if (ret) {
+		/* The task queue can reject the wakeup after the tasklet
+		 * has already moved this skb into the transfer ring.  The
+		 * tail element is not necessarily ours, and the skb may be
+		 * owned by the ring, so never dequeue/free it here.  Mark
+		 * the channel stale and let the next drain retire it.
+		 */
+		channel->probe_ul_stale = true;
+		dev_err(ipc_devlink->dev,
+			"probe send not queued (%d), will drain\n", ret);
+		goto out_unlock;
+	}
+
+	ret = wait_for_completion_interruptible_timeout(
+		&channel->probe_ul_sem, msecs_to_jiffies(timeout_ms));
+	if (ret <= 0) {
+		/* The skb is owned by the UL ring/tasklet once queued.
+		 * Freeing it here would race a late CP completion.  The
+		 * next send drains the ring first.
+		 */
+		channel->probe_ul_stale = true;
+		dev_err(ipc_devlink->dev,
+			"send timeout %d, will drain before the next send\n",
+			ret);
+		ret = ret ? ret : -ETIMEDOUT;
+		/* The coherent buffer stays owned by the queued TD; leak it
+		 * on timeout rather than free memory the device may touch.
+		 */
+		goto out_unlock;
+	}
+
+	if (coherent_buf && !sticky_close)
+		dma_free_coherent(dev, count + (zero_extend ? pad : 0),
+				  coherent_buf, mapping);
+	else if (coherent_buf)
+		dev_info(dev,
+			 "probe: keeping sticky coherent close buffer %p mapped\n",
+			 coherent_buf);
+	ret = 0;
+out_unlock:
+	mutex_unlock(&channel->probe_lock);
+	return ret;
+}
+
+int ipc_imem_sys_devlink_send_cmd(struct iosm_devlink *ipc_devlink,
+				  unsigned char *buf, int count,
+				  unsigned int timeout_ms)
+{
+	return ipc_imem_sys_devlink_send_cmd_common(ipc_devlink, buf, count, 0,
+						    false, false, false,
+						    timeout_ms);
+}
+EXPORT_SYMBOL_GPL(ipc_imem_sys_devlink_send_cmd);
+
+/* Bring-up variant: allocate a larger DMA buffer but keep skb->len (and
+ * therefore the UL TD SCS length) at the real payload size.  This tests
+ * whether a 2-byte close is too short for the CP's receive path.
+ */
+int ipc_imem_sys_devlink_send_cmd_pad(struct iosm_devlink *ipc_devlink,
+				      unsigned char *buf, int count,
+				      int pad, unsigned int timeout_ms)
+{
+	return ipc_imem_sys_devlink_send_cmd_common(ipc_devlink, buf, count,
+						    pad, false, false, false,
+						    timeout_ms);
+}
+EXPORT_SYMBOL_GPL(ipc_imem_sys_devlink_send_cmd_pad);
+
+/* Phase 5b: publish an 8-byte TD whose first `count` bytes are the real
+ * payload and the rest are zero.  This tests the PSI LL RX path for a
+ * short frame: the PSI's armed request length stays 2, so a correct path
+ * must complete with length 2 and pass the 0x0EC1 check.
+ */
+int ipc_imem_sys_devlink_send_cmd_td8(struct iosm_devlink *ipc_devlink,
+				      unsigned char *buf, int count,
+				      unsigned int timeout_ms)
+{
+	return ipc_imem_sys_devlink_send_cmd_common(ipc_devlink, buf, count,
+						    6, true, false, false,
+						    timeout_ms);
+}
+EXPORT_SYMBOL_GPL(ipc_imem_sys_devlink_send_cmd_td8);
+
+/* Phase 5d diagnostic: keep the TD SCS length at 2 but back it with a
+ * 4-byte-aligned buffer whose tail repeats C1 0E.  If the CP copy engine
+ * rounds/shifts the source, the 2-byte request still reads C1 0E.
+ */
+int ipc_imem_sys_devlink_send_cmd_repeat(struct iosm_devlink *ipc_devlink,
+					 unsigned char *buf, int count,
+					 unsigned int timeout_ms)
+{
+	return ipc_imem_sys_devlink_send_cmd_common(ipc_devlink, buf, count,
+						    6, false, true, false,
+						    timeout_ms);
+}
+EXPORT_SYMBOL_GPL(ipc_imem_sys_devlink_send_cmd_repeat);
+
+/* Phase 5: same 2-byte payload and TD length, but the TD points at an
+ * uncached coherent buffer instead of a streaming-mapped skb.  This tests
+ * whether the CP can actually see the close payload.
+ */
+int ipc_imem_sys_devlink_send_cmd_coherent(struct iosm_devlink *ipc_devlink,
+					   unsigned char *buf, int count,
+					   unsigned int timeout_ms)
+{
+	return ipc_imem_sys_devlink_send_cmd_common(ipc_devlink, buf, count, 0,
+						    false, false, true,
+						    timeout_ms);
+}
+EXPORT_SYMBOL_GPL(ipc_imem_sys_devlink_send_cmd_coherent);
+
+/* Lifetime diagnostic: coherent buffer and TD length 2, but the buffer is
+ * never freed.  If the CP's copy engine reads the payload after the UL
+ * completion, the sticky mapping keeps the two bytes valid.
+ */
+int ipc_imem_sys_devlink_send_cmd_sticky(struct iosm_devlink *ipc_devlink,
+					 unsigned char *buf, int count,
+					 unsigned int timeout_ms)
+{
+	int ret;
+
+	sticky_close = true;
+	ret = ipc_imem_sys_devlink_send_cmd_common(ipc_devlink, buf, count, 0,
+						   false, false, true,
+						   timeout_ms);
+	sticky_close = false;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ipc_imem_sys_devlink_send_cmd_sticky);
 
 int ipc_imem_sys_devlink_read(struct iosm_devlink *devlink, u8 *data,
 			      u32 bytes_to_read, u32 *bytes_read)

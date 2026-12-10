@@ -30,6 +30,8 @@ properties:
       - apple,adelyn-cam-avdd2-regulator
       - apple,adelyn-cam-avdd3-regulator
       - apple,adelyn-cam0-regulator
+      - apple,adelyn-mesa-1v8-regulator
+      - apple,adelyn-mesa-3v0-regulator
       - apple,adelyn-touch-core-regulator
       - apple,amber-oscar-core-regulator
       - apple,amber-oscar-io-regulator

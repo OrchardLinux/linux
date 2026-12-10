@@ -478,6 +478,9 @@ int ipc_flash_boot_psi(struct iosm_devlink *ipc_devlink,
 		goto ipc_flash_psi_free;
 	}
 
+	dev_info(ipc_devlink->dev, "PSI: ack len %u bytes %02x %02x\n",
+		 bytes_read, read_data[0], read_data[1]);
+
 	snprintf(psi_ack_byte, sizeof(psi_ack_byte), "%x%x", read_data[0],
 		 read_data[1]);
 	devlink_flash_update_status_notify(ipc_devlink->devlink_ctx,
@@ -504,12 +507,12 @@ ipc_flash_psi_free:
  * Returns:             0 on success and failure value on error
  */
 int ipc_flash_boot_ebl(struct iosm_devlink *ipc_devlink,
-		       const struct firmware *fw)
+		       const struct firmware *fw, bool nowait)
 {
 	u32 ebl_size = fw->size - IOSM_DEVLINK_HDR_SIZE;
-	u8 read_data[2];
-	u32 bytes_read;
-	int ret;
+	u8 read_data[64];
+	u32 bytes_read = 0;
+	int ret, i;
 
 	if (ipc_mmio_get_exec_stage(ipc_devlink->pcie->imem->mmio) !=
 				    IPC_MEM_EXEC_STAGE_PSI) {
@@ -519,76 +522,466 @@ int ipc_flash_boot_ebl(struct iosm_devlink *ipc_devlink,
 		return -EINVAL;
 	}
 
-	dev_dbg(ipc_devlink->dev, "Boot transfer EBL");
-	ret = ipc_devlink_send_cmd(ipc_devlink, rpsi_cmd_code_ebl,
-				   IOSM_RPSI_LOAD_SIZE);
+	dev_info(ipc_devlink->dev, "EBL: start cmd %#x size %u\n",
+		 rpsi_cmd_code_ebl, ebl_size);
+	{
+		struct iosm_rpsi_cmd cmd;
+
+		cmd.param.dword = cpu_to_le32(IOSM_RPSI_LOAD_SIZE);
+		cmd.cmd = cpu_to_le16(rpsi_cmd_code_ebl);
+		cmd.crc = cmd.param.word[0] ^ cmd.param.word[1] ^ cmd.cmd;
+		if (nowait)
+			ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink,
+								(u8 *)&cmd,
+								sizeof(cmd));
+		else
+			ret = ipc_imem_sys_devlink_write(ipc_devlink,
+							 (u8 *)&cmd,
+							 sizeof(cmd));
+	}
 	if (ret) {
 		dev_err(ipc_devlink->dev, "Sending rpsi_cmd_code_ebl failed");
 		goto ipc_flash_ebl_err;
 	}
 
-	ret = ipc_imem_sys_devlink_read(ipc_devlink, read_data, IOSM_READ_SIZE,
-					&bytes_read);
+	for (i = 0; i < (nowait ? 3 : 1); i++) {
+		memset(read_data, 0, sizeof(read_data));
+		bytes_read = 0;
+		ret = ipc_imem_sys_devlink_read(ipc_devlink, read_data,
+						sizeof(read_data), &bytes_read);
+		dev_info(ipc_devlink->dev,
+			 "EBL: start ack %d ret %d len %u: %*phN\n", i, ret,
+			 bytes_read, (int)bytes_read, read_data);
+		if (!ret && bytes_read)
+			break;
+		msleep(100);
+	}
 	if (ret) {
 		dev_err(ipc_devlink->dev, "rpsi_cmd_code_ebl read failed");
 		goto ipc_flash_ebl_err;
 	}
 
-	if (bytes_read != IOSM_READ_SIZE) {
+	if (bytes_read >= 8) {
+		u32 type, plen;
+		u8 *payload;
+
+		memcpy(&type, read_data, 4);
+		memcpy(&plen, read_data + 4, 4);
+		dev_info(ipc_devlink->dev,
+			 "EBL: packet type %#x len %u, reading payload\n",
+			 type, plen);
+		if (!plen || plen > 4096) {
+			ret = -EINVAL;
+			goto ipc_flash_ebl_err;
+		}
+		payload = kmalloc(plen, GFP_KERNEL);
+		if (!payload) {
+			ret = -ENOMEM;
+			goto ipc_flash_ebl_err;
+		}
+		bytes_read = 0;
+		ret = ipc_imem_sys_devlink_read(ipc_devlink, payload, plen,
+						&bytes_read);
+		dev_info(ipc_devlink->dev,
+			 "EBL: payload ret %d len %u: %*phN\n", ret,
+			 bytes_read, (int)min_t(u32, bytes_read, 128),
+			 payload);
+		kfree(payload);
 		ret = -EINVAL;
 		goto ipc_flash_ebl_err;
 	}
 
-	ret = ipc_imem_sys_devlink_write(ipc_devlink, (u8 *)&ebl_size,
-					 sizeof(ebl_size));
+	if (nowait)
+		ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink,
+							(u8 *)&ebl_size,
+							sizeof(ebl_size));
+	else
+		ret = ipc_imem_sys_devlink_write(ipc_devlink, (u8 *)&ebl_size,
+						 sizeof(ebl_size));
 	if (ret) {
 		dev_err(ipc_devlink->dev, "EBL length write failed");
 		goto ipc_flash_ebl_err;
 	}
 
-	ret = ipc_imem_sys_devlink_read(ipc_devlink, read_data, IOSM_READ_SIZE,
-					&bytes_read);
+	memset(read_data, 0, sizeof(read_data));
+	bytes_read = 0;
+	ret = ipc_imem_sys_devlink_read(ipc_devlink, read_data,
+					sizeof(read_data), &bytes_read);
+	dev_info(ipc_devlink->dev, "EBL: length ack ret %d len %u: %*phN\n",
+		 ret, bytes_read, (int)bytes_read, read_data);
 	if (ret) {
 		dev_err(ipc_devlink->dev, "EBL read failed");
 		goto ipc_flash_ebl_err;
 	}
 
-	if (bytes_read != IOSM_READ_SIZE) {
-		ret = -EINVAL;
-		goto ipc_flash_ebl_err;
-	}
-
-	ret = ipc_imem_sys_devlink_write(ipc_devlink,
-					 (u8 *)fw->data + IOSM_DEVLINK_HDR_SIZE,
-					 ebl_size);
+	if (nowait)
+		ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink,
+							(u8 *)fw->data +
+							IOSM_DEVLINK_HDR_SIZE,
+							ebl_size);
+	else
+		ret = ipc_imem_sys_devlink_write(ipc_devlink,
+						 (u8 *)fw->data +
+						 IOSM_DEVLINK_HDR_SIZE,
+						 ebl_size);
 	if (ret) {
 		dev_err(ipc_devlink->dev, "EBL data transfer failed");
 		goto ipc_flash_ebl_err;
 	}
 
-	ret = ipc_imem_sys_devlink_read(ipc_devlink, read_data, IOSM_READ_SIZE,
-					&bytes_read);
-	if (ret) {
-		dev_err(ipc_devlink->dev, "EBL read failed");
-		goto ipc_flash_ebl_err;
+	/* The ICE16 PSI appends one checksum byte: the XOR of every image
+	 * byte, sent after the image and not counted in the length word.
+	 */
+	{
+		const u8 *p = fw->data + IOSM_DEVLINK_HDR_SIZE;
+		u8 chk = 0;
+		u32 k;
+
+		for (k = 0; k < ebl_size; k++)
+			chk ^= p[k];
+		dev_info(ipc_devlink->dev, "EBL: image xor byte %#x\n", chk);
+		if (nowait)
+			ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink,
+								&chk, 1);
+		else
+			ret = ipc_imem_sys_devlink_write(ipc_devlink, &chk, 1);
+		if (ret) {
+			dev_err(ipc_devlink->dev, "EBL xor write failed");
+			goto ipc_flash_ebl_err;
+		}
 	}
 
-	if (bytes_read != IOSM_READ_SIZE) {
-		ret = -EINVAL;
+	memset(read_data, 0, sizeof(read_data));
+	bytes_read = 0;
+	ret = ipc_imem_sys_devlink_read(ipc_devlink, read_data,
+					sizeof(read_data), &bytes_read);
+	dev_info(ipc_devlink->dev, "EBL: data ack ret %d len %u: %*phN\n",
+		 ret, bytes_read, (int)bytes_read, read_data);
+	if (ret) {
+		dev_err(ipc_devlink->dev, "EBL read failed");
 		goto ipc_flash_ebl_err;
 	}
 
 	ret = ipc_imem_sys_devlink_read(ipc_devlink,
 					ipc_devlink->ebl_ctx.m_ebl_resp,
 					IOSM_EBL_RSP_SIZE, &bytes_read);
-	if (ret) {
+	dev_info(ipc_devlink->dev, "EBL: response ret %d len %u\n",
+		 ret, bytes_read);
+	if (ret)
 		dev_err(ipc_devlink->dev, "EBL response read failed");
-		goto ipc_flash_ebl_err;
-	}
-
-	if (bytes_read != IOSM_EBL_RSP_SIZE)
-		ret = -EINVAL;
 
 ipc_flash_ebl_err:
 	return ret;
+}
+
+extern bool iosm_probe_ebl_reopen;
+extern bool iosm_probe_ktl_stop_ack;
+extern bool iosm_probe_ebl_swap;
+
+/* Rewind an RTI boot ring after the PSI leaves secure mode.
+ *
+ * The PSI may restart its pipe read index at zero when it switches to the
+ * post-secure-mode stage.  Clear the stale descriptors, move the host head
+ * back to zero and publish it, without touching the CP-owned tail.
+ */
+static void ipc_flash_ring_rewind(struct iosm_devlink *ipc_devlink,
+				  struct ipc_pipe *pipe)
+{
+	struct iosm_imem *imem = ipc_devlink->pcie->imem;
+	struct ipc_protocol_ap_shm *shm;
+
+	if (!pipe->tdr_start || !imem->ipc_protocol)
+		return;
+	shm = imem->ipc_protocol->p_ap_shm;
+
+	/* Soft rewind: only move the host producer index.  The next write
+	 * overwrites TDR[0] and skbr_start[0] atomically enough for the
+	 * probe; the stale descriptors are never zeroed while the CP might
+	 * still be DMAing them.
+	 */
+	pipe->old_head = 0;
+	pipe->nr_of_queued_entries = 0;
+	wmb();
+	shm->head_array[pipe->pipe_nr] = 0;
+	dev_info(ipc_devlink->dev,
+		 "EBL/KTL: soft-rewound pipe %d to index 0 (tail %u)\n",
+		 pipe->pipe_nr,
+		 le32_to_cpu(shm->tail_array[pipe->pipe_nr]));
+}
+
+static int ipc_flash_ebl_start(struct iosm_devlink *ipc_devlink,
+			       struct iosm_rpsi_cmd *cmd, int tries)
+{
+	u8 ack[8];
+	u32 bytes_read;
+	int i, ret;
+
+	for (i = 0; i < tries; i++) {
+		memset(ack, 0, sizeof(ack));
+		bytes_read = 0;
+		ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink,
+							(u8 *)cmd,
+							sizeof(*cmd));
+		if (ret)
+			return ret;
+		ret = ipc_imem_sys_devlink_read(ipc_devlink, ack,
+						sizeof(ack), &bytes_read);
+		dev_info(ipc_devlink->dev,
+			 "EBL/KTL: start %d ret %d len %u ack %*phN\n", i,
+			 ret, bytes_read, (int)min_t(u32, bytes_read, 8), ack);
+		if (!ret && bytes_read == 2 &&
+		    (ack[0] | (ack[1] << 8)) == 0xAA00)
+			return 0;
+		msleep(200);
+	}
+
+	return -EIO;
+}
+
+/* iPhone RTI boot-stage EBL handshake.
+ *
+ * From libBBUpdaterDynamic (BBUICE16Programmer::sendEBL):
+ *   1. 8-byte RPSI enhanced command 2 (param 0) -> 2-byte reply, 0xAA00
+ *   2. 4-byte EBL length                       -> 2-byte reply, 0xCCCC
+ *   3. EBL image, then the XOR byte            -> 2-byte reply, byte[1] 0xA5
+ */
+int ipc_flash_boot_ebl_ktl(struct iosm_devlink *ipc_devlink,
+			   const struct firmware *fw)
+{
+	struct iosm_rpsi_cmd cmd;
+	u32 ebl_size = fw->size - IOSM_DEVLINK_HDR_SIZE;
+	const u8 *image = fw->data + IOSM_DEVLINK_HDR_SIZE;
+	u32 bytes_read, len_le;
+	u8 ack[64], chk = 0;
+	int ret;
+	u32 k;
+
+	if (ipc_mmio_get_exec_stage(ipc_devlink->pcie->imem->mmio) !=
+				    IPC_MEM_EXEC_STAGE_PSI)
+		return -EINVAL;
+
+	cmd.param.dword = 0;
+	cmd.cmd = cpu_to_le16(rpsi_cmd_code_ebl);
+	cmd.crc = cpu_to_le16(rpsi_cmd_code_ebl);
+
+	ret = ipc_flash_ebl_start(ipc_devlink, &cmd, 3);
+	if (ret) {
+		struct ipc_mem_channel *ch = ipc_devlink->devlink_sio.channel;
+
+		dev_info(ipc_devlink->dev,
+			 "EBL/KTL: retrying after a UL ring rewind\n");
+		ipc_flash_ring_rewind(ipc_devlink, &ch->ul_pipe);
+		ret = ipc_flash_ebl_start(ipc_devlink, &cmd, 2);
+	}
+	if (ret && iosm_probe_ebl_reopen) {
+		struct iosm_imem *imem = ipc_devlink->pcie->imem;
+		struct ipc_mem_channel *ch = ipc_devlink->devlink_sio.channel;
+
+		dev_info(ipc_devlink->dev,
+			 "EBL/KTL: closing and reopening the boot pipes\n");
+		ipc_imem_pipe_close(imem, &ch->ul_pipe);
+		ipc_imem_pipe_close(imem, &ch->dl_pipe);
+		if (ipc_imem_channel_open(imem, ch->channel_id,
+					  IPC_HP_CDEV_OPEN))
+			ret = ipc_flash_ebl_start(ipc_devlink, &cmd, 2);
+	}
+	if (ret && iosm_probe_ebl_swap) {
+		struct ipc_mem_channel *ch = ipc_devlink->devlink_sio.channel;
+		struct ipc_pipe tmp;
+
+		dev_info(ipc_devlink->dev,
+			 "EBL/KTL: retrying on the swapped boot pair\n");
+		tmp = ch->ul_pipe;
+		ch->ul_pipe = ch->dl_pipe;
+		ch->dl_pipe = tmp;
+		ipc_flash_ring_rewind(ipc_devlink, &ch->ul_pipe);
+		ret = ipc_flash_ebl_start(ipc_devlink, &cmd, 2);
+	}
+	if (ret) {
+		dev_err(ipc_devlink->dev, "EBL/KTL: no 0xAA00 start ack\n");
+		return -EIO;
+	}
+
+	len_le = cpu_to_le32(ebl_size);
+	ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink, (u8 *)&len_le,
+						sizeof(len_le));
+	if (ret)
+		return ret;
+	memset(ack, 0, sizeof(ack));
+	bytes_read = 0;
+	ret = ipc_imem_sys_devlink_read(ipc_devlink, ack, sizeof(ack),
+					&bytes_read);
+	dev_info(ipc_devlink->dev,
+		 "EBL/KTL: length %u ret %d len %u ack %*phN\n", ebl_size,
+		 ret, bytes_read, (int)min_t(u32, bytes_read, 8), ack);
+	if (ret || bytes_read != 2 || (ack[0] | (ack[1] << 8)) != 0xCCCC) {
+		dev_err(ipc_devlink->dev, "EBL/KTL: no 0xCCCC length ack\n");
+		return -EIO;
+	}
+
+	ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink, (u8 *)image,
+						ebl_size);
+	if (ret)
+		return ret;
+	for (k = 0; k < ebl_size; k++)
+		chk ^= image[k];
+	ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink, &chk, 1);
+	if (ret)
+		return ret;
+	dev_info(ipc_devlink->dev, "EBL/KTL: image %u bytes, xor %#x\n",
+		 ebl_size, chk);
+
+	memset(ack, 0, sizeof(ack));
+	bytes_read = 0;
+	ret = ipc_imem_sys_devlink_read(ipc_devlink, ack, sizeof(ack),
+					&bytes_read);
+	dev_info(ipc_devlink->dev,
+		 "EBL/KTL: download ret %d len %u ack %*phN\n", ret,
+		 bytes_read, (int)min_t(u32, bytes_read, 8), ack);
+	if (ret || bytes_read != 2 || ack[1] != 0xA5) {
+		dev_err(ipc_devlink->dev, "EBL/KTL: bad download ack\n");
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int ipc_flash_ktl_start(struct iosm_devlink *ipc_devlink)
+{
+	struct iosm_imem *imem = ipc_devlink->pcie->imem;
+	struct iosm_rpsi_cmd cmd;
+	static u8 ack[65536];
+	u32 bytes_read = 0;
+	int ret;
+	u32 k;
+
+	cmd.param.dword = 0;
+	cmd.cmd = cpu_to_le16(rpsi_cmd_code_ebl);
+	cmd.crc = cpu_to_le16(rpsi_cmd_code_ebl);
+	ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink, (u8 *)&cmd,
+						 sizeof(cmd));
+	dev_info(ipc_devlink->dev, "EBL/KTL: start cmd %#x ret %d\n",
+		 rpsi_cmd_code_ebl, ret);
+	if (ret)
+		return ret;
+	msleep(50);
+
+	for (k = 0; k < 3; k++) {
+		int pret = ipc_imem_probe_dl_poll(imem);
+
+		if (pret)
+			dev_warn(ipc_devlink->dev,
+				 "EBL/KTL: DL poll %u queue ret %d\n", k, pret);
+		memset(ack, 0, 8);
+		bytes_read = 0;
+		ret = ipc_imem_sys_devlink_read(ipc_devlink, ack, sizeof(ack),
+						&bytes_read);
+		dev_info(ipc_devlink->dev,
+			 "EBL/KTL: PSI start %u ret %d len %u ack %*phN\n",
+			 k, ret, bytes_read,
+			 (int)min_t(u32, bytes_read, 8), ack);
+		if (ret) {
+			msleep(100);
+			continue;
+		}
+		if (bytes_read >= 2 && (ack[0] | (ack[1] << 8)) == 0xAA00)
+			return 0;
+	}
+	return -EIO;
+}
+
+/*
+ * PSI-driven EBL load.  The ICE16 PSI's logic_ebl_loader sends 0xAA00
+ * first, then expects the 4-byte image length, replies 0xCCCC, receives
+ * the image plus its XOR byte, and finally returns the 0xA5 download
+ * acknowledgement.  The host sends the 8-byte enhanced command 0x02
+ * first; the PSI then answers with 0xAA00.
+ */
+int ipc_flash_boot_ebl_ktl_read(struct iosm_devlink *ipc_devlink,
+				const struct firmware *fw)
+{
+	u32 ebl_size = fw->size - IOSM_DEVLINK_HDR_SIZE;
+	const u8 *image = fw->data + IOSM_DEVLINK_HDR_SIZE;
+	u32 bytes_read, len_le;
+	static u8 ack[65536];
+	u8 chk = 0;
+	int ret;
+	u32 k;
+
+	if (ipc_mmio_get_exec_stage(ipc_devlink->pcie->imem->mmio) !=
+				    IPC_MEM_EXEC_STAGE_PSI)
+		return -EINVAL;
+
+	/* Ask the PSI to enter its EBL loader; it answers with 0xAA00. */
+	ret = ipc_flash_ktl_start(ipc_devlink);
+	if (ret && iosm_probe_ebl_reopen) {
+		struct iosm_imem *imem = ipc_devlink->pcie->imem;
+		struct ipc_mem_channel *ch = ipc_devlink->devlink_sio.channel;
+
+		dev_info(ipc_devlink->dev,
+			 "EBL/KTL: closing and reopening the boot pipes\n");
+		ipc_imem_pipe_close(imem, &ch->ul_pipe);
+		ipc_imem_pipe_close(imem, &ch->dl_pipe);
+		if (ipc_imem_channel_open(imem, ch->channel_id,
+					  IPC_HP_CDEV_OPEN)) {
+			ret = ipc_flash_ktl_start(ipc_devlink);
+			if (ret)
+				dev_err(ipc_devlink->dev,
+					"EBL/KTL: no 0xAA00 after reopen\n");
+		}
+	}
+	if (ret) {
+		dev_err(ipc_devlink->dev, "EBL/KTL: no PSI 0xAA00 start\n");
+		return -EIO;
+	}
+
+	if (iosm_probe_ktl_stop_ack) {
+		dev_info(ipc_devlink->dev,
+			 "EBL/KTL: stopping after 0xAA00, before length/image\n");
+		return 0;
+	}
+
+	len_le = cpu_to_le32(ebl_size);
+	ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink, (u8 *)&len_le,
+						sizeof(len_le));
+	if (ret)
+		return ret;
+
+	memset(ack, 0, sizeof(ack));
+	bytes_read = 0;
+	ret = ipc_imem_sys_devlink_read(ipc_devlink, ack, sizeof(ack),
+					&bytes_read);
+	dev_info(ipc_devlink->dev,
+		 "EBL/KTL: length %u ret %d len %u ack %*phN\n", ebl_size,
+		 ret, bytes_read, (int)min_t(u32, bytes_read, 8), ack);
+	if (ret || bytes_read < 2 || ack[0] != 0xCC || ack[1] != 0xCC) {
+		dev_err(ipc_devlink->dev, "EBL/KTL: no 0xCCCC length ack\n");
+		return -EIO;
+	}
+
+	ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink, (u8 *)image,
+						ebl_size);
+	if (ret)
+		return ret;
+	for (k = 0; k < ebl_size; k++)
+		chk ^= image[k];
+	ret = ipc_imem_sys_devlink_write_nowait(ipc_devlink, &chk, 1);
+	if (ret)
+		return ret;
+	dev_info(ipc_devlink->dev, "EBL/KTL: image %u bytes, xor %#x\n",
+		 ebl_size, chk);
+
+	memset(ack, 0, sizeof(ack));
+	bytes_read = 0;
+	ret = ipc_imem_sys_devlink_read(ipc_devlink, ack, sizeof(ack),
+					&bytes_read);
+	dev_info(ipc_devlink->dev,
+		 "EBL/KTL: download ret %d len %u ack %*phN\n", ret,
+		 bytes_read, (int)min_t(u32, bytes_read, 8), ack);
+	if (ret || bytes_read < 2 || ack[1] != 0xA5) {
+		dev_err(ipc_devlink->dev, "EBL/KTL: bad download ack\n");
+		return -EIO;
+	}
+
+	return 0;
 }

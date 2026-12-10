@@ -90,6 +90,12 @@ struct ipc_skb_cb {
 	int direction;
 	int len;
 	u8 op_type;
+	/* Bring-up sends use a private completion so a timed-out transfer
+	 * cannot satisfy a later send on the shared ul_sem.
+	 */
+	bool probe_completion;
+	/* Buffer came from dma_alloc_coherent(); do not dma_unmap/sync it. */
+	bool coherent;
 };
 
 /**
@@ -130,6 +136,10 @@ int ipc_pcie_addr_map(struct iosm_pcie *ipc_pcie, unsigned char *data,
  */
 void ipc_pcie_addr_unmap(struct iosm_pcie *ipc_pcie, size_t size,
 			 dma_addr_t mapping, int direction);
+void ipc_pcie_sync_single_for_device(struct iosm_pcie *ipc_pcie,
+				     struct sk_buff *skb);
+void ipc_pcie_sync_single_for_cpu(struct iosm_pcie *ipc_pcie,
+				  struct sk_buff *skb);
 
 /**
  * ipc_pcie_alloc_skb - Allocate an uplink SKB for the given size.

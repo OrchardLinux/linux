@@ -21,8 +21,10 @@
 #include <linux/clk.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
+#include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/fs.h>
 #include <linux/io.h>
 #include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/iopoll.h>
@@ -317,6 +319,8 @@ struct apple_aop {
 	void *ext;
 	dma_addr_t ext_dma;
 	size_t ext_size;
+
+	struct dentry *isolator_state_dentry;
 
 	struct apple_aop_ep *eps;
 
@@ -870,6 +874,43 @@ out:
 	kfree(rw);
 }
 
+/*
+ * Bring-up aid: the baseband's UART is owned by the AOP, and its service has
+ * no driver yet. Log what the firmware announces, and, when asked, what the
+ * baseband service says, so the modem can be watched from dmesg.
+ */
+static bool trace_services;
+module_param(trace_services, bool, 0444);
+MODULE_PARM_DESC(trace_services, "Log every AOP service announcement");
+
+static bool trace_baseband;
+module_param(trace_baseband, bool, 0444);
+MODULE_PARM_DESC(trace_baseband, "Log reports from AOP services named like the baseband UART");
+
+static bool trace_buttons;
+module_param(trace_buttons, bool, 0444);
+MODULE_PARM_DESC(trace_buttons, "Log reports from the AOP button and Mesa services");
+
+static bool apple_aop_name_has(const char *name, const char *needle)
+{
+	size_t len = strlen(needle);
+
+	for (; *name; name++)
+		if (!strncasecmp(name, needle, len))
+			return true;
+	return false;
+}
+
+static void apple_aop_trace_report(void *cookie, u16 subtype, const void *data, size_t len)
+{
+	struct apple_aop_ep *ep = cookie;
+
+	printk_ratelimited(KERN_INFO
+			   "apple-aop trace: endpoint %#x subtype %#x len %zu: %*phN\n",
+			   ep->index, subtype, len,
+			   (int)min_t(size_t, len, 32), data);
+}
+
 static void apple_aop_announce(struct apple_aop_ep *ep, u32 channel, const void *data,
 			       size_t len)
 {
@@ -894,6 +935,19 @@ static void apple_aop_announce(struct apple_aop_ep *ep, u32 channel, const void 
 
 	dev_dbg(ep->aop->dev, "endpoint 0x%02x channel %u: service %s\n", ep->index,
 		rw->service.channel, rw->service.name);
+
+	if (trace_services)
+		dev_info(ep->aop->dev, "service %s: endpoint %#x channel %u\n",
+			 rw->service.name, ep->index, channel);
+	if ((trace_baseband &&
+	     (apple_aop_name_has(rw->service.name, "uart") ||
+	      apple_aop_name_has(rw->service.name, "baseband"))) ||
+	    (trace_buttons && (!strcmp(rw->service.name, "aop-button") ||
+			      !strcmp(rw->service.name, "mesa")))) {
+		dev_info(ep->aop->dev, "tracing %s: endpoint %#x channel %u\n",
+			 rw->service.name, ep->index, channel);
+		apple_aop_listen(&rw->service, apple_aop_trace_report, ep);
+	}
 
 	/* A child's probe may call into the AOP, so register outside this work. */
 	INIT_WORK(&rw->work, apple_aop_register_service);
@@ -1647,6 +1701,118 @@ static void apple_aop_free_buffers(struct apple_aop *aop)
 		dma_free_coherent(aop->dev, aop->ext_size, aop->ext, aop->ext_dma);
 }
 
+/*
+ * Read-only isolator-queue observable for the D111 Home-button bring-up.
+ * AOP VA base 0x01000000 (ext linked at 0x010d8000, t8010-7.dtsi); the
+ * translator follows the runtime sram_size so it stays in-bounds on both
+ * the 0xd8000 D111 layout and the static 0xa0000 layout. No AOP commands,
+ * no writes, no locking: the depth/gate pair is not atomic, diagnostic only.
+ */
+#define APPLE_AOP_SRAM_VA_BASE		0x01000000ULL
+#define APPLE_AOP_ISOLATOR_PTR_VA	0x010a2378ULL
+#define APPLE_AOP_ISOLATOR_VA		0x010d55ecULL
+
+static int apple_aop_read_va32(struct apple_aop *aop, u64 va, u32 *val)
+{
+	u64 off;
+
+	if (va < APPLE_AOP_SRAM_VA_BASE)
+		return -ERANGE;
+	off = va - APPLE_AOP_SRAM_VA_BASE;
+	if (off + 4 <= aop->sram_size) {
+		*val = readl(aop->sram + off);
+		return 0;
+	}
+	off -= aop->sram_size;
+	if (!aop->ext || off > aop->ext_size - 4)
+		return -ERANGE;
+	*val = get_unaligned_le32(aop->ext + off);
+	return 0;
+}
+
+static ssize_t apple_aop_isolator_state_read(struct file *filp, char __user *buf,
+					     size_t count, loff_t *ppos)
+{
+	struct apple_aop *aop = filp->private_data;
+	u32 ptr = 0, depth = 0, gate = 0;
+	int e_ptr, e_depth, e_gate, len;
+	char tmp[2048];
+
+	e_ptr = apple_aop_read_va32(aop, APPLE_AOP_ISOLATOR_PTR_VA, &ptr);
+	e_depth = apple_aop_read_va32(aop, APPLE_AOP_ISOLATOR_VA + 0x24, &depth);
+	e_gate = apple_aop_read_va32(aop, APPLE_AOP_ISOLATOR_VA + 0x28, &gate);
+	len = scnprintf(tmp, sizeof(tmp),
+			"ptr_va=%#llx ptr=%#08x (err %d) isolator_match=%d\n"
+			"depth_va=%#llx depth=%#08x (err %d)\n"
+			"gate_va=%#llx gate=%#08x (err %d)\n",
+			APPLE_AOP_ISOLATOR_PTR_VA, ptr, e_ptr,
+			ptr == APPLE_AOP_ISOLATOR_VA,
+			APPLE_AOP_ISOLATOR_VA + 0x24, depth, e_depth,
+			APPLE_AOP_ISOLATOR_VA + 0x28, gate, e_gate);
+	if (!e_ptr && ptr >= APPLE_AOP_SRAM_VA_BASE &&
+	    ptr + 0x40 <= APPLE_AOP_SRAM_VA_BASE + aop->sram_size) {
+		int i;
+
+		len += scnprintf(tmp + len, sizeof(tmp) - len,
+				 "dump_ptr=%#08x:", ptr);
+		for (i = 0; i < 16; i++) {
+			u32 w = 0;
+
+			if (apple_aop_read_va32(aop, (u64)ptr + i * 4, &w))
+				break;
+			len += scnprintf(tmp + len, sizeof(tmp) - len,
+					 " %#08x", w);
+		}
+		len += scnprintf(tmp + len, sizeof(tmp) - len, "\n");
+	}
+	{
+		int i;
+
+		len += scnprintf(tmp + len, sizeof(tmp) - len,
+				 "dump_fixed=%#llx:", APPLE_AOP_ISOLATOR_VA);
+		for (i = 0; i < 16; i++) {
+			u32 w = 0;
+
+			if (apple_aop_read_va32(aop, APPLE_AOP_ISOLATOR_VA + i * 4, &w))
+				break;
+			len += scnprintf(tmp + len, sizeof(tmp) - len,
+					 " %#08x", w);
+		}
+		len += scnprintf(tmp + len, sizeof(tmp) - len, "\n");
+	}
+	{
+		static const u64 bases[] = { 0x010a2d80ULL, 0x010a8100ULL,
+					       0x010a8494ULL };
+		static const u8 counts[] = { 32, 32, 12 };
+		int b, i;
+
+		for (b = 0; b < 3; b++) {
+			len += scnprintf(tmp + len, sizeof(tmp) - len,
+					 "dump_reg=%#llx:", bases[b]);
+			for (i = 0; i < counts[b]; i++) {
+				u32 w = 0;
+
+				if (apple_aop_read_va32(aop, bases[b] + i * 4, &w))
+					break;
+				len += scnprintf(tmp + len, sizeof(tmp) - len,
+						 " %#08x", w);
+			}
+			len += scnprintf(tmp + len, sizeof(tmp) - len, "\n");
+		}
+	}
+	len += scnprintf(tmp + len, sizeof(tmp) - len,
+			 "sram_size=%#llx ext_size=%zu ext_dma=%#llx\n",
+			(u64)aop->sram_size, aop->ext_size, (u64)aop->ext_dma);
+	return simple_read_from_buffer(buf, count, ppos, tmp, len);
+}
+
+static const struct file_operations apple_aop_isolator_state_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = apple_aop_isolator_state_read,
+	.llseek = noop_llseek,
+};
+
 static int apple_aop_probe(struct platform_device *pdev)
 {
 	struct clk_bulk_data *clks;
@@ -1819,6 +1985,10 @@ static int apple_aop_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, aop);
+	if (!aop->hw->macho)
+		aop->isolator_state_dentry =
+			debugfs_create_file("apple_aop_isolator_state", 0444, NULL,
+					    aop, &apple_aop_isolator_state_fops);
 	return 0;
 
 err_halt:
@@ -1847,6 +2017,8 @@ static void apple_aop_shutdown(struct platform_device *pdev)
 
 	if (!aop)
 		return;
+
+	debugfs_remove(aop->isolator_state_dentry);
 
 	mutex_lock(&aop->children_lock);
 	aop->removing = true;
