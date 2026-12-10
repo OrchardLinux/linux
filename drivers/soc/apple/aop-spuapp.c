@@ -201,6 +201,31 @@ int apple_spuapp_amp_state(struct apple_spuapp *sp, const char *amp, u8 state)
 }
 EXPORT_SYMBOL_GPL(apple_spuapp_amp_state);
 
+int apple_spuapp_clock_read(struct apple_spuapp *sp, unsigned int clk,
+			    u32 *val)
+{
+	u32 prop, status = 0;
+	__le32 out = 0;
+	int ret;
+
+	if (!sp || !val)
+		return -EINVAL;
+	if (clk == APPLE_SPUAPP_CLK_MCLK)
+		prop = SPUAPP_PROP_MCLK;
+	else if (clk == APPLE_SPUAPP_CLK_MAGGIE)
+		prop = SPUAPP_PROP_MAGGIE;
+	else
+		return -EINVAL;
+	ret = spuapp_get(sp, prop, &out, sizeof(out), &status);
+	if (ret)
+		return ret;
+	if (status)
+		return -EIO;
+	*val = le32_to_cpu(out);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_spuapp_clock_read);
+
 static void spuapp_put(void *data)
 {
 	put_device(data);

@@ -331,7 +331,21 @@
 
 /* No audio service in the iPhone 7 AOP: the microphones are on the codec. */
 &aop_audio {
-	status = "disabled";
+	status = "okay";	/* the AOP announces aop-audio (haptics lives here); no audio driver binds on D111 */
+};
+
+/*
+ * Announced AOP services with no driver: the platform devices still
+ * carry the services for apple_aop_call() users.
+ */
+&aop {
+	mux {
+		compatible = "apple,t8010-aop-mux";
+	};
+
+	aop-button {
+		compatible = "apple,t8010-aop-button";
+	};
 };
 
 &aop_mbox {
@@ -576,32 +590,19 @@
 		simple-audio-card,name = "iPhone 7";
 		simple-audio-card,widgets = "Speaker", "Speaker",
 					    "Speaker", "Earpiece";
-		simple-audio-card,routing = "Top PDMIN", "PDMOUT",
-					    "Top TDMIN", "TDMOUT",
-					    "Earpiece", "Top SPK",
+		simple-audio-card,routing = "Top TDMIN", "TDMOUT",
 					    "Speaker", "Top SPK",
 					    "Speaker", "BOTSPK";
 		simple-audio-card,aux-devs = <&speaker_top>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 
+		/* SOUND-CARD TEST BRANCH ONLY (revert before any merge):
+		 * dead codec link@0 DELETED (not disabled — this
+		 * simple-card version has no availability check and
+		 * parses disabled links anyway). */
 		simple-audio-card,dai-link@0 {
 			reg = <0>;
-			format = "dsp_a";
-			bitclock-master = <&codec_dai>;
-			frame-master = <&codec_dai>;
-
-			cpu {
-				sound-dai = <&mca0>;
-			};
-
-			codec_dai: codec {
-				sound-dai = <&cs42l71>;
-			};
-		};
-
-		simple-audio-card,dai-link@1 {
-			reg = <1>;
 			format = "dsp_a";
 			bitclock-master = <&maggie_dai>;
 			frame-master = <&maggie_dai>;

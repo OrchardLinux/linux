@@ -46,6 +46,15 @@ config SND_SOC_APPLE_MAGGIE
 	  frame while the loudspeakers play, and drives the bottom
 	  speaker's amplifier through the Always-On Processor.
 
+config SND_SOC_APPLE_PCMSILENCE
+	tristate "Apple silent PCM forensics source (TEST ONLY)"
+	depends on ARCH_APPLE || COMPILE_TEST
+	help
+	  Forensics instrument for the D111 Taptic campaign: opens card
+	  0's playback PCM from the kernel and streams zeros, proving
+	  the MCA1/TDM frame path alive with no userspace audio stack.
+	  TEST-BRANCH ONLY. Never merge: not a driver.
+
 config SND_SOC_APPLE_T8020_SPEAKERS
 	tristate "Apple A12 speaker card"
 	depends on SND_SOC_APPLE_MCA && OF

@@ -30,4 +30,12 @@ struct apple_spuapp *devm_apple_spuapp_get(struct device *dev);
  */
 int apple_spuapp_amp_state(struct apple_spuapp *sp, const char *amp, u8 state);
 
+/* Live readback of the SPUApp clock votes 0xd0 (MCLK) / 0xd1 (magE).
+ * @clk is APPLE_SPUAPP_CLK_MCLK or APPLE_SPUAPP_CLK_MAGGIE. On success
+ * stores the firmware's 32-bit value in @val (vote count/packed state,
+ * nonzero while held) and returns 0. Acceptance-only writes prove
+ * nothing; this readback proves the firmware applied our vote. */
+int apple_spuapp_clock_read(struct apple_spuapp *sp, unsigned int clk,
+			    u32 *val);
+
 #endif /* _LINUX_SOC_APPLE_AOP_SPUAPP_H_ */
