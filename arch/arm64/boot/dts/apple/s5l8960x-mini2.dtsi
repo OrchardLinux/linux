@@ -144,7 +144,7 @@
 	 */
 	tristar_charger: charger@60 {
 		compatible = "apple,d2089-tristar-charger";
-		reg = <0x60 0x0d>, <0x4c0 0x01>, <0x500 0x04>;
+		reg = <0x60 0x0d>, <0x4c0 0x0f>, <0x500 0x04>;
 		reg-names = "status", "control", "adc";
 		interrupt-parent = <&pmu_events>;
 		/*
@@ -155,6 +155,7 @@
 			     <89 IRQ_TYPE_EDGE_RISING>,
 			     <0 IRQ_TYPE_EDGE_RISING>;
 		apple,tristar = <&tristar>;
+		apple,fuel-gauge = <&fuel_gauge>;
 		input-current-limit-microamp = <1500000>;
 
 		/* The charger decides when USB data may come on. */
@@ -574,7 +575,7 @@
 	onewire {
 		compatible = "ti,hdq-uart";
 
-		fuel-gauge {
+		fuel_gauge: fuel-gauge {
 			compatible = "apple,j72-bq27545", "ti,bq27545-hdq";
 		};
 	};

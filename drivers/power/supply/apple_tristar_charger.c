@@ -36,6 +36,8 @@
 #include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/completion.h>
+#include <linux/component.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/i2c.h>
@@ -56,11 +58,13 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/seq_file.h>
 #include <linux/string.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
 
 #include "apple_tristar_accessory.h"
+#include "apple_tristar_hdq.h"
 #include "apple_tristar_idbus.h"
 
 /* PMIC connection state: bit 0 is "connected" on every PMIC */
@@ -144,6 +148,8 @@ struct tristar_pmic {
 	u8 connected_new;	/* the bit that also marks a new connection */
 	u8 status;		/* status bank: battery charger state */
 	u8 input_limit;		/* control bank: input-current limit */
+	u8 charge_current;	/* control bank: battery current request */
+	u8 charge_max;		/* control bank: battery current ceiling */
 	u8 adc_start;		/* written to the ADC bank to start a conversion */
 	u8 adc_result;		/* ADC bank: two result bytes */
 	bool adc_rearm;		/* clear the start bit and latch after a read */
@@ -203,6 +209,8 @@ static const struct tristar_pmic tristar_d2089 = {
 	.connected_new = BIT(3),
 	.status = 0x02,
 	.input_limit = 0x00,
+	.charge_current = 0x06,
+	.charge_max = 0x07,
 	.adc_start = TRISTAR_CHG_ADC_START | 6,
 	.adc_result = 0x02,
 	.adc_rearm = true,
@@ -334,6 +342,13 @@ enum cbtl_route {
 	CBTL_ROUTE_UART2,
 };
 
+struct tristar_charge_policy {
+	enum power_supply_charge_behaviour behaviour;
+	int start;
+	int end;
+	bool held;
+};
+
 struct tristar_charger {
 	const struct tristar_chip_info *chip;
 	void *chip_data;
@@ -372,6 +387,15 @@ struct tristar_charger {
 	/* That grant, while the source is identified again; 0 for none */
 	unsigned int event_grant_ma;
 
+	u64 control_size;
+	struct notifier_block battery_nb;
+	struct power_supply *battery;
+	struct tristar_charge_policy charge_policy;
+	unsigned int charge_default;
+	int charge_error;	/* latched when the request can no longer be trusted */
+	bool charge_inhibited;	/* the driver wrote and verified zero */
+	unsigned long charge_check;
+
 	/* Serializes policy state and PMIC/Tristar sequences. */
 	struct mutex lock;
 
@@ -391,6 +415,7 @@ struct tristar_charger {
 	bool online;
 	bool present;
 	bool stopping;
+	bool stopped;
 	bool handoff_fallback;	/* handoff fell back to code 0; retry baseline */
 	/* Force full source identification if an event arrives after retained sleep. */
 	bool reidentify_on_event;
@@ -645,7 +670,8 @@ static unsigned int tristar_charge_ma(struct tristar_charger *chg, int temp, int
 	return 0;
 }
 
-static int tristar_set_charge_code(struct tristar_charger *chg, unsigned int code, bool *changed)
+static int tristar_d2365_set_charge_code(struct tristar_charger *chg, unsigned int code,
+					 bool *changed)
 {
 	unsigned int hw;
 	int ret;
@@ -671,7 +697,7 @@ static int tristar_update_charge_current(struct tristar_charger *chg, const stru
 	bool changed = false;
 	int ret;
 
-	ret = tristar_set_charge_code(chg, code, &changed);
+	ret = tristar_d2365_set_charge_code(chg, code, &changed);
 	if (changed)
 		dev_info(chg->dev, "charge current %u mA (temp %d dC, vbat %d mV)\n",
 			 code * D2365_CHARGE_CURRENT_STEP_MA, pack->temp, mv);
@@ -680,40 +706,47 @@ static int tristar_update_charge_current(struct tristar_charger *chg, const stru
 
 static int tristar_read_pack(struct tristar_charger *chg, struct tristar_pack *pack)
 {
-	struct power_supply *battery = power_supply_get_by_name("battery");
+	int (*get_property)(struct power_supply *, enum power_supply_property,
+			    union power_supply_propval *) = power_supply_get_property_direct;
+	struct power_supply *battery = chg->battery;
 	union power_supply_propval val;
 	int ret;
 
+	if (!chg->charge_default) {
+		battery = power_supply_get_by_name("battery");
+		get_property = power_supply_get_property;
+	}
 	if (!battery)
 		return -ENODEV;
-	ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_PRESENT, &val);
+	ret = get_property(battery, POWER_SUPPLY_PROP_PRESENT, &val);
 	if (!ret && val.intval != 1)
 		ret = -ENODEV;
 	if (!ret)
-		ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_CAPACITY, &val);
+		ret = get_property(battery, POWER_SUPPLY_PROP_CAPACITY, &val);
 	if (!ret && (val.intval < 0 || val.intval > 100))
 		ret = -ERANGE;
 	if (!ret) {
 		pack->capacity = val.intval;
-		ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_TEMP, &val);
+		ret = get_property(battery, POWER_SUPPLY_PROP_TEMP, &val);
 	}
 	if (!ret) {
 		pack->temp = val.intval;
-		ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
+		ret = get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
 	}
 	if (!ret) {
 		pack->voltage_uv = val.intval;
-		ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_CURRENT_NOW, &val);
+		ret = get_property(battery, POWER_SUPPLY_PROP_CURRENT_NOW, &val);
 	}
 	if (!ret)
 		pack->current_ua = val.intval;
 	pack->full = false;
 	if (!ret && chg->chip->require_pack_telemetry) {
-		ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_CAPACITY_LEVEL, &val);
+		ret = get_property(battery, POWER_SUPPLY_PROP_CAPACITY_LEVEL, &val);
 		if (!ret)
 			pack->full = val.intval == POWER_SUPPLY_CAPACITY_LEVEL_FULL;
 	}
-	power_supply_put(battery);
+	if (!chg->charge_default)
+		power_supply_put(battery);
 	return ret;
 }
 
@@ -757,6 +790,232 @@ static bool tristar_pack_allows_grant(struct tristar_charger *chg, const struct 
 		return chg->chip->pack_allows(chg, pack);
 	return (chg->bands ? chg->charge_verified : pack->temp >= 50 && pack->temp <= 400) &&
 	       pack->voltage_uv >= 3200000 && pack->current_ua <= 3000000;
+}
+
+/* ---- D2089 battery current control ---- */
+
+static int tristar_charge_max(struct tristar_charger *chg, unsigned int *max)
+{
+	int ret;
+
+	ret = regmap_read(chg->regmap, chg->control_base + chg->pmic->charge_max, max);
+	if (!ret)
+		*max &= GENMASK(5, 0);
+	return ret;
+}
+
+static int tristar_charge_mismatch(struct tristar_charger *chg, unsigned int expected,
+				   unsigned int request)
+{
+	dev_err(chg->dev,
+		"battery current request changed (expected %#x, read %#x); charge control disabled\n",
+		expected, request);
+	chg->charge_error = -ESTALE;
+	return -ESTALE;
+}
+
+static int tristar_check_charge_restore(struct tristar_charger *chg, unsigned int code)
+{
+	unsigned int status, max;
+	int ret;
+
+	ret = tristar_charge_max(chg, &max);
+	if (ret)
+		return ret;
+	if (code > max)
+		return -ERANGE;
+
+	ret = regmap_read(chg->regmap, chg->status_base, &status);
+	if (ret)
+		return ret;
+	if (status & BIT(7))	/* D2089 high or low temperature */
+		return -EBUSY;
+
+	return 0;
+}
+
+/* Compare the live register even when the requested decision is a no-op. */
+static int tristar_set_charge_code(struct tristar_charger *chg, unsigned int expected,
+				   unsigned int code, bool *written)
+{
+	unsigned int reg = chg->control_base + chg->pmic->charge_current;
+	unsigned int request;
+	int ret;
+
+	lockdep_assert_held(&chg->lock);
+	*written = false;
+	if (chg->charge_error)
+		return chg->charge_error;
+
+	ret = regmap_read(chg->regmap, reg, &request);
+	if (ret)
+		return ret;
+	if (request != expected)
+		return tristar_charge_mismatch(chg, expected, request);
+	if (code == expected)
+		return 0;
+
+	if (code) {
+		ret = tristar_check_charge_restore(chg, code);
+		if (ret)
+			return ret;
+		ret = regmap_read(chg->regmap, reg, &request);
+		if (ret)
+			return ret;
+		if (request != expected)
+			return tristar_charge_mismatch(chg, expected, request);
+	}
+
+	ret = regmap_write(chg->regmap, reg, code);
+	if (ret) {
+		chg->charge_error = ret;
+		dev_err(chg->dev, "battery current write failed: %pe; charge control disabled\n",
+			ERR_PTR(ret));
+		return ret;
+	}
+	*written = true;
+	ret = regmap_read(chg->regmap, reg, &request);
+	if (ret)
+		return ret;
+	if (request != code)
+		return tristar_charge_mismatch(chg, code, request);
+
+	return 0;
+}
+
+static int tristar_charge_capacity(struct tristar_charger *chg)
+{
+	union power_supply_propval val;
+	int ret;
+
+	if (!chg->battery)
+		return -ENODEV;
+
+	/* The caller can already hold the gauge's extension semaphore. */
+	ret = power_supply_get_property_direct(chg->battery, POWER_SUPPLY_PROP_CAPACITY,
+					       &val);
+	if (ret)
+		return ret;
+	if (val.intval < 0 || val.intval > 100)
+		return -ERANGE;
+	return val.intval;
+}
+
+static unsigned int tristar_policy_charge_code(struct tristar_charger *chg,
+					       const struct tristar_charge_policy *policy)
+{
+	if (policy->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE ||
+	    policy->held)
+		return 0;
+
+	return chg->charge_default;
+}
+
+static int tristar_apply_charge_policy(struct tristar_charger *chg,
+				       struct tristar_charge_policy *policy)
+{
+	unsigned int previous = chg->charge_inhibited ? 0 : chg->charge_default;
+	unsigned int code;
+	bool written;
+	int soc, ret, restore, i;
+
+	if (!chg->charge_default)
+		return -EOPNOTSUPP;
+
+	if (policy->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) {
+		if (policy->start == 0 && policy->end == 100) {
+			policy->held = false;
+		} else {
+			soc = tristar_charge_capacity(chg);
+			if (soc > policy->end)
+				policy->held = true;
+			else if (soc >= 0 && soc < policy->start)
+				policy->held = false;
+		}
+	}
+
+	code = tristar_policy_charge_code(chg, policy);
+	ret = tristar_set_charge_code(chg, previous, code, &written);
+	if (!ret) {
+		chg->charge_inhibited = !code;
+		return 0;
+	}
+	if (!written || chg->charge_error)
+		return ret;
+
+	/*
+	 * The write succeeded but its readback failed. Only undo it after a
+	 * fresh read proves that the attempted request is still in place.
+	 * Once the rollback write succeeds, retry only its verification.
+	 */
+	for (i = 0; i < 3; i++) {
+		restore = tristar_set_charge_code(chg, code, previous, &written);
+		if (!restore || chg->charge_error)
+			return ret;
+		if (written)
+			code = previous;
+	}
+
+	chg->charge_error = restore;
+	dev_err(chg->dev, "battery current rollback unverified: %pe; charge control disabled\n",
+		ERR_PTR(restore));
+	return ret;
+}
+
+static void tristar_poll_charge(struct tristar_charger *chg, bool force)
+{
+	struct tristar_charge_policy policy = chg->charge_policy;
+	int ret;
+
+	if (!chg->charge_default || chg->charge_error || chg->sleeping)
+		return;
+
+	/* Leave the inherited request alone while the default policy is idle. */
+	if (!chg->charge_inhibited && policy.behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+	    policy.start == 0 && policy.end == 100)
+		return;
+	if (!force && time_before(jiffies, chg->charge_check))
+		return;
+
+	chg->charge_check = jiffies + HZ;
+	ret = tristar_apply_charge_policy(chg, &policy);
+	if (!ret)
+		chg->charge_policy = policy;
+	else if (ret != -EBUSY && !chg->charge_error)
+		dev_err_ratelimited(chg->dev, "battery current update failed: %pe\n",
+				    ERR_PTR(ret));
+}
+
+static int tristar_charge_state_show(struct seq_file *s, void *unused)
+{
+	struct tristar_charger *chg = s->private;
+
+	guard(mutex)(&chg->lock);
+	seq_printf(s, "charge_reference=0x%02x\ncharge_inhibited=%u\ncharge_error=%d\n",
+		   chg->charge_default, chg->charge_inhibited && !chg->charge_error,
+		   chg->charge_error);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tristar_charge_state);
+
+static void tristar_remove_debugfs(void *data)
+{
+	debugfs_remove(data);
+}
+
+static void tristar_charge_debugfs_init(struct tristar_charger *chg)
+{
+	struct dentry *dir;
+
+	dir = debugfs_create_dir(dev_name(chg->dev), NULL);
+	if (IS_ERR(dir))
+		return;
+
+	if (devm_add_action_or_reset(chg->dev, tristar_remove_debugfs, dir))
+		return;
+
+	debugfs_create_file("d2089-charge-state", 0400, dir, chg, &tristar_charge_state_fops);
 }
 
 /* ---- Tristar ---- */
@@ -1782,10 +2041,11 @@ static void tristar_poll(struct work_struct *work)
 						   struct tristar_charger, poll_work);
 	unsigned int status, old_code;
 	bool old_online, old_present, old_usb_on;
-	u64 now = ktime_get_ns(), line_ns;
+	u64 now, line_ns;
 
+	now = ktime_get_ns();
 	mutex_lock(&chg->lock);
-	if (chg->stopping)
+	if (!chg->probe_ready || chg->stopping)
 		goto out;
 	old_code = chg->code;
 	old_online = chg->online;
@@ -1836,6 +2096,8 @@ static void tristar_poll(struct work_struct *work)
 		tristar_no_source(chg, status, now);
 		goto again;
 	}
+	tristar_poll_charge(chg, !old_online);
+
 	if (!chg->present) {
 		tristar_new_attachment(chg, now);
 		goto again;
@@ -2109,6 +2371,203 @@ static int tristar_get_property(struct power_supply *psy,
 	return 0;
 }
 
+static int tristar_battery_get_property(struct power_supply *psy,
+					const struct power_supply_ext *ext,
+					void *data, enum power_supply_property psp,
+					union power_supply_propval *val)
+{
+	struct tristar_charger *chg = data;
+
+	guard(mutex)(&chg->lock);
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		val->intval = chg->charge_policy.behaviour;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		val->intval = chg->charge_policy.start;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		val->intval = chg->charge_policy.end;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int tristar_battery_property_is_writeable(struct power_supply *psy,
+						 const struct power_supply_ext *ext,
+						 void *data, enum power_supply_property psp)
+{
+	return 1;
+}
+
+static int tristar_battery_set_property(struct power_supply *psy,
+					const struct power_supply_ext *ext,
+					void *data, enum power_supply_property psp,
+					const union power_supply_propval *val)
+{
+	struct tristar_charger *chg = data;
+	struct tristar_charge_policy policy;
+	int value = val->intval;
+	int ret;
+
+	guard(mutex)(&chg->lock);
+
+	if (!chg->charge_default)
+		return -EOPNOTSUPP;
+	if (!chg->probe_ready || chg->stopping || chg->sleeping)
+		return -EBUSY;
+	if (chg->battery != psy)
+		return -ENODEV;
+
+	policy = chg->charge_policy;
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		if (value != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+		    value != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+			return -EINVAL;
+		policy.behaviour = value;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		if (value < 0 || value >= policy.end)
+			return -EINVAL;
+		policy.start = value;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (value <= policy.start || value > 100)
+			return -EINVAL;
+		policy.end = value;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	ret = tristar_apply_charge_policy(chg, &policy);
+	if (ret)
+		return ret;
+
+	chg->charge_policy = policy;
+	power_supply_changed(psy);
+	return 0;
+}
+
+static const enum power_supply_property tristar_battery_properties[] = {
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+};
+
+static const struct power_supply_ext tristar_battery_ext = {
+	.name = "apple-tristar-charge-control",
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+	.properties = tristar_battery_properties,
+	.num_properties = ARRAY_SIZE(tristar_battery_properties),
+	.get_property = tristar_battery_get_property,
+	.set_property = tristar_battery_set_property,
+	.property_is_writeable = tristar_battery_property_is_writeable,
+};
+
+static int tristar_attach_battery(struct device *dev, struct power_supply *psy)
+{
+	struct tristar_charger *chg = dev_get_drvdata(dev);
+	int ret;
+
+	ret = power_supply_register_extension(psy, &tristar_battery_ext, dev, chg);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&chg->lock);
+	chg->battery = psy;
+	chg->charge_check = jiffies;
+	if (chg->probe_ready && !chg->stopping && !chg->sleeping && chg->online)
+		mod_delayed_work(chg->wq, &chg->poll_work, 0);
+
+	return 0;
+}
+
+static void tristar_detach_battery(struct device *dev)
+{
+	struct tristar_charger *chg = dev_get_drvdata(dev);
+	struct power_supply *psy;
+
+	/* Drain gauge readers before removing the extension and the gauge. */
+	scoped_guard(mutex, &chg->lock) {
+		psy = chg->battery;
+		chg->battery = NULL;
+	}
+
+	power_supply_unregister_extension(psy, &tristar_battery_ext);
+}
+
+static const struct apple_tristar_hdq_ops tristar_hdq_ops = {
+	.attach = tristar_attach_battery,
+	.detach = tristar_detach_battery,
+};
+
+static int tristar_bind_gauge(struct device *dev)
+{
+	return component_bind_all(dev, (void *)&tristar_hdq_ops);
+}
+
+static void tristar_unbind_gauge(struct device *dev)
+{
+	component_unbind_all(dev, (void *)&tristar_hdq_ops);
+}
+
+static const struct component_master_ops tristar_gauge_ops = {
+	.bind = tristar_bind_gauge,
+	.unbind = tristar_unbind_gauge,
+};
+
+static int tristar_match_gauge(struct device *dev)
+{
+	struct component_match *match = NULL;
+	struct device_node *np;
+
+	np = of_parse_phandle(dev->of_node, "apple,fuel-gauge", 0);
+	if (!np)
+		return -EINVAL;
+
+	component_match_add_release(dev, &match, component_release_of,
+				    component_compare_of, np);
+	if (IS_ERR(match)) {
+		of_node_put(np);
+		return PTR_ERR(match);
+	}
+
+	return component_master_add_with_match(dev, &tristar_gauge_ops, match);
+}
+
+static int tristar_battery_changed(struct notifier_block *nb,
+				   unsigned long event, void *data)
+{
+	struct tristar_charger *chg = container_of(nb, struct tristar_charger, battery_nb);
+
+	if (event != PSY_EVENT_PROP_CHANGED)
+		return NOTIFY_DONE;
+
+	guard(mutex)(&chg->lock);
+	if (chg->battery != data)
+		return NOTIFY_DONE;
+
+	chg->charge_check = jiffies;
+	if (chg->probe_ready && !chg->stopping && !chg->sleeping && chg->online)
+		mod_delayed_work(chg->wq, &chg->poll_work, 0);
+
+	return NOTIFY_OK;
+}
+
+static void tristar_unregister_battery_notifier(void *data)
+{
+	struct tristar_charger *chg = data;
+
+	power_supply_unreg_notifier(&chg->battery_nb);
+}
+
 /*
  * The USB device controller reports what the host allows the device to draw
  * (vbus_draw) as the input current limit: 0 without a session, 100 mA
@@ -2191,7 +2650,7 @@ static const struct power_supply_desc tristar_desc = {
 /* ---- Probe ---- */
 
 static int tristar_get_bank(struct device *dev, const char *name, u32 size,
-			    u32 *base)
+			    u32 *base, u64 *bank_size)
 {
 	int index = of_property_match_string(dev->of_node, "reg-names", name);
 	u64 address, length;
@@ -2205,7 +2664,33 @@ static int tristar_get_bank(struct device *dev, const char *name, u32 size,
 	if (length < size || address + size - 1 > U32_MAX)
 		return dev_err_probe(dev, -EINVAL, "invalid %s register range\n", name);
 	*base = address;
+	if (bank_size)
+		*bank_size = length;
 	return 0;
+}
+
+static void tristar_init_charge_control(struct tristar_charger *chg)
+{
+	unsigned int code, max;
+	int ret;
+
+	if (!chg->pmic->charge_max ||
+	    chg->control_size <= chg->pmic->charge_max ||
+	    chg->control_base > U32_MAX - chg->pmic->charge_max)
+		return;
+
+	ret = tristar_charge_max(chg, &max);
+	if (!ret)
+		ret = regmap_read(chg->regmap, chg->control_base + chg->pmic->charge_current,
+				  &code);
+	if (ret || !code || code > max) {
+		dev_warn(chg->dev, "no valid battery current reference; charge control disabled\n");
+		return;
+	}
+
+	chg->charge_default = code;
+	chg->charge_policy.end = 100;
+	chg->charge_check = jiffies;
 }
 
 static void tristar_put_client(void *data)
@@ -2224,8 +2709,15 @@ static void tristar_put_role_switch(void *data)
 static void tristar_stop(struct tristar_charger *chg, const char *reason)
 {
 	unsigned int i;
+	bool written;
+	int ret;
 
 	mutex_lock(&chg->lock);
+	if (chg->stopped) {
+		mutex_unlock(&chg->lock);
+		return;
+	}
+	chg->stopped = true;
 	chg->stopping = true;
 	mutex_unlock(&chg->lock);
 	if (chg->adc_nb.notifier_call) {
@@ -2235,12 +2727,24 @@ static void tristar_stop(struct tristar_charger *chg, const char *reason)
 	for (i = 0; i < chg->nirqs; i++)
 		disable_irq(chg->irqs[i]);
 	cancel_delayed_work_sync(&chg->poll_work);
+	if (chg->charge_default)
+		component_master_del(chg->dev, &tristar_gauge_ops);
 	tristar_accessory_stop(chg->acc);
 	mutex_lock(&chg->lock);
 	if (tristar_set_handoff(chg))
 		dev_crit(chg->dev, "%s: handoff restore failed\n", reason);
-	if (chg->bands && tristar_set_charge_code(chg, chg->boot_charge_code, NULL))
+	if (chg->bands && tristar_d2365_set_charge_code(chg, chg->boot_charge_code, NULL))
 		dev_crit(chg->dev, "%s: battery charge-current restore failed\n", reason);
+	if (chg->charge_inhibited || chg->charge_error) {
+		ret = tristar_set_charge_code(chg, 0, chg->charge_default, &written);
+		if (ret)
+			dev_err(chg->dev, "%s: battery current restore blocked or failed: %pe\n",
+				reason, ERR_PTR(ret));
+		else if (written) {
+			chg->charge_inhibited = false;
+			dev_dbg(chg->dev, "%s: battery current restored and verified\n", reason);
+		}
+	}
 	/* Without this driver nothing holds USB data off. */
 	tristar_set_usb(chg, true);
 	mutex_unlock(&chg->lock);
@@ -2256,9 +2760,11 @@ static void tristar_abort_probe(void *data)
 {
 	struct tristar_charger *chg = data;
 
-	if (chg->probe_ready)
-		return;
 	mutex_lock(&chg->lock);
+	if (chg->probe_ready || chg->stopped) {
+		mutex_unlock(&chg->lock);
+		return;
+	}
 	chg->stopping = true;
 	mutex_unlock(&chg->lock);
 	cancel_delayed_work_sync(&chg->poll_work);
@@ -2330,14 +2836,15 @@ static int tristar_probe(struct platform_device *pdev)
 	ret = tristar_get_bank(dev, "status",
 			       max_t(unsigned int, chg->chip->status_size,
 				     max(chg->pmic->connected, chg->pmic->status) + 1),
-			       &chg->status_base);
+			       &chg->status_base, NULL);
 	if (!ret)
 		ret = tristar_get_bank(dev, "control",
 				       max_t(unsigned int, chg->chip->control_size,
 					     chg->pmic->input_limit + 1),
-				       &chg->control_base);
+				       &chg->control_base, &chg->control_size);
 	if (!ret && !chg->adc_iio)
-		ret = tristar_get_bank(dev, "adc", chg->pmic->adc_result + 2, &chg->adc_base);
+		ret = tristar_get_bank(dev, "adc", chg->pmic->adc_result + 2,
+				       &chg->adc_base, NULL);
 	if (ret)
 		return ret;
 
@@ -2421,6 +2928,18 @@ static int tristar_probe(struct platform_device *pdev)
 	chg->code = code;
 
 	tristar_init_charge_current(chg);
+	if (IS_ENABLED(CONFIG_BATTERY_BQ27XXX_HDQ) &&
+	    device_property_present(dev, "apple,fuel-gauge"))
+		tristar_init_charge_control(chg);
+	if (chg->charge_default) {
+		chg->battery_nb.notifier_call = tristar_battery_changed;
+		ret = power_supply_reg_notifier(&chg->battery_nb);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, tristar_unregister_battery_notifier, chg);
+		if (ret)
+			return ret;
+	}
 
 	config.drv_data = chg;
 	config.fwnode = dev_fwnode(dev);
@@ -2462,7 +2981,6 @@ static int tristar_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, tristar_stop_action, chg);
 	if (ret)
 		return ret;
-	chg->probe_ready = true;
 
 	if (chg->nplug_irqs) {
 		ret = device_init_wakeup(dev, true);
@@ -2475,15 +2993,33 @@ static int tristar_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	/* Lightning can operate while the optional HDQ component is absent. */
+	if (chg->charge_default) {
+		ret = tristar_match_gauge(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to match HDQ gauge\n");
+	}
+
 	/* Whatever is attached gets identified before USB data comes on. */
 	mutex_lock(&chg->lock);
 	chg->hold_ns = ktime_get_ns();
 	tristar_set_usb(chg, false);
 	mutex_unlock(&chg->lock);
 
-	mod_delayed_work(chg->wq, &chg->poll_work, 0);
 	tristar_accessory_start(chg->acc);
+	mutex_lock(&chg->lock);
+	chg->probe_ready = true;
+	mod_delayed_work(chg->wq, &chg->poll_work, 0);
+	mutex_unlock(&chg->lock);
+	if (chg->charge_default)
+		tristar_charge_debugfs_init(chg);
+
 	return 0;
+}
+
+static void tristar_remove(struct platform_device *pdev)
+{
+	tristar_stop(platform_get_drvdata(pdev), "remove");
 }
 
 static void tristar_shutdown(struct platform_device *pdev)
@@ -2516,6 +3052,10 @@ static void tristar_complete(struct device *dev)
 
 	mutex_lock(&chg->lock);
 	chg->sleeping = false;
+	if (chg->charge_default && !chg->stopping) {
+		chg->charge_check = jiffies;
+		mod_delayed_work(chg->wq, &chg->poll_work, 0);
+	}
 	if (chg->usb_report_held) {
 		chg->usb_report_held = false;
 		chg->usb_ma = chg->usb_report_ma;
@@ -2637,6 +3177,7 @@ static struct platform_driver tristar_driver = {
 		.pm = pm_sleep_ptr(&tristar_pm_ops),
 	},
 	.probe = tristar_probe,
+	.remove = tristar_remove,
 	.shutdown = tristar_shutdown,
 };
 module_platform_driver(tristar_driver);

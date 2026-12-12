@@ -6,6 +6,7 @@
  *
  */
 
+#include <linux/component.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/device.h>
@@ -16,6 +17,8 @@
 #include <linux/power/bq27xxx_battery.h>
 
 #include <linux/w1.h>
+
+#include "apple_tristar_hdq.h"
 
 #define W1_FAMILY_BQ27000	0x01
 
@@ -114,16 +117,43 @@ static int bq27xxx_battery_hdq_read(struct bq27xxx_device_info *di, u8 reg,
 	return w1_bq27000_read(sl, reg);
 }
 
+struct bq27xxx_hdq_device {
+	struct bq27xxx_device_info di;
+	bool component_added;
+};
+
+static int bq27xxx_hdq_bind(struct device *dev, struct device *master, void *data)
+{
+	const struct apple_tristar_hdq_ops *ops = data;
+	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+
+	return ops->attach(master, di->bat);
+}
+
+static void bq27xxx_hdq_unbind(struct device *dev, struct device *master, void *data)
+{
+	const struct apple_tristar_hdq_ops *ops = data;
+
+	ops->detach(master);
+}
+
+static const struct component_ops bq27xxx_hdq_component_ops = {
+	.bind = bq27xxx_hdq_bind,
+	.unbind = bq27xxx_hdq_unbind,
+};
+
 static int bq27xxx_battery_hdq_add_slave(struct w1_slave *sl)
 {
 	const struct of_device_id *match;
+	struct bq27xxx_hdq_device *hdq;
 	struct bq27xxx_device_info *di;
 	int ret;
 
-	di = devm_kzalloc(&sl->dev, sizeof(*di), GFP_KERNEL);
-	if (!di)
+	hdq = devm_kzalloc(&sl->dev, sizeof(*hdq), GFP_KERNEL);
+	if (!hdq)
 		return -ENOMEM;
 
+	di = &hdq->di;
 	di->dev = &sl->dev;
 	match = of_match_node(sl->family->of_match_table, sl->dev.of_node);
 	if (sl->master->dev.parent && !match)
@@ -155,6 +185,15 @@ static int bq27xxx_battery_hdq_add_slave(struct w1_slave *sl)
 
 	/* The W1 core can retain the slave after a failed add callback. */
 	dev_set_drvdata(&sl->dev, di);
+	if (IS_ENABLED(CONFIG_APPLE_TRISTAR_CHARGER) &&
+	    of_device_is_compatible(sl->dev.of_node, "apple,j72-bq27545")) {
+		ret = component_add(&sl->dev, &bq27xxx_hdq_component_ops);
+		if (ret)
+			dev_warn(&sl->dev, "failed to register HDQ component: %pe\n",
+				 ERR_PTR(ret));
+		else
+			hdq->component_added = true;
+	}
 
 	return 0;
 }
@@ -162,9 +201,16 @@ static int bq27xxx_battery_hdq_add_slave(struct w1_slave *sl)
 static void bq27xxx_battery_hdq_remove_slave(struct w1_slave *sl)
 {
 	struct bq27xxx_device_info *di = dev_get_drvdata(&sl->dev);
+	struct bq27xxx_hdq_device *hdq;
 
-	if (di)
-		bq27xxx_battery_teardown(di);
+	if (!di)
+		return;
+
+	/* W1 unregisters the slave device after this callback. */
+	hdq = container_of(di, struct bq27xxx_hdq_device, di);
+	if (hdq->component_added)
+		component_del(&sl->dev, &bq27xxx_hdq_component_ops);
+	bq27xxx_battery_teardown(di);
 }
 
 static const struct w1_family_ops bq27xxx_battery_hdq_fops = {

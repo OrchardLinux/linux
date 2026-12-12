@@ -12,8 +12,9 @@ maintainers:
 description: |
   Charging on Apple devices whose Lightning port uses a Tristar (NXP CBTL1610)
   port controller and a D2365-family PMIC, such as the iPad 5 and iPad 6 (D2365),
-  the iPad Air 2 and iPad mini 4 (D2207) and the iPad Air and iPad mini 2 and 3 (D2089). The PMICs have the same charger functions at
-  different register addresses, so the compatible names the PMIC. The
+  the iPad Air 2 and iPad mini 4 (D2207) and the iPad Air and iPad mini 2 and
+  3 (D2089). The PMICs have the same charger functions at different register
+  addresses, so the compatible names the PMIC. The
   node is a child of the PMIC. It identifies the attached source through the
   Tristar and the PMIC ADC and sets the PMIC input-current limit, which iBoot
   leaves at 100 mA. PMU events come from the PMIC's event interrupt
@@ -51,6 +52,15 @@ allOf:
         interrupts:
           minItems: 2
         io-channel-names: false
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: apple,d2089-tristar-charger
+    then:
+      properties:
+        apple,fuel-gauge: false
 
 properties:
   compatible:
@@ -72,7 +82,11 @@ properties:
     minItems: 2
     items:
       - description: Charger status register bank.
-      - description: Charger control register bank.
+      - description: |
+          Charger control register bank. For D2089, the full bank spans
+          0x4c0 through 0x4ce and includes the battery charge current
+          registers. Older D2089 device trees describe only the first byte
+          for the input current limit.
       - description: ADC register bank.
 
   reg-names:
@@ -106,6 +120,10 @@ properties:
   apple,tristar:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: The Tristar (CBTL1610) port controller on its I2C bus.
+
+  apple,fuel-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: HDQ fuel gauge used for battery charge control.
 
   apple,usb-role-switch:
     $ref: /schemas/types.yaml#/definitions/phandle

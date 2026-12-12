@@ -1540,7 +1540,8 @@ int power_supply_powers(struct power_supply *psy, struct device *dev)
 }
 EXPORT_SYMBOL_GPL(power_supply_powers);
 
-static int power_supply_update_sysfs_and_hwmon(struct power_supply *psy)
+static int power_supply_update_sysfs_and_hwmon(struct power_supply *psy,
+					       const struct power_supply_ext *ext)
 {
 	unsigned long flags;
 
@@ -1549,6 +1550,9 @@ static int power_supply_update_sysfs_and_hwmon(struct power_supply *psy)
 	spin_unlock_irqrestore(&psy->changed_lock, flags);
 
 	power_supply_changed(psy);
+
+	if (!power_supply_ext_has_hwmon_properties(ext))
+		return 0;
 
 	power_supply_remove_hwmon_sysfs(psy);
 	return power_supply_add_hwmon_sysfs(psy);
@@ -1587,7 +1591,7 @@ int power_supply_register_extension(struct power_supply *psy, const struct power
 	if (ret)
 		goto sysfs_add_failed;
 
-	ret = power_supply_update_sysfs_and_hwmon(psy);
+	ret = power_supply_update_sysfs_and_hwmon(psy, ext);
 	if (ret)
 		goto sysfs_hwmon_failed;
 
@@ -1613,7 +1617,7 @@ void power_supply_unregister_extension(struct power_supply *psy, const struct po
 			list_del(&reg->list_head);
 			power_supply_sysfs_remove_extension(psy, ext);
 			kfree(reg);
-			power_supply_update_sysfs_and_hwmon(psy);
+			power_supply_update_sysfs_and_hwmon(psy, ext);
 			return;
 		}
 	}

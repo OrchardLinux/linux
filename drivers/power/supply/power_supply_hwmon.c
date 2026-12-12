@@ -369,6 +369,18 @@ static const enum power_supply_property power_supply_hwmon_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 };
 
+bool power_supply_ext_has_hwmon_properties(const struct power_supply_ext *ext)
+{
+	size_t i, j;
+
+	for (i = 0; i < ext->num_properties; i++)
+		for (j = 0; j < ARRAY_SIZE(power_supply_hwmon_props); j++)
+			if (ext->properties[i] == power_supply_hwmon_props[j])
+				return true;
+
+	return false;
+}
+
 int power_supply_add_hwmon_sysfs(struct power_supply *psy)
 {
 	struct power_supply_hwmon *psyhw;

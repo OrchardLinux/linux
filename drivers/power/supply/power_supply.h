@@ -78,10 +78,17 @@ static inline void power_supply_remove_triggers(struct power_supply *psy) {}
 
 #ifdef CONFIG_POWER_SUPPLY_HWMON
 
+bool power_supply_ext_has_hwmon_properties(const struct power_supply_ext *ext);
 int power_supply_add_hwmon_sysfs(struct power_supply *psy);
 void power_supply_remove_hwmon_sysfs(struct power_supply *psy);
 
 #else
+
+static inline bool
+power_supply_ext_has_hwmon_properties(const struct power_supply_ext *ext)
+{
+	return false;
+}
 
 static inline int power_supply_add_hwmon_sysfs(struct power_supply *psy)
 {
