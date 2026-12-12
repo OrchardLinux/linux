@@ -60,6 +60,22 @@ properties:
   '#sound-dai-cells':
     const: 0
 
+  apple,maggie-calibration:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 592
+    maxItems: 592
+    description:
+      The unit's Taptic Engine position (hall effect) sensor calibration,
+      which the bootloader copies from Apple's device tree.
+
+  apple,actuator-calibration:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 80
+    maxItems: 80
+    description:
+      The unit's Taptic Engine actuator calibration, which the bootloader
+      copies from Apple's device tree.
+
 required:
   - compatible
   - reg

@@ -102,6 +102,10 @@ struct sio_dma_chan {
 	struct work_struct submit_work;
 	struct work_struct stop_work;
 	struct completion drained;
+	/* TEST-BRANCH ONLY (d111-soundcard-test forensics): submit and
+	 * completion counters for the stall discriminator. */
+	unsigned long submitted_total;
+	unsigned long completed_total;
 };
 
 struct sio_dma {
@@ -338,7 +342,7 @@ static int sio_dma_configure(struct sio_dma_chan *chan)
 	if (ret)
 		goto fail;
 
-	dev_dbg(chan->host->dev,
+	dev_info(chan->host->dev,
 		"ep %#x shim: xfer %#x timeout %u fifo %u trigger %u limit %u\n",
 		chan->endpoint, cfg.xfer, cfg.timeout, cfg.fifo, cfg.trigger,
 		cfg.limit);
@@ -376,6 +380,22 @@ static void sio_dma_block_done(void *data, int status, u64 response)
 		if (desc->cyclic) {
 			if (!status) {
 				desc->done++;
+				/* TEST-BRANCH ONLY: first completion proves
+				 * firmware accepted op 6 and drained a block;
+				 * counting thereafter discriminates
+				 * one-then-stall from continuous flow. */
+				chan->completed_total++;
+				if (chan->completed_total <= 8)
+					dev_info(chan->host->dev,
+						 "ep %#x: completion #%lu (done %u)\n",
+						 chan->endpoint,
+						 chan->completed_total,
+						 desc->done);
+				else if (chan->completed_total % 48 == 1)
+					dev_info(chan->host->dev,
+						 "ep %#x: completions total %lu\n",
+						 chan->endpoint,
+						 chan->completed_total);
 				vchan_cyclic_callback(&desc->vd);
 				kick = true;
 			}
@@ -446,6 +466,10 @@ static void sio_dma_submit_work(struct work_struct *work)
 		if (!IS_ERR(req)) {
 			/* errors after allocation arrive via the callback */
 			apple_sio_async_put(req);
+			if (++chan->submitted_total % 48 == 1)
+				dev_info(chan->host->dev,
+					 "ep %#x: op6 accepted total %lu\n",
+					 chan->endpoint, chan->submitted_total);
 			continue;
 		}
 

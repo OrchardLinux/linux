@@ -255,6 +255,10 @@ struct s8000_mca_hw {
 	bool clocks_at_prepare;
 	bool frame_at_prepare;
 	bool mask_stream_irqs;
+	/* TEST-BRANCH ONLY (d111-soundcard-test forensics): also unmask
+	 * the NO_BCLK/NO_FSYNC causes so a missing TDM frame is logged
+	 * instead of silent. No effect on stream_irqs handling. */
+	bool unmask_clock_errors;
 	unsigned int capture_channels;
 	unsigned int dai_format;	/* SND_SOC_DAIFMT_* */
 	u32 v1_ctl;			/* version 1: TX/RX_CTL word */
@@ -774,6 +778,10 @@ static int mca_prepare(struct snd_pcm_substream *substream,
 	if (!mca->hw->mask_stream_irqs)
 		mca->irq_mask &= ~(tx ? MCA_IRQ_TX_CAUSES | mca->hw->stream_irqs :
 				   MCA_IRQ_RX_CAUSES);
+	/* TEST-BRANCH ONLY: let a missing TDM frame shout instead of
+	 * stalling silently (maggie variant only). */
+	if (mca->hw->unmask_clock_errors)
+		mca->irq_mask &= ~(MCA_IRQ_NO_BCLK | MCA_IRQ_NO_FSYNC);
 	mca_irq_set_mask(mca, mca->irq_mask);
 	if (first && tx && mca->hw->clocks_at_prepare)
 		mca_write(mca, mca->regs->tx_cfg, mca->tx_cfg | MCA_XX_CFG_EN);
@@ -1092,6 +1100,14 @@ static irqreturn_t mca_irq(int irq, void *data)
 		mca_irq_set_mask(mca, mca->irq_mask);
 		dev_dbg_ratelimited(mca->dev, "irq status %#x, masked\n",
 				    status);
+	}
+	/* TEST-BRANCH ONLY: missing-frame causes, unmasked for the maggie
+	 * variant in prepare above. Mask after the first fire like errors. */
+	if (status & (MCA_IRQ_NO_BCLK | MCA_IRQ_NO_FSYNC)) {
+		mca->irq_mask |= status & (MCA_IRQ_NO_BCLK | MCA_IRQ_NO_FSYNC);
+		mca_irq_set_mask(mca, mca->irq_mask);
+		dev_warn_ratelimited(mca->dev, "no BCLK/FSYNC: irq %#x, masked\n",
+				     status);
 	}
 	spin_unlock(&mca->hw_lock);
 
@@ -1514,6 +1530,13 @@ static const struct s8000_mca_hw t8010_maggie_mca_hw = {
 	.sio_timeout = 0,
 	.sio_fifo = 0x120,
 	.sio_trigger = 0x90,
+	/* TEST-BRANCH ONLY (d111-soundcard-test forensics): let the frame
+	 * counter sync to external BCLK/FSYNC at prepare, before the DMA
+	 * submit at trigger. Precedent: t8011_mca_hw. */
+	.frame_at_prepare = true,
+	/* TEST-BRANCH ONLY: shout on missing TDM frame instead of
+	 * stalling silently (see unmask_clock_errors). */
+	.unmask_clock_errors = true,
 };
 
 /*
