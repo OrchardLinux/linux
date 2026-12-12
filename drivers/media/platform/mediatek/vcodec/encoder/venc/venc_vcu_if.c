@@ -606,9 +606,21 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
 		}
 		msg.bs_mode = VCU_ENC_BS_MODE_FRAME;
 		msg.fb_num_planes = fb_vb->num_planes;
+		/*
+		 * A plane may start inside its dma-buf (data_offset), as when
+		 * both planes of NV12M share one buffer (Android's V4L2 Codec2
+		 * encoder): the daemon takes the plane's address and the offset.
+		 */
 		for (i = 0; i < fb_vb->num_planes && !ret; i++) {
-			msg.input_addr[i] = frm_buf->fb_addr[i].dma_addr;
-			msg.input_size[i] = frm_buf->fb_addr[i].size;
+			u32 offset = fb_vb->planes[i].data_offset;
+
+			if (offset >= frm_buf->fb_addr[i].size) {
+				ret = -EINVAL;
+				break;
+			}
+			msg.input_addr[i] = frm_buf->fb_addr[i].dma_addr + offset;
+			msg.input_size[i] = frm_buf->fb_addr[i].size - offset;
+			msg.data_offset[i] = offset;
 			ret = venc_vcu_lend(inst, fb_vb, i, &msg.input_fd[i]);
 		}
 		if (ret)
