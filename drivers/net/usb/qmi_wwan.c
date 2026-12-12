@@ -59,7 +59,10 @@ enum qmi_wwan_flags {
 	QMI_WWAN_FLAG_RAWIP = 1 << 0,
 	QMI_WWAN_FLAG_MUX = 1 << 1,
 	QMI_WWAN_FLAG_PASS_THROUGH = 1 << 2,
+	QMI_WWAN_FLAG_APPLE_UL_TRAILER = 1 << 3,
 };
+
+#define QMI_WWAN_APPLE_UL_TRAILER_LEN	16
 
 enum qmi_wwan_quirks {
 	QMI_WWAN_QUIRK_DTR = 1 << 0,	/* needs "set DTR" request */
@@ -74,6 +77,7 @@ struct qmimux_hdr {
 struct qmimux_priv {
 	struct net_device *real_dev;
 	u8 mux_id;
+	u8 ul_trailer_len;
 };
 
 static int qmimux_open(struct net_device *dev)
@@ -102,10 +106,29 @@ static netdev_tx_t qmimux_start_xmit(struct sk_buff *skb, struct net_device *dev
 	struct qmimux_hdr *hdr;
 	netdev_tx_t ret;
 
+	if (priv->ul_trailer_len) {
+		if (unlikely(len + priv->ul_trailer_len > U16_MAX)) {
+			dev_kfree_skb_any(skb);
+			dev->stats.tx_dropped++;
+			return NETDEV_TX_OK;
+		}
+		if (skb_pad(skb, priv->ul_trailer_len)) {
+			dev->stats.tx_dropped++;
+			return NETDEV_TX_OK;
+		}
+		skb_put(skb, priv->ul_trailer_len);
+	}
+
+	if (skb_cow_head(skb, sizeof(struct qmimux_hdr))) {
+		dev_kfree_skb_any(skb);
+		dev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
+
 	hdr = skb_push(skb, sizeof(struct qmimux_hdr));
 	hdr->pad = 0;
 	hdr->mux_id = priv->mux_id;
-	hdr->pkt_len = cpu_to_be16(len);
+	hdr->pkt_len = cpu_to_be16(len + priv->ul_trailer_len);
 	skb->dev = priv->real_dev;
 	ret = dev_queue_xmit(skb);
 
@@ -250,6 +273,8 @@ static struct attribute_group qmi_wwan_sysfs_qmimux_attr_group = {
 
 static int qmimux_register_device(struct net_device *real_dev, u8 mux_id)
 {
+	struct usbnet *udev = netdev_priv(real_dev);
+	struct qmi_wwan_state *info = (void *)&udev->data;
 	struct net_device *new_dev;
 	struct qmimux_priv *priv;
 	int err;
@@ -263,7 +288,11 @@ static int qmimux_register_device(struct net_device *real_dev, u8 mux_id)
 	priv = netdev_priv(new_dev);
 	priv->mux_id = mux_id;
 	priv->real_dev = real_dev;
+	if (info->flags & QMI_WWAN_FLAG_APPLE_UL_TRAILER)
+		priv->ul_trailer_len = QMI_WWAN_APPLE_UL_TRAILER_LEN;
 
+	new_dev->needed_headroom = sizeof(struct qmimux_hdr);
+	new_dev->needed_tailroom = priv->ul_trailer_len;
 	new_dev->sysfs_groups[0] = &qmi_wwan_sysfs_qmimux_attr_group;
 
 	err = register_netdevice(new_dev);
@@ -314,6 +343,8 @@ static void qmi_wwan_netdev_setup(struct net_device *net)
 		net->hard_header_len = 0;
 		net->addr_len        = 0;
 		net->flags           = IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST;
+		net->needed_tailroom = (info->flags & QMI_WWAN_FLAG_APPLE_UL_TRAILER) ?
+				       QMI_WWAN_APPLE_UL_TRAILER_LEN : 0;
 		set_bit(EVENT_NO_IP_ALIGN, &dev->flags);
 		netdev_dbg(net, "mode: raw IP\n");
 	} else if (!net->header_ops) { /* don't bother if already set */
@@ -321,6 +352,7 @@ static void qmi_wwan_netdev_setup(struct net_device *net)
 		/* Restoring min/max mtu values set originally by usbnet */
 		net->min_mtu = 0;
 		net->max_mtu = ETH_MAX_MTU;
+		net->needed_tailroom = 0;
 		clear_bit(EVENT_NO_IP_ALIGN, &dev->flags);
 		netdev_dbg(net, "mode: Ethernet\n");
 	}
@@ -617,6 +649,33 @@ fix_dest:
 	return 1;
 }
 
+static struct sk_buff *qmi_wwan_tx_fixup(struct usbnet *dev,
+					 struct sk_buff *skb, gfp_t flags)
+{
+	struct qmi_wwan_state *info = (void *)&dev->data;
+
+	if (!skb)
+		return NULL;
+
+	/*
+	 * In QMAP mux mode, qmimux_start_xmit() appends the Apple Mav10
+	 * uplink metadata trailer per-mux packet and accounts for it in
+	 * pkt_len.  In unmuxed raw-IP mode, append it here once per IP packet.
+	 */
+	if ((info->flags & (QMI_WWAN_FLAG_APPLE_UL_TRAILER |
+			    QMI_WWAN_FLAG_RAWIP |
+			    QMI_WWAN_FLAG_MUX |
+			    QMI_WWAN_FLAG_PASS_THROUGH)) !=
+	    (QMI_WWAN_FLAG_APPLE_UL_TRAILER | QMI_WWAN_FLAG_RAWIP))
+		return skb;
+
+	if (skb_pad(skb, QMI_WWAN_APPLE_UL_TRAILER_LEN))
+		return NULL;
+
+	skb_put(skb, QMI_WWAN_APPLE_UL_TRAILER_LEN);
+	return skb;
+}
+
 /* very simplistic detection of IPv4 or IPv6 headers */
 static bool possibly_iphdr(const char *data)
 {
@@ -782,6 +841,27 @@ static int qmi_wwan_bind(struct usbnet *dev, struct usb_interface *intf)
 		}
 	}
 
+	/*
+	 * Apple Mav10 (MDM9625M) pairs each 1-endpoint Interrupt IN control
+	 * interface with the next vendor Bulk IN/OUT data interface without a
+	 * CDC Union descriptor, and expects a 16-byte UL metadata trailer.
+	 */
+	if (!cdc_union && desc->bNumEndpoints == 1 &&
+	    le16_to_cpu(dev->udev->descriptor.idVendor) == 0x05c6 &&
+	    le16_to_cpu(dev->udev->descriptor.idProduct) == 0x9011 &&
+	    usb_endpoint_is_int_in(&intf->cur_altsetting->endpoint[0].desc)) {
+		struct usb_interface *next =
+			usb_ifnum_to_if(dev->udev, desc->bInterfaceNumber + 1);
+
+		if (next &&
+		    next->cur_altsetting->desc.bInterfaceClass == USB_CLASS_VENDOR_SPEC &&
+		    next->cur_altsetting->desc.bInterfaceSubClass == 0x01 &&
+		    next->cur_altsetting->desc.bNumEndpoints == 2) {
+			info->data = next;
+			info->flags |= QMI_WWAN_FLAG_APPLE_UL_TRAILER;
+		}
+	}
+
 	/* errors aren't fatal - we can live with the dynamic address */
 	if (cdc_ether && cdc_ether->wMaxSegmentSize) {
 		dev->hard_mtu = le16_to_cpu(cdc_ether->wMaxSegmentSize);
@@ -819,6 +899,7 @@ static int qmi_wwan_bind(struct usbnet *dev, struct usb_interface *intf)
 	 * need a quirk flag in the device ID table.
 	 */
 	if (dev->driver_info->data & QMI_WWAN_QUIRK_DTR ||
+	    info->flags & QMI_WWAN_FLAG_APPLE_UL_TRAILER ||
 	    le16_to_cpu(dev->udev->descriptor.bcdUSB) >= 0x0201) {
 		qmi_wwan_manage_power(dev, 1);
 		qmi_wwan_change_dtr(dev, true);
@@ -856,7 +937,8 @@ static void qmi_wwan_unbind(struct usbnet *dev, struct usb_interface *intf)
 		info->subdriver->disconnect(info->control);
 
 	/* disable MDM9x30 quirk */
-	if (le16_to_cpu(dev->udev->descriptor.bcdUSB) >= 0x0201) {
+	if (info->flags & QMI_WWAN_FLAG_APPLE_UL_TRAILER ||
+	    le16_to_cpu(dev->udev->descriptor.bcdUSB) >= 0x0201) {
 		qmi_wwan_change_dtr(dev, false);
 		qmi_wwan_manage_power(dev, 0);
 	}
@@ -933,6 +1015,7 @@ static const struct driver_info	qmi_wwan_info = {
 	.unbind		= qmi_wwan_unbind,
 	.manage_power	= qmi_wwan_manage_power,
 	.rx_fixup       = qmi_wwan_rx_fixup,
+	.tx_fixup       = qmi_wwan_tx_fixup,
 };
 
 static const struct driver_info	qmi_wwan_info_quirk_dtr = {
@@ -942,6 +1025,7 @@ static const struct driver_info	qmi_wwan_info_quirk_dtr = {
 	.unbind		= qmi_wwan_unbind,
 	.manage_power	= qmi_wwan_manage_power,
 	.rx_fixup       = qmi_wwan_rx_fixup,
+	.tx_fixup       = qmi_wwan_tx_fixup,
 	.data           = QMI_WWAN_QUIRK_DTR,
 };
 
@@ -1120,6 +1204,9 @@ static const struct usb_device_id products[] = {
 	{QMI_FIXED_INTF(0x05c6, 0x9010, 5)},
 	{QMI_FIXED_INTF(0x05c6, 0x9011, 3)},
 	{QMI_FIXED_INTF(0x05c6, 0x9011, 4)},
+	{QMI_FIXED_INTF(0x05c6, 0x9011, 5)},
+	{QMI_FIXED_INTF(0x05c6, 0x9011, 7)},
+	{QMI_FIXED_INTF(0x05c6, 0x9011, 9)},
 	{QMI_FIXED_INTF(0x05c6, 0x9021, 1)},
 	{QMI_FIXED_INTF(0x05c6, 0x9022, 2)},
 	{QMI_QUIRK_SET_DTR(0x05c6, 0x9025, 4)},	/* Alcatel-sbell ASB TL131 TDD LTE (China Mobile) */
@@ -1571,6 +1658,14 @@ static int qmi_wwan_probe(struct usb_interface *intf,
 	 * equals the number for the diag interface (two).
 	 */
 	if (desc->bNumEndpoints == 2)
+		return -ENODEV;
+
+	/*
+	 * Interfaces 5, 7, and 9 of 05c6:9011 are only QMI control interfaces
+	 * on split control/data compositions (e.g. Apple Mav10).
+	 */
+	if (id->idVendor == 0x05c6 && id->idProduct == 0x9011 &&
+	    desc->bInterfaceNumber >= 5 && desc->bNumEndpoints != 1)
 		return -ENODEV;
 
 	return usbnet_probe(intf, id);
