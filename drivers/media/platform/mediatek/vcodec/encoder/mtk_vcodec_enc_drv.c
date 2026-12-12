@@ -12,6 +12,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
@@ -241,6 +242,32 @@ static const struct v4l2_file_operations mtk_vcodec_fops = {
 	.mmap		= v4l2_m2m_fop_mmap,
 };
 
+static int mtk_vcodec_enc_pm_notify(struct notifier_block *nb,
+				    unsigned long event, void *unused)
+{
+	struct mtk_vcodec_enc_dev *dev =
+		container_of(nb, struct mtk_vcodec_enc_dev, pm_notifier);
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		/*
+		 * A VCU encode job needs a reply from the userspace daemon.
+		 * Drain the current job before the freezer stops that daemon.
+		 * Hold dev_mutex to pin the mem2mem context against close.
+		 */
+		if (!mutex_trylock(&dev->dev_mutex))
+			return notifier_from_errno(-EBUSY);
+		v4l2_m2m_suspend(dev->m2m_dev_enc);
+		mutex_unlock(&dev->dev_mutex);
+		return NOTIFY_OK;
+	case PM_POST_SUSPEND:
+		v4l2_m2m_resume(dev->m2m_dev_enc);
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
 static int mtk_vcodec_probe(struct platform_device *pdev)
 {
 	struct mtk_vcodec_enc_dev *dev;
@@ -361,6 +388,13 @@ static int mtk_vcodec_probe(struct platform_device *pdev)
 		goto err_event_workq;
 	}
 
+	if (fw_type == VCU) {
+		dev->pm_notifier.notifier_call = mtk_vcodec_enc_pm_notify;
+		ret = register_pm_notifier(&dev->pm_notifier);
+		if (ret)
+			goto err_pm_notifier;
+	}
+
 	ret = video_register_device(vfd_enc, VFL_TYPE_VIDEO, -1);
 	if (ret) {
 		dev_err(&pdev->dev, "[MTK VCODEC] Failed to register video device");
@@ -374,6 +408,9 @@ static int mtk_vcodec_probe(struct platform_device *pdev)
 	return 0;
 
 err_enc_reg:
+	if (dev->pm_notifier.notifier_call)
+		unregister_pm_notifier(&dev->pm_notifier);
+err_pm_notifier:
 	destroy_workqueue(dev->encode_workqueue);
 err_event_workq:
 	v4l2_m2m_release(dev->m2m_dev_enc);
@@ -481,6 +518,8 @@ static void mtk_vcodec_enc_remove(struct platform_device *pdev)
 {
 	struct mtk_vcodec_enc_dev *dev = platform_get_drvdata(pdev);
 
+	if (dev->pm_notifier.notifier_call)
+		unregister_pm_notifier(&dev->pm_notifier);
 	destroy_workqueue(dev->encode_workqueue);
 	if (dev->m2m_dev_enc)
 		v4l2_m2m_release(dev->m2m_dev_enc);

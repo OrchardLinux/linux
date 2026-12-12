@@ -7,6 +7,8 @@
 #ifndef _MTK_VCODEC_ENC_DRV_H_
 #define _MTK_VCODEC_ENC_DRV_H_
 
+#include <linux/notifier.h>
+
 #include "../common/mtk_vcodec_cmn_drv.h"
 #include "../common/mtk_vcodec_dbgfs.h"
 #include "../common/mtk_vcodec_fw_priv.h"
@@ -187,6 +189,7 @@ struct mtk_vcodec_enc_ctx {
  * @pm: power management control
  * @enc_capability: used to identify encode capability
  * @dbgfs: debug log related information
+ * @pm_notifier: pauses VCU jobs before the userspace daemon is frozen
  */
 struct mtk_vcodec_enc_dev {
 	struct v4l2_device v4l2_dev;
@@ -215,6 +218,7 @@ struct mtk_vcodec_enc_dev {
 	struct mtk_vcodec_pm pm;
 	unsigned int enc_capability;
 	struct mtk_vcodec_dbgfs dbgfs;
+	struct notifier_block pm_notifier;
 };
 
 static inline struct mtk_vcodec_enc_ctx *file_to_enc_ctx(struct file *filp)
