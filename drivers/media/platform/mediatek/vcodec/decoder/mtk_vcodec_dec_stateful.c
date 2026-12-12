@@ -211,13 +211,14 @@ static int mtk_vdec_flush_decoder(struct mtk_vcodec_dec_ctx *ctx)
 static void mtk_vdec_update_fmt(struct mtk_vcodec_dec_ctx *ctx,
 				unsigned int pixelformat)
 {
+	const struct mtk_vcodec_dec_pdata *dec_pdata = ctx->dev->vdec_pdata;
 	const struct mtk_video_fmt *fmt;
 	struct mtk_q_data *dst_q_data;
 	unsigned int k;
 
 	dst_q_data = &ctx->q_data[MTK_Q_DATA_DST];
-	for (k = 0; k < num_supported_formats; k++) {
-		fmt = &mtk_video_formats[k];
+	for (k = 0; k < *dec_pdata->num_formats; k++) {
+		fmt = &dec_pdata->vdec_formats[k];
 		if (fmt->fourcc == pixelformat) {
 			mtk_v4l2_vdec_dbg(1, ctx, "Update cap fourcc(%d -> %d)",
 					  dst_q_data->fmt->fourcc, pixelformat);
@@ -614,6 +615,87 @@ const struct mtk_vcodec_dec_pdata mtk_vdec_8173_pdata = {
 	.num_formats = &num_supported_formats,
 	.default_out_fmt = &mtk_video_formats[DEFAULT_OUT_FMT_IDX],
 	.default_cap_fmt = &mtk_video_formats[DEFAULT_CAP_FMT_IDX],
+	.worker = mtk_vdec_worker,
+	.flush_decoder = mtk_vdec_flush_decoder,
+	.is_subdev_supported = false,
+	.hw_arch = MTK_VDEC_PURE_SINGLE_CORE,
+};
+
+/*
+ * MT8167/MT8168/MT8365: the decoder's firmware is the VCU daemon, and only
+ * the daemon knows the formats it decodes and writes (vdec_vcu_if.c). Until
+ * the first instance asks it, the table holds the usual defaults: a coded
+ * format first, a frame format second (default_out_fmt, default_cap_fmt).
+ */
+#define MTK_VCU_MAX_FORMATS	32
+
+static struct mtk_video_fmt mtk_vcu_video_formats[MTK_VCU_MAX_FORMATS] = {
+	{
+		.fourcc = V4L2_PIX_FMT_H264,
+		.type = MTK_FMT_DEC,
+		.num_planes = 1,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
+			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_MM21,
+		.type = MTK_FMT_FRAME,
+		.num_planes = 2,
+	},
+};
+
+static unsigned int mtk_vcu_num_formats = 2;
+static DEFINE_MUTEX(mtk_vcu_formats_lock);
+static bool mtk_vcu_formats_known;
+
+static void mtk_init_vdec_vcu_params(struct mtk_vcodec_dec_ctx *ctx)
+{
+	struct mtk_video_fmt *fmts;
+	int n, i, out = -1, cap = -1, k = 2;
+
+	mutex_lock(&mtk_vcu_formats_lock);
+	if (mtk_vcu_formats_known)
+		goto unlock;
+
+	fmts = kcalloc(MTK_VCU_MAX_FORMATS, sizeof(*fmts), GFP_KERNEL);
+	if (!fmts)
+		goto unlock;
+	n = vdec_vcu_query_formats(ctx, fmts, MTK_VCU_MAX_FORMATS);
+	for (i = 0; i < n; i++) {
+		if (fmts[i].type == MTK_FMT_DEC &&
+		    (out < 0 || (fmts[i].fourcc == V4L2_PIX_FMT_H264 &&
+				 fmts[out].fourcc != V4L2_PIX_FMT_H264)))
+			out = i;
+		if (fmts[i].type == MTK_FMT_FRAME && cap < 0)
+			cap = i;
+	}
+	if (out < 0 || cap < 0) {
+		mtk_v4l2_vdec_err(ctx, "no formats from the codec daemon (%d)", n);
+		goto free;
+	}
+
+	mtk_vcu_video_formats[0] = fmts[out];
+	mtk_vcu_video_formats[1] = fmts[cap];
+	for (i = 0; i < n; i++)
+		if (i != out && i != cap)
+			mtk_vcu_video_formats[k++] = fmts[i];
+	mtk_vcu_num_formats = k;
+	mtk_vcu_formats_known = true;
+free:
+	kfree(fmts);
+unlock:
+	mutex_unlock(&mtk_vcu_formats_lock);
+}
+
+const struct mtk_vcodec_dec_pdata mtk_vdec_8365_pdata = {
+	.init_vdec_params = mtk_init_vdec_vcu_params,
+	.ctrls_setup = mtk_vcodec_dec_ctrls_setup,
+	.vdec_vb2_ops = &mtk_vdec_frame_vb2_ops,
+	.vdec_formats = mtk_vcu_video_formats,
+	.num_formats = &mtk_vcu_num_formats,
+	.default_out_fmt = &mtk_vcu_video_formats[0],
+	.default_cap_fmt = &mtk_vcu_video_formats[1],
 	.worker = mtk_vdec_worker,
 	.flush_decoder = mtk_vdec_flush_decoder,
 	.is_subdev_supported = false,

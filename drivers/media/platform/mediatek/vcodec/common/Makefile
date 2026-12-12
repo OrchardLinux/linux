@@ -10,6 +10,10 @@ ifneq ($(CONFIG_VIDEO_MEDIATEK_VCODEC_VPU),)
 mtk-vcodec-common-y += mtk_vcodec_fw_vpu.o
 endif
 
+ifneq ($(CONFIG_VIDEO_MEDIATEK_VCODEC_VCU),)
+mtk-vcodec-common-y += mtk_vcodec_fw_vcu.o
+endif
+
 ifneq ($(CONFIG_VIDEO_MEDIATEK_VCODEC_SCP),)
 mtk-vcodec-common-y += mtk_vcodec_fw_scp.o
 endif
