@@ -309,6 +309,13 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 		max_height = MTK_VENC_HD_MAX_H;
 	}
 
+	/*
+	 * The limits are those of a landscape frame. The hardware also encodes
+	 * portrait frames of the same size, so apply them by orientation.
+	 */
+	if (pix_fmt_mp->height > pix_fmt_mp->width)
+		swap(max_width, max_height);
+
 	pix_fmt_mp->height = clamp(pix_fmt_mp->height, MTK_VENC_MIN_H, max_height);
 	pix_fmt_mp->width = clamp(pix_fmt_mp->width, MTK_VENC_MIN_W, max_width);
 
