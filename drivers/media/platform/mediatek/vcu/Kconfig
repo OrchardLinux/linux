@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_MEDIATEK_VCU
+	tristate "MediaTek Video Communication Unit (vpud)"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on MTK_CMDQ
+	depends on MTK_IOMMU || COMPILE_TEST
+	help
+	  On Android BSPs of MediaTek MT8167, MT8168 and MT8365-class SoCs
+	  the video codec firmware is a userspace daemon (vpud) instead of
+	  a VPU or SCP microcontroller. This driver serves the daemon on
+	  /dev/vcu, runs the GCE command buffers it builds, and gives the
+	  video codec drivers an IPI interface to it.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk-vcu.

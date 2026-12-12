@@ -2,5 +2,6 @@
 obj-y += jpeg/
 obj-y += mdp/
 obj-y += vcodec/
+obj-y += vcu/
 obj-y += vpu/
 obj-y += mdp3/

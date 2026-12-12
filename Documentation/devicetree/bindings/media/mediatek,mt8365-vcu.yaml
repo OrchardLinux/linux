@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/mediatek,mt8365-vcu.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek Video Communication Unit
+
+maintainers:
+  - Tiffany Lin <tiffany.lin@mediatek.com>
+
+description:
+  On MT8365-class SoCs (MT8167, MT8168, MT8365) run with MediaTek's
+  Android software, the video codec firmware is a userspace daemon
+  (vpud). The VCU is the kernel's interface to it. The daemon maps the
+  codec register windows, programs them directly or through GCE command
+  buffers, and allocates its working buffers in the codecs' IOMMU domain.
+
+properties:
+  compatible:
+    const: mediatek,mt8365-vcu
+
+  reg:
+    items:
+      - description: video decoder registers
+      - description: video encoder registers
+      - description: lite video encoder registers
+
+  reg-names:
+    items:
+      - const: vdec
+      - const: venc
+      - const: venc_lt
+
+  iommus:
+    maxItems: 1
+    description: a port in the codecs' IOMMU domain, for the daemon's buffers
+
+  mboxes:
+    items:
+      - description: GCE thread for the decoder command buffers
+      - description: GCE thread for the encoder command buffers
+
+  mediatek,gce-events:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    maxItems: 32
+    description:
+      GCE event of each event index the daemon waits for (decoder events
+      0 to 15, then the encoder's end of frame, pause done, macroblock done
+      and 128-byte count done).
+
+required:
+  - compatible
+  - reg
+  - iommus
+  - mboxes
+  - mediatek,gce-events
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gce/mt8365-gce.h>
+    #include <dt-bindings/memory/mediatek,mt8365-larb-port.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        vcu@16000000 {
+            compatible = "mediatek,mt8365-vcu";
+            reg = <0 0x16000000 0 0x40000>,
+                  <0 0x17020000 0 0x10000>,
+                  <0 0x19002000 0 0x1000>;
+            reg-names = "vdec", "venc", "venc_lt";
+            iommus = <&iommu M4U_PORT_HW_VDEC_MC_EXT>;
+            mboxes = <&gce 13 CMDQ_THR_PRIO_4>, <&gce 14 CMDQ_THR_PRIO_4>;
+            mediatek,gce-events = <CMDQ_EVENT_VDEC_SOF>,
+                                  <CMDQ_EVENT_VDEC_FRAME_DONE_0>;
+        };
+    };
