@@ -72,6 +72,30 @@ struct pvr_job {
 	ktime_t apple_armed;
 
 	/**
+	 * @apple_pair_done: Apple: for a paired geometry job, a reference to
+	 * its fragment job's scheduler finished fence (used by cross-VM fair
+	 * dispatch to track when the scene completes).
+	 */
+	struct dma_fence *apple_pair_done;
+
+	/**
+	 * @apple_pair_inputs: Apple: for a paired geometry job, what its
+	 * fragment job waits for outside its own VM. The scene enters the
+	 * firmware only once these have signalled (pvr_apple_job_paired()).
+	 */
+	struct xarray apple_pair_inputs;
+
+	/**
+	 * @apple_fifo_prev: Apple: for a geometry job armed for dispatch-time
+	 * ordering, the fragment job armed last before it on any VM: what it
+	 * waits for when the dispatch gate falls back to arm order.
+	 */
+	struct dma_fence *apple_fifo_prev;
+
+	/** @apple_fair: Apple: armed with dependencies inside its own VM only. */
+	bool apple_fair;
+
+	/**
 	 * @apple_fw_deps: Apple: render finished fences replaced by scheduled
 	 * fences in drm_sched and turned into firmware stamp waits at run_job.
 	 */
