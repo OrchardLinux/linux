@@ -18,6 +18,8 @@
 #define SFTL_BLOCK_NAME "apple-sftl"
 #define SFTL_DISK_MINORS 16
 #define SFTL_LOGICAL_BYTES 4096U
+/* The largest request, in 4 KiB pages: read ahead as one provider command. */
+#define SFTL_PREFETCH_PAGES 128U
 
 struct sftl_view;
 
@@ -28,8 +30,27 @@ struct sftl_disk {
 	struct mutex io_lock; /* serializes requests using buffer */
 	u8 *buffer;
 	unsigned int id;
+	unsigned int lpp;
 	bool dead;
 	bool writable;
+	bool discard;	/* offered to the block layer, see sftl_offer_discard */
+	/*
+	 * The LwVM write fence. A fenced disk takes writes in two places only:
+	 * the two LwVM header pages, which the install system writes, and the
+	 * Linux and XBOOTLDR partitions of a verified header pair (fence, when
+	 * fence_open). A header write makes the fence stale; it is built again
+	 * from the medium before the next write that needs it. foreign holds
+	 * every chunk a header gave to an iOS partition since this disk was
+	 * probed: no later header opens those for writing before a reboot.
+	 */
+	bool fenced;
+	bool fence_open;
+	bool fence_stale;
+	u64 media_bytes;
+	u32 header_page[2];
+	u8 *headers;
+	struct apple_sftl_lwvm_fence fence;
+	DECLARE_BITMAP(foreign, APPLE_SFTL_LWVM_CHUNKS);
 	struct sftl_view *view;
 };
 
@@ -50,6 +71,17 @@ static DEFINE_IDA(sftl_disk_ids);
 static int sftl_major;
 
 /*
+ * A discard is written into the journal that iOS replays, as a TRIM record
+ * in iOS's own format. Linux replays such records, its own and iOS's. A
+ * record iOS rejected would stop its FTL from mounting, so a disk offers
+ * discard only where its layout says a device has booted iOS after such
+ * records (native_trim), or where this is set (apple_sftl.discard=1).
+ */
+static bool sftl_offer_discard;
+module_param_named(discard, sftl_offer_discard, bool, 0444);
+MODULE_PARM_DESC(discard, "Offer discard and write native TRIM records on every layout (default: where the layout's FTL is known to replay them)");
+
+/*
  * The blocking queue and this lock keep the preallocated buffer exclusive.
  * The view passes its map: each 4 KiB page is looked up in it, so a request
  * can cross chunks in any order.
@@ -60,7 +92,22 @@ static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
 	struct req_iterator iterator;
 	struct bio_vec bvec;
 	u64 position = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
-	u32 cached = U32_MAX;
+	u64 end = position + blk_rq_bytes(request), at;
+	u32 cached = U32_MAX, logical[SFTL_PREFETCH_PAGES];
+	unsigned int n = 0;
+
+	/* Name the request's pages to the FTL first: it reads them ahead in
+	 * as few commands as the provider allows.
+	 */
+	for (at = round_down(position, SFTL_LOGICAL_BYTES); at < end && n < ARRAY_SIZE(logical);
+	     at += SFTL_LOGICAL_BYTES) {
+		u64 source = at;
+
+		if (view && apple_sftl_lwvm_view_map(view, at, &source) != APPLE_SFTL_LWVM_PAGE_DISK)
+			continue;
+		logical[n++] = source >> 12;
+	}
+	apple_sftl_prefetch(sftl->ftl, logical, n);
 
 	rq_for_each_segment(bvec, request, iterator) {
 		unsigned int done = 0;
@@ -105,7 +152,68 @@ static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
 	return 0;
 }
 
-/* Preserve untouched sectors at both ends and collect up to four 4 KiB
+/*
+ * Read both header pages and build the fence from them. Called with the
+ * I/O lock held. Without a verified pair, or with one that gives Linux a
+ * chunk iOS owned since the probe, only the header pages stay writable.
+ */
+static void sftl_build_fence(struct sftl_disk *sftl, struct device *dev)
+{
+	u8 *primary = sftl->headers, *backup = primary + SFTL_LOGICAL_BYTES;
+	int ret;
+
+	sftl->fence_open = false;
+	sftl->fence_stale = false;
+	ret = apple_sftl_read(sftl->ftl, sftl->header_page[0], primary);
+	if (!ret)
+		ret = apple_sftl_read(sftl->ftl, sftl->header_page[1], backup);
+	if (ret) {
+		/* Not known: look again before the next write. */
+		sftl->fence_stale = true;
+		dev_warn_ratelimited(dev, "LwVM headers not read (%d), partitions read-only\n",
+				     ret);
+		return;
+	}
+	/* What either copy gives iOS stays iOS's until the next boot. */
+	apple_sftl_lwvm_foreign_chunks(primary, sftl->media_bytes, sftl->foreign);
+	apple_sftl_lwvm_foreign_chunks(backup, sftl->media_bytes, sftl->foreign);
+	ret = apple_sftl_lwvm_build_fence(primary, backup, sftl->media_bytes, &sftl->fence);
+	if (ret) {
+		dev_warn(dev, "LwVM write fence rejected the header pair (%d), partitions read-only\n",
+			 ret);
+		return;
+	}
+	if (!apple_sftl_lwvm_fence_spares(&sftl->fence, sftl->foreign)) {
+		dev_warn(dev, "LwVM header gives Linux chunks that iOS owned at boot, partitions read-only until a reboot\n");
+		return;
+	}
+	sftl->fence_open = true;
+	if (sftl->fence.writable_count)
+		dev_info(dev, "LwVM write fence: %u Linux-owned chunks and the header pages are writable\n",
+			 sftl->fence.writable_count);
+	else
+		dev_info(dev, "LwVM write fence: no contiguous Linux or XBOOTLDR partition, only the header pages are writable\n");
+}
+
+/*
+ * Whether a write of these pages passes the fence. One header page on its
+ * own does, and sets *header; anything else has to lie inside one Linux or
+ * XBOOTLDR partition of the header pair as it is on the medium now.
+ */
+static bool sftl_fence_admits(struct sftl_disk *sftl, u32 first, u32 pages, bool *header)
+{
+	if (pages == 1 &&
+	    (first == sftl->header_page[0] || first == sftl->header_page[1])) {
+		*header = true;
+		return true;
+	}
+	if (sftl->fence_stale)
+		sftl_build_fence(sftl, disk_to_dev(sftl->disk));
+	return sftl->fence_open &&
+	       apple_sftl_lwvm_range_writable(&sftl->fence, first, pages);
+}
+
+/* Preserve untouched sectors at both ends and collect up to lpp 4 KiB
  * pages per physical program. Request segments can split a logical page.
  */
 static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
@@ -113,10 +221,24 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 	struct req_iterator iterator;
 	struct bio_vec bvec;
 	u64 position = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
+	u64 start = position, end = start + blk_rq_bytes(request);
 	u32 cached = U32_MAX, first = 0;
 	unsigned int count = 0;
+	bool header = false;
 	int ret;
 
+	if (sftl->fenced) {
+		u64 bytes = blk_rq_bytes(request);
+
+		if (bytes) {
+			u32 start_lba = position >> 12;
+			u32 end_lba = (position + bytes - 1) >> 12;
+
+			if (!sftl_fence_admits(sftl, start_lba,
+					       end_lba - start_lba + 1, &header))
+				return -EROFS;
+		}
+	}
 	if (request->cmd_flags & REQ_PREFLUSH) {
 		ret = apple_sftl_flush(sftl->ftl);
 		if (ret)
@@ -133,7 +255,7 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 			void *mapped;
 
 			if (logical != cached) {
-				if (count == 4) {
+				if (count == sftl->lpp) {
 					ret = apple_sftl_write(sftl->ftl, first,
 							       sftl->buffer, count);
 					if (ret)
@@ -142,10 +264,14 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 				}
 				if (!count)
 					first = logical;
-				ret = apple_sftl_read(sftl->ftl, logical,
-						      sftl->buffer + count * SFTL_LOGICAL_BYTES);
-				if (ret)
-					return ret;
+				/* Only a page the request covers in part keeps old bytes. */
+				if ((u64)logical * SFTL_LOGICAL_BYTES < start ||
+				    (u64)(logical + 1) * SFTL_LOGICAL_BYTES > end) {
+					ret = apple_sftl_read(sftl->ftl, logical,
+							      sftl->buffer + count * SFTL_LOGICAL_BYTES);
+					if (ret)
+						return ret;
+				}
 				count++;
 				cached = logical;
 			}
@@ -157,6 +283,16 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 			position += length;
 		}
 	}
+	if (count && header) {
+		/* Whatever the page was, it becomes a header that readers accept. */
+		if (!apple_sftl_lwvm_header_sound(sftl->buffer, sftl->media_bytes)) {
+			dev_warn_ratelimited(disk_to_dev(sftl->disk),
+					     "refused an LwVM header page that is not a sound header of this medium\n");
+			return -EINVAL;
+		}
+		/* From here the fence no longer describes the medium. */
+		sftl->fence_stale = true;
+	}
 	if (count) {
 		ret = apple_sftl_write(sftl->ftl, first, sftl->buffer, count);
 		if (ret)
@@ -166,6 +302,33 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 	 * completion rule and never acknowledges a volatile cached page.
 	 */
 	return request->cmd_flags & REQ_FUA ? apple_sftl_flush(sftl->ftl) : 0;
+}
+
+static int sftl_discard_request(struct sftl_disk *sftl, struct request *request)
+{
+	const unsigned int sectors_per_page = SFTL_LOGICAL_BYTES >> SECTOR_SHIFT;
+	sector_t sector = blk_rq_pos(request), sectors = blk_rq_sectors(request);
+	u32 logical_page, pages;
+	bool header = false;
+	int ret;
+
+	if (!sectors || !IS_ALIGNED(sector | sectors, sectors_per_page))
+		return -EINVAL;
+	logical_page = sector / sectors_per_page;
+	pages = sectors / sectors_per_page;
+	/* The complete discard must fit one exact Linux-owned extent. This
+	 * check precedes flushes, programs and every other change. A header
+	 * page is never discarded.
+	 */
+	if (sftl->fenced &&
+	    (!sftl_fence_admits(sftl, logical_page, pages, &header) || header))
+		return -EROFS;
+	if (request->cmd_flags & REQ_PREFLUSH) {
+		ret = apple_sftl_flush(sftl->ftl);
+		if (ret)
+			return ret;
+	}
+	return apple_sftl_trim(sftl->ftl, logical_page, pages);
 }
 
 static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
@@ -186,13 +349,21 @@ static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 		ret = -ENODEV;
 	} else if (req_op(request) == REQ_OP_FLUSH) {
 		ret = apple_sftl_flush(sftl->ftl);
-	} else if (req_op(request) != REQ_OP_READ && req_op(request) != REQ_OP_WRITE) {
+	} else if (req_op(request) != REQ_OP_READ && req_op(request) != REQ_OP_WRITE &&
+		   req_op(request) != REQ_OP_DISCARD) {
 		ret = -EOPNOTSUPP;
 	} else if (blk_rq_pos(request) > capacity ||
 		   blk_rq_sectors(request) > capacity - blk_rq_pos(request)) {
 		ret = -EIO;
 	} else if (req_op(request) == REQ_OP_WRITE) {
 		ret = sftl->writable ? sftl_write_request(sftl, request) : -EROFS;
+	} else if (req_op(request) == REQ_OP_DISCARD) {
+		if (!sftl->writable)
+			ret = -EROFS;
+		else if (!sftl->discard)
+			ret = -EOPNOTSUPP;
+		else
+			ret = sftl_discard_request(sftl, request);
 	} else {
 		ret = sftl_read_request(sftl, request, NULL);
 	}
@@ -319,7 +490,7 @@ static void sftl_add_view(struct platform_device *pdev, struct sftl_disk *sftl,
 	struct queue_limits limits = {
 		.logical_block_size = SECTOR_SIZE,
 		.physical_block_size = SFTL_LOGICAL_BYTES,
-		.max_hw_sectors = 128,
+		.max_hw_sectors = SFTL_PREFETCH_PAGES * (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT),
 	};
 	u64 media = (u64)info->disk_pages * SFTL_LOGICAL_BYTES;
 	struct sftl_view *view;
@@ -379,17 +550,53 @@ static void sftl_remove_view(struct sftl_disk *sftl)
 	sftl->view = NULL;
 }
 
+/*
+ * A fenced layout is writable only where its LwVM headers say Linux is, and
+ * in the two header pages. Without one sound header there is no table to
+ * add to, and nothing is writable.
+ */
+static int sftl_init_fence(struct platform_device *pdev, struct sftl_disk *sftl, u64 media)
+{
+	unsigned int shift = apple_sftl_lwvm_chunk_shift(media);
+	unsigned int noio_flags;
+	bool sound;
+
+	if (!shift || shift <= 12)
+		return -EINVAL;
+	sftl->headers = kmalloc(2 * SFTL_LOGICAL_BYTES, GFP_KERNEL);
+	if (!sftl->headers)
+		return -ENOMEM;
+	sftl->media_bytes = media;
+	sftl->header_page[0] = 0;
+	sftl->header_page[1] = (1U << (shift - 12)) - 1;
+	sftl->fenced = true;
+	mutex_lock(&sftl->io_lock);
+	noio_flags = memalloc_noio_save();
+	sftl_build_fence(sftl, &pdev->dev);
+	memalloc_noio_restore(noio_flags);
+	mutex_unlock(&sftl->io_lock);
+	sound = !sftl->fence_stale &&
+		(apple_sftl_lwvm_header_sound(sftl->headers, media) ||
+		 apple_sftl_lwvm_header_sound(sftl->headers + SFTL_LOGICAL_BYTES, media));
+	if (!sound) {
+		dev_warn(&pdev->dev, "no sound LwVM header, read-only\n");
+		return -EROFS;
+	}
+	return 0;
+}
+
 static int sftl_disk_probe(struct platform_device *pdev)
 {
 	struct queue_limits limits = {
 		.logical_block_size = SECTOR_SIZE,
 		.physical_block_size = SFTL_LOGICAL_BYTES,
-		.max_hw_sectors = 128,
+		.max_hw_sectors = SFTL_PREFETCH_PAGES * (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT),
 	};
 	struct apple_ppn *provider = dev_get_platdata(&pdev->dev);
 	struct apple_sftl_info info;
 	struct sftl_disk *sftl;
 	struct gendisk *disk;
+	bool journal_current;
 	int ret, id;
 
 	if (!provider || !provider->ops || !provider->ops->read_page)
@@ -421,15 +628,39 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		ret = -EINVAL;
 		goto free_ftl;
 	}
+	sftl->lpp = info.lpp ? info.lpp : 4;
 	/* Appending continues the journal; it must end where the map does. */
+	journal_current = info.sequence == info.journal_sequence;
 	sftl->writable = provider->ops->program_page && !info.read_only &&
-			 info.sequence == info.journal_sequence;
+			 journal_current;
+	if (sftl->writable && info.fenced_write) {
+		u64 media = (u64)info.disk_pages * SFTL_LOGICAL_BYTES;
+
+		if (sftl_init_fence(pdev, sftl, media))
+			sftl->writable = false;
+	}
+	if (sftl->writable && provider->ops->erase_block && provider->checkpoint_ops)
+		apple_sftl_set_checkpoint_ops(sftl->ftl, provider->checkpoint_ops,
+					      provider->priv);
+	else if (sftl->writable && provider->ops->erase_block &&
+		 apple_sftl_layout_checkpoint_ops(sftl->ftl)) {
+		apple_sftl_set_checkpoint_ops(sftl->ftl,
+					      apple_sftl_layout_checkpoint_ops(sftl->ftl), NULL);
+		dev_info(&pdev->dev, "checkpoints and reclaim by the layout's own FTL policy\n");
+	}
 	if (info.read_only)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
-	else if (provider->ops->program_page && !sftl->writable)
+	else if (provider->ops->program_page && !journal_current)
 		dev_warn(&pdev->dev, "journal ends before the allocation floor, read-only\n");
 	if (sftl->writable)
 		limits.features |= BLK_FEAT_FUA;
+	sftl->discard = sftl->writable && (sftl_offer_discard || info.native_trim);
+	if (sftl->discard) {
+		limits.max_hw_discard_sectors =
+			round_down(UINT_MAX >> SECTOR_SHIFT,
+				   SFTL_LOGICAL_BYTES >> SECTOR_SHIFT);
+		limits.discard_granularity = SFTL_LOGICAL_BYTES;
+	}
 	id = ida_alloc_range(&sftl_disk_ids, 0, MINORMASK / SFTL_DISK_MINORS,
 			     GFP_KERNEL);
 	if (id < 0) {
@@ -464,9 +695,26 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	ret = device_add_disk(&pdev->dev, disk, NULL);
 	if (ret)
 		goto put_disk;
-	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu\n",
+	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu (checkpoint %llu)\n",
 		 disk->disk_name, sftl->writable ? "read-write" : "read-only",
-		 info.disk_pages, info.sequence);
+		 info.disk_pages, info.sequence, info.checkpoint_sequence);
+	/* Again, now that the disk has its checkpoint policy. */
+	apple_sftl_get_info(sftl->ftl, &info);
+	if (!info.read_only)
+		dev_info(&pdev->dev, "%s: free blocks: %u clean, %u dirty-free (%u with a blank head, blank reuse %s), %u dirty without a summary; reclaim %s, checkpoints %s, discard %s\n",
+			 disk->disk_name, info.free_clean, info.free_retired, info.free_dirty,
+			 info.blank_reuse ? "on" : "off", info.free_unsummarized,
+			 info.reclaim ? "on" : "off", info.can_save ? "on" : "off",
+			 sftl->discard ? "on" : "off");
+	/* Without either, the clean blocks are all this boot can write. */
+	if (sftl->writable && !info.reclaim && !info.can_save && !info.blank_reuse)
+		dev_warn(&pdev->dev, "%s: no reclaim or checkpoint on this disk: writes stop after the %u clean blocks (%llu MiB)\n",
+			 disk->disk_name, info.free_clean, info.free_clean_bytes >> 20);
+	/* A one-site layout builds its next save once, reading only, so a
+	 * save its policy would refuse shows here and not when space runs out.
+	 */
+	if (sftl->writable)
+		apple_sftl_check_save(sftl->ftl);
 	sftl_add_view(pdev, sftl, &info);
 	return 0;
 
@@ -480,16 +728,59 @@ free_id:
 free_ftl:
 	apple_sftl_free(sftl->ftl);
 free_buffer:
+	kfree(sftl->headers);
 	kfree(sftl->buffer);
 free_state:
 	kfree(sftl);
 	return ret;
 }
 
+/*
+ * The end of a session: close the block Linux was appending to, so that
+ * what it wrote lies in blocks with a published summary (BTOC), as iOS
+ * leaves its own, and the next mount of either system has no open Linux
+ * block to replay. The rest of the block is padded for that, which costs
+ * up to one block of programs and one blank block, so it is done once
+ * here and not at every flush: without a provider that reclaims, a block
+ * per flush would use up the blank blocks within one install. A flush
+ * stays what it was. Every program is complete and read back before its
+ * write returns, and after a power cut both systems replay the open block
+ * page by page.
+ *
+ * No write is taken afterwards: it would open the next block.
+ */
+static void sftl_end_session(struct sftl_disk *sftl, struct device *dev)
+{
+	unsigned int noio_flags;
+	int ret;
+
+	mutex_lock(&sftl->io_lock);
+	if (sftl->writable && !sftl->dead) {
+		noio_flags = memalloc_noio_save();
+		ret = apple_sftl_seal(sftl->ftl);
+		memalloc_noio_restore(noio_flags);
+		if (ret)
+			dev_err(dev, "the open block was not closed (%d); it is replayed at the next mount\n",
+				ret);
+		sftl->writable = false;
+	}
+	mutex_unlock(&sftl->io_lock);
+}
+
+/* Reboot, power-off, halt and kexec, after the filesystems are synced. */
+static void sftl_disk_shutdown(struct platform_device *pdev)
+{
+	struct sftl_disk *sftl = platform_get_drvdata(pdev);
+
+	if (sftl)
+		sftl_end_session(sftl, &pdev->dev);
+}
+
 static void sftl_disk_remove(struct platform_device *pdev)
 {
 	struct sftl_disk *sftl = platform_get_drvdata(pdev);
 
+	sftl_end_session(sftl, &pdev->dev);
 	mutex_lock(&sftl->io_lock);
 	sftl->dead = true;
 	mutex_unlock(&sftl->io_lock);
@@ -500,6 +791,7 @@ static void sftl_disk_remove(struct platform_device *pdev)
 	blk_mq_free_tag_set(&sftl->tags);
 	ida_free(&sftl_disk_ids, sftl->id);
 	apple_sftl_free(sftl->ftl);
+	kfree(sftl->headers);
 	kfree(sftl->buffer);
 	kfree(sftl);
 }
@@ -507,6 +799,7 @@ static void sftl_disk_remove(struct platform_device *pdev)
 static struct platform_driver sftl_driver = {
 	.probe = sftl_disk_probe,
 	.remove = sftl_disk_remove,
+	.shutdown = sftl_disk_shutdown,
 	.driver = {
 		.name = SFTL_BLOCK_NAME,
 	},

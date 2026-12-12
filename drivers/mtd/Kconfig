@@ -212,9 +212,12 @@ config MTD_APPLE_SFTL
 	select CRC32
 	help
 	  Recover the logical block medium stored in Apple VFL/SwissPPNFTL
-	  metadata on the measured 64 GB and 16 GB Hynix PPN layouts. The
-	  H2FMI driver supplies canonical page reads through its aggregate PPN
-	  provider. The 16 GB layout is read-only.
+	  metadata on the measured 64 GB, 32 GB and 16 GB PPN layouts. The
+	  H2FMI drivers supply canonical page reads through their aggregate
+	  PPN provider. One writer serves every layout it is modelled for
+	  (the 64 GB layouts with 16 KiB and with 8 KiB pages, and the
+	  iPhone 5's 16 GB layout); the 32 GB layout and the iPad mini's
+	  16 GB layout are read-only.
 	  Recovery can expose a complete older generation read-only after an
 	  interrupted native save. Unsupported geometry, conflicting replicas
 	  and unaccounted journal gaps stop recovery.
@@ -224,6 +227,11 @@ config MTD_APPLE_SFTL
 	  H2FMI supplies this operation for packages whose geometry
 	  validates. Providers without a qualified erase operation return
 	  ENOSPC when their supply of blank blocks runs out.
+
+	  Writes reach only the Linux and XBOOTLDR partitions of the LwVM
+	  table and its two header pages; iOS's partitions are read-only.
+	  Discard is not offered unless the module parameter discard is set:
+	  it writes TRIM records into the journal that iOS replays.
 
 	  The LwVM partition parser adds only partitions stored in order on
 	  applesftlN. Those that iOS stored in scattered chunks are added

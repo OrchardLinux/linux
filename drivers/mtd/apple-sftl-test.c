@@ -1,20 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Synthetic VFL/SFTL medium. No firmware or captured device bytes. */
 #include <kunit/test.h>
+#include <linux/blkdev.h>
+#include <linux/crc32.h>
 #include <linux/errno.h>
+#include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/mtd/apple-ppn.h>
+#include <linux/platform_device.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
 #include "apple-sftl.h"
+#include "apple-sftl-lwvm.h"
 #include "apple-sftl-provider.h"
 #include "apple-sftl-reclaim.h"
 #include "apple-sftl-test-fixture.h"
 #include "apple-sftl-vfl.h"
 
 #define TEST_LOGICAL_PAGES 15625016U
+#define TEST_DISK_PAGES 15625000U
 #define TEST_STRIDE 8192U
 #define TEST_CHECKPOINT 101ULL
 #define TEST_CLOSED_FIRST 102ULL
@@ -24,6 +32,10 @@
 #define TEST_NATIVE_ACTIVE 8U
 #define TEST_NATIVE_SPARE 9U
 #define TEST_NATIVE_SLOT 5U
+#define TEST_PAD 0xffff0000U
+#define TEST_TRIM 0xffff0001U
+#define TEST_LWVM_COPY 16383U
+#define TEST_LINUX_LBA 16384U
 
 enum sftl_fault {
 	SFTL_NO_FAULT,
@@ -83,10 +95,12 @@ struct sftl_fixture {
 	unsigned int erase_pages;
 	bool checkpoint_slot, show_staged, checkpoint_published;
 	bool fail_reserve_once;
-	unsigned int corrupt_stage_readback;
+	unsigned int corrupt_stage_readback, corrupt_program_readback;
 	unsigned int native_erase_cut, native_policy_calls;
 	unsigned int stats_calls, fail_stats_id;
 	bool short_stats, base_read_back, corrupt_stats_readback, native_group;
+	bool lwvm_header;
+	char lwvm_second;	/* see sftl_test_lwvm_header_as() */
 	struct apple_sftl_provider_stats *event_stats;
 	u32 native_reservations[2];
 	int native_reserve_error;
@@ -106,7 +120,7 @@ struct sftl_fixture {
 	bool full_lanes;
 	bool remnant_lanes, unread_remnant, unknown_candidate;
 	u16 program_lanes;
-	u64 sequence_bias;
+	u64 sequence_bias, checkpoint_bias;
 	struct sftl_test_page **written[7];
 	struct apple_sftl_checkpoint *checkpoint;
 };
@@ -121,6 +135,63 @@ static void sftl_test_meta(u8 *meta, u8 kind, u8 flags, u64 seq, u32 key)
 		meta[2 + i] = seq >> (8 * i);
 	put_unaligned_le32(key, meta + 8);
 	put_unaligned_le32(seq >> 16, meta + 12);
+}
+
+/*
+ * An LwVM header of the test disk. Linux owns the first linux_pages pages
+ * of chunk 1. second adds a one-page partition in chunk 2: 'h' an HFS+ one
+ * (iOS's), 'l' a second Linux one, 0 none.
+ */
+static void sftl_test_lwvm_header_as(u8 *header, u32 linux_pages, char second)
+{
+	static const u8 signature[16] = {
+		0x6a, 0x90, 0x88, 0xcf, 0x8a, 0xfd, 0x63, 0x0a,
+		0xe3, 0x51, 0xe2, 0x48, 0x87, 0xe0, 0xb9, 0x8b,
+	};
+	static const u8 type_linux[16] = {
+		0x0f, 0xc6, 0x3d, 0xaf, 0x84, 0x83, 0x47, 0x72,
+		0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
+	};
+	static const u8 type_hfs[16] = {
+		0x48, 0x46, 0x53, 0x00, 0x00, 0x00, 0x11, 0xaa,
+		0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
+	};
+	u64 media = (u64)TEST_DISK_PAGES * APPLE_SFTL_CHUNK;
+	u64 linux_end = (u64)(1 + linux_pages) * APPLE_SFTL_LWVM_HEADER_BYTES;
+	u8 *part = header + 0x200;
+	u32 chunks = media >> 26;
+	u32 k;
+
+	memset(header, 0, APPLE_SFTL_LWVM_HEADER_BYTES);
+	memcpy(header, signature, sizeof(signature));
+	header[0x10] = 1;
+	put_unaligned_le64(media, header + 0x20);
+	put_unaligned_le32(second ? 2 : 1, header + 0x28);
+	put_unaligned_le16(0xf000, header + 0x800);
+	for (k = 1; k < chunks; k++)
+		put_unaligned_le16(0xf111, header + 0x800 + 2 * k);
+	for (; k < APPLE_SFTL_LWVM_CHUNKS; k++)
+		put_unaligned_le16(0xf3ff, header + 0x800 + 2 * k);
+	memcpy(part, type_linux, sizeof(type_linux));
+	memset(part + 16, 0x42, 16);
+	put_unaligned_le64(APPLE_SFTL_LWVM_HEADER_BYTES, part + 32);
+	put_unaligned_le64(linux_end, part + 40);
+	put_unaligned_le16(0, header + 0x800 + 2);
+	if (second) {
+		part += 0x80;
+		memcpy(part, second == 'h' ? type_hfs : type_linux, 16);
+		memset(part + 16, 0x43, 16);
+		put_unaligned_le64(linux_end, part + 32);
+		put_unaligned_le64(linux_end + APPLE_SFTL_LWVM_HEADER_BYTES, part + 40);
+		put_unaligned_le16(0x1000, header + 0x800 + 4);
+	}
+	put_unaligned_le32(~crc32_le(~0, header, APPLE_SFTL_LWVM_HEADER_BYTES),
+			   header + 0x2c);
+}
+
+static void sftl_test_lwvm_header(u8 *header, char second)
+{
+	sftl_test_lwvm_header_as(header, 1, second);
 }
 
 static void sftl_test_members(struct sftl_fixture *f, u8 *data)
@@ -237,7 +308,7 @@ static void sftl_test_checkpoint(struct sftl_fixture *f, u8 *data, u8 *oob)
 		put_unaligned_le32(2, data);
 		put_unaligned_le32(7, data + 8);
 	}
-	sftl_test_meta(oob, 0x1f, 1, 100 + f->sequence_bias, 0);
+	sftl_test_meta(oob, 0x1f, 1, 100 + f->sequence_bias + f->checkpoint_bias, 0);
 	if (f->fault == SFTL_INCOMPLETE_CONTEXT)
 		return;
 	if (f->fault == SFTL_INACTIVE_ADDRESS)
@@ -246,7 +317,14 @@ static void sftl_test_checkpoint(struct sftl_fixture *f, u8 *data, u8 *oob)
 	put_unaligned_le32(0xfffffff0, ranges + 4);
 	put_unaligned_le32(address, ranges + 8);
 	put_unaligned_le32(1, ranges + 12);
-	if (f->split_live) {
+	if (f->lwvm_header) {
+		put_unaligned_le32(0x1ffffff, ranges + 16);
+		put_unaligned_le32(TEST_LWVM_COPY - 1, ranges + 20);
+		put_unaligned_le32(address + 4, ranges + 24);
+		put_unaligned_le32(1, ranges + 28);
+		put_unaligned_le32(0x1ffffff, ranges + 32);
+		put_unaligned_le32(TEST_LOGICAL_PAGES - TEST_LWVM_COPY - 1, ranges + 36);
+	} else if (f->split_live) {
 		put_unaligned_le32(0x1ffffff, ranges + 16);
 		put_unaligned_le32(TEST_APPEND_BASE - 1, ranges + 20);
 		put_unaligned_le32(address + 1, ranges + 24);
@@ -257,7 +335,8 @@ static void sftl_test_checkpoint(struct sftl_fixture *f, u8 *data, u8 *oob)
 		put_unaligned_le32(0x1ffffff, ranges + 16);
 		put_unaligned_le32(TEST_LOGICAL_PAGES - 1, ranges + 20);
 	}
-	sftl_test_meta(oob + 16, 0x1f, 4, TEST_CHECKPOINT + f->sequence_bias, 0);
+	sftl_test_meta(oob + 16, 0x1f, 4,
+		       TEST_CHECKPOINT + f->sequence_bias + f->checkpoint_bias, 0);
 }
 
 static void sftl_test_open(struct sftl_fixture *f, u8 *data, u8 *oob)
@@ -406,6 +485,10 @@ static int sftl_test_read_page(void *priv, unsigned int bus, unsigned int cau,
 			f->base_read_back = true;
 		memcpy(data, written->data, APPLE_PPN_PAGE_SIZE);
 		memcpy(oob, written->oob, APPLE_PPN_OOB_SIZE);
+		if (f->corrupt_program_readback) {
+			data[0] ^= 1;
+			f->corrupt_program_readback--;
+		}
 		if (f->corrupt_stats_readback && block == TEST_NATIVE_ACTIVE && !lane && page == 1)
 			data[sizeof(u32) + 43 * 16 + 8] ^= 1;
 		*status = 0x40;
@@ -438,9 +521,13 @@ static int sftl_test_read_page(void *priv, unsigned int bus, unsigned int cau,
 		}
 	} else if (block == 3) {
 		sftl_test_closed(f, position, data, oob);
-	} else if (block == 4 && !position) {
-		memset(data, 'C', 4096);
-		sftl_test_meta(oob, 1, 0, 10 + f->sequence_bias, 0);
+	} else if (block == 4 && (!position || (f->lwvm_header && position == 1))) {
+		if (f->lwvm_header)
+			sftl_test_lwvm_header(data, f->lwvm_second);
+		else
+			memset(data, 'C', 4096);
+		sftl_test_meta(oob, 1, 0, 10 + f->sequence_bias + position,
+			       position ? TEST_LWVM_COPY : 0);
 	} else {
 		return 0;
 	}
@@ -1047,6 +1134,308 @@ static void sftl_test_append_replay_closed(struct kunit *test)
 	sftl_test_expect_fill(test, readback, 1);
 	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE + 479, readback), 0);
 	sftl_test_expect_fill(test, readback, 120);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_seal_partial_block(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	struct apple_sftl_checkpoint *checkpoint = NULL;
+	struct apple_sftl_snapshot *snapshot = NULL;
+	struct apple_sftl_info info;
+	struct apple_sftl *sftl = NULL;
+	struct sftl_test_page *pad, *footer;
+	u8 *data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	u32 block = 7;
+	unsigned int chunk, programs;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, 0U);
+	memset(data, 0x5a, 4096);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE, data, 1), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_flush(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, 1U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, 128U);
+	programs = f->programs;
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+
+	pad = sftl_test_written(f, 0, 0, 1);
+	footer = sftl_test_written(f, 0, 0, 120);
+	KUNIT_ASSERT_NOT_NULL(test, pad);
+	KUNIT_ASSERT_NOT_NULL(test, footer);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(pad->data, 0xff, APPLE_PPN_PAGE_SIZE), NULL);
+	for (chunk = 0; chunk < 4; chunk++) {
+		const u8 *meta = pad->oob + chunk * 16;
+
+		KUNIT_EXPECT_EQ(test, meta[0], (u8)1);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(meta + 8), TEST_PAD);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le64(meta) >> 16,
+				TEST_APPEND_FIRST + 4 + chunk);
+	}
+	KUNIT_EXPECT_EQ(test, footer->oob[0], (u8)0x1c);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(footer->oob + 8), 480U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(footer->oob + 12), (u16)32);
+
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.sequence, TEST_APPEND_FIRST + 479);
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, 8U * 1024 * 1024, &snapshot), 0);
+	KUNIT_ASSERT_EQ(test,
+			apple_sftl_checkpoint_build(snapshot, &block, 1, TEST_STRIDE,
+						    &checkpoint), 0);
+	KUNIT_EXPECT_EQ(test, checkpoint->first_sequence, info.sequence + 1);
+	KUNIT_EXPECT_GT(test, checkpoint->sequence, checkpoint->first_sequence);
+	apple_sftl_checkpoint_free(checkpoint);
+	apple_sftl_snapshot_free(snapshot);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.sequence, TEST_APPEND_FIRST + 479);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE, data), 0);
+	sftl_test_expect_fill(test, data, 0x5a);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_seal_program_failures(struct kunit *test)
+{
+	static const struct {
+		unsigned int fail_program, total;
+	} cases[] = {
+		{ 2, 130 },
+		{ 121, 249 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+		struct apple_sftl *sftl = NULL;
+		u8 *data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+		memset(data, 0x6b + i, 4096);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE, data, 1), 0);
+		f->fail_program = cases[i].fail_program;
+		KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), 0);
+		KUNIT_EXPECT_EQ(test, apple_sftl_flush(sftl), 0);
+		KUNIT_EXPECT_EQ(test, f->programs, cases[i].total);
+		KUNIT_EXPECT_EQ(test, f->program_outside, 0U);
+		apple_sftl_free(sftl);
+
+		sftl = NULL;
+		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE, data), 0);
+		sftl_test_expect_fill(test, data, 0x6b + i);
+		apple_sftl_free(sftl);
+	}
+}
+
+static void sftl_test_seal_torn_footer_stops_writer(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	struct apple_sftl *sftl = NULL;
+	u8 *data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE, data, 1), 0);
+	f->tear_program = 121;
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), -EIO);
+	KUNIT_EXPECT_EQ(test, apple_sftl_flush(sftl), -EIO);
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), -EIO);
+	KUNIT_EXPECT_EQ(test, f->programs, 121U);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_seal_sequence_limit(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	struct apple_sftl_info info;
+	struct apple_sftl *sftl = NULL;
+	const u64 limit = (1ULL << 48) - 1;
+	u8 *data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->sequence_bias = limit - TEST_APPEND_FIRST - 3;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE, data, 1), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), -EOVERFLOW);
+	KUNIT_EXPECT_EQ(test, f->programs, 1U);
+	KUNIT_EXPECT_EQ(test, apple_sftl_flush(sftl), 0);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.sequence, limit);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_trim_replay_overwrite_and_pinning(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	struct apple_sftl_info info;
+	struct apple_sftl *sftl = NULL;
+	struct sftl_test_page *trim;
+	u8 *data = kunit_kmalloc(test, 2 * APPLE_SFTL_CHUNK, GFP_KERNEL);
+	unsigned int chunk, programs;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_EXPECT_EQ(test, apple_sftl_trim(NULL, 0, 1), -EINVAL);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_trim(sftl, 0, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_sftl_trim(sftl, TEST_LOGICAL_PAGES, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_sftl_trim(sftl, TEST_LOGICAL_PAGES - 1, 2), -EINVAL);
+	/* An already unmapped extent needs no journal record or provider call. */
+	KUNIT_EXPECT_EQ(test, apple_sftl_trim(sftl, TEST_APPEND_BASE, 2), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, 0U);
+
+	memset(data, 0x31, APPLE_SFTL_CHUNK);
+	memset(data + APPLE_SFTL_CHUNK, 0x42, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE, data, 2), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, 5));
+	KUNIT_ASSERT_EQ(test, apple_sftl_trim(sftl, TEST_APPEND_BASE, 1), 0);
+	trim = sftl_test_written(f, 0, 0, 1);
+	KUNIT_ASSERT_NOT_NULL(test, trim);
+	KUNIT_EXPECT_EQ(test, trim->oob[0], (u8)2);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(trim->oob + 8), TEST_TRIM);
+	for (chunk = 1; chunk < 4; chunk++) {
+		const u8 *meta = trim->oob + chunk * APPLE_SFTL_META;
+
+		KUNIT_EXPECT_EQ(test, meta[0], (u8)1);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(meta + 8), TEST_PAD);
+	}
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE, data), 0);
+	sftl_test_expect_fill(test, data, 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE + 1, data), 0);
+	sftl_test_expect_fill(test, data, 0x42);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, 5));
+	KUNIT_ASSERT_EQ(test, apple_sftl_trim(sftl, TEST_APPEND_BASE + 1, 1), 0);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_block_has_live_mapping(sftl, 5));
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+	programs = f->programs;
+	KUNIT_EXPECT_EQ(test, apple_sftl_trim(sftl, TEST_APPEND_BASE, 2), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+	/* Close the trim-bearing block so reload covers native BTOC replay. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+
+	/* Cold replay applies both trims and retains their block until a newer
+	 * checkpoint supersedes the journal records.
+	 */
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE, data), 0);
+	sftl_test_expect_fill(test, data, 0);
+	memset(data, 0x53, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE, data, 1), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE, data), 0);
+	sftl_test_expect_fill(test, data, 0x53);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE, data), 0);
+	sftl_test_expect_fill(test, data, 0x53);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_trim_program_outcomes(struct kunit *test)
+{
+	static const struct {
+		bool landed, torn, corrupt_readback;
+		u32 programs;
+	} cases[] = {
+		{ false, false, false, 4 },
+		{ true, false, false, 2 },
+		{ false, true, false, 4 },
+		{ false, false, true, 2 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+		struct apple_sftl_info info;
+		struct apple_sftl *sftl = NULL;
+		u8 *data = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+		memset(data, 0x70 + i, APPLE_SFTL_CHUNK);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE, data, 1), 0);
+		if (cases[i].torn)
+			f->tear_program = 2;
+		else if (!cases[i].corrupt_readback)
+			f->fail_program = 2;
+		f->uncertain_program = cases[i].landed;
+		/* A landed TRIM is complete after exact readback. Any later program
+		 * would fail, proving this path neither retries nor diverges on reload.
+		 */
+		if (cases[i].landed)
+			f->fail_from = 3;
+		f->corrupt_program_readback = cases[i].corrupt_readback;
+		KUNIT_ASSERT_EQ(test, apple_sftl_trim(sftl, TEST_APPEND_BASE, 1), 0);
+		KUNIT_EXPECT_EQ(test, f->programs, cases[i].programs);
+		KUNIT_EXPECT_EQ(test, f->program_outside, 0U);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE, data), 0);
+		sftl_test_expect_fill(test, data, 0);
+		apple_sftl_free(sftl);
+
+		sftl = NULL;
+		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE, data), 0);
+		sftl_test_expect_fill(test, data, 0);
+		apple_sftl_free(sftl);
+	}
+}
+
+static void sftl_test_trim_pin_expires_at_checkpoint(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_TRIM);
+	struct apple_sftl_info info;
+	struct apple_sftl *sftl = NULL;
+	u8 *data = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 0, data), 0);
+	sftl_test_expect_fill(test, data, 0);
+	apple_sftl_free(sftl);
+
+	/* Select a checkpoint newer than the same on-media trim. Its saved map
+	 * owns LBA 0, so replay neither applies nor pins the older record.
+	 */
+	f->checkpoint_bias = 2000;
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.trim_pinned, 0U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 0, data), 0);
+	sftl_test_expect_fill(test, data, 'C');
 	apple_sftl_free(sftl);
 }
 
@@ -2857,6 +3246,366 @@ static void sftl_test_gc_native_spare_reuse(struct kunit *test)
 	apple_sftl_checkpoint_free(f->checkpoint);
 }
 
+/* Open only the disk registered by this fixture. */
+static struct file *sftl_test_disk_file(struct platform_device *pdev, blk_mode_t mode)
+{
+	struct device *child = device_find_any_child(&pdev->dev);
+	struct file *file;
+
+	if (!child)
+		return ERR_PTR(-ENODEV);
+	file = bdev_file_open_by_dev(child->devt, mode, NULL, NULL);
+	put_device(child);
+	return file;
+}
+
+static int sftl_test_write_disk_page(struct file *file, u32 key, const u8 *data)
+{
+	loff_t start = (loff_t)key * APPLE_SFTL_CHUNK;
+	loff_t pos = start;
+	ssize_t bytes;
+
+	bytes = kernel_write(file, data, APPLE_SFTL_CHUNK, &pos);
+	if (bytes != APPLE_SFTL_CHUNK)
+		return bytes < 0 ? bytes : -EIO;
+	return vfs_fsync_range(file, start, pos - 1, 1);
+}
+
+static int sftl_test_read_disk_page(struct file *file, u32 key, u8 *data)
+{
+	loff_t pos = (loff_t)key * APPLE_SFTL_CHUNK;
+	ssize_t bytes;
+
+	bytes = kernel_read(file, data, APPLE_SFTL_CHUNK, &pos);
+	return bytes == APPLE_SFTL_CHUNK ? 0 : (bytes < 0 ? bytes : -EIO);
+}
+
+static int sftl_test_disk_reuse(struct kunit *test, struct file *file,
+				struct sftl_fixture *f, u8 *data)
+{
+	struct sftl_test_page *row;
+	unsigned int i;
+	int ret;
+
+	memset(data, 'W', APPLE_SFTL_CHUNK);
+	ret = sftl_test_write_disk_page(file, TEST_LINUX_LBA, data);
+	if (ret)
+		return ret;
+	KUNIT_EXPECT_EQ(test, f->native_policy_calls, 1U);
+	KUNIT_EXPECT_EQ(test, f->stats_calls, 2U);
+	KUNIT_EXPECT_EQ(test, f->finish_calls, 1U);
+	KUNIT_EXPECT_EQ(test, f->erased_context_lanes, 3U);
+	KUNIT_EXPECT_TRUE(test, f->loaded_before_retirement);
+	KUNIT_EXPECT_TRUE(test, f->loaded_after_retirement);
+	KUNIT_EXPECT_PTR_EQ(test, sftl_test_written(f, 0, 0, 0), NULL);
+	if (f->erases != 3)
+		return -ENODATA;
+
+	/* Two relocation programs and the pending write occupy landing pages
+	 * 0..2. Fill the tail, then prove the verified donor becomes writable.
+	 */
+	for (i = 3; i <= TEST_APPEND_PROGRAMS; i++) {
+		if (i == TEST_APPEND_PROGRAMS)
+			memset(data, 'R', APPLE_SFTL_CHUNK);
+		ret = sftl_test_write_disk_page(file, TEST_LINUX_LBA, data);
+		if (ret)
+			return ret;
+	}
+	row = sftl_test_written(f, 0, 0, 0);
+	if (!row)
+		return -ENODATA;
+	KUNIT_EXPECT_MEMEQ(test, row->data, data, APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(row->oob + 8), TEST_LINUX_LBA);
+	KUNIT_EXPECT_EQ(test, f->erases, 3U);
+	KUNIT_EXPECT_EQ(test, f->program_outside, 0U);
+	return 0;
+}
+
+static int sftl_test_read_rebound_disk(struct kunit *test, struct file *file, u8 *data,
+				       u8 foreground)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < 5; i++) {
+		ret = sftl_test_read_disk_page(file, TEST_APPEND_BASE + i, data);
+		if (ret)
+			return ret;
+		sftl_test_expect_fill(test, data, 119 + i);
+	}
+	ret = sftl_test_read_disk_page(file, TEST_LINUX_LBA, data);
+	if (!ret)
+		sftl_test_expect_fill(test, data, foreground);
+	return ret;
+}
+
+static void sftl_test_gc_through_block_device(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	struct platform_device *pdev;
+	struct file *file;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->lwvm_header = true;
+	KUNIT_ASSERT_EQ(test, sftl_test_native_medium(f, data), 0);
+	f->ops.erase_block = sftl_test_native_erase;
+	f->provider.checkpoint_ops = &sftl_test_native_ops;
+	pdev = platform_device_register_data(NULL, "apple-sftl", PLATFORM_DEVID_AUTO,
+					     &f->provider, sizeof(f->provider));
+	if (IS_ERR(pdev)) {
+		ret = PTR_ERR(pdev);
+		goto free_checkpoint;
+	}
+	file = sftl_test_disk_file(pdev, BLK_OPEN_READ | BLK_OPEN_WRITE);
+	if (IS_ERR(file)) {
+		ret = PTR_ERR(file);
+		goto unregister;
+	}
+	ret = sftl_test_disk_reuse(test, file, f, data);
+	__fput_sync(file);
+	if (!ret)
+		ret = device_reprobe(&pdev->dev);
+	if (!ret) {
+		file = sftl_test_disk_file(pdev, BLK_OPEN_READ);
+		if (IS_ERR(file)) {
+			ret = PTR_ERR(file);
+		} else {
+			ret = sftl_test_read_rebound_disk(test, file, data, 'R');
+			__fput_sync(file);
+		}
+	}
+unregister:
+	platform_device_unregister(pdev);
+free_checkpoint:
+	apple_sftl_checkpoint_free(f->checkpoint);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+}
+
+static void sftl_test_block_requires_erase_and_policy(struct kunit *test)
+{
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	for (i = 0; i < 2; i++) {
+		struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+		struct platform_device *pdev;
+		struct sftl_test_page *donor;
+		struct file *file;
+		int ret;
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		f->lwvm_header = true;
+		KUNIT_ASSERT_EQ(test, sftl_test_native_medium(f, data), 0);
+		donor = sftl_test_written(f, 0, 0, 0);
+		if (i == 0)
+			f->provider.checkpoint_ops = &sftl_test_native_ops;
+		else
+			f->ops.erase_block = sftl_test_native_erase;
+		pdev = platform_device_register_data(NULL, "apple-sftl", PLATFORM_DEVID_AUTO,
+						     &f->provider, sizeof(f->provider));
+		ret = PTR_ERR_OR_ZERO(pdev);
+		if (!ret) {
+			file = sftl_test_disk_file(pdev, BLK_OPEN_READ | BLK_OPEN_WRITE);
+			ret = PTR_ERR_OR_ZERO(file);
+			if (!ret) {
+				memset(data, 'W', APPLE_SFTL_CHUNK);
+				ret = sftl_test_write_disk_page(file, TEST_LINUX_LBA, data);
+				__fput_sync(file);
+			}
+			platform_device_unregister(pdev);
+		}
+		apple_sftl_checkpoint_free(f->checkpoint);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_EXPECT_EQ(test, f->native_policy_calls, 0U);
+		KUNIT_EXPECT_EQ(test, f->erases, 0U);
+		KUNIT_EXPECT_PTR_EQ(test, sftl_test_written(f, 0, 0, 0), donor);
+	}
+}
+
+/* A fenced disk on the native test medium, open for writing. */
+static struct file *sftl_test_fenced_disk(struct kunit *test, struct sftl_fixture *f,
+					  u8 *data, struct platform_device **pdev)
+{
+	struct file *file;
+
+	f->lwvm_header = true;
+	if (sftl_test_native_medium(f, data))
+		return ERR_PTR(-EINVAL);
+	*pdev = platform_device_register_data(NULL, "apple-sftl", PLATFORM_DEVID_AUTO,
+					      &f->provider, sizeof(f->provider));
+	if (IS_ERR(*pdev))
+		return ERR_CAST(*pdev);
+	file = sftl_test_disk_file(*pdev, BLK_OPEN_READ | BLK_OPEN_WRITE);
+	if (IS_ERR(file))
+		platform_device_unregister(*pdev);
+	return file;
+}
+
+/*
+ * The install system's part: the two header pages take a sound header and
+ * nothing else, the rest of the first chunk and every page outside a Linux
+ * partition stay read-only, and a partition the new table adds over free
+ * space is writable once both copies agree, without a reprobe.
+ */
+static void sftl_test_block_fence_table_update(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	u8 *header = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	struct platform_device *pdev = NULL;
+	unsigned int programs;
+	struct file *file;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, header);
+	file = sftl_test_fenced_disk(test, f, data, &pdev);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	/* No discard reaches the journal iOS replays unless asked for. */
+	KUNIT_EXPECT_EQ(test, bdev_max_discard_sectors(file_bdev(file)), 0U);
+
+	/* Outside the table's one Linux page nothing is written. */
+	programs = f->programs;
+	memset(data, 'X', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 1, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY - 1, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA + 1, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	/* Nor is a header page that is not a header of this medium. */
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 0, data), 0);
+	sftl_test_lwvm_header_as(header, 2, 0);
+	header[0x900] ^= 1;
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+	memset(data, 'W', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+
+	/*
+	 * The copy first, as the install system does. With the copies apart
+	 * even the old Linux page is closed, and the header pages are not.
+	 */
+	sftl_test_lwvm_header_as(header, 2, 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	programs = f->programs;
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
+	memset(data, 'N', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA + 1, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA + 2, data), 0);
+	__fput_sync(file);
+
+	/* A fresh probe reads the new table and the data from the medium. */
+	KUNIT_ASSERT_EQ(test, device_reprobe(&pdev->dev), 0);
+	file = sftl_test_disk_file(pdev, BLK_OPEN_READ | BLK_OPEN_WRITE);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	KUNIT_ASSERT_EQ(test, sftl_test_read_disk_page(file, 0, data), 0);
+	KUNIT_EXPECT_MEMEQ(test, data, header, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, sftl_test_read_disk_page(file, TEST_LINUX_LBA + 1, data), 0);
+	sftl_test_expect_fill(test, data, 'N');
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA + 1, data), 0);
+	__fput_sync(file);
+	platform_device_unregister(pdev);
+	apple_sftl_checkpoint_free(f->checkpoint);
+}
+
+/*
+ * iOS's partitions stay read-only whatever is written into the table: a
+ * header that turns a chunk iOS owned at the probe into a Linux partition
+ * is a valid table, and it opens nothing until a reboot reads it.
+ */
+static void sftl_test_block_fence_keeps_ios(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	u8 *header = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	struct platform_device *pdev = NULL;
+	unsigned int programs;
+	struct file *file;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, header);
+	f->lwvm_second = 'h';
+	file = sftl_test_fenced_disk(test, f, data, &pdev);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	memset(data, 'W', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+
+	sftl_test_lwvm_header_as(header, 1, 'l');
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
+	programs = f->programs;
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+
+	/* The table can still be put right, and Linux's own page opens again. */
+	sftl_test_lwvm_header_as(header, 1, 'h');
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	__fput_sync(file);
+	platform_device_unregister(pdev);
+	apple_sftl_checkpoint_free(f->checkpoint);
+}
+
+/*
+ * At shutdown the block Linux was appending to is closed: padded to its
+ * end and its summary published, once. Nothing is written afterwards, and
+ * a cold load finds the data with no open block left to replay.
+ */
+static void sftl_test_block_session_end(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	struct platform_device *pdev = NULL;
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	unsigned int written, sealed;
+	struct file *file;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	file = sftl_test_fenced_disk(test, f, data, &pdev);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	memset(data, 'W', APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	/* A flush leaves the block open for the next write. */
+	written = f->programs;
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, written + 1);
+	written = f->programs;
+
+	pdev->dev.bus->shutdown(&pdev->dev);
+	sealed = f->programs;
+	KUNIT_EXPECT_GT(test, sealed, written + 1);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	pdev->dev.bus->shutdown(&pdev->dev);
+	KUNIT_EXPECT_EQ(test, f->programs, sealed);
+	__fput_sync(file);
+	platform_device_unregister(pdev);
+	KUNIT_EXPECT_EQ(test, f->programs, sealed);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.sequence, info.journal_sequence);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_LINUX_LBA, data), 0);
+	sftl_test_expect_fill(test, data, 'W');
+	/* Sealed: the first write after it takes a fresh block. */
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, sealed);
+	apple_sftl_free(sftl);
+	apple_sftl_checkpoint_free(f->checkpoint);
+}
+
 static void sftl_test_gc_native_event_stats(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
@@ -3272,6 +4021,7 @@ static void sftl_test_native_retired_ownership(struct kunit *test)
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
 	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
 	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
 	unsigned int programs, i;
 	u8 *entry;
 
@@ -3304,8 +4054,16 @@ static void sftl_test_native_retired_ownership(struct kunit *test)
 	entry[1] = 64;
 	put_unaligned_le16(0, entry + 2);
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	/* The retired block shows in the headroom, and why it is not taken. */
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GE(test, info.free_retired, 1U);
+	KUNIT_EXPECT_FALSE(test, info.reclaim);
+	KUNIT_EXPECT_FALSE(test, info.can_save);
 	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 480, data, 1), -ENOSPC);
 	apple_sftl_set_checkpoint_ops(sftl, &sftl_test_retired_ops, f);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.reclaim);
+	KUNIT_EXPECT_FALSE(test, info.can_save);
 	put_unaligned_le16(48, entry + 6);
 	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 480, data, 1), -EBADMSG);
 	KUNIT_EXPECT_EQ(test, f->retired_prepares, 0U);
@@ -3639,6 +4397,8 @@ struct t16_fixture {
 	struct apple_ppn_ops ops;
 	u16 blocks, subblocks;	/* per CAU; the VFL is in the top two blocks */
 	u16 vfl_block;		/* bank holding the VFL; the other is erased */
+	bool vfl_both;		/* ... unless set: then it holds an older copy */
+	bool vfl_partial;	/* ... or its page 0 on lane 0 only */
 	u16 range_records;	/* range records in the context */
 	bool summary_own_span;	/* the new block's span counts its summary */
 	bool new_block;
@@ -3667,7 +4427,46 @@ struct t16_fixture {
 	bool trim_last;		/* omit ordinary records after the TRIM slots */
 	bool closed_trim;	/* one TRIM after the data run in the new closed block */
 	bool open_repeat;	/* an open block starts on the summary's last sequence */
+	bool dirty_ring;	/* free blocks keep lane 1 of page 0 programmed until erased */
+	DECLARE_BITMAP(wiped, T16_BLOCKS);	/* erased by the writer */
+	u32 erases, last_erased;
+	/* Pages the writer programmed, over the synthetic medium, in two blocks. */
+	u8 *store[2];
+	u16 store_block[2];
+	DECLARE_BITMAP(stored0, T16_LANES * T16_PAGES);
+	DECLARE_BITMAP(stored1, T16_LANES * T16_PAGES);
+	u32 programs;
+	/* Writer pages in a sparse store freed on erase, for any number of
+	 * blocks: ((block * T16_LANES) + lane) * T16_PAGES + page.
+	 */
+	u8 **sparse;
+	u16 fill_first, fill_count;	/* the only free blocks, one lane each */
+	bool stats;		/* the native statistics carry stat 9 = 1024 */
+	s64 stat9_skew;		/* ... plus this, which the table does not list */
+	bool new_epoch_zero;	/* the new block's records keep user epoch 0 */
+	u32 cut_context;	/* context pages programmed before a power cut */
+	u32 context_programs;
+	/* A power cut after cut_pages data pages whose first record is one of
+	 * every four LBAs from cut_lba: nothing programs or erases after it.
+	 */
+	u32 cut_lba, cut_pages, cut_count;
+	bool cut_hit;
+	u32 pad_block;		/* the block of the last pad record programmed */
+	DECLARE_BITMAP(erased_since, T16_BLOCKS);
+	u32 reads;		/* pages the SFTL read through read_page */
+	/* A disturb after the stage's readback: the second read of the first
+	 * range page programmed since this was set changes one of its runs.
+	 */
+	bool corrupt_range;
+	u32 range_index, range_reads;
+	/* read_pages: commands and rows; every fifth row reports 43 (bad_row),
+	 * or every command fails (batch_fail). erase_lanes calls.
+	 */
+	u32 batches, batch_rows, lane_erases;
+	bool bad_row, batch_fail;
 };
+
+#define T16_RAW		(APPLE_PPN_PAGE_SIZE + APPLE_PPN_OOB_SIZE)
 
 /* Fixed records before the ranges: the native base, statistics and tables. */
 static u32 t16_fixed(const struct t16_fixture *f)
@@ -3695,6 +4494,13 @@ static u16 t16_usage(const struct t16_fixture *f, unsigned int lane, u32 block)
 		return 0xbff1;
 	if (block >= f->subblocks)
 		return 0xb003;
+	/* A small free pool: every other ordinary block lost all its lanes. */
+	if (f->fill_count && block != T16_CONTEXT && block != T16_OLD &&
+	    block != T16_NEW && block != T16_NEXT) {
+		if (block >= f->fill_first && block < f->fill_first + f->fill_count)
+			return lane ? 0xbffe : 0;
+		return 0xbffe;
+	}
 	return 0;
 }
 
@@ -3710,15 +4516,21 @@ static int t16_vfl(struct t16_fixture *f, unsigned int lane, u32 block,
 		   unsigned int page, u8 *data, u8 *oob, u8 *status)
 {
 	u16 group = block == f->blocks - 1U ? 0 : 1;
+	bool older = block != f->vfl_block;
 	unsigned int i;
 
-	if (block != f->vfl_block || page > T16_LANES + 1)
+	if (older && f->vfl_partial && (page || lane))
+		return 0;
+	if ((older && !f->vfl_partial &&
+	     (!f->vfl_both || block != f->blocks - 1U - (f->vfl_block == f->blocks - 1U))) ||
+	    page > T16_LANES + 1)
 		return 0;
 	*status = 0x40;
 	memset(data, 0, APPLE_PPN_PAGE_SIZE);
 	memset(oob, 0, APPLE_PPN_OOB_SIZE);
 	oob[0] = 0x20;
-	put_unaligned_le32(0xfffffff0 - page, oob + 4);
+	/* Ages count down: the other bank's copy is the older one. */
+	put_unaligned_le32((older ? 0xffffffff : 0xfffffff0) - page, oob + 4);
 	if (!page || page == T16_LANES + 1) {
 		oob[1] = 0xff;
 		oob[2] = 0xff;
@@ -3772,6 +4584,22 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 		put_unaligned_le32(T16_CONTEXT, payload + 4);
 	} else if (index == 3 && !f->legacy) {
 		put_unaligned_le32(f->subblocks, payload + 4096 - 4);
+	} else if (index == 4 && f->stats && !f->legacy) {
+		u32 pos = 4, k;
+
+		/* 45 counters as 12H321's stats serializer (0x80dd6aec) writes
+		 * them; stat 9 counts the valid pages the table lists.
+		 */
+		put_unaligned_le32(45, payload);
+		for (k = 0; k < 45; k++) {
+			u32 words = k < 43 ? 2 : (k == 43 ? 22 : 116);
+
+			put_unaligned_le32(k < 43 ? k + 1 : (k == 43 ? 255 : 254), payload + pos);
+			put_unaligned_le32(words, payload + pos + 4);
+			if (k == 8)
+				put_unaligned_le64((u64)(1024 + f->stat9_skew), payload + pos + 8);
+			pos += 8 + words * 4;
+		}
 	} else if (subtype == 3) {
 		for (i = 0; i < entries; i++) {
 			u32 block = start + i;
@@ -3876,7 +4704,8 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		if (slot < T16_NEW_RUN) {
 			memset(payload, 'n', 4096);
 			put_unaligned_le32(T16_NEW_LBA + slot, payload);
-			t16_meta(meta, 1, 0, base + slot, T16_NEW_LBA + slot, (base + slot) >> 16);
+			t16_meta(meta, 1, 0, base + slot, T16_NEW_LBA + slot,
+				 f->new_epoch_zero ? 0 : (base + slot) >> 16);
 		} else if (slot < pad_start) {
 			memset(payload, 0, 4096);
 			put_unaligned_le32(1, payload);
@@ -4016,6 +4845,35 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 	}
 }
 
+static unsigned long *t16_stored_bits(struct t16_fixture *f, unsigned int i)
+{
+	return i ? f->stored1 : f->stored0;
+}
+
+static bool t16_stored(struct t16_fixture *f, unsigned int lane, u32 block,
+		       unsigned int page, u8 *data, u8 *oob)
+{
+	unsigned int i, bit = lane * T16_PAGES + page;
+
+	for (i = 0; i < ARRAY_SIZE(f->store); i++) {
+		const u8 *raw;
+
+		if (!f->store[i] || f->store_block[i] != block ||
+		    !test_bit(bit, t16_stored_bits(f, i)))
+			continue;
+		raw = f->store[i] + bit * T16_RAW;
+		memcpy(data, raw, APPLE_PPN_PAGE_SIZE);
+		memcpy(oob, raw + APPLE_PPN_PAGE_SIZE, APPLE_PPN_OOB_SIZE);
+		return true;
+	}
+	return false;
+}
+
+static u32 t16_sparse_index(u32 block, unsigned int lane, unsigned int page)
+{
+	return (block * T16_LANES + lane) * T16_PAGES + page;
+}
+
 static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 			 unsigned int block, unsigned int page, bool context,
 			 u8 *data, u8 *oob, u8 *status)
@@ -4031,7 +4889,23 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 	*status = 0x49;
 	if (context)
 		return t16_vfl(f, lane, block, page, data, oob, status);
-	if (block >= f->subblocks || t16_usage(f, lane, block))
+	if (f->sparse && f->sparse[t16_sparse_index(block, lane, page)]) {
+		u8 *raw = f->sparse[t16_sparse_index(block, lane, page)];
+
+		if (f->corrupt_range && t16_sparse_index(block, lane, page) == f->range_index &&
+		    ++f->range_reads == 2)
+			put_unaligned_le32(get_unaligned_le32(raw + 8) ^ 4, raw + 8);
+
+		memcpy(data, raw, APPLE_PPN_PAGE_SIZE);
+		memcpy(oob, raw + APPLE_PPN_PAGE_SIZE, APPLE_PPN_OOB_SIZE);
+		*status = 0x40;
+		return 0;
+	}
+	if (t16_stored(f, lane, block, page, data, oob)) {
+		*status = 0x40;
+		return 0;
+	}
+	if (block >= f->subblocks || t16_usage(f, lane, block) || test_bit(block, f->wiped))
 		return 0;
 	width = t16_lanes(block);
 	/* Lanes of the superblock in order, the retired lane skipped. */
@@ -4043,6 +4917,178 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 			 data + chunk * 4096, oob + chunk * 16);
 	if (memchr_inv(oob, 0xff, APPLE_PPN_OOB_SIZE))
 		*status = 0x40;
+	/* A dirty-free block whose head reads blank on lane 0 only. */
+	if (f->dirty_ring && !page && lane == 1 && block != T16_NEXT &&
+	    !memchr_inv(data, 0xff, APPLE_PPN_PAGE_SIZE) &&
+	    !memchr_inv(oob, 0xff, APPLE_PPN_OOB_SIZE)) {
+		/* An old record from before the checkpoint. */
+		data[0] = 0;
+		t16_meta(oob, 1, 0, 50, block, 0);
+		*status = 0x40;
+	}
+	return 0;
+}
+
+static int t16_erase_block(void *priv, unsigned int bus, unsigned int cau,
+			   unsigned int block)
+{
+	struct t16_fixture *f = priv;
+	unsigned int lane = cau * 2 + bus, i;
+
+	if (bus >= 2 || cau >= 2 || !block || block >= f->subblocks)
+		return -EINVAL;
+	if (f->cut_hit)
+		return -EIO;
+	for (i = 0; i < ARRAY_SIZE(f->store); i++)
+		if (f->store[i] && f->store_block[i] == block)
+			bitmap_clear(t16_stored_bits(f, i), lane * T16_PAGES, T16_PAGES);
+	if (f->sparse) {
+		for (i = 0; i < T16_PAGES; i++) {
+			u32 index = t16_sparse_index(block, lane, i);
+
+			kfree(f->sparse[index]);
+			f->sparse[index] = NULL;
+		}
+	}
+	__set_bit(block, f->erased_since);
+	__set_bit(block, f->wiped);
+	f->erases++;
+	f->last_erased = block;
+	return 0;
+}
+
+static void t16_vfree(void *p)
+{
+	vfree(p);
+}
+
+/* As the controllers do: only a page that reads back erased is programmed. */
+static int t16_program_page(void *priv, unsigned int bus, unsigned int cau,
+			    unsigned int block, unsigned int page,
+			    const u8 *data, const u8 *oob)
+{
+	struct t16_fixture *f = priv;
+	unsigned int lane = cau * 2 + bus, bit = lane * T16_PAGES + page, i;
+	u8 *raw, *page_buf, oob_buf[APPLE_PPN_OOB_SIZE], status;
+	int ret;
+
+	if (bus >= 2 || cau >= 2 || block >= f->blocks || page >= T16_PAGES)
+		return -EINVAL;
+	page_buf = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	if (!page_buf)
+		return -ENOMEM;
+	ret = t16_read_page(f, bus, cau, block, page, false, page_buf, oob_buf, &status);
+	if (!ret && (status != 0x49 || memchr_inv(page_buf, 0xff, APPLE_PPN_PAGE_SIZE) ||
+		     memchr_inv(oob_buf, 0xff, sizeof(oob_buf))))
+		ret = -EEXIST;
+	kfree(page_buf);
+	if (ret)
+		return ret;
+	/* A power cut: this and every later context page stays blank. */
+	if (oob[0] == 0x1f && f->cut_context && ++f->context_programs > f->cut_context)
+		return -EIO;
+	if (f->cut_hit)
+		return -EIO;
+	if (f->cut_pages && oob[0] == 1 && get_unaligned_le32(oob + 8) >= f->cut_lba &&
+	    get_unaligned_le32(oob + 8) < 0xffff0000U &&
+	    !((get_unaligned_le32(oob + 8) - f->cut_lba) % 4) && ++f->cut_count > f->cut_pages) {
+		f->cut_hit = true;
+		return -EIO;
+	}
+	if (get_unaligned_le32(oob + 8) == 0xffff0000)
+		f->pad_block = block;
+	if (f->sparse) {
+		u8 **slot = &f->sparse[t16_sparse_index(block, lane, page)];
+
+		if (f->corrupt_range && f->range_index == U32_MAX && oob[0] == 0x1f && oob[1] == 4)
+			f->range_index = t16_sparse_index(block, lane, page);
+
+		*slot = kmalloc(T16_RAW, GFP_KERNEL);
+		if (!*slot)
+			return -ENOMEM;
+		memcpy(*slot, data, APPLE_PPN_PAGE_SIZE);
+		memcpy(*slot + APPLE_PPN_PAGE_SIZE, oob, APPLE_PPN_OOB_SIZE);
+		f->programs++;
+		return 0;
+	}
+	for (i = 0; i < ARRAY_SIZE(f->store); i++)
+		if (f->store[i] && f->store_block[i] == block)
+			break;
+	if (i == ARRAY_SIZE(f->store)) {
+		for (i = 0; i < ARRAY_SIZE(f->store) && f->store[i]; i++)
+			;
+		if (i == ARRAY_SIZE(f->store))
+			return -ENOSPC;
+		f->store[i] = vzalloc(T16_LANES * T16_PAGES * T16_RAW);
+		if (!f->store[i])
+			return -ENOMEM;
+		f->store_block[i] = block;
+	}
+	raw = f->store[i] + bit * T16_RAW;
+	memcpy(raw, data, APPLE_PPN_PAGE_SIZE);
+	memcpy(raw + APPLE_PPN_PAGE_SIZE, oob, APPLE_PPN_OOB_SIZE);
+	set_bit(bit, t16_stored_bits(f, i));
+	f->programs++;
+	return 0;
+}
+
+/* The reads the SFTL itself issues; the program's own blank check is not one. */
+static int t16_counted_read(void *priv, unsigned int bus, unsigned int cau,
+			    unsigned int block, unsigned int page, bool context,
+			    u8 *data, u8 *oob, u8 *status)
+{
+	struct t16_fixture *f = priv;
+
+	f->reads++;
+	return t16_read_page(priv, bus, cau, block, page, context, data, oob, status);
+}
+
+/* Rows grouped by bus, as a two-bus provider takes them. */
+static int t16_read_pages(void *priv, struct apple_ppn_read *pages, unsigned int n)
+{
+	struct t16_fixture *f = priv;
+	unsigned int i, per_bus[2] = {};
+
+	f->batches++;
+	if (f->batch_fail)
+		return -EIO;
+	for (i = 0; i < n; i++) {
+		struct apple_ppn_read *p = &pages[i];
+
+		if (p->bus >= 2 || (i && pages[i - 1].bus > p->bus) ||
+		    ++per_bus[p->bus] > APPLE_PPN_READ_MAX_PER_BUS)
+			return -EINVAL;
+	}
+	for (i = 0; i < n; i++) {
+		struct apple_ppn_read *p = &pages[i];
+
+		p->ret = t16_read_page(f, p->bus, p->cau, p->block, p->page, false,
+				       p->data, p->oob, &p->status);
+		if (f->bad_row && !(++f->batch_rows % 5))
+			p->status = 0x43;
+		else if (!f->bad_row)
+			f->batch_rows++;
+	}
+	return 0;
+}
+
+static int t16_erase_block(void *priv, unsigned int bus, unsigned int cau,
+			   unsigned int block);
+
+static int t16_erase_lanes(void *priv, unsigned int block, u16 lanes, unsigned long deadline)
+{
+	struct t16_fixture *f = priv;
+	unsigned int lane;
+	int ret;
+
+	f->lane_erases++;
+	for (lane = 0; lane < T16_LANES; lane++) {
+		if (!(lanes & BIT(lane)))
+			continue;
+		ret = t16_erase_block(priv, lane & 1, lane >> 1, block);
+		if (ret)
+			return ret;
+	}
 	return 0;
 }
 
@@ -4052,7 +5098,7 @@ static struct t16_fixture *t16_fixture(struct kunit *test)
 
 	if (!f)
 		return NULL;
-	f->ops.read_page = t16_read_page;
+	f->ops.read_page = t16_counted_read;
 	f->provider = (struct apple_ppn) {
 		.ops = &f->ops, .priv = f, .buses = 2, .caus = 2,
 		.blocks = T16_BLOCKS, .pages = T16_PAGES,
@@ -4524,10 +5570,22 @@ static void sftl_test_16gb_context_rules(struct kunit *test)
 #define S8K_CTX_FIRST_SEQ	1000ULL
 #define S8K_CTX_LAST_SEQ	(S8K_CTX_FIRST_SEQ + S8K_CTX_RECORDS - 1)
 
+struct s8k_page {
+	u8 data[S8K_PAGE_SIZE];
+	u8 oob[S8K_OOB_SIZE];
+};
+
 struct s8k_fixture {
+	struct kunit *test;
 	struct apple_ppn provider;
 	struct apple_ppn_ops ops;
 	struct apple_sftl_context_record ctx[S8K_CTX_RECORDS];
+	struct s8k_page *written[2][256];
+	unsigned int programs;
+	unsigned int fail_program, fail_from, tear_program, corrupt_program_readback;
+	bool uncertain_program;
+	unsigned int erases;
+	unsigned int last_erased_block;
 };
 
 static int s8k_vfl_read(unsigned int lane, unsigned int page,
@@ -4606,7 +5664,66 @@ static int s8k_read_page(void *priv, unsigned int bus, unsigned int cau,
 			}
 			*status = 0x40;
 		}
+		return 0;
 	}
+	if ((block == S8K_CAND_A || block == S8K_CAND_B) && !lane && page < 256) {
+		struct s8k_page *p = f->written[block - S8K_CAND_A][page];
+
+		if (p) {
+			memcpy(data, p->data, S8K_PAGE_SIZE);
+			memcpy(oob, p->oob, S8K_OOB_SIZE);
+			if (f->corrupt_program_readback) {
+				data[0] ^= 1;
+				f->corrupt_program_readback--;
+			}
+			*status = 0x40;
+		}
+	}
+	return 0;
+}
+
+static int s8k_program_page(void *priv, unsigned int bus, unsigned int cau,
+			    unsigned int block, unsigned int page,
+			    const u8 *data, const u8 *oob)
+{
+	struct s8k_fixture *f = priv;
+	unsigned int lane = cau * 2 + bus;
+	struct s8k_page *p;
+	bool failure;
+
+	if ((block != S8K_CAND_A && block != S8K_CAND_B) || lane || page >= 256)
+		return -EINVAL;
+	if (f->written[block - S8K_CAND_A][page])
+		return -EEXIST;
+	f->programs++;
+	failure = f->fail_program && f->programs == f->fail_program;
+	if ((failure && !f->uncertain_program) ||
+	    (f->fail_from && f->programs >= f->fail_from))
+		return -EIO;
+	p = kunit_kmalloc(f->test, sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	memcpy(p->data, data, S8K_PAGE_SIZE);
+	memcpy(p->oob, oob, S8K_OOB_SIZE);
+	f->written[block - S8K_CAND_A][page] = p;
+	if (f->programs == f->tear_program) {
+		p->oob[S8K_OOB_SIZE - 1] ^= 1;
+		return -EIO;
+	}
+	return failure ? -EIO : 0;
+}
+
+static int s8k_erase_block(void *priv, unsigned int bus, unsigned int cau,
+			   unsigned int block)
+{
+	struct s8k_fixture *f = priv;
+	unsigned int lane = cau * 2 + bus;
+
+	if ((block != S8K_CAND_A && block != S8K_CAND_B) || lane)
+		return -EINVAL;
+	memset(f->written[block - S8K_CAND_A], 0, sizeof(f->written[0]));
+	f->erases++;
+	f->last_erased_block = block;
 	return 0;
 }
 
@@ -4617,6 +5734,7 @@ static struct s8k_fixture *s8k_fixture_init(struct kunit *test)
 
 	if (!f)
 		return NULL;
+	f->test = test;
 	apple_sftl_test_native_prefix_64gb_8k(f->ctx);
 	/* Mark context blocks 802, 830 as SFTL_CONTEXT (7), candidates 10 & 11 as CLEAN_FREE (1). */
 	f->ctx[4 + S8K_CTX_BLOCK / 512].data[(S8K_CTX_BLOCK % 512) * 8] = 7;
@@ -4642,6 +5760,7 @@ static struct s8k_fixture *s8k_fixture_init(struct kunit *test)
 	put_unaligned_le32(TEST_LOGICAL_PAGES, f->ctx[24].data + 12);
 
 	f->ops.read_page = s8k_read_page;
+	f->ops.program_page = s8k_program_page;
 	f->provider = (struct apple_ppn) {
 		.ops = &f->ops, .priv = f,
 		.buses = 2, .caus = 8, .blocks = 2064, .pages = 256,
@@ -4650,25 +5769,292 @@ static struct s8k_fixture *s8k_fixture_init(struct kunit *test)
 	return f;
 }
 
-static void sftl_test_64gb_8k_load(struct kunit *test)
+static void sftl_test_64gb_8k_load_and_write(struct kunit *test)
 {
 	struct s8k_fixture *f = s8k_fixture_init(test);
 	struct apple_sftl *sftl = NULL;
 	struct apple_sftl_info info;
-	u8 *wbuf = kunit_kzalloc(test, S8K_PAGE_SIZE, GFP_KERNEL);
+	u8 *wbuf = kunit_kmalloc(test, S8K_PAGE_SIZE, GFP_KERNEL);
+	u8 *rbuf = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	KUNIT_ASSERT_NOT_NULL(test, wbuf);
+	KUNIT_ASSERT_NOT_NULL(test, rbuf);
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
 	KUNIT_EXPECT_EQ(test, info.lpp, (u8)2);
+	KUNIT_EXPECT_TRUE(test, info.fenced_write);
 	KUNIT_EXPECT_EQ(test, info.disk_pages, 15625000U);
 	KUNIT_EXPECT_EQ(test, info.sequence, S8K_CTX_LAST_SEQ);
-	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
 
-	/* More chunks than a page holds are invalid; a page's worth is read-only. */
+	memset(wbuf, 0x3c, APPLE_SFTL_CHUNK);
+	memset(wbuf + APPLE_SFTL_CHUNK, 0x5a, APPLE_SFTL_CHUNK);
 	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 100, wbuf, 3), -EINVAL);
-	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 100, wbuf, 2), -EROFS);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 100, wbuf, 1), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 101, wbuf, 2), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, 2U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 100, rbuf), 0);
+	KUNIT_EXPECT_MEMEQ(test, rbuf, wbuf, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 102, rbuf), 0);
+	KUNIT_EXPECT_MEMEQ(test, rbuf, wbuf + APPLE_SFTL_CHUNK, APPLE_SFTL_CHUNK);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.sequence, S8K_CTX_LAST_SEQ + 4);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 100, rbuf), 0);
+	KUNIT_EXPECT_MEMEQ(test, rbuf, wbuf, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 101, rbuf), 0);
+	KUNIT_EXPECT_MEMEQ(test, rbuf, wbuf, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 102, rbuf), 0);
+	KUNIT_EXPECT_MEMEQ(test, rbuf, wbuf + APPLE_SFTL_CHUNK, APPLE_SFTL_CHUNK);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_64gb_8k_close_and_reload(struct kunit *test)
+{
+	struct s8k_fixture *f;
+	struct apple_sftl *sftl = NULL;
+	u8 *wbuf, *rbuf;
+	u32 p;
+
+	f = s8k_fixture_init(test);
+	wbuf = kunit_kmalloc(test, S8K_PAGE_SIZE, GFP_KERNEL);
+	rbuf = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, wbuf);
+	KUNIT_ASSERT_NOT_NULL(test, rbuf);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+
+	/* One active lane holds 240 data pages followed by 16 footer pages. */
+	for (p = 0; p < 240; p++) {
+		memset(wbuf, p, APPLE_SFTL_CHUNK);
+		memset(wbuf + APPLE_SFTL_CHUNK, p ^ 0x55, APPLE_SFTL_CHUNK);
+		KUNIT_ASSERT_EQ(test,
+				apple_sftl_write(sftl, 200 + p * S8K_LPP,
+						 wbuf, S8K_LPP), 0);
+	}
+	KUNIT_EXPECT_EQ(test, f->programs, 256U);
+	KUNIT_ASSERT_NOT_NULL(test, f->written[0][255]);
+	KUNIT_EXPECT_EQ(test, f->written[0][255]->oob[0], (u8)0x1c);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(f->written[0][255]->oob + 12), 32);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	for (p = 0; p < 240; p += 37) {
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 200 + p * S8K_LPP, rbuf), 0);
+		KUNIT_EXPECT_EQ(test, rbuf[0], (u8)p);
+		KUNIT_ASSERT_EQ(test,
+				apple_sftl_read(sftl, 200 + p * S8K_LPP + 1,
+						rbuf), 0);
+		KUNIT_EXPECT_EQ(test, rbuf[0], (u8)(p ^ 0x55));
+	}
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_64gb_8k_seal_partial_block(struct kunit *test)
+{
+	struct s8k_fixture *f = s8k_fixture_init(test);
+	struct apple_sftl_checkpoint *checkpoint = NULL;
+	struct apple_sftl_snapshot *snapshot = NULL;
+	struct apple_sftl_info info;
+	struct apple_sftl *sftl = NULL;
+	u8 *wbuf = kunit_kmalloc(test, S8K_PAGE_SIZE, GFP_KERNEL);
+	u8 *rbuf = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	u32 block = S8K_CTX_SPARE;
+	unsigned int chunk, programs;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, wbuf);
+	KUNIT_ASSERT_NOT_NULL(test, rbuf);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, 0U);
+	memset(wbuf, 0x3c, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 100, wbuf, 1), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_flush(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, 1U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, 256U);
+	programs = f->programs;
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+	KUNIT_ASSERT_NOT_NULL(test, f->written[0][1]);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    memchr_inv(f->written[0][1]->data, 0xff, S8K_PAGE_SIZE), NULL);
+	for (chunk = 0; chunk < S8K_LPP; chunk++) {
+		const u8 *meta = f->written[0][1]->oob + chunk * 16;
+
+		KUNIT_EXPECT_EQ(test, meta[0], (u8)1);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(meta + 8), TEST_PAD);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le64(meta) >> 16,
+				S8K_CTX_LAST_SEQ + 3 + chunk);
+	}
+	KUNIT_ASSERT_NOT_NULL(test, f->written[0][240]);
+	KUNIT_EXPECT_EQ(test, f->written[0][240]->oob[0], (u8)0x1c);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->written[0][240]->oob + 8), 480U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(f->written[0][240]->oob + 12), (u16)32);
+
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.sequence, S8K_CTX_LAST_SEQ + 480);
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, 8U * 1024 * 1024, &snapshot), 0);
+	KUNIT_ASSERT_EQ(test,
+			apple_sftl_checkpoint_build(snapshot, &block, 1, S8K_STRIDE,
+						    &checkpoint), 0);
+	KUNIT_EXPECT_EQ(test, checkpoint->first_sequence, info.sequence + 1);
+	KUNIT_EXPECT_GT(test, checkpoint->sequence, checkpoint->first_sequence);
+	apple_sftl_checkpoint_free(checkpoint);
+	apple_sftl_snapshot_free(snapshot);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.sequence, S8K_CTX_LAST_SEQ + 480);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 100, rbuf), 0);
+	KUNIT_EXPECT_MEMEQ(test, rbuf, wbuf, APPLE_SFTL_CHUNK);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_64gb_8k_trim_replay(struct kunit *test)
+{
+	struct s8k_fixture *f = s8k_fixture_init(test);
+	struct apple_sftl_info info;
+	struct apple_sftl *sftl = NULL;
+	u8 *data = kunit_kmalloc(test, S8K_PAGE_SIZE, GFP_KERNEL);
+	u8 *readback = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, readback);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_trim(sftl, 100, 1), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, 0U);
+	memset(data, 0x61, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 100, data, 1), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, S8K_CAND_A));
+	KUNIT_ASSERT_EQ(test, apple_sftl_trim(sftl, 100, 1), 0);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_block_has_live_mapping(sftl, S8K_CAND_A));
+	KUNIT_ASSERT_NOT_NULL(test, f->written[0][1]);
+	KUNIT_EXPECT_EQ(test, f->written[0][1]->oob[0], (u8)2);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->written[0][1]->oob + 8), TEST_TRIM);
+	KUNIT_EXPECT_EQ(test, f->written[0][1]->oob[APPLE_SFTL_META], (u8)1);
+	KUNIT_EXPECT_EQ(test,
+			get_unaligned_le32(f->written[0][1]->oob + APPLE_SFTL_META + 8),
+			TEST_PAD);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 100, readback), 0);
+	sftl_test_expect_fill(test, readback, 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+	/* Close the lpp=2 trim block and recover its record through the BTOC. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 100, readback), 0);
+	sftl_test_expect_fill(test, readback, 0);
+	memset(data, 0x72, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 100, data, 1), 0);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 100, readback), 0);
+	KUNIT_EXPECT_MEMEQ(test, readback, data, APPLE_SFTL_CHUNK);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_64gb_8k_trim_program_outcomes(struct kunit *test)
+{
+	static const struct {
+		bool landed, torn, corrupt_readback;
+		u32 programs;
+	} cases[] = {
+		{ false, false, false, 4 },
+		{ true, false, false, 2 },
+		{ false, true, false, 4 },
+		{ false, false, true, 2 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct s8k_fixture *f = s8k_fixture_init(test);
+		struct apple_sftl_info info;
+		struct apple_sftl *sftl = NULL;
+		u8 *data = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+		memset(data, 0x30 + i, APPLE_SFTL_CHUNK);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 100, data, 1), 0);
+		if (cases[i].torn)
+			f->tear_program = 2;
+		else if (!cases[i].corrupt_readback)
+			f->fail_program = 2;
+		f->uncertain_program = cases[i].landed;
+		if (cases[i].landed)
+			f->fail_from = 3;
+		f->corrupt_program_readback = cases[i].corrupt_readback;
+		KUNIT_ASSERT_EQ(test, apple_sftl_trim(sftl, 100, 1), 0);
+		KUNIT_EXPECT_EQ(test, f->programs, cases[i].programs);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 100, data), 0);
+		sftl_test_expect_fill(test, data, 0);
+		apple_sftl_free(sftl);
+
+		sftl = NULL;
+		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 100, data), 0);
+		sftl_test_expect_fill(test, data, 0);
+		apple_sftl_free(sftl);
+	}
+}
+
+static void sftl_test_64gb_8k_program_failure_evacuate(struct kunit *test)
+{
+	struct s8k_fixture *f;
+	struct apple_sftl *sftl = NULL;
+	u8 *wbuf, *rbuf;
+
+	f = s8k_fixture_init(test);
+	wbuf = kunit_kmalloc(test, S8K_PAGE_SIZE, GFP_KERNEL);
+	rbuf = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, wbuf);
+	KUNIT_ASSERT_NOT_NULL(test, rbuf);
+	f->fail_program = 2;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+
+	memset(wbuf, 0x11, APPLE_SFTL_CHUNK);
+	memset(wbuf + APPLE_SFTL_CHUNK, 0x22, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 500, wbuf, S8K_LPP), 0);
+	memset(wbuf, 0x33, APPLE_SFTL_CHUNK);
+	memset(wbuf + APPLE_SFTL_CHUNK, 0x44, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 502, wbuf, S8K_LPP), 0);
+	KUNIT_ASSERT_NOT_NULL(test, f->written[1][0]);
+	KUNIT_ASSERT_NOT_NULL(test, f->written[1][1]);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 500, rbuf), 0);
+	KUNIT_EXPECT_EQ(test, rbuf[0], (u8)0x11);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 501, rbuf), 0);
+	KUNIT_EXPECT_EQ(test, rbuf[0], (u8)0x22);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 502, rbuf), 0);
+	KUNIT_EXPECT_EQ(test, rbuf[0], (u8)0x33);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 503, rbuf), 0);
+	KUNIT_EXPECT_EQ(test, rbuf[0], (u8)0x44);
 	apple_sftl_free(sftl);
 }
 
@@ -4722,12 +6108,1279 @@ static void sftl_test_n42_repeated_sequence(struct kunit *test)
 	f->open_repeat = true;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
-	KUNIT_EXPECT_TRUE(test, info.read_only);
+	/* The repeated records are 12H321's own; the blank bank is too. */
+	KUNIT_EXPECT_FALSE(test, info.read_only);
 	KUNIT_EXPECT_EQ(test, info.journal_sequence, last + 3);
 	t16_expect_page(test, sftl, T16_OPEN_LBA, 'r', T16_OPEN_LBA);
 	t16_expect_page(test, sftl, T16_OPEN_LBA + 3, 'r', T16_OPEN_LBA + 3);
 	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
 	t16_expect_page(test, sftl, 0, 'o', 0);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * The iPhone 5 layout is written: a page goes to a blank block, the session
+ * closes the block with padding and a 16-chunk summary, the summary's last
+ * page carries the 12H321 trailer, and a fresh load finds the page again.
+ */
+static void sftl_test_n42_write_close_reload(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data, *raw;
+	unsigned int i, found = 0;
+	u64 last;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->legacy = true;
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	f->ops.program_page = t16_program_page;
+	last = t16_last(f);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_TRUE(test, info.fenced_write);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, last);
+
+	memset(data, 'w', 4096);
+	put_unaligned_le32(T16_NEXT_LBA + 500, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, T16_NEXT_LBA + 500, data, 1), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	for (i = 0; i < ARRAY_SIZE(f->store); i++)
+		if (f->store[i])
+			KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, t16_vfree, f->store[i]), 0);
+	KUNIT_EXPECT_GT(test, f->programs, 4U);
+
+	/* The block's last page, lane 3 page 255, is the summary's trailer. */
+	for (i = 0; i < ARRAY_SIZE(f->store); i++) {
+		if (!f->store[i] || !test_bit(3 * T16_PAGES + T16_PAGES - 1, t16_stored_bits(f, i)))
+			continue;
+		raw = f->store[i] + (3 * T16_PAGES + T16_PAGES - 1) * T16_RAW + APPLE_PPN_PAGE_SIZE;
+		KUNIT_EXPECT_EQ(test, raw[0], 0x1c);
+		KUNIT_EXPECT_EQ(test, raw[1], 16 * 2);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le16(raw + 12), 16U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le16(raw + 14), 0xffffU);
+		found++;
+	}
+	KUNIT_EXPECT_EQ(test, found, 1U);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_GT(test, info.journal_sequence, last);
+	t16_expect_page(test, sftl, T16_NEXT_LBA + 500, 'w', T16_NEXT_LBA + 500);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * 12H321 formats one VFL bank and leaves the other blank until its first
+ * wrap. On the iPhone 5 a blank bank is whole; a bank written on some
+ * copies only, or a blank bank on another layout, still degrades the VFL.
+ */
+static void sftl_test_n42_blank_vfl_bank(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl_vfl_source source;
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_vfl_source(sftl, &source), -EROFS);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	f->legacy = true;
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	f->ops.program_page = t16_program_page;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_vfl_source(sftl, &source), 0);
+	KUNIT_EXPECT_EQ(test, source.group, 0);
+	KUNIT_EXPECT_EQ(test, source.page, T16_LANES + 1);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	f->vfl_partial = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_vfl_source(sftl, &source), -EROFS);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.read_only);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * 12H321 leaves the iPhone 5 with few or no clean-free blocks. A write
+ * there erases a blank dirty-free block and reloads; with only dirty-free
+ * blocks whose first page is programmed on one lane, nothing is erased and
+ * the write gets -ENOSPC.
+ */
+static void sftl_test_n42_reuse_blank_dirty(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data;
+	unsigned int i;
+	u32 block;
+	u64 last;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	/* A context with role records: every free block is dirty-free (9).
+	 * The next block's first page carries the summary's sequences.
+	 */
+	f->next_block = true;
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	f->ops.program_page = t16_program_page;
+	f->ops.erase_block = t16_erase_block;
+	last = t16_last(f);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_TRUE(test, info.blank_reuse);
+	KUNIT_EXPECT_EQ(test, info.free_clean, 0U);
+	KUNIT_EXPECT_GT(test, info.free_dirty, 1000U);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, last);
+
+	memset(data, 'd', 4096);
+	put_unaligned_le32(T16_NEXT_LBA + 700, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, T16_NEXT_LBA + 700, data, 1), 0);
+	KUNIT_EXPECT_EQ(test, f->erases, T16_LANES);
+	block = f->last_erased;
+	KUNIT_EXPECT_NE(test, block, 0U);
+	KUNIT_EXPECT_NE(test, block, T16_CONTEXT);
+	KUNIT_EXPECT_NE(test, block, T16_OLD);
+	KUNIT_EXPECT_NE(test, block, T16_NEW);
+	KUNIT_EXPECT_NE(test, block, T16_NEXT);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	for (i = 0; i < ARRAY_SIZE(f->store); i++)
+		if (f->store[i])
+			KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, t16_vfree, f->store[i]), 0);
+	KUNIT_EXPECT_TRUE(test, (f->store[0] && f->store_block[0] == block) ||
+				(f->store[1] && f->store_block[1] == block));
+
+	/* The saved role still says 9; the block's own pages carry the data. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_GT(test, info.journal_sequence, last);
+	t16_expect_page(test, sftl, T16_NEXT_LBA + 700, 'd', T16_NEXT_LBA + 700);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_n42_reuse_dirty_not_blank(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	f->ops.program_page = t16_program_page;
+	f->ops.erase_block = t16_erase_block;
+	f->next_block = true;
+	f->dirty_ring = true;
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.free_clean, 0U);
+	/* The load reads lane 0 of each head; the claim reads the whole ring. */
+	KUNIT_EXPECT_GT(test, info.free_dirty, 1000U);
+	memset(data, 'x', 4096);
+	put_unaligned_le32(T16_NEXT_LBA + 700, data);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, T16_NEXT_LBA + 700, data, 1), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, f->erases, 0U);
+	KUNIT_EXPECT_EQ(test, f->programs, 0U);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * One-site saves on the iPhone 5 (12H321). The writer uses the layout's
+ * own checkpoint policy, as apple-sftl-block installs it.
+ */
+#define N42_FILL_FIRST		100U
+#define N42_FILL_BLOCKS		6U	/* one lane each: 1008 data slots */
+#define N42_FILL_LBA		100000U
+#define N42_FILL_SET		600U	/* LBAs every round rewrites */
+#define N42_SITE_RECORDS	56U	/* 24 tables and 32 range records */
+
+static void t16_sparse_free(void *data)
+{
+	struct t16_fixture *f = data;
+	u32 i, n = f->blocks * T16_LANES * T16_PAGES;
+
+	for (i = 0; i < n; i++)
+		kfree(f->sparse[i]);
+	kvfree(f->sparse);
+}
+
+static struct t16_fixture *t16_n42_writer(struct kunit *test, u16 fill_first, u16 fill_count)
+{
+	struct t16_fixture *f = t16_fixture(test);
+
+	if (!f)
+		return NULL;
+	f->next_block = true;
+	f->stats = true;
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	f->ops.program_page = t16_program_page;
+	f->ops.erase_block = t16_erase_block;
+	f->fill_first = fill_first;
+	f->fill_count = fill_count;
+	f->sparse = kvcalloc(f->blocks * T16_LANES * T16_PAGES, sizeof(*f->sparse), GFP_KERNEL);
+	if (!f->sparse || kunit_add_action_or_reset(test, t16_sparse_free, f))
+		return NULL;
+	return f;
+}
+
+static int t16_load_saving(struct t16_fixture *f, struct apple_sftl **out)
+{
+	int ret = apple_sftl_load(&f->provider, out);
+
+	if (!ret)
+		apple_sftl_set_checkpoint_ops(*out, apple_sftl_layout_checkpoint_ops(*out), NULL);
+	return ret;
+}
+
+static void t16_round_page(u8 *data, u32 lba, u32 round)
+{
+	memset(data, 'a' + round % 26, 4096);
+	put_unaligned_le32(lba, data);
+	put_unaligned_le32(round, data + 8);
+}
+
+static int t16_write_round(struct apple_sftl *sftl, u8 *data, u32 round)
+{
+	u32 lba, i;
+	int ret;
+
+	for (lba = 0; lba < N42_FILL_SET; lba += 4) {
+		for (i = 0; i < 4; i++)
+			t16_round_page(data + i * 4096, N42_FILL_LBA + lba + i, round);
+		ret = apple_sftl_write(sftl, N42_FILL_LBA + lba, data, 4);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* Every page of the set holds the given round; iOS's own data is intact. */
+static void t16_expect_round(struct kunit *test, struct apple_sftl *sftl, u8 *data, u32 round,
+			     bool new_moved)
+{
+	u32 lba, bad = 0;
+
+	for (lba = 0; lba < N42_FILL_SET; lba++) {
+		if (apple_sftl_read(sftl, N42_FILL_LBA + lba, data) ||
+		    get_unaligned_le32(data) != N42_FILL_LBA + lba ||
+		    get_unaligned_le32(data + 8) != round || data[4095] != 'a' + round % 26)
+			bad++;
+	}
+	KUNIT_EXPECT_EQ(test, bad, 0U);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, 1023, 'o' + 1023 % 7, 1023);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, new_moved ? 'N' : 'n', T16_NEW_LBA + 3);
+	t16_expect_page(test, sftl, T16_NEXT_LBA + 2, 'x', T16_NEXT_LBA + 2);
+}
+
+static bool t16_page_blank(struct t16_fixture *f, u32 block, unsigned int lane,
+			   unsigned int page, u8 *raw)
+{
+	u8 status;
+
+	f->ops.read_page(f, lane & 1, lane >> 1, block, page, false, raw,
+			 raw + APPLE_PPN_PAGE_SIZE, &status);
+	return !memchr_inv(raw, 0xff, T16_RAW);
+}
+
+/* Blocks whose first page starts a context generation. */
+static u32 t16_context_heads(struct t16_fixture *f, u8 *raw, u32 *last)
+{
+	u32 block, heads = 0;
+	u8 status;
+
+	for (block = 1; block < f->subblocks; block++) {
+		f->ops.read_page(f, 0, 0, block, 0, false, raw, raw + APPLE_PPN_PAGE_SIZE, &status);
+		if (raw[APPLE_PPN_PAGE_SIZE] == 0x1f && raw[APPLE_PPN_PAGE_SIZE + 1] == 1) {
+			heads++;
+			*last = block;
+		}
+	}
+	return heads;
+}
+
+/*
+ * What 12H321's boot (s_cxt_boot 0x80dd1dd8, s_cxt_load 0x80dd0814) checks
+ * in the selected save: one name, the site itself, the superblock count as
+ * the base page's last word, no programmed block saved clean, and one
+ * context generation on the media.
+ */
+static void t16_expect_save(struct kunit *test, struct t16_fixture *f, struct apple_sftl *sftl,
+			    u32 *site_out)
+{
+	struct apple_sftl_snapshot *snap = NULL;
+	u8 *raw = kunit_kmalloc(test, T16_RAW, GFP_KERNEL);
+	u32 site, block, lane, last = 0, clean_programmed = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, SZ_16M, &snap), 0);
+	KUNIT_ASSERT_GE(test, snap->nr_opaque, 24U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(snap->opaque[0].data), 1U);
+	site = get_unaligned_le32(snap->opaque[0].data + 4);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(snap->opaque[3].data + 4096 - 4), N42_SUBBLOCKS);
+	for (block = 1; block < N42_SUBBLOCKS; block++) {
+		const u8 *entry = snap->opaque[8 + block / 512].data + block % 512 * 8;
+
+		if (block == site)
+			KUNIT_EXPECT_EQ(test, entry[0], 7);
+		if (entry[0] != 1)
+			continue;
+		for (lane = 0; lane < T16_LANES; lane++)
+			if (!t16_page_blank(f, block, lane, 0, raw))
+				clean_programmed++;
+	}
+	KUNIT_EXPECT_EQ(test, clean_programmed, 0U);
+	KUNIT_EXPECT_EQ(test, t16_context_heads(f, raw, &last), 1U);
+	KUNIT_EXPECT_EQ(test, last, site);
+	apple_sftl_snapshot_free(snap);
+	if (site_out)
+		*site_out = site;
+}
+
+/*
+ * Write four times the free space through six one-lane blocks. Only saves
+ * that retire what the map left behind, and the reclaim of those blocks,
+ * keep the writer going. Among them is a block iOS closed after its save,
+ * with a TRIM, pads and records of an older user epoch than its summary
+ * says: once overwritten it retires with its summary's flags and comes
+ * back like the writer's own. Seal, reload and read every page; then fill
+ * again so the padded block the seal closed is retired and reclaimed too.
+ */
+static void sftl_test_n42_checkpoint_fill(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	u32 rounds = 4 * N42_FILL_BLOCKS * 1008 / N42_FILL_SET + 1, round, pad, saves;
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->closed_trim = true;
+	f->new_epoch_zero = true;
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_ASSERT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.free_dirty, N42_FILL_BLOCKS);
+	for (round = 0; round < T16_NEW_RUN; round++) {
+		memset(data, 'N', 4096);
+		put_unaligned_le32(T16_NEW_LBA + round, data);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, T16_NEW_LBA + round, data, 1), 0);
+	}
+	for (round = 0; round < rounds; round++)
+		KUNIT_ASSERT_EQ(test, t16_write_round(sftl, data, round), 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(T16_NEW, f->wiped));
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GE(test, info.saves, 2U);
+	KUNIT_EXPECT_GT(test, info.reclaimed, 2 * N42_FILL_BLOCKS);
+	t16_expect_round(test, sftl, data, rounds - 1, true);
+	saves = info.saves;
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.saves, saves + 1);
+	pad = f->pad_block;
+	KUNIT_EXPECT_TRUE(test, pad == T16_NEW || pad >= N42_FILL_FIRST);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	/* The next boot starts at the seal's save: nothing to replay. */
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, info.checkpoint_sequence);
+	KUNIT_EXPECT_EQ(test, info.sequence, info.checkpoint_sequence);
+	t16_expect_round(test, sftl, data, rounds - 1, true);
+	t16_expect_save(test, f, sftl, NULL);
+
+	bitmap_zero(f->erased_since, T16_BLOCKS);
+	for (round = rounds; round < 2 * rounds; round++)
+		KUNIT_ASSERT_EQ(test, t16_write_round(sftl, data, round), 0);
+	/* Pads below the save change nothing: the padded block came back. */
+	KUNIT_EXPECT_TRUE(test, test_bit(pad, f->erased_since));
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, info.checkpoint_sequence);
+	t16_expect_round(test, sftl, data, 2 * rounds - 1, true);
+	t16_expect_save(test, f, sftl, NULL);
+	apple_sftl_free(sftl);
+}
+
+#define N42_GC_LBA		200000U
+#define N42_GC_SET		3024U	/* three one-lane blocks */
+#define N42_GC_ROUNDS		6U
+
+/* The set once, as round 0: one LBA in four stays cold from then on. */
+static int t16_gc_fill(struct apple_sftl *sftl, u8 *data)
+{
+	u32 g, i;
+	int ret;
+
+	for (g = 0; g < N42_GC_SET; g += 4) {
+		for (i = 0; i < 4; i++)
+			t16_round_page(data + i * 4096, N42_GC_LBA + g + i, 0);
+		ret = apple_sftl_write(sftl, N42_GC_LBA + g, data, 4);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* Rewrite the three hot LBAs of every group from 'from' on; *at is where it stopped. */
+static int t16_gc_hot(struct apple_sftl *sftl, u8 *data, u32 round, u32 from, u32 *at)
+{
+	u32 g, i;
+	int ret;
+
+	for (g = from; g < N42_GC_SET; g += 4) {
+		for (i = 1; i < 4; i++)
+			t16_round_page(data + (i - 1) * 4096, N42_GC_LBA + g + i, round);
+		ret = apple_sftl_write(sftl, N42_GC_LBA + g + 1, data, 3);
+		if (ret) {
+			*at = g;
+			return ret;
+		}
+	}
+	*at = N42_GC_SET;
+	return 0;
+}
+
+/*
+ * Cold LBAs hold round 0. A hot LBA holds round + 1 in the groups before
+ * 'upto', round after it, and either in the group of a request cut short.
+ * iOS's own data is intact.
+ */
+static void t16_gc_expect(struct kunit *test, struct apple_sftl *sftl, u8 *data, u32 round,
+			  u32 upto, u32 cut)
+{
+	u32 off, bad = 0;
+
+	for (off = 0; off < N42_GC_SET; off++) {
+		u32 group = off & ~3U, want = off % 4 ? (group < upto ? round + 1 : round) : 0, got;
+
+		if (apple_sftl_read(sftl, N42_GC_LBA + off, data) ||
+		    get_unaligned_le32(data) != N42_GC_LBA + off) {
+			bad++;
+			continue;
+		}
+		got = get_unaligned_le32(data + 8);
+		if ((got != want && !(off % 4 && group == cut && got == round + 1)) ||
+		    data[4095] != 'a' + got % 26)
+			bad++;
+	}
+	KUNIT_EXPECT_EQ(test, bad, 0U);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, 1023, 'o' + 1023 % 7, 1023);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	t16_expect_page(test, sftl, T16_NEXT_LBA + 2, 'x', T16_NEXT_LBA + 2);
+}
+
+/*
+ * Fragmented fill: one LBA in four of the set is written once and never
+ * again, so every block written in the first pass keeps live pages for
+ * good, and iOS's blocks keep theirs. Rewriting the other three, round
+ * after round, through five one-lane blocks fits only if compaction moves
+ * the cold pages out (iOS's partly live blocks among them) and a save
+ * retires the victims. Seal, reload and read every page.
+ */
+static void sftl_test_n42_gc_fragmented(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 round, at;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, t16_gc_fill(sftl, data), 0);
+	for (round = 1; round <= N42_GC_ROUNDS; round++)
+		KUNIT_ASSERT_EQ(test, t16_gc_hot(sftl, data, round, 0, &at), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GE(test, info.gc_victims, 3U);
+	KUNIT_EXPECT_GE(test, info.gc_moved, N42_GC_SET / 4);
+	KUNIT_EXPECT_GE(test, info.saves, 2U);
+	/* The block iOS closed after its save was compacted and came back. */
+	KUNIT_EXPECT_TRUE(test, test_bit(T16_NEW, f->wiped));
+	/* The fixture saves iOS's old block with flags its summary does not
+	 * have, so its reclaim would refuse it: compaction leaves it alone.
+	 */
+	KUNIT_EXPECT_FALSE(test, test_bit(T16_OLD, f->wiped));
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	t16_gc_expect(test, sftl, data, N42_GC_ROUNDS - 1, N42_GC_SET, U32_MAX);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, info.checkpoint_sequence);
+	t16_gc_expect(test, sftl, data, N42_GC_ROUNDS - 1, N42_GC_SET, U32_MAX);
+	t16_expect_save(test, f, sftl, NULL);
+	/* The reloaded writer compacts as well. */
+	for (round = N42_GC_ROUNDS + 1; round <= N42_GC_ROUNDS + 2; round++)
+		KUNIT_ASSERT_EQ(test, t16_gc_hot(sftl, data, round, 0, &at), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GT(test, info.gc_victims, 0U);
+	t16_gc_expect(test, sftl, data, N42_GC_ROUNDS + 1, N42_GC_SET, U32_MAX);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * Power is cut while compaction copies cold pages: the copies made so far
+ * replay over the originals, the victim is still whole, and the medium
+ * loads writable with every acknowledged write. The writer then carries
+ * on, compacts again, saves and reloads.
+ */
+static void sftl_test_n42_gc_cut_copy(struct kunit *test)
+{
+	/* The landing the cut leaves open is not appended to again, so this
+	 * medium has the blocks a reserve keeps for that.
+	 */
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS + 3);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 round, at = 0;
+	int ret = 0;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, t16_gc_fill(sftl, data), 0);
+	/* From here on only compaction programs cold LBAs. */
+	f->cut_lba = N42_GC_LBA;
+	f->cut_pages = 10;
+	for (round = 1; round <= N42_GC_ROUNDS && !ret; round++)
+		ret = t16_gc_hot(sftl, data, round, 0, &at);
+	KUNIT_ASSERT_TRUE(test, f->cut_hit);
+	KUNIT_ASSERT_NE(test, ret, 0);
+	round--;
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	f->cut_hit = false;
+	f->cut_pages = 0;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_ASSERT_FALSE(test, info.read_only);
+	t16_gc_expect(test, sftl, data, round - 1, at, at);
+	/* Finish the round cut short, and two more. */
+	KUNIT_ASSERT_EQ(test, t16_gc_hot(sftl, data, round, at, &at), 0);
+	for (round++; round <= N42_GC_ROUNDS + 2; round++)
+		KUNIT_ASSERT_EQ(test, t16_gc_hot(sftl, data, round, 0, &at), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GT(test, info.gc_victims, 0U);
+	KUNIT_EXPECT_GT(test, info.saves, 0U);
+	t16_gc_expect(test, sftl, data, round - 2, N42_GC_SET, U32_MAX);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	t16_gc_expect(test, sftl, data, round - 2, N42_GC_SET, U32_MAX);
+	t16_expect_save(test, f, sftl, NULL);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * Power is cut after a compaction finished and before the save that would
+ * retire its victim: nothing was erased, both copies of the moved pages
+ * are on the media, and the newer ones win on replay.
+ */
+static void sftl_test_n42_gc_cut_save(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 round = 1, g, i, erases;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, t16_gc_fill(sftl, data), 0);
+	/* Write until the first compaction has moved its victim. */
+	for (g = 0; g < N42_GC_SET; g += 4) {
+		for (i = 1; i < 4; i++)
+			t16_round_page(data + (i - 1) * 4096, N42_GC_LBA + g + i, round);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, N42_GC_LBA + g + 1, data, 3), 0);
+		apple_sftl_get_info(sftl, &info);
+		if (info.gc_victims)
+			break;
+	}
+	KUNIT_ASSERT_LT(test, g, N42_GC_SET);
+	erases = f->erases;
+	/* No seal: power goes now. */
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_EXPECT_EQ(test, f->erases, erases);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_ASSERT_FALSE(test, info.read_only);
+	t16_gc_expect(test, sftl, data, 0, g + 4, U32_MAX);
+	/* The next boundary saves, retires the victim and reclaims it. */
+	KUNIT_ASSERT_EQ(test, t16_gc_hot(sftl, data, round, g + 4, &g), 0);
+	for (round++; round <= 3; round++)
+		KUNIT_ASSERT_EQ(test, t16_gc_hot(sftl, data, round, 0, &g), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GT(test, info.saves, 0U);
+	KUNIT_EXPECT_GT(test, info.reclaimed, 0U);
+	t16_gc_expect(test, sftl, data, 2, N42_GC_SET, U32_MAX);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	t16_gc_expect(test, sftl, data, 2, N42_GC_SET, U32_MAX);
+	t16_expect_save(test, f, sftl, NULL);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * TRIM, then fill: a discarded set frees its blocks with no page moved.
+ * The set fills three of the five one-lane blocks; a TRIM of it lands in
+ * the fourth. A second set as large fits only once a save, which covers
+ * the TRIM, has retired the trimmed blocks. Replay of the TRIM before any
+ * save, and the block it starts, behave like data.
+ */
+static void sftl_test_n42_trim_fill(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 off, bad, at, block, filled = 0, back = 0;
+	DECLARE_BITMAP(set_blocks, T16_BLOCKS) = {};
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.native_trim);
+	KUNIT_ASSERT_EQ(test, t16_gc_fill(sftl, data), 0);
+	/* The blocks the set filled. */
+	for (block = N42_FILL_FIRST; block < N42_FILL_FIRST + N42_FILL_BLOCKS; block++)
+		if (f->sparse[t16_sparse_index(block, 0, 0)]) {
+			__set_bit(block, set_blocks);
+			filled++;
+		}
+	KUNIT_EXPECT_EQ(test, filled, 3U);
+	bitmap_zero(f->erased_since, T16_BLOCKS);
+	KUNIT_ASSERT_EQ(test, apple_sftl_trim(sftl, N42_GC_LBA, N42_GC_SET), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, N42_GC_LBA + 5, data), 0);
+	KUNIT_EXPECT_FALSE(test, memchr_inv(data, 0, 4096));
+	/* Power goes before any save: replay applies the TRIM. */
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_ASSERT_FALSE(test, info.read_only);
+	for (off = 0, bad = 0; off < N42_GC_SET; off++)
+		if (apple_sftl_read(sftl, N42_GC_LBA + off, data) || memchr_inv(data, 0, 4096))
+			bad++;
+	KUNIT_EXPECT_EQ(test, bad, 0U);
+	/* A second set: four LBAs a page, round 1, from the set's end on. */
+	for (off = 0; off < N42_GC_SET; off += 4) {
+		for (at = 0; at < 4; at++)
+			t16_round_page(data + at * 4096, N42_GC_LBA + N42_GC_SET + off + at, 1);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, N42_GC_LBA + N42_GC_SET + off, data, 4),
+				0);
+	}
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GT(test, info.saves, 0U);
+	KUNIT_EXPECT_GE(test, info.reclaimed, 3U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	/* Every block the trimmed set filled came back with no page moved:
+	 * erased and reused, or saved retired (9) with no valid page.
+	 */
+	{
+		struct apple_sftl_snapshot *snap = NULL;
+
+		KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, SZ_16M, &snap), 0);
+		for_each_set_bit(block, set_blocks, T16_BLOCKS) {
+			const u8 *entry = snap->opaque[8 + block / 512].data + block % 512 * 8;
+
+			back += test_bit(block, f->erased_since) ||
+				(entry[0] == 9 && !get_unaligned_le16(entry + 2));
+		}
+		apple_sftl_snapshot_free(snap);
+	}
+	KUNIT_EXPECT_EQ(test, back, filled);
+	KUNIT_EXPECT_GE(test, bitmap_weight(f->erased_since, T16_BLOCKS), 2U);
+	for (off = 0, bad = 0; off < N42_GC_SET; off++) {
+		if (apple_sftl_read(sftl, N42_GC_LBA + off, data) || memchr_inv(data, 0, 4096))
+			bad++;
+		if (apple_sftl_read(sftl, N42_GC_LBA + N42_GC_SET + off, data) ||
+		    get_unaligned_le32(data) != N42_GC_LBA + N42_GC_SET + off ||
+		    get_unaligned_le32(data + 8) != 1)
+			bad++;
+	}
+	KUNIT_EXPECT_EQ(test, bad, 0U);
+	t16_expect_save(test, f, sftl, NULL);
+	apple_sftl_free(sftl);
+}
+
+static u64 t16_saved_stat(struct kunit *test, struct apple_sftl *sftl, u32 id)
+{
+	struct apple_sftl_snapshot *snap = NULL;
+	u64 value;
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, SZ_16M, &snap), 0);
+	value = get_unaligned_le64(snap->opaque[4].data + 4 + (id - 1) * 16 + 8);
+	apple_sftl_snapshot_free(snap);
+	return value;
+}
+
+/*
+ * The save a one-site writer would publish is built once at load, reading
+ * only, and nothing is programmed. 12H321's stat 9 is a cache refreshed
+ * after host writes and trims, not at its save: a save that flushed queued
+ * trims carries a stat 9 above the table's sum, one that drained the write
+ * streams first one below it. Both save, with the live total and the block
+ * counts as 12H321 would sample them after Linux's last write. A stat 9 no
+ * valid total can reach is refused, and the write stays in the journal.
+ */
+static void sftl_test_n42_check_save(struct kunit *test)
+{
+	static const s64 skews[] = { 0, 264, -300 };
+	struct t16_fixture *f = t16_n42_writer(test, 0, 0);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 programs, i;
+	u64 live = 0;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	programs = f->programs;
+	KUNIT_EXPECT_EQ(test, apple_sftl_check_save(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+	KUNIT_EXPECT_EQ(test, f->erases, 0U);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	for (i = 0; i < ARRAY_SIZE(skews); i++) {
+		struct t16_fixture *g = t16_n42_writer(test, 0, 0);
+		u64 free_blocks, data_blocks, context, reserved;
+
+		KUNIT_ASSERT_NOT_NULL(test, g);
+		g->stat9_skew = skews[i];
+		KUNIT_ASSERT_EQ(test, t16_load_saving(g, &sftl), 0);
+		programs = g->programs;
+		KUNIT_EXPECT_EQ(test, apple_sftl_check_save(sftl), 0);
+		KUNIT_EXPECT_EQ(test, g->programs, programs);
+		memset(data, 'a' + i, 4096);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60000, data, 1), 0);
+		KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), 0);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ(test, info.saves, 1U);
+		apple_sftl_free(sftl);
+		sftl = NULL;
+		KUNIT_ASSERT_EQ(test, t16_load_saving(g, &sftl), 0);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ(test, info.journal_sequence, info.checkpoint_sequence);
+		KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, 60000, data), 0);
+		KUNIT_EXPECT_EQ(test, data[17], 'a' + i);
+		t16_expect_page(test, sftl, 0, 'o', 0);
+		t16_expect_page(test, sftl, 1023, 'o' + 1023 % 7, 1023);
+		/* The live total, whatever the cache said: the same in every run. */
+		if (!i)
+			live = t16_saved_stat(test, sftl, 9);
+		KUNIT_EXPECT_GT(test, live, 1024ULL);
+		KUNIT_EXPECT_EQ(test, t16_saved_stat(test, sftl, 9), live);
+		free_blocks = t16_saved_stat(test, sftl, 10);
+		data_blocks = t16_saved_stat(test, sftl, 11);
+		context = t16_saved_stat(test, sftl, 12);
+		reserved = t16_saved_stat(test, sftl, 13);
+		KUNIT_EXPECT_EQ(test, context, 1ULL);
+		KUNIT_EXPECT_GE(test, reserved, 1ULL);
+		KUNIT_EXPECT_GE(test, data_blocks, 1ULL);
+		KUNIT_EXPECT_EQ(test, free_blocks + data_blocks + context + reserved, (u64)g->subblocks);
+		/* The reloaded save checks out in turn. */
+		KUNIT_EXPECT_EQ(test, apple_sftl_check_save(sftl), 0);
+		apple_sftl_free(sftl);
+		sftl = NULL;
+	}
+
+	/* No valid total reaches past the logical pages: not a cache 12H321 writes. */
+	f->stat9_skew = APPLE_SFTL_16GB_LOGICAL_PAGES;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	programs = f->programs;
+	KUNIT_EXPECT_EQ(test, apple_sftl_check_save(sftl), -EBADMSG);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+	memset(data, 'c', 4096);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60000, data, 1), 0);
+	/* The seal pads and closes, then its save is refused: the journal stays. */
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.saves, 0U);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, 60000, data), 0);
+	KUNIT_EXPECT_EQ(test, data[17], 'c');
+	apple_sftl_free(sftl);
+}
+
+/*
+ * A seal saves into a second site and erases the first, as 12H321's save
+ * does. A plain reload takes the new generation with nothing to replay; the
+ * table types iOS's own post-save blocks from their pages.
+ */
+static void sftl_test_n42_checkpoint_reload(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, 0, 0);
+	struct apple_sftl_snapshot *snap = NULL;
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u64 before;
+	u32 site, lba;
+	u8 *data, *raw;
+	const u8 *entry;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	raw = kunit_kmalloc(test, T16_RAW, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	before = info.checkpoint_sequence;
+	for (lba = 0; lba < 64; lba += 4) {
+		u32 i;
+
+		for (i = 0; i < 4; i++)
+			t16_round_page(data + i * 4096, 50000 + lba + i, 1);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 50000 + lba, data, 4), 0);
+	}
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.saves, 1U);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	/* The old site is erased, not left for iOS to erase. */
+	KUNIT_EXPECT_TRUE(test, t16_page_blank(f, T16_CONTEXT, 0, 0, raw));
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_GT(test, info.checkpoint_sequence, before);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, info.checkpoint_sequence);
+	KUNIT_EXPECT_EQ(test, info.sequence, info.checkpoint_sequence);
+	t16_expect_save(test, f, sftl, &site);
+	KUNIT_EXPECT_NE(test, site, T16_CONTEXT);
+	for (lba = 0; lba < 64; lba++) {
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 50000 + lba, data), 0);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(data), 50000 + lba);
+	}
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	t16_expect_page(test, sftl, T16_NEXT_LBA + 2, 'x', T16_NEXT_LBA + 2);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, SZ_16M, &snap), 0);
+	/* The previous site stays 7, as 12H321 serializes it mid-save. */
+	entry = snap->opaque[8].data + T16_CONTEXT * 8;
+	KUNIT_EXPECT_EQ(test, entry[0], 7);
+	/* iOS's closed block keeps its role, flags and valid count. */
+	entry = snap->opaque[8].data + T16_OLD * 8;
+	KUNIT_EXPECT_EQ(test, entry[0], 3);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(entry + 2), 1024);
+	/* Closed after iOS's save and listed free: closed now, its summary's flags. */
+	entry = snap->opaque[8].data + T16_NEW * 8;
+	KUNIT_EXPECT_EQ(test, entry[0], 3);
+	KUNIT_EXPECT_EQ(test, entry[1], T16_SUMMARY << 1);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(entry + 2), T16_NEW_RUN);
+	/* Open, with no summary yet. */
+	entry = snap->opaque[8].data + T16_NEXT * 8;
+	KUNIT_EXPECT_EQ(test, entry[0], 3);
+	KUNIT_EXPECT_EQ(test, entry[1], 0);
+	apple_sftl_snapshot_free(snap);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * Power is cut three pages into a save. 12H321 fails that generation ("tree
+ * not fully loaded"), loads the previous one and erases the cut site; so
+ * does this loader, which stays writable. Then a save completes.
+ */
+static void sftl_test_n42_checkpoint_torn(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, 0, 0);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 lba, torn = 0, heads;
+	u64 before;
+	u8 *data, *raw;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	raw = kunit_kmalloc(test, T16_RAW, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	before = info.checkpoint_sequence;
+	for (lba = 0; lba < 64; lba += 4) {
+		u32 i;
+
+		for (i = 0; i < 4; i++)
+			t16_round_page(data + i * 4096, 60000 + lba + i, 2);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60000 + lba, data, 4), 0);
+	}
+	f->cut_context = 3;
+	f->context_programs = 0;
+	KUNIT_EXPECT_NE(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	f->cut_context = 0;
+	heads = t16_context_heads(f, raw, &torn);
+	KUNIT_EXPECT_EQ(test, heads, 2U);
+	KUNIT_ASSERT_NE(test, torn, T16_CONTEXT);
+
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.checkpoint_sequence, before);
+	for (lba = 0; lba < 64; lba++) {
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 60000 + lba, data), 0);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(data), 60000 + lba);
+	}
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	/* The first write erases the cut site before anything else, and takes
+	 * the sequence after the last data, as 12H321 resumes.
+	 */
+	t16_round_page(data, 60100, 3);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60100, data, 1), 0);
+	KUNIT_EXPECT_TRUE(test, t16_page_blank(f, torn, 0, 0, raw));
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	/* No seal: the journal alone must replay without a gap. */
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, info.sequence);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 60100, data), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(data + 8), 3U);
+	t16_round_page(data, 60101, 3);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60101, data, 1), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_GT(test, info.checkpoint_sequence, before);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, info.checkpoint_sequence);
+	t16_expect_save(test, f, sftl, NULL);
+	for (lba = 0; lba < 64; lba++) {
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 60000 + lba, data), 0);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(data), 60000 + lba);
+	}
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 60100, data), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(data + 8), 3U);
+	apple_sftl_free(sftl);
+}
+
+/* A full load of the media agrees with the writer: map, sequences, context. */
+static void t16_expect_full_load(struct kunit *test, struct t16_fixture *f,
+				 struct apple_sftl *sftl)
+{
+	struct apple_sftl_snapshot *live = NULL, *loaded = NULL;
+	struct apple_sftl_info a, b;
+	struct apple_sftl *full = NULL;
+	u32 i, differ = 0;
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &full), 0);
+	apple_sftl_get_info(sftl, &a);
+	apple_sftl_get_info(full, &b);
+	KUNIT_EXPECT_FALSE(test, b.read_only);
+	KUNIT_EXPECT_EQ(test, a.checkpoint_sequence, b.checkpoint_sequence);
+	KUNIT_EXPECT_EQ(test, a.sequence, b.sequence);
+	KUNIT_EXPECT_EQ(test, a.journal_sequence, b.journal_sequence);
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, SZ_16M, &live), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(full, SZ_16M, &loaded), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_maps_equal(live, loaded));
+	KUNIT_ASSERT_EQ(test, live->nr_opaque, loaded->nr_opaque);
+	for (i = 0; i < live->nr_opaque; i++)
+		if (memcmp(&live->opaque[i], &loaded->opaque[i], sizeof(live->opaque[i])))
+			differ++;
+	KUNIT_EXPECT_EQ(test, differ, 0U);
+	apple_sftl_snapshot_free(live);
+	apple_sftl_snapshot_free(loaded);
+	apple_sftl_free(full);
+}
+
+/*
+ * A save checks the media with a targeted reload: the new generation's pages
+ * and the base heads are read again and decoded by the load's own code, but
+ * not every block's head or the pages the writer proved blank. A full load
+ * agrees with the writer after every save and reclaim, and a seal costs a
+ * fraction of one full load (it cost a stage plus two full loads).
+ */
+static void sftl_test_n42_checkpoint_targeted(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 round, saves = 0, seal_reads, load_reads;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	for (round = 0; round < 24; round++) {
+		KUNIT_ASSERT_EQ(test, t16_write_round(sftl, data, round), 0);
+		apple_sftl_get_info(sftl, &info);
+		if (info.saves == saves)
+			continue;
+		saves = info.saves;
+		t16_expect_full_load(test, f, sftl);
+	}
+	KUNIT_EXPECT_GE(test, saves, 2U);
+	KUNIT_EXPECT_GT(test, info.reclaimed, 0U);
+	f->reads = 0;
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	seal_reads = f->reads;
+	t16_expect_full_load(test, f, sftl);
+	t16_expect_round(test, sftl, data, 23, false);
+	t16_expect_save(test, f, sftl, NULL);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	f->reads = 0;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	load_reads = f->reads;
+	kunit_info(test, "seal: %u page reads; one full load: %u\n", seal_reads, load_reads);
+	KUNIT_EXPECT_LT(test, seal_reads, load_reads);
+	t16_expect_round(test, sftl, data, 23, false);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * A page of the new generation changes after the stage read it back. The
+ * targeted check and the full load after it both see the media's map, which
+ * is not the writer's: the save fails, the writer stops, and the previous
+ * site is not erased.
+ */
+static void sftl_test_n42_checkpoint_disturbed(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, 0, 0);
+	struct apple_sftl *sftl = NULL;
+	u32 lba, last = 0, i;
+	u8 *data, *raw;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	raw = kunit_kmalloc(test, T16_RAW, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	for (lba = 0; lba < 64; lba += 4) {
+		for (i = 0; i < 4; i++)
+			t16_round_page(data + i * 4096, 60000 + lba + i, 2);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60000 + lba, data, 4), 0);
+	}
+	f->corrupt_range = true;
+	f->range_index = U32_MAX;
+	bitmap_zero(f->erased_since, T16_BLOCKS);
+	KUNIT_EXPECT_NE(test, apple_sftl_seal(sftl), 0);
+	KUNIT_EXPECT_NE(test, f->range_index, U32_MAX);
+	KUNIT_EXPECT_GE(test, f->range_reads, 2U);
+	/* Both generations are on the media; the old site was never erased. */
+	KUNIT_EXPECT_EQ(test, t16_context_heads(f, raw, &last), 2U);
+	KUNIT_EXPECT_FALSE(test, test_bit(T16_CONTEXT, f->erased_since));
+	KUNIT_EXPECT_TRUE(test, test_bit(T16_CONTEXT, f->wiped) == false);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 60100, data, 1), -EIO);
+	apple_sftl_free(sftl);
+}
+
+/* Two loads of the same media agree: map, sequences and context. */
+static void t16_expect_same(struct kunit *test, struct apple_sftl *a, struct apple_sftl *b)
+{
+	struct apple_sftl_snapshot *x = NULL, *y = NULL;
+	struct apple_sftl_info i, j;
+	u32 k, differ = 0;
+
+	apple_sftl_get_info(a, &i);
+	apple_sftl_get_info(b, &j);
+	KUNIT_EXPECT_EQ(test, i.read_only, j.read_only);
+	KUNIT_EXPECT_EQ(test, i.checkpoint_sequence, j.checkpoint_sequence);
+	KUNIT_EXPECT_EQ(test, i.sequence, j.sequence);
+	KUNIT_EXPECT_EQ(test, i.journal_sequence, j.journal_sequence);
+	KUNIT_EXPECT_EQ(test, i.free_clean, j.free_clean);
+	KUNIT_EXPECT_EQ(test, i.free_dirty, j.free_dirty);
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(a, SZ_16M, &x), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(b, SZ_16M, &y), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_maps_equal(x, y));
+	KUNIT_ASSERT_EQ(test, x->nr_opaque, y->nr_opaque);
+	for (k = 0; k < x->nr_opaque; k++)
+		if (memcmp(&x->opaque[k], &y->opaque[k], sizeof(x->opaque[k])))
+			differ++;
+	KUNIT_EXPECT_EQ(test, differ, 0U);
+	apple_sftl_snapshot_free(x);
+	apple_sftl_snapshot_free(y);
+}
+
+/*
+ * With read_pages and erase_lanes the writer fills, saves and reclaims as
+ * with single pages, and loads read their heads and scans in batches. A
+ * load through batches equals a load page by page, also when rows come back
+ * bad (read again singly) or whole commands fail (every page read singly).
+ */
+static void sftl_test_n42_batched_reads(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	struct apple_sftl *sftl = NULL, *single = NULL, *batched = NULL;
+	struct apple_sftl_info info;
+	u32 round, reads, batched_reads;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->ops.read_pages = t16_read_pages;
+	f->ops.erase_lanes = t16_erase_lanes;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	KUNIT_EXPECT_GT(test, f->batches, 0U);
+	for (round = 0; round < 16; round++)
+		KUNIT_ASSERT_EQ(test, t16_write_round(sftl, data, round), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GE(test, info.saves, 1U);
+	KUNIT_EXPECT_GT(test, info.reclaimed, 0U);
+	KUNIT_EXPECT_GT(test, f->lane_erases, 0U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	t16_expect_round(test, sftl, data, 15, false);
+	apple_sftl_free(sftl);
+
+	/* The same media page by page, then in batches. */
+	f->ops.read_pages = NULL;
+	f->reads = 0;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &single), 0);
+	reads = f->reads;
+	f->ops.read_pages = t16_read_pages;
+	f->reads = 0;
+	f->batches = 0;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &batched), 0);
+	batched_reads = f->reads;
+	kunit_info(test, "load: %u single reads; batched: %u single reads and %u commands\n",
+		   reads, batched_reads, f->batches);
+	/* Only the VFL scan, in the SLC view, still reads page by page. */
+	KUNIT_EXPECT_LT(test, batched_reads, reads / 2);
+	t16_expect_same(test, single, batched);
+	t16_expect_round(test, batched, data, 15, false);
+	apple_sftl_free(batched);
+	batched = NULL;
+
+	f->bad_row = true;
+	f->batch_rows = 0;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &batched), 0);
+	t16_expect_same(test, single, batched);
+	t16_expect_round(test, batched, data, 15, false);
+	apple_sftl_free(batched);
+	batched = NULL;
+
+	f->bad_row = false;
+	f->batch_fail = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &batched), 0);
+	t16_expect_same(test, single, batched);
+	t16_expect_round(test, batched, data, 15, false);
+	apple_sftl_free(batched);
+	apple_sftl_free(single);
+}
+
+static void sftl_test_64gb_8k_reuse_blank_dirty(struct kunit *test)
+{
+	struct s8k_fixture *f;
+	struct apple_sftl *sftl = NULL;
+	u8 *wbuf, *rbuf;
+
+	f = s8k_fixture_init(test);
+	wbuf = kunit_kmalloc(test, S8K_PAGE_SIZE, GFP_KERNEL);
+	rbuf = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, wbuf);
+	KUNIT_ASSERT_NOT_NULL(test, rbuf);
+	/* Keep block 10 CLEAN_FREE (1) and mark block 11 blank DIRTY_FREE (9) with wear 5. */
+	f->ctx[4].data[S8K_CAND_B * 8] = 9;
+	put_unaligned_le16(5, f->ctx[4].data + S8K_CAND_B * 8 + 6);
+	f->ops.erase_block = s8k_erase_block;
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	memset(wbuf, 0xa5, 4096);
+	memset(wbuf + 4096, 0x5a, 4096);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 700, wbuf, 2), 0);
+	/* Blank DIRTY_FREE block 11 must be erased & used, leaving CLEAN_FREE block 10 untouched. */
+	KUNIT_EXPECT_EQ(test, f->erases, 1U);
+	KUNIT_EXPECT_EQ(test, f->last_erased_block, S8K_CAND_B);
+	KUNIT_EXPECT_NULL(test, f->written[0][0]);
+	KUNIT_ASSERT_NOT_NULL(test, f->written[1][0]);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 700, rbuf), 0);
+	KUNIT_EXPECT_EQ(test, rbuf[0], (u8)0xa5);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 701, rbuf), 0);
+	KUNIT_EXPECT_EQ(test, rbuf[0], (u8)0x5a);
 	apple_sftl_free(sftl);
 }
 
@@ -4742,6 +7395,11 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_live_refs_checkpoint_adoption),
 	KUNIT_CASE(sftl_test_gc_native_finish_failure),
 	KUNIT_CASE(sftl_test_gc_native_spare_reuse),
+	KUNIT_CASE(sftl_test_gc_through_block_device),
+	KUNIT_CASE(sftl_test_block_requires_erase_and_policy),
+	KUNIT_CASE(sftl_test_block_fence_table_update),
+	KUNIT_CASE(sftl_test_block_fence_keeps_ios),
+	KUNIT_CASE(sftl_test_block_session_end),
 	KUNIT_CASE(sftl_test_gc_native_event_stats),
 	KUNIT_CASE(sftl_test_gc_native_stats_failure),
 	KUNIT_CASE(sftl_test_gc_native_reservations),
@@ -4759,6 +7417,13 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_gc_erase_failure),
 	KUNIT_CASE(sftl_test_append_replay_open),
 	KUNIT_CASE(sftl_test_append_replay_closed),
+	KUNIT_CASE(sftl_test_seal_partial_block),
+	KUNIT_CASE(sftl_test_seal_program_failures),
+	KUNIT_CASE(sftl_test_seal_torn_footer_stops_writer),
+	KUNIT_CASE(sftl_test_seal_sequence_limit),
+	KUNIT_CASE(sftl_test_trim_replay_overwrite_and_pinning),
+	KUNIT_CASE(sftl_test_trim_program_outcomes),
+	KUNIT_CASE(sftl_test_trim_pin_expires_at_checkpoint),
 	KUNIT_CASE(sftl_test_append_replay_full_lanes),
 	KUNIT_CASE(sftl_test_append_failure_gives_up_block),
 	KUNIT_CASE(sftl_test_append_failure_moves_live_pages),
@@ -4810,9 +7475,30 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_trim_flag1),
 	KUNIT_CASE(sftl_test_16gb_closed_trim_flag1),
 	KUNIT_CASE(sftl_test_16gb_hidden_tail),
-	KUNIT_CASE(sftl_test_64gb_8k_load),
+	KUNIT_CASE(sftl_test_64gb_8k_load_and_write),
+	KUNIT_CASE(sftl_test_64gb_8k_close_and_reload),
+	KUNIT_CASE(sftl_test_64gb_8k_seal_partial_block),
+	KUNIT_CASE(sftl_test_64gb_8k_trim_replay),
+	KUNIT_CASE(sftl_test_64gb_8k_trim_program_outcomes),
+	KUNIT_CASE(sftl_test_64gb_8k_program_failure_evacuate),
 	KUNIT_CASE(sftl_test_live_refs_8k_map),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
+	KUNIT_CASE(sftl_test_n42_write_close_reload),
+	KUNIT_CASE(sftl_test_n42_blank_vfl_bank),
+	KUNIT_CASE(sftl_test_n42_reuse_blank_dirty),
+	KUNIT_CASE(sftl_test_n42_reuse_dirty_not_blank),
+	KUNIT_CASE(sftl_test_n42_check_save),
+	KUNIT_CASE(sftl_test_n42_checkpoint_reload),
+	KUNIT_CASE(sftl_test_n42_checkpoint_torn),
+	KUNIT_CASE_SLOW(sftl_test_n42_checkpoint_fill),
+	KUNIT_CASE_SLOW(sftl_test_n42_checkpoint_targeted),
+	KUNIT_CASE(sftl_test_n42_checkpoint_disturbed),
+	KUNIT_CASE_SLOW(sftl_test_n42_batched_reads),
+	KUNIT_CASE_SLOW(sftl_test_n42_gc_fragmented),
+	KUNIT_CASE_SLOW(sftl_test_n42_gc_cut_copy),
+	KUNIT_CASE_SLOW(sftl_test_n42_gc_cut_save),
+	KUNIT_CASE_SLOW(sftl_test_n42_trim_fill),
+	KUNIT_CASE(sftl_test_64gb_8k_reuse_blank_dirty),
 	{}
 };
 
