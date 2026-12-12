@@ -265,6 +265,32 @@ static const struct regulator_desc apple_adelyn_touch_core = {
 };
 
 /*
+ * Adelyn Mesa supplies: 19H422's _setLDO table at 0xfffffff005940310
+ * maps pmuL(0x30c) and pmuL(0x30e) to these enable-only LDO switches.
+ */
+static const struct regulator_desc apple_adelyn_mesa_3v0 = {
+	.name = "adelyn-mesa-3v0",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x315,
+	.enable_mask = 0x01,
+	.enable_val = 0x01,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_adelyn_mesa_1v8 = {
+	.name = "adelyn-mesa-1v8",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x317,
+	.enable_mask = 0x01,
+	.enable_val = 0x01,
+	.disable_val = 0,
+};
+
+/*
  * Antigua (D2255, iPhone 6s): the cameras' rails, enable-only like the
  * Adelyn's. The 6s's ADT names cam_avdd_ldo pmuL(0x208), LDO index 8, and
  * cam0_ldo pmuL(0x215), LDO index 21; iOS 19H422's LDO table (see below)
@@ -690,6 +716,14 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,adelyn-touch-core-regulator",
 		.data = &apple_adelyn_touch_core,
+	},
+	{
+		.compatible = "apple,adelyn-mesa-3v0-regulator",
+		.data = &apple_adelyn_mesa_3v0,
+	},
+	{
+		.compatible = "apple,adelyn-mesa-1v8-regulator",
+		.data = &apple_adelyn_mesa_1v8,
 	},
 	{
 		.compatible = "apple,antigua-cam-avdd-regulator",

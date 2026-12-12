@@ -141,7 +141,29 @@ int ipc_imem_sys_devlink_read(struct iosm_devlink *ipc_devlink, u8 *data,
  * @count:		Number of data bytes to write
  * Return:		0 on success and failure value on error
  */
+int ipc_imem_sys_devlink_send_cmd(struct iosm_devlink *ipc_devlink,
+				  unsigned char *buf, int count,
+				  unsigned int timeout_ms);
+int ipc_imem_sys_devlink_send_cmd_pad(struct iosm_devlink *ipc_devlink,
+				      unsigned char *buf, int count,
+				      int pad, unsigned int timeout_ms);
+int ipc_imem_sys_devlink_send_cmd_coherent(struct iosm_devlink *ipc_devlink,
+					   unsigned char *buf, int count,
+					   unsigned int timeout_ms);
+int ipc_imem_sys_devlink_send_cmd_sticky(struct iosm_devlink *ipc_devlink,
+					 unsigned char *buf, int count,
+					 unsigned int timeout_ms);
+int ipc_imem_sys_devlink_send_cmd_td8(struct iosm_devlink *ipc_devlink,
+				      unsigned char *buf, int count,
+				      unsigned int timeout_ms);
+int ipc_imem_sys_devlink_send_cmd_repeat(struct iosm_devlink *ipc_devlink,
+					 unsigned char *buf, int count,
+					 unsigned int timeout_ms);
+
 int ipc_imem_sys_devlink_write(struct iosm_devlink *ipc_devlink,
 			       unsigned char *buf, int count);
+
+int ipc_imem_sys_devlink_write_nowait(struct iosm_devlink *ipc_devlink,
+				      unsigned char *buf, int count);
 
 #endif

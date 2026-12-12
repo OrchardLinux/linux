@@ -74,6 +74,15 @@ config APPLE_AOP_SMC
 
 	  Say 'y' or 'm' here if you have an A12-based iPad or iPhone.
 
+config APPLE_AOP_TURTLE
+	tristate "Apple AOP Turtle force-sensor calibration"
+	depends on APPLE_AOP_T8010 && OF
+	help
+	  Pass the bootloader's factory calibration to the iPhone 7 AOP's
+	  Turtle force-sensor service, used by its solid-state Home button.
+
+	  Say 'y' or 'm' here if you have an iPhone 7.
+
 config APPLE_MESA
 	tristate "Apple Mesa (Touch ID) sensor"
 	depends on SPI && OF && REGULATOR
@@ -84,6 +93,19 @@ config APPLE_MESA
 	  the sensor answers and then switches its supplies off.
 
 	  Say 'y' or 'm' here if you have an iPhone 8 Plus.
+
+config APPLE_SEP
+	tristate "Apple SEP generic-transfer client (skeleton)"
+	depends on APPLE_MAILBOX
+	depends on ARCH_APPLE || COMPILE_TEST
+	help
+	  Client for the Secure Enclave Processor mailbox on the A10
+	  (t8010). Implements the AppleSEPGenericTransfer wire
+	  (gt_packet_t plus sequence-matched doorbell) used to fetch
+	  sensor firmware. This is a skeleton: it claims the mailbox
+	  and DMA windows but starts no SEP traffic.
+
+	  Say 'y' or 'm' here if you have an A10-based iPhone.
 
 config APPLE_MCC_T8020
 	bool "Apple A12 memory controller system level cache"

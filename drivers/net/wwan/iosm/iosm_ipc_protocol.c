@@ -102,7 +102,7 @@ int ipc_protocol_msg_send(struct iosm_protocol *ipc_protocol,
 					 NULL, 0, true);
 		dev_err(ipc_protocol->dev, "msg timeout");
 		ipc_uevent_send(ipc_protocol->pcie->dev, UEVENT_MDM_TIMEOUT);
-		break;
+		return -ETIMEDOUT;
 	default:
 		/* We got a response in time; check completion status: */
 		if (response.status != IPC_MEM_MSG_CS_SUCCESS) {

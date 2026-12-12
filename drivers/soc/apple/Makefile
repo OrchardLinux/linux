@@ -19,11 +19,17 @@ obj-$(CONFIG_APPLE_AOP_T8010) += apple-aop.o
 obj-$(CONFIG_APPLE_MESA) += apple-mesa.o
 apple-aop-y := aop.o
 
+obj-$(CONFIG_APPLE_SEP) += apple-sep.o
+apple-sep-y := sep.o
+
 obj-$(CONFIG_APPLE_AOP_SPUAPP) += apple-aop-spuapp.o
 apple-aop-spuapp-y := aop-spuapp.o
 
 obj-$(CONFIG_APPLE_AOP_SMC) += apple-aop-smc.o
 apple-aop-smc-y := aop-smc.o
+
+obj-$(CONFIG_APPLE_AOP_TURTLE) += apple-aop-turtle.o
+apple-aop-turtle-y := aop-turtle.o
 
 obj-$(CONFIG_APPLE_PMP_T8015_V1) += pmp_t8015_v1.o
 obj-$(CONFIG_APPLE_SIO) += apple-sio.o

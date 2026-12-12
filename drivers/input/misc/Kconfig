@@ -13,6 +13,16 @@ menuconfig INPUT_MISC
 
 if INPUT_MISC
 
+config INPUT_APPLE_AOP_BUTTON
+	tristate "Apple AOP Home button"
+	depends on APPLE_AOP_T8010 && OF
+	help
+	  Report the iPhone 7's solid-state Home button through the Always-On
+	  Processor's button service. This does not provide fingerprint matching.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called apple-aop-button.
+
 config INPUT_APPLE_J120_COVER
 	tristate "Apple J120 magnetic cover switch"
 	depends on OF && MFD_SIMPLE_MFD_I2C
