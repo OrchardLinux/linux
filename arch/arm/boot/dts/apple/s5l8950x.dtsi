@@ -95,6 +95,7 @@
 			reg = <0x0>;
 			enable-method = "apple,pmgr-core";
 			operating-points-v2 = <&cpu_opp_table>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -184,6 +185,18 @@
 			compatible = "apple,s5l8950x-pmgr", "apple,s5l8940x-pmgr", "syscon";
 			reg = <0xf100000 0x7000>;
 			status = "disabled";
+		};
+
+		/*
+		 * The die temperature banks and the SCC thermometers; the
+		 * SCC's calibration and results are read through PMGR.
+		 */
+		die_temp: thermal-sensor@f10c000 {
+			compatible = "apple,s5l8950x-thermal";
+			reg = <0xf10c000 0x1000>;
+			interrupts = <170>, <171>;
+			apple,pmgr = <&pmgr>;
+			#thermal-sensor-cells = <1>;
 		};
 
 		/*
@@ -500,6 +513,48 @@
 		};
 
 		/*
+		 * The H.264 decoder's power states (ADT pmgr device-clocks):
+		 * HPERF-NRT (id 0x08, index 0x05, ps 0x0b) is the parent of
+		 * VDEC (id 0x49, index 0x32, ps 0x0c), and also of VXE,
+		 * scaler0/1, jpeg0/1 and dart-nrt, which Linux does not drive.
+		 * The vxd node's power gate 0x49 only checks that ps 0x0c is
+		 * on (S5L8950XIO 0x80daef38); its clock gate turns it on to
+		 * level 0xf.  VDEC-FAST (0x4a) has no ps.
+		 */
+		hperf_nrt_ps: hperf-nrt-ps@f10102c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10102c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "hperf_nrt_ps";
+			status = "disabled";
+		};
+
+		vdec_ps: vdec-ps@f101030 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101030 0x4>;
+			clocks = <&hperf_nrt_ps>;
+			clock-output-names = "vdec_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * The VXD390 H.264 decoder (ADT /arm-io/vxd, "vxd,s5l8950x",
+		 * vxd-version 3, IRQ 50, h264-playback-level 0x29): an MSVDX
+		 * core running Apple's FSA firmware, behind its own GART.
+		 */
+		vxd: video-decoder@8100000 {
+			compatible = "apple,s5l8950x-vxd";
+			reg = <0x8100000 0x100000>;
+			interrupts = <50>;
+			clocks = <&hperf_nrt_ps>, <&vdec_ps>;
+			clock-names = "hperf_nrt", "vdec";
+			firmware-name = "apple/vxd390-fsa.bin";
+			status = "disabled";
+		};
+
+		/*
 		 * The GPU's two power states, GFX_SYS then GFX: ADT pmgr
 		 * device-clocks entry 0x2f, "GFX" (id 0x40, the sgx node's
 		 * clock-gates <0x40 0x41>), lists ps indices 0x09 and 0x0a,
@@ -582,6 +637,19 @@
 			clock-frequency = <100000>;
 			interrupts = <19>;
 			clocks = <&i2c1_ps>;
+			clock-names = "i2c";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/* I2C2 (ADT /arm-io/i2c2, irq 20). */
+		i2c2: i2c@3400000 {
+			compatible = "apple,s5l8940x-i2c";
+			reg = <0x3400000 0x1000>;
+			clock-frequency = <100000>;
+			interrupts = <20>;
+			clocks = <&i2c2_ps>;
 			clock-names = "i2c";
 			#address-cells = <1>;
 			#size-cells = <0>;

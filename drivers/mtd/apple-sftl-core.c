@@ -776,13 +776,20 @@ static int sftl_read_address(struct apple_sftl *sftl, u32 address,
  * block layer, the context decode, a snapshot) read the page once. Checks
  * that read a page again to see what the media holds now never use this;
  * every program, erase and provider read clears the cache.
+ * read_cache_hits/read_cache_misses count the pages it served and read.
  */
+static ulong read_cache_hits, read_cache_misses;
+module_param(read_cache_hits, ulong, 0444);
+module_param(read_cache_misses, ulong, 0444);
+
 static int sftl_read_cached(struct apple_sftl *sftl, u32 address, unsigned int *chunk)
 {
 	if (address / sftl->lpp == sftl->cached_page && address < sftl_provider(sftl)) {
 		*chunk = address % sftl->lpp;
+		read_cache_hits++;
 		return 0;
 	}
+	read_cache_misses++;
 	return sftl_read_address(sftl, address, chunk);
 }
 

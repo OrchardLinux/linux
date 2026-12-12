@@ -445,12 +445,14 @@ static void h2fmi_ppn13_64gb_test(struct kunit *test)
 /* The values iBEC 12H321 programs for an FMI page transfer. */
 static void h2fmi_cdma_test(struct kunit *test)
 {
-	__le32 cmds[16];
+	__le32 cmds[CDMA_CMD_BYTES / sizeof(__le32)];
 	u32 v = 0;
 
 	/* dma_execute_cmd: request << 16, 4-byte words 0x8, burst 32 0x50, TX bit 1 */
 	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(0, 4, 32, false, &v), 0);
 	KUNIT_EXPECT_EQ(test, v, 0x58U);
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 32, false, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x20058U);
 	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 1, false, &v), 0);
 	KUNIT_EXPECT_EQ(test, v, 0x20008U);
 	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 32, true, &v), 0);
@@ -459,6 +461,7 @@ static void h2fmi_cdma_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v, 0x10030U);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 3, 32, false, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 4, 3, false, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 4, 64, false, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0x40, 4, 32, false, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, CDMA_CSR_START, 0x0b1c0009U);
 
@@ -489,6 +492,7 @@ static void h2fmi_cdma_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v, 0x40001U);
 	KUNIT_EXPECT_EQ(test, h2fmi_data_size(0, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_data_size(62, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_data_size(1026, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_data_size(1028, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_data_size(256 * 1024, &v), -EINVAL);
 }

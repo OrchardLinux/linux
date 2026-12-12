@@ -17,3 +17,5 @@ config VIDEO_APPLE_H4ISP
 	  YUYV frames.  Two V4L2 capture devices, one a camera.  Needs the
 	  ISP's firmware (apple/h4isp-firmware.bin, the same on both) and
 	  the sensors' set-files from iOS.
+
+source "drivers/media/platform/apple/vxd/Kconfig"

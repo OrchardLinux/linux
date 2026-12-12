@@ -12,6 +12,7 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	/*
@@ -92,6 +93,69 @@
 			gpios = <&gpio 4 1>;
 			linux,code = <113>;	/* KEY_MUTE */
 			debounce-interval = <50>;
+		};
+	};
+
+	pmu-hwmon {
+		compatible = "iio-hwmon";
+		io-channels = <&pmu_adc 0x02>, <&pmu_adc 0x08>, <&pmu_adc 0x0a>,
+			      <&pmu_adc 0x0b>, <&pmu_adc 0x0c>, <&pmu_adc 0x0d>,
+			      <&pmu_adc 0x0e>;
+	};
+
+	thermal-zones {
+		die0-thermal {
+			polling-delay = <250>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&die_temp 0>;
+
+			trips {
+				die0_limit: cpu-limit {
+					temperature = <103000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&die0_limit>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		die1-thermal {
+			polling-delay = <250>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&die_temp 3>;
+
+			trips {
+				die1_limit: cpu-limit {
+					temperature = <103000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&die1_limit>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
 		};
 	};
 };
@@ -268,6 +332,13 @@
 			reg = <0x21>;
 			mask = <0x02>;
 			enable = <0x02>;
+		};
+
+		/* the PMU's temperature ADC */
+		pmu_adc: adc@48 {
+			compatible = "apple,d1972-adc";
+			reg = <0x48>;
+			#io-channel-cells = <1>;
 		};
 	};
 
@@ -467,6 +538,19 @@
 };
 
 &isp_ps {
+	status = "okay";
+};
+
+/* The H.264 decoder and its two power states (apple-vxd, a module). */
+&hperf_nrt_ps {
+	status = "okay";
+};
+
+&vdec_ps {
+	status = "okay";
+};
+
+&vxd {
 	status = "okay";
 };
 

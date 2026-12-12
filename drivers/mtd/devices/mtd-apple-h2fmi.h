@@ -2,6 +2,7 @@
 #ifndef MTD_APPLE_H2FMI_H
 #define MTD_APPLE_H2FMI_H
 
+#include <asm/byteorder.h>
 #include <linux/bitops.h>
 #include <linux/bits.h>
 #include <linux/math.h>
@@ -403,7 +404,9 @@ static inline int h2fmi_program_status(u8 status)
  * CDMA, the SoC's DMA engine, as iBEC's h2fmi drives it for page data
  * (N42 iBEC 12H321: drivers/apple/cdma/cdma.c dma_execute_cmd 0xbff01c60,
  * dma_continue_async 0xbff01f8c, dma_int_handler 0xbff022dc, dma_cancel
- * 0xbff02458; H2fmi_dma_iboot.c h2fmi_dma_execute_async 0xbff06c44).
+ * 0xbff02458; H2fmi_dma_iboot.c h2fmi_dma_execute_async 0xbff06c44),
+ * and the same encoding in the IOP firmware the iPad 4's iOS 10.2.1
+ * carries (EmbeddedIOP for s5l8950xiop: dma_execute_cmd at 0xcde0).
  * A channel is a 0x1000 window at channel * 0x1000; window 0 holds the
  * channel clock words.
  */
@@ -438,6 +441,7 @@ static inline int h2fmi_program_status(u8 status)
 #define CDMA_CMD_MEM		0x3	/* a memory segment */
 #define CDMA_CMD_LAST		BIT(8)	/* halt after this segment */
 #define CDMA_CMD_SIZE		32
+#define CDMA_CMD_BYTES		(4 * CDMA_CMD_SIZE)	/* a command list */
 #define CDMA_SEGMENT_MAX	0x1000000
 
 /* FMI data FIFO channels and request lines out of iBEC's table at
@@ -496,7 +500,8 @@ static inline int h2fmi_cdma_dcr(u32 req, u32 word, u32 burst, bool tx, u32 *dcr
 /*
  * One memory segment and the halt command behind it, as dma_continue_async
  * lays them out: next command, control, bus address, length.  cmds_bus is
- * where the list itself sits.
+ * where the list itself sits; the list is CDMA_CMD_BYTES of zeroed
+ * coherent memory.
  */
 static inline int h2fmi_cdma_commands(__le32 *cmds, u32 cmds_bus, u32 addr,
 				      u32 len, bool tx)
