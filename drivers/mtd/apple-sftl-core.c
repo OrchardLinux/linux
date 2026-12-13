@@ -28,6 +28,7 @@
 #include "apple-sftl-vfl.h"
 #include "apple-sftl-reclaim.h"
 #include "apple-sftl-account.h"
+#include "apple-sftl-yaftl.h"
 
 /* Array bounds: the largest supported package. */
 #define SFTL_MAX_BLOCKS	2088U
@@ -355,6 +356,7 @@ struct sftl_records {
 struct apple_sftl {
 	struct apple_ppn *ppn;
 	const struct sftl_geometry *geo;
+	struct apple_yaftl *yaftl;
 	struct apple_sftl_vfl_source vfl_source;
 	bool vfl_degraded, context_degraded, native_context;
 	u8 roles[SFTL_MAX_SUBBLOCKS], block_flags[SFTL_MAX_SUBBLOCKS];
@@ -1463,6 +1465,8 @@ int apple_sftl_vfl_source(struct apple_sftl *sftl, struct apple_sftl_vfl_source 
 
 	if (!sftl || !out)
 		return -EINVAL;
+	if (sftl->yaftl)
+		return -EOPNOTSUPP;
 	mutex_lock(&sftl->lock);
 	if (sftl->vfl_degraded || sftl->context_degraded || sftl->failed)
 		ret = -EROFS;
@@ -1483,8 +1487,8 @@ int apple_sftl_rotate_vfl(struct apple_sftl *sftl, const struct apple_sftl_vfl_o
 	bool started = false;
 	int ret;
 
-	if (!sftl || !ops || !ops->erase || !ops->program || !sftl->geo->writer || sftl->lpp != 4 ||
-	    sftl->geo->blank_vfl_bank)
+	if (!sftl || sftl->yaftl || !ops || !ops->erase || !ops->program || !sftl->geo->writer ||
+	    sftl->lpp != 4 || sftl->geo->blank_vfl_bank)
 		return -EOPNOTSUPP;
 	cold = kvzalloc(sizeof(*cold), GFP_NOIO);
 	if (!cold)
@@ -2858,6 +2862,28 @@ failed:
 
 int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 {
+	if (out)
+		*out = NULL;
+	if (!provider || !out)
+		return -EINVAL;
+	if (provider->ftl == APPLE_PPN_FTL_YAFTL) {
+		struct apple_sftl *sftl;
+		int ret;
+
+		sftl = kzalloc(sizeof(*sftl), GFP_KERNEL);
+		if (!sftl)
+			return -ENOMEM;
+		mutex_init(&sftl->lock);
+		sftl->ppn = provider;
+		sftl->runs = RB_ROOT;
+		ret = apple_yaftl_load(provider, &sftl->yaftl);
+		if (ret) {
+			kfree(sftl);
+			return ret;
+		}
+		*out = sftl;
+		return 0;
+	}
 	return sftl_load(provider, NULL, NULL, 0, out);
 }
 EXPORT_SYMBOL_GPL(apple_sftl_load);
@@ -2866,6 +2892,11 @@ void apple_sftl_free(struct apple_sftl *sftl)
 {
 	if (!sftl)
 		return;
+	if (sftl->yaftl) {
+		apple_yaftl_free(sftl->yaftl);
+		kfree(sftl);
+		return;
+	}
 	sftl_clear_runs(sftl);
 	kvfree(sftl->footer);
 	kvfree(sftl->stage);
@@ -2891,7 +2922,11 @@ int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data)
 	const u8 *meta;
 	int ret = 0;
 
-	if (!sftl || !data || logical_page >= sftl->geo->lpages)
+	if (!sftl || !data)
+		return -EINVAL;
+	if (sftl->yaftl)
+		return apple_yaftl_read(sftl->yaftl, logical_page, data);
+	if (logical_page >= sftl->geo->lpages)
 		return -EINVAL;
 	mutex_lock(&sftl->lock);
 	if (sftl->failed) {
@@ -2936,7 +2971,13 @@ void apple_sftl_prefetch(struct apple_sftl *sftl, const u32 *logical, unsigned i
 	u32 addresses[SFTL_PREFETCH], previous = U32_MAX;
 	unsigned int i, n = 0;
 
-	if (!sftl || !logical || count < 2 || !sftl->ppn->ops->read_pages)
+	if (!sftl || !logical || count < 2)
+		return;
+	if (sftl->yaftl) {
+		apple_yaftl_prefetch(sftl->yaftl, logical, count);
+		return;
+	}
+	if (!sftl->ppn->ops->read_pages)
 		return;
 	mutex_lock(&sftl->lock);
 	for (i = 0; i < count && n < SFTL_PREFETCH && !sftl->failed; i++) {
@@ -4698,6 +4739,8 @@ static int sftl_claim_block(struct apple_sftl *sftl)
 void apple_sftl_set_checkpoint_ops(struct apple_sftl *sftl,
 				   const struct apple_sftl_checkpoint_ops *ops, void *priv)
 {
+	if (!sftl || sftl->yaftl)
+		return;
 	mutex_lock(&sftl->lock);
 	sftl->checkpoint_ops = NULL;
 	if (ops) {
@@ -4718,7 +4761,7 @@ EXPORT_SYMBOL_GPL(apple_sftl_set_checkpoint_ops);
 
 const struct apple_sftl_checkpoint_ops *apple_sftl_layout_checkpoint_ops(struct apple_sftl *sftl)
 {
-	return sftl ? sftl->geo->checkpoint : NULL;
+	return (sftl && sftl->geo) ? sftl->geo->checkpoint : NULL;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_layout_checkpoint_ops);
 
@@ -5238,7 +5281,11 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 	unsigned int chunk;
 	int ret;
 
-	if (!sftl || !data || !count || count > sftl->lpp ||
+	if (!sftl || !data || !count)
+		return -EINVAL;
+	if (sftl->yaftl)
+		return -EROFS;
+	if (count > sftl->lpp ||
 	    logical_page >= sftl->geo->disk_pages ||
 	    count > sftl->geo->disk_pages - logical_page)
 		return -EINVAL;
@@ -5275,7 +5322,11 @@ int apple_sftl_trim(struct apple_sftl *sftl, u32 logical_page, unsigned int coun
 	unsigned int chunk;
 	int ret;
 
-	if (!sftl || !count || logical_page >= sftl->geo->disk_pages ||
+	if (!sftl || !count)
+		return -EINVAL;
+	if (sftl->yaftl)
+		return -EROFS;
+	if (logical_page >= sftl->geo->disk_pages ||
 	    count > sftl->geo->disk_pages - logical_page)
 		return -EINVAL;
 	if ((sftl->lpp != 4 && sftl->lpp != 2) || !sftl->geo->writer)
@@ -5328,7 +5379,7 @@ int apple_sftl_seal(struct apple_sftl *sftl)
 
 	if (!sftl)
 		return -EINVAL;
-	if ((sftl->lpp != 4 && sftl->lpp != 2) || !sftl->geo->writer)
+	if (sftl->yaftl || (sftl->lpp != 4 && sftl->lpp != 2) || !sftl->geo->writer)
 		return -EROFS;
 	mutex_lock(&sftl->lock);
 	if (sftl->failed) {
@@ -5414,6 +5465,8 @@ int apple_sftl_check_save(struct apple_sftl *sftl)
 
 	if (!sftl)
 		return -EINVAL;
+	if (sftl->yaftl)
+		return -EOPNOTSUPP;
 	mutex_lock(&sftl->lock);
 	if (!sftl_one_site(sftl) || sftl->failed) {
 		ret = -EOPNOTSUPP;
@@ -5481,6 +5534,11 @@ void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 {
 	u32 block;
 
+	if (sftl->yaftl) {
+		apple_yaftl_get_info(sftl->yaftl, info);
+		return;
+	}
+
 	info->read_only = sftl->vfl_degraded || sftl->context_degraded || !sftl->geo->writer;
 	info->fenced_write = sftl->geo->fenced_write;
 	info->lpp = sftl->lpp;
@@ -5533,7 +5591,7 @@ bool apple_sftl_block_has_live_mapping(struct apple_sftl *sftl, u32 block)
 {
 	bool mapped;
 
-	if (!sftl || block >= sftl->geo->blocks)
+	if (!sftl || sftl->yaftl || block >= sftl->geo->blocks)
 		return false;
 	mutex_lock(&sftl->lock);
 	mapped = sftl_block_has_live_mapping(sftl, block);
@@ -5619,7 +5677,7 @@ int apple_sftl_snapshot(struct apple_sftl *sftl, size_t max_bytes,
 		return -EINVAL;
 	}
 	/* Snapshot extents use the 64 GB address layout of the reclaim planner. */
-	if (!sftl->geo->writer) {
+	if (sftl->yaftl || !sftl->geo->writer) {
 		*out = NULL;
 		return -EOPNOTSUPP;
 	}
