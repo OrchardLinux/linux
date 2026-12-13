@@ -32,6 +32,7 @@
 	chassis-type = "tablet";
 
 	aliases {
+		aop = &aop;
 		bluetooth0 = &bluetooth0;
 		serial0 = &serial0;
 		sio = &sio;
@@ -122,6 +123,26 @@
 };
 
 &pinctrl_aop {
+	status = "okay";
+};
+
+&dart_aop {
+	status = "okay";
+};
+
+&aop_mbox {
+	status = "okay";
+};
+
+/*
+ * Always-On Processor (ADT /arm-io/aop, firmware ipad8aop): serves accel,
+ * gyro, compass, pressure, and ALS IIO sensors. m1n1 populates apple,ecid,
+ * apple,chip-id (0x8027), apple,chip-revision, apple,aop-target (1), and
+ * sensor calibration blobs via the aop alias.
+ */
+&aop {
+	firmware-name = "apple/aop-ipad8.bin";
+	apple,aop-memory-alignment = <0x80>;
 	status = "okay";
 };
 
