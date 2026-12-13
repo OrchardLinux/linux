@@ -35,6 +35,7 @@
 	aliases {
 		aop = &aop;
 		bluetooth0 = &bluetooth0;
+		gfxasc = &gfx_asc;
 		serial0 = &serial0;
 		sio = &sio;
 		touchscreen0 = &touchscreen;
