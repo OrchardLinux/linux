@@ -38,6 +38,7 @@ struct sftl_disk {
 	/* Logical pages one apple_sftl_write_pages() takes: lpp, or a stripe's. */
 	unsigned int write_pages;
 	bool dead;
+	bool yaftl;
 	bool writable;
 	bool discard;	/* offered to the block layer, see sftl_offer_discard */
 	/*
@@ -613,7 +614,8 @@ static int sftl_view_load(struct sftl_disk *sftl, struct device *dev,
 		goto out;
 	ret = apple_sftl_lwvm_decode(header, media, lwvm);
 	if (ret == -EBADMSG) {
-		u32 copy = (1U << (apple_sftl_lwvm_chunk_shift(media) - 12)) - 1;
+		u32 copy = (1U << (apple_sftl_lwvm_chunk_shift(media) - 12)) -
+			   (sftl->yaftl ? 2 : 1);
 
 		ret = apple_sftl_read(sftl->ftl, copy, header);
 		if (ret)
@@ -854,6 +856,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		sftl->buffer = stripe;
 		sftl->write_pages = info.write_pages;
 	}
+	sftl->yaftl = provider->ftl == APPLE_PPN_FTL_YAFTL;
 	/* Appending continues the journal; it must end where the map does. */
 	journal_current = info.sequence == info.journal_sequence;
 	sftl->writable = provider->ops->program_page && !info.read_only &&
