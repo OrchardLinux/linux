@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config MTD_APPLE_H2FMI_RAW_RO
+	tristate "Apple K93 H2FMI raw NAND read-only prototype"
+	depends on ARM && MTD && OF
+	default n
+	help
+	  Build the K93 raw NAND read core and its live read-only transport.
+	  Module init refuses to bind unless loaded with k93_ro_live=1 on an
+	  apple,k93ap root with the PMGR FMI gates and the inherited SDR
+	  state verified. FMC_CMD only ever holds 00h, 90h, 70h or 00h/30h.
+	  No program, erase, reset or set-feature operation exists.
+
+config MTD_APPLE_VSVFL_YAFTL_RO
+	tristate "Apple K93 VSVFL/YAFTL read-only prototype"
+	depends on MTD_APPLE_H2FMI_RAW_RO && BLOCK
+	default n
+	help
+	  Mount VSVFL, YAFTL and LwVM read-only over the live transport and
+	  expose each unencrypted (bit 48 clear) LwVM partition as a
+	  read-only k93nand_p<N> disk. Needs the 32-byte whitening blob
+	  apple/k93-h2fmi-whiten.bin. Encrypted partitions are never exposed.
