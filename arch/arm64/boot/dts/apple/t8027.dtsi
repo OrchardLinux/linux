@@ -2,15 +2,17 @@
 /*
  * Apple T8027 "A12X/Z" SoC
  *
- * This is an initial compile-only scaffold from the public J420 device
- * tree. It deliberately omits blocks whose Linux representation is not yet
- * established, most importantly PMGR and its power domains.
+ * Addresses, interrupts, and PMGR power domains are verified against the
+ * public iPadOS 18.6.2 (22G100) J320 and J420 device trees.
  *
  * Copyright (c) 2026, Mohammad Al Akkaoui
  */
 
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/phy/phy.h>
+#include <dt-bindings/pinctrl/apple.h>
 
 / {
 	interrupt-parent = <&aic>;
@@ -159,23 +161,31 @@
 		nonposted-mmio;
 		ranges;
 
+		pmgr: power-management@23b000000 {
+			compatible = "apple,t8027-pmgr", "apple,t8103-pmgr",
+				     "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x2 0x3b000000 0x0 0x8c000>;
+		};
+
 		/*
-		 * The public ADT identifies the interrupt controller generically
-		 * as aic,1, but its aic-version is 2 and it has separate core and
-		 * event register ranges.
+		 * Public J320/J420 ADTs list compatible = "aic,1" with
+		 * aic-version = 2 and reg[1] = 0x23b108000 (aic-timebase),
+		 * matching T8020 and T8030 AIC1 rather than M1 Pro/Max AIC2.
 		 */
 		aic: interrupt-controller@23b100000 {
-			compatible = "apple,t8027-aic", "apple,aic2";
-			reg = <0x2 0x3b100000 0x0 0x8000>,
-			      <0x2 0x3b108000 0x0 0x1000>;
-			reg-names = "core", "event";
+			compatible = "apple,t8027-aic", "apple,aic";
+			reg = <0x2 0x3b100000 0x0 0x8000>;
 			#interrupt-cells = <3>;
 			interrupt-controller;
+			power-domains = <&ps_aic>;
 		};
 
 		pinctrl_ap: pinctrl@23c100000 {
 			compatible = "apple,t8020-pinctrl", "apple,pinctrl";
 			reg = <0x2 0x3c100000 0x0 0x100000>;
+			power-domains = <&ps_gpio>;
 
 			gpio-controller;
 			#gpio-cells = <2>;
@@ -200,6 +210,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 457 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c0>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -211,6 +222,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 458 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -222,6 +234,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 459 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c2>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -233,6 +246,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 460 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c3>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -244,6 +258,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 461 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c4>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -256,6 +271,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 447 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>;
+			power-domains = <&ps_spi3>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -267,9 +283,9 @@
 			reg-io-width = <4>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 435 IRQ_TYPE_LEVEL_HIGH>;
-			/* Use the bootloader-enabled clocks for now. */
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart0>;
 			status = "disabled";
 		};
 
@@ -281,6 +297,7 @@
 			interrupts = <AIC_IRQ 438 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart3>;
 			status = "disabled";
 		};
 
@@ -292,7 +309,16 @@
 			interrupts = <AIC_IRQ 441 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart6>;
 			status = "disabled";
+		};
+
+		pmgr_mini: power-management@23d200000 {
+			compatible = "apple,t8027-pmgr", "apple,t8103-pmgr",
+				     "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x2 0x3d200000 0x0 0x8c000>;
 		};
 
 		wdt: watchdog@23d2b0000 {
@@ -302,5 +328,194 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 237 IRQ_TYPE_LEVEL_HIGH>;
 		};
+
+		smc: smc@23e400000 {
+			compatible = "apple,t8027-smc", "apple,t8103-smc";
+			reg = <0x2 0x3e400000 0x0 0x20000>,
+			      <0x2 0x3fe00000 0x0 0x60000>;
+			reg-names = "smc", "sram";
+			mboxes = <&smc_mbox>;
+
+			smc_gpio: gpio {
+				compatible = "apple,smc-gpio";
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+		};
+
+		smc_mbox: mbox@23e408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x3e408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 260 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 261 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 262 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 263 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+		};
+
+		/*
+		 * USB2 DRD port 0: T8027 uses an AUSB-shaped USB2 PHY at
+		 * atc-phy0 reg[1] (0x25d000060), a 3-reg DWC3 without an M1
+		 * pipehandler, and two dart-usb0 instances (SID 3) behind
+		 * C0_USBCTL, matching T8030's fixed high-speed peripheral
+		 * bring-up path. J320 and J420 share identical tunables.
+		 * USB3 PHY and CD3217 Type-C PD control stay omitted so
+		 * USB-C charging/PD state is never mutated during bring-up.
+		 */
+		usb2phy0: phy@25d000060 {
+			compatible = "apple,t8027-ausb-phy", "apple,ausb-phy";
+			reg = <0x2 0x5d000060 0x0 0x20>;
+			#phy-cells = <1>;
+			power-domains = <&ps_c0_usbctl>;
+			apple,cfg0-device = <0x27373af3>;
+			apple,cfg1-device = <0x00020c44>;
+			apple,cfg0-host = <0x27373a53>;
+			apple,cfg1-host = <0x00020c44>;
+		};
+
+		usb_drd0: usb@25d010000 {
+			compatible = "apple,t8027-dwc3", "apple,t8103-dwc3";
+			reg = <0x2 0x5d010000 0x0 0xcd00>,
+			      <0x2 0x5d01cd00 0x0 0x3200>;
+			reg-names = "dwc3-core", "dwc3-apple";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 497 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb_dart0 3>, <&usb_dart1 3>;
+			power-domains = <&ps_c0_usb31drd>;
+			resets = <&ps_c0_usb31drd>;
+			phys = <&usb2phy0 PHY_TYPE_USB2>;
+			phy-names = "usb2-phy";
+			dr_mode = "peripheral";
+			maximum-speed = "high-speed";
+			snps,dis_u3_susphy_quirk;
+			snps,dis-del-phy-power-chg-quirk;
+		};
+
+		usb_dart0: iommu@25d024000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x5d024000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 501 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_c0_usbctl>;
+		};
+
+		usb_dart1: iommu@25d028000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x5d028000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 501 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_c0_usbctl>;
+		};
+
+		ans_mbox: mbox@277408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x77408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 415 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 416 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 417 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 418 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_ans2>;
+		};
+
+		sart: iommu@27ac50000 {
+			compatible = "apple,t8027-sart", "apple,t8020-sart";
+			reg = <0x2 0x7ac50000 0x0 0x8000>;
+			power-domains = <&ps_ans2>;
+		};
+
+		/*
+		 * ANS2 NVMe controller. Keep apple,write-ranges empty so all
+		 * writes, discards, and mutating admin commands are refused
+		 * until read-only probing and DFU recovery are validated on
+		 * T8027 hardware.
+		 */
+		nvme@27acc0000 {
+			compatible = "apple,t8027-nvme-ans2", "apple,t8020-nvme-ans2";
+			reg = <0x2 0x7acc0000 0x0 0x60000>,
+			      <0x2 0x77400000 0x0 0x4000>;
+			reg-names = "nvme", "ans";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 422 IRQ_TYPE_LEVEL_HIGH>;
+			mboxes = <&ans_mbox>;
+			apple,sart = <&sart>;
+			power-domains = <&ps_ans2>, <&ps_apcie_st>;
+			power-domain-names = "ans", "apcie0";
+			resets = <&ps_ans2>;
+			apple,write-ranges;
+		};
+
+		dart_apcie0: iommu@601008000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x6 0x01008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 533 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_apcie_gp>;
+			status = "disabled";
+		};
+
+		/*
+		 * Four-port PCIe root complex (ADT apcie,t8027). Explicit phy0..3
+		 * reg windows are required because T8027 places phy0 at +0x8c000
+		 * rather than the M1 default +0x84000. The 64-bit window is
+		 * trimmed to 512 MiB so it does not overlap the 32-bit window.
+		 */
+		pcie0: pcie@610000000 {
+			compatible = "apple,t8027-pcie", "apple,pcie";
+			device_type = "pci";
+
+			reg = <0x6 0x10000000 0x0 0x1000000>,
+			      <0x6 0x00000000 0x0 0x4000>,
+			      <0x6 0x01000000 0x0 0x8000>,
+			      <0x6 0x02000000 0x0 0x8000>,
+			      <0x6 0x03000000 0x0 0x8000>,
+			      <0x6 0x04000000 0x0 0x8000>,
+			      <0x6 0x0008c000 0x0 0x4000>,
+			      <0x6 0x00090000 0x0 0x4000>,
+			      <0x6 0x00094000 0x0 0x4000>,
+			      <0x6 0x00098000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "port1", "port2", "port3",
+				    "phy0", "phy1", "phy2", "phy3";
+
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 532 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 535 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 538 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 541 IRQ_TYPE_LEVEL_HIGH>;
+
+			msi-controller;
+			msi-parent = <&pcie0>;
+			msi-ranges = <&aic AIC_IRQ 544 IRQ_TYPE_EDGE_RISING 32>;
+
+			bus-range = <0 8>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges = <0x43000000 0x6 0x20000000 0x6 0x20000000 0x0 0x20000000>,
+				 <0x02000000 0x0 0x40000000 0x6 0x40000000 0x0 0x40000000>;
+
+			power-domains = <&ps_apcie_gp>;
+			status = "disabled";
+		};
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupt-parent = <&aic>;
+		interrupt-names = "phys", "virt", "hyp-phys", "hyp-virt";
+		interrupts = <AIC_FIQ AIC_TMR_GUEST_PHYS IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_GUEST_VIRT IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_HV_PHYS IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
 	};
 };
+
+#include "t8027-pmgr.dtsi"
