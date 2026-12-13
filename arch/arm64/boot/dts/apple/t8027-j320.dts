@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iPad Pro 3 (12.9-inch, Wi-Fi), J320 iPad8,5 (A1876)
+ *
+ * Initial compile-only scaffold from public iPadOS 18.6.2 (22G100) device-tree
+ * evidence. This is not a hardware support or boot claim.
+ *
+ * Verified J320 hardware inventory omitted until T8027 SoC blocks (PMGR, DART,
+ * SART, PCIe, USB-DRD/ATC-PHY, MCA, SMC/AOP) and board wiring are validated:
+ *   - Storage: apcie,t8027 + ans (iop,ascwrap-v2) + sart,coastguard
+ *     (omitted / kept safe by default until read-only probing is validated)
+ *   - USB-C: usb-drd,t8027, usb3-phy,t8027, atc-phy,t8027, usbc,cd3217
+ *   - Display: eDP via displayport0 (displayport,t8027); loader simpledrm
+ *     handoff node below stays disabled until the loader populates it
+ *   - Wi-Fi / Bluetooth: PCIe BCM4377 (wlan-pcie,bcm4377 on wlan and
+ *     bluetooth-pcie, distinct from J420's BCM4378 + UART Bluetooth)
+ *   - Touch: multi-touch,j320 (hid-transport,spi)
+ *   - Audio: MAX98728 speakers (audio-control,max98728 /
+ *     audio-control-secondary,max98728, distinct from J420's CS35L91)
+ */
+
+/dts-v1/;
+
+#include "t8027.dtsi"
+
+/ {
+	compatible = "apple,j320", "apple,t8027", "apple,arm-platform";
+	model = "Apple iPad Pro 3 (12.9-inch, Wi-Fi)";
+	chassis-type = "tablet";
+
+	aliases {
+		serial0 = &serial0;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		stdout-path = "serial0";
+
+		/*
+		 * Display power domains are omitted until t8027 PMGR is
+		 * described; the loader fills reg and format properties and
+		 * enables this node when a boot framebuffer is available.
+		 */
+		framebuffer0: framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* To be filled by loader */
+			/* Format properties will be added by loader */
+			status = "disabled";
+		};
+	};
+
+	memory@800000000 {
+		device_type = "memory";
+		reg = <0x8 0 0 0>; /* To be filled by loader */
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* To be filled by loader */
+	};
+};
+
+&serial0 {
+	status = "okay";
+};
