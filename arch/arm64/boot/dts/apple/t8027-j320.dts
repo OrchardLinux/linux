@@ -334,3 +334,78 @@
 		};
 	};
 };
+
+/*
+ * Four MAX98728 speaker amplifiers across I2C1 (FH-L/R on switch pin 2) and
+ * I2C2 (CN-L/R on switch pin 1), sharing active-low reset on AP GPIO 207
+ * and level-low fault IRQ on AP GPIO 210. MCA cluster 1 front-end drives
+ * both switch ports simultaneously (pin 1 + pin 2) at 48 kHz, 128 BCLKs/frame,
+ * 8x16-bit TDM slots (playback slots 0..3), via SmartIO TX1A endpoint 0x2c.
+ */
+/ {
+	sound {
+		compatible = "apple,t8020-speakers";
+		model = "iPad Pro 3 Speakers";
+		apple,bclk-ratio = <128>;
+		apple,tdm-slots = <8>;
+		apple,tdm-slot-width = <16>;
+
+		cpu {
+			sound-dai = <&mca 7>, <&mca 1>, <&mca 2>;
+			dai-tdm-slot-tx-mask = <1 1 1 1 0 0 0 0>;
+		};
+
+		codec {
+			sound-dai = <&speaker_cn_left>;
+		};
+	};
+};
+
+&i2c1 {
+	pinctrl-0 = <&i2c1_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	speaker_fh_left: amplifier@3a {
+		compatible = "maxim,max98728-secondary";
+		reg = <0x3a>;
+	};
+
+	speaker_fh_right: amplifier@3c {
+		compatible = "maxim,max98728-secondary";
+		reg = <0x3c>;
+	};
+};
+
+&i2c2 {
+	pinctrl-0 = <&i2c2_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	speaker_cn_left: amplifier@3a {
+		compatible = "maxim,max98728";
+		reg = <0x3a>;
+		reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+		interrupts-extended = <&pinctrl_ap 210 IRQ_TYPE_LEVEL_LOW>;
+		apple,secondary-amps = <&speaker_cn_right>,
+				       <&speaker_fh_left>,
+				       <&speaker_fh_right>;
+		#sound-dai-cells = <0>;
+	};
+
+	speaker_cn_right: amplifier@3c {
+		compatible = "maxim,max98728-secondary";
+		reg = <0x3c>;
+	};
+};
+
+/* mca1a's transmit endpoint and its shim record (ADT mca1/mca1a dma-channels) */
+&sio {
+	apple,dma-configs = <0x2c 0x21 0x0 0x300 0x180 0x0 0x0 0x0>;
+};
+
+&mca {
+	dmas = <&sio 0x2c>;
+	dma-names = "tx1a";
+	status = "okay";
+};
