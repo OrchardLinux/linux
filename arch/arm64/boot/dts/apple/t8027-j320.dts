@@ -5,8 +5,8 @@
  * Initial compile-only scaffold from public iPadOS 18.6.2 (22G100) device-tree
  * evidence. This is not a hardware support or boot claim.
  *
- * Verified J320 hardware inventory still omitted until SoC blocks (PCIe,
- * USB3 PHY, CD3217 Type-C PD, MCA, SMC/AOP) and board wiring are validated:
+ * Verified J320 hardware inventory still omitted until SoC blocks (USB3 PHY,
+ * CD3217 Type-C PD, MCA, AOP) and board wiring are validated:
  *   - Storage: apcie,t8027 + ans (iop,ascwrap-v2) + sart,coastguard are
  *     wired in t8027.dtsi with empty apple,write-ranges; (read-only fence)
  *     until read-only probing and DFU recovery are validated on hardware
@@ -14,8 +14,9 @@
  *     is wired in t8027.dtsi; CD3217 stays omitted so charging is untouched)
  *   - Display: eDP via displayport0 (displayport,t8027); loader simpledrm
  *     handoff node below stays disabled until the loader populates it
- *   - Wi-Fi / Bluetooth: PCIe BCM4377 (wlan-pcie,bcm4377 on wlan and
- *     bluetooth-pcie, distinct from J420's BCM4378 + UART Bluetooth)
+ *   - Wi-Fi / Bluetooth: PCIe BCM4377 (wlan-pcie,bcm4377 on port00 and
+ *     bluetooth-pcie, distinct from J420's BCM4378 + UART Bluetooth) wired
+ *     below with SMC gp10/gp0f power regulators
  *   - Touch: multi-touch,j320 (hid-transport,spi)
  *   - Audio: MAX98728 speakers (audio-control,max98728 /
  *     audio-control-secondary,max98728, distinct from J420's CS35L91)
@@ -31,7 +32,9 @@
 	chassis-type = "tablet";
 
 	aliases {
+		bluetooth0 = &bluetooth0;
 		serial0 = &serial0;
+		wifi0 = &wifi0;
 	};
 
 	chosen {
@@ -90,6 +93,67 @@
 		bt_power: bt-power {
 			regulator-name = "bt-power";
 			regulator-always-on;
+		};
+	};
+};
+
+&pinctrl_ap {
+	wifi_clkreq: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(92, 1)>;
+	};
+};
+
+&dart_apcie0 {
+	status = "okay";
+};
+
+/*
+ * Wi-Fi and Bluetooth: BCM4377 (module-instance "pinocchioa") on PCIe port 0
+ * (ADT pci-bridge0/wlan + bluetooth-pcie) behind dart-apcie0, PERST# on AP
+ * GPIO 98 (0x62), CLKREQ# on AP GPIO 92 (0x5c), up to 5 GT/s.
+ */
+&pcie0 {
+	iommu-map = <0x100 &dart_apcie0 0 1>;
+	iommu-map-mask = <0xff00>;
+	pinctrl-0 = <&wifi_clkreq>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	port00: pci@0,0 {
+		device_type = "pci";
+		reg = <0x0 0x0 0x0 0x0 0x0>;
+		bus-range = <1 1>;
+		max-link-speed = <2>;
+		reset-gpios = <&pinctrl_ap 98 GPIO_ACTIVE_LOW>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &port00 0 0 0 0>,
+				<0 0 0 2 &port00 0 0 0 1>,
+				<0 0 0 3 &port00 0 0 0 2>,
+				<0 0 0 4 &port00 0 0 0 3>;
+
+		wifi0: wifi@0,0 {
+			compatible = "pci14e4,4488";
+			reg = <0x10000 0x0 0x0 0x0 0x0>;
+			vdd-supply = <&wlan_reg_on>;
+			brcm,board-type = "apple,pinocchioa";
+			brcm,ccode-map-trivial;
+			/* To be filled by loader */
+			local-mac-address = [00 00 00 00 00 00];
+		};
+
+		bluetooth0: bluetooth@0,1 {
+			compatible = "pci14e4,5fa0";
+			reg = <0x10100 0x0 0x0 0x0 0x0>;
+			brcm,board-type = "apple,pinocchioa";
+			/* To be filled by loader */
+			local-bd-address = [00 00 00 00 00 00];
 		};
 	};
 };
