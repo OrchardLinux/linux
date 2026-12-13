@@ -78,6 +78,18 @@
 	status = "okay";
 };
 
+&tempsensor_pmgr {
+	status = "okay";
+};
+
+&tempsensor_acce {
+	status = "okay";
+};
+
+&tempsensor_acc {
+	status = "okay";
+};
+
 &smc {
 	regulators {
 		compatible = "apple,t8027-smc-regulator";
@@ -106,6 +118,61 @@
 		/* ADT /arm-io/spi3/multi-touch function-power_ldo = pKW4('rLDd', 0) */
 		touch_ldo: touch-ldo {
 			regulator-name = "touch-ldo";
+		};
+	};
+
+	/* ADT /arm-io/smctempsensor0 temperature keys */
+	smc_hwmon: hwmon {
+		compatible = "apple,smc-hwmon";
+
+		temperature-TG0B {
+			apple,key-id = "TG0B";
+			label = "TG0B";
+		};
+
+		temperature-TP1d {
+			apple,key-id = "TP1d";
+			label = "TP1d";
+		};
+
+		temperature-TP2d {
+			apple,key-id = "TP2d";
+			label = "TP2d";
+		};
+
+		temperature-TP3d {
+			apple,key-id = "TP3d";
+			label = "TP3d";
+		};
+
+		temperature-TP4d {
+			apple,key-id = "TP4d";
+			label = "TP4d";
+		};
+
+		temperature-TP5d {
+			apple,key-id = "TP5d";
+			label = "TP5d";
+		};
+
+		temperature-TP6d {
+			apple,key-id = "TP6d";
+			label = "TP6d";
+		};
+
+		temperature-TP7d {
+			apple,key-id = "TP7d";
+			label = "TP7d";
+		};
+
+		temperature-TP8d {
+			apple,key-id = "TP8d";
+			label = "TP8d";
+		};
+
+		temperature-TV0s {
+			apple,key-id = "TV0s";
+			label = "TV0s";
 		};
 	};
 };
