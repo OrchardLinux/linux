@@ -25,6 +25,7 @@
 /dts-v1/;
 
 #include "t8027.dtsi"
+#include "t8027-pmic-d2483.dtsi"
 
 / {
 	compatible = "apple,j320", "apple,t8027", "apple,arm-platform";
@@ -174,6 +175,14 @@
 			apple,key-id = "TV0s";
 			label = "TV0s";
 		};
+	};
+
+	smc_reboot: reboot {
+		compatible = "apple,t8015-smc-reboot";
+		nvmem-cells = <&shutdown_flag>, <&boot_stage>,
+			      <&boot_error_count>, <&panic_count>;
+		nvmem-cell-names = "shutdown_flag", "boot_stage",
+				   "boot_error_count", "panic_count";
 	};
 };
 
