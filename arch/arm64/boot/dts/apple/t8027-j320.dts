@@ -71,3 +71,25 @@
 &serial0 {
 	status = "okay";
 };
+
+&smc {
+	regulators {
+		compatible = "apple,t8027-smc-regulator";
+
+		/* ADT /amfm function-reg_on = pKW4('gp10', 0) */
+		wlan_reg_on: wlan-reg-on {
+			regulator-name = "wlan-reg-on";
+		};
+
+		/*
+		 * ADT bluetooth function-power_enable = pKW4('gp0f', 0).
+		 * Neither hci_bcm4377 nor pci-pwrctrl binds a supply on the
+		 * PCIe Bluetooth function (pci14e4,5fa0), so enable and hold
+		 * bt-power on at SMC probe before pcie0 trains port00.
+		 */
+		bt_power: bt-power {
+			regulator-name = "bt-power";
+			regulator-always-on;
+		};
+	};
+};
