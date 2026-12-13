@@ -34,6 +34,8 @@
 	aliases {
 		bluetooth0 = &bluetooth0;
 		serial0 = &serial0;
+		sio = &sio;
+		touchscreen0 = &touchscreen;
 		wifi0 = &wifi0;
 	};
 
@@ -94,12 +96,81 @@
 			regulator-name = "bt-power";
 			regulator-always-on;
 		};
+
+		/* ADT /arm-io/spi3/multi-touch function-power_ana = pKW4('rLDi', 0) */
+		touch_ana: touch-ana {
+			regulator-name = "touch-ana";
+		};
+
+		/* ADT /arm-io/spi3/multi-touch function-power_ldo = pKW4('rLDd', 0) */
+		touch_ldo: touch-ldo {
+			regulator-name = "touch-ldo";
+		};
 	};
 };
 
 &pinctrl_ap {
+	touch_display_sync_active: touch-display-sync-active-pins {
+		pinmux = <APPLE_PINMUX(105, 2)>,
+			 <APPLE_PINMUX(106, 2)>,
+			 <APPLE_PINMUX(107, 2)>;
+	};
+
 	wifi_clkreq: wifi-clkreq-pins {
 		pinmux = <APPLE_PINMUX(92, 1)>;
+	};
+};
+
+&pinctrl_aop {
+	status = "okay";
+};
+
+&dart_sio {
+	status = "okay";
+};
+
+&sio_mbox {
+	status = "okay";
+};
+
+/*
+ * Touch (ADT /arm-io/spi3/multi-touch, "multi-touch,j320", personality
+ * K1F18,4): CS AP GPIO 72, reset AP GPIO 165, interrupt AOP GPIO 26 falling,
+ * display sync AP GPIOs 105/106/107, SMC supplies rLDi/rLDd, 24 MHz PMGR
+ * touchclk, SPI3 TX DMA via SIO endpoint 0x1a.
+ */
+&spi3 {
+	cs-gpios = <&pinctrl_ap 72 GPIO_ACTIVE_LOW>;
+	dmas = <&sio 0x1a>;
+	dma-names = "tx";
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		compatible = "apple,j320-touchscreen";
+		reg = <0>;
+		/*
+		 * ADT period_ns = 124 (~8.06 MHz), SPI mode 3 (0x08010301).
+		 * Use divider 9 (~2.67 MHz from 24 MHz clkref) as on J171a
+		 * to avoid 24 MHz SPI3 divider bit-slips during touch reads.
+		 */
+		spi-max-frequency = <2666667>;
+		spi-cpol;
+		spi-cpha;
+		apple,z2-no-init-ack;
+		apple,spi-full-duplex-descriptor;
+		interrupts-extended = <&pinctrl_aop 26 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pinctrl_ap 165 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "display-sync-active";
+		pinctrl-0 = <&touch_display_sync_active>;
+		display-sync-gpios = <&pinctrl_ap 105 GPIO_ACTIVE_HIGH>;
+		display-sync1-gpios = <&pinctrl_ap 106 GPIO_ACTIVE_HIGH>;
+		display-eb-gpios = <&pinctrl_ap 107 GPIO_ACTIVE_HIGH>;
+		ana-supply = <&touch_ana>;
+		core-supply = <&touch_ldo>;
+		clocks = <&touchclk>;
+		firmware-name = "apple/dfrmtfw-j320-k1f18-4.bin";
+		touchscreen-size-x = <2048>;
+		touchscreen-size-y = <2732>;
 	};
 };
 
