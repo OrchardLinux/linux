@@ -9,5 +9,6 @@ obj-$(CONFIG_SND_SOC_APPLE_S8000_MCA)	+= snd-soc-apple-s8000-mca.o
 obj-$(CONFIG_SND_SOC_APPLE_T8010_PDM)	+= snd-soc-apple-t8010-pdm.o
 obj-$(CONFIG_SND_SOC_APPLE_MAGGIE)	+= snd-soc-apple-maggie.o
 obj-$(CONFIG_SND_SOC_APPLE_J120_SPEAKERS) += j120-speaker-amps.o
+obj-$(CONFIG_SND_SOC_APPLE_MAX98728) += max98728-amps.o
 snd-soc-apple-t8020-speakers-y	:= t8020-speakers.o
 obj-$(CONFIG_SND_SOC_APPLE_T8020_SPEAKERS) += snd-soc-apple-t8020-speakers.o
