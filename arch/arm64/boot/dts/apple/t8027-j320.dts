@@ -40,13 +40,13 @@
 		stdout-path = "serial0";
 
 		/*
-		 * Display power domains are omitted until t8027 PMGR is
-		 * described; the loader fills reg and format properties and
-		 * enables this node when a boot framebuffer is available.
+		 * The loader fills reg and format properties and enables this
+		 * node when a boot framebuffer is available.
 		 */
 		framebuffer0: framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
 			reg = <0 0 0 0>; /* To be filled by loader */
+			power-domains = <&ps_disp0_be>, <&ps_dp>, <&ps_disp0_ppp>;
 			/* Format properties will be added by loader */
 			status = "disabled";
 		};
