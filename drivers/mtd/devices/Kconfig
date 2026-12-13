@@ -229,6 +229,22 @@ config MTD_APPLE_H2FMI
 
 	  If unsure, say N.
 
+config MTD_APPLE_H2FMI_RAW
+	tristate "Read-only Apple S5L8940X raw MLC H2FMI NAND"
+	depends on (ARCH_APPLE_S5L || COMPILE_TEST) && !CPU_BIG_ENDIAN
+	depends on MTD_APPLE_SFTL && OF
+	help
+	  Read-only platform driver for the dual-bus S5L8940X raw MLC H2FMI
+	  flash controller used on the iPad 2 (K93AP) with Toshiba 8 KiB
+	  BCH-30 packages.
+
+	  Inherits the SDR BCH-30 controller state configured by iBoot,
+	  verifies PMGR clock gates before touching controller registers,
+	  enforces a strict read-only FMC command allowlist, and registers
+	  an apple-sftl child using the read-only VSVFL/YAFTL backend.
+
+	  If unsure, say N.
+
 config MTD_APPLE_H2FMI_P105_CAPTURE
 	tristate "Read-only raw flash capture for the iPad mini 1 (P105)"
 	depends on MTD_APPLE_H2FMI && MTD_APPLE_SFTL && OF
