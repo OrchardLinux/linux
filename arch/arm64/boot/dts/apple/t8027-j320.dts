@@ -5,11 +5,13 @@
  * Initial compile-only scaffold from public iPadOS 18.6.2 (22G100) device-tree
  * evidence. This is not a hardware support or boot claim.
  *
- * Verified J320 hardware inventory omitted until T8027 SoC blocks (PMGR, DART,
- * SART, PCIe, USB-DRD/ATC-PHY, MCA, SMC/AOP) and board wiring are validated:
+ * Verified J320 hardware inventory still omitted until SoC blocks (SART,
+ * PCIe, USB3 PHY, CD3217 Type-C PD, MCA, SMC/AOP) and board wiring are
+ * validated:
  *   - Storage: apcie,t8027 + ans (iop,ascwrap-v2) + sart,coastguard
  *     (omitted / kept safe by default until read-only probing is validated)
- *   - USB-C: usb-drd,t8027, usb3-phy,t8027, atc-phy,t8027, usbc,cd3217
+ *   - USB-C SuperSpeed / PD: usb3-phy,t8027, usbc,cd3217 (USB2 DRD gadget
+ *     is wired in t8027.dtsi; CD3217 stays omitted so charging is untouched)
  *   - Display: eDP via displayport0 (displayport,t8027); loader simpledrm
  *     handoff node below stays disabled until the loader populates it
  *   - Wi-Fi / Bluetooth: PCIe BCM4377 (wlan-pcie,bcm4377 on wlan and
