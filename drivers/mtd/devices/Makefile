@@ -26,3 +26,4 @@ obj-$(CONFIG_MTD_APPLE_H2FMI_P105_CAPTURE) += p105_capture.o
 CFLAGS_docg3.o			+= -I$(src)
 
 obj-$(CONFIG_MTD_APPLE_H2FMI_KUNIT_TEST) += mtd-apple-h2fmi-test.o
+obj-$(CONFIG_MTD_APPLE_H2FMI_RAW_KUNIT_TEST) += mtd-apple-h2fmi-raw-test.o

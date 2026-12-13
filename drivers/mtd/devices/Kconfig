@@ -287,6 +287,16 @@ config MTD_APPLE_H2FMI_KUNIT_TEST
 	  Both measured PPN package profiles are covered.
 	  These tests use synthetic parameter pages and do not access hardware.
 
+config MTD_APPLE_H2FMI_RAW_KUNIT_TEST
+	tristate "KUnit tests for Apple S5L8940X raw MLC H2FMI helpers" if !KUNIT_ALL_TESTS
+	depends on KUNIT && MTD_APPLE_H2FMI_RAW
+	default KUNIT_ALL_TESTS
+	help
+	  Test PMGR clock-gate validation, SDR BCH-30 bus preflight, Toshiba
+	  ID matching, read-only FMC allowlists, BCH-30 ECC sector decoding,
+	  and metadata LCG unwhitening for the S5L8940X raw MLC H2FMI driver.
+	  All test inputs are synthetic and do not access hardware.
+
 if MTD_DOCG3
 config BCH_CONST_M
 	default 14

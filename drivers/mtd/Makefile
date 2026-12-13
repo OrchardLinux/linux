@@ -41,3 +41,4 @@ obj-$(CONFIG_MTD_APPLE_SFTL_KUNIT_TEST) += apple-sftl-test.o
 obj-$(CONFIG_MTD_APPLE_SFTL_KUNIT_TEST) += apple-sftl-reclaim-test.o
 obj-$(CONFIG_MTD_APPLE_SFTL_KUNIT_TEST) += apple-sftl-account-test.o apple-sftl-provider-test.o apple-sftl-vfl-test.o
 obj-$(CONFIG_MTD_APPLE_SFTL_KUNIT_TEST) += apple-sftl-lwvm-test.o
+obj-$(CONFIG_MTD_APPLE_SFTL_KUNIT_TEST) += apple-sftl-yaftl-test.o
