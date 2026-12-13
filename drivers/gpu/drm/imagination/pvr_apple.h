@@ -15,6 +15,8 @@
 struct dentry;
 struct dma_fence;
 struct drm_pvr_heap;
+struct drm_sched_entity;
+struct drm_sched_job;
 struct pvr_apple_chip;
 struct pvr_gpu_id;
 struct pvr_context;
@@ -250,6 +252,10 @@ struct dma_fence *pvr_apple_submit_render_job(struct pvr_job *job);
 void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence);
 void pvr_apple_wait_file_jobs(struct pvr_device *pvr_dev);
 int pvr_apple_job_add_deps(struct pvr_job *job);
+struct dma_fence *pvr_apple_prepare_sched_job(struct drm_sched_job *sched_job,
+					      struct drm_sched_entity *entity);
+void pvr_apple_job_paired(struct pvr_job *geom_job, struct pvr_job *frag_job);
+void pvr_apple_job_linked(struct pvr_job *job);
 bool pvr_apple_fw_dep(struct pvr_job *job, struct dma_fence *f);
 int pvr_apple_job_add_fw_dep(struct pvr_job *job, struct dma_fence *uf);
 void pvr_apple_job_armed(struct pvr_job *job, struct dma_fence *finished);

@@ -107,6 +107,7 @@ static void pvr_apple_free_job(struct drm_sched_job *sched_job)
 }
 
 static const struct drm_sched_backend_ops pvr_apple_sched_ops = {
+	.prepare_job = pvr_apple_prepare_sched_job,
 	.run_job = pvr_apple_run_job,
 	.timedout_job = pvr_apple_timedout_job,
 	.free_job = pvr_apple_free_job,
