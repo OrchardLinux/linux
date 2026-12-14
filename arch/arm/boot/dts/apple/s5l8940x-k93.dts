@@ -479,10 +479,18 @@
 			phys = <&otgphy 0>;
 			phy-names = "usb2-phy";
 			dr_mode = "peripheral";
+			usb-role-switch;
+			usb-psy-name = "apple-pmu-usb";
 			g-rx-fifo-size = <512>;
 			g-np-tx-fifo-size = <128>;
 			g-tx-fifo-size = <128 128 128 128 128 128 128 128>;
 			status = "okay";
+
+			port {
+				dwc2_role_sw: endpoint {
+					remote-endpoint = <&charger_usb_role>;
+				};
+			};
 		};
 
 		ehci: usb@6400000 {
@@ -772,11 +780,23 @@
 				/*
 				 * The USB input limit, 0x3d. The K93's charger
 				 * node allows 2100 mA (usb-input-limit-max 0x834);
-				 * the driver is armed by default.
+				 * the driver is armed by default.  The data
+				 * monitor PHY and the role switch are for the
+				 * BrickID path (ADC 0x43..0x45, channel 6), used
+				 * only with apple_pmu_charger.d1946_brickid=1.
 				 */
 				charger@3d {
 					compatible = "apple,pmu-d1946-charger";
 					reg = <0x3d>;
+					phys = <&otgphy 0>;
+					phy-names = "dmon";
+					input-current-limit-microamp = <2100000>;
+
+					port {
+						charger_usb_role: endpoint {
+							remote-endpoint = <&dwc2_role_sw>;
+						};
+					};
 				};
 			};
 

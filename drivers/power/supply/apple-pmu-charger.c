@@ -31,6 +31,16 @@
  *    always gave it (iBEC's value for a charger it does not know; a Mac's
  *    port gave it without a sag), with the same sag backoff, instead of
  *    the 500 mA fallback for unidentified sources.
+ *  - The D1946 (K93, P105) is wired like that by default.  Its BrickID path
+ *    is experimental and opt-in (d1946_brickid=1, with the data monitor PHY
+ *    and the role switch in the DT).  It is strict: only BrickID 1..5 where
+ *    two consecutive ADC samples independently classify to the same valid
+ *    ID within validated absolute voltage windows (<= 100 mV spread, with
+ *    0x000/0xfff rejected, inclusive 50 ms deadline, and VBUS verified
+ *    before and after) raises the limit from the ADC; any error, timeout,
+ *    unconfirmed park, or unrecognised source stays at 100 mA until a USB
+ *    host configures the gadget (500 mA), or the 500 mA fallback when no
+ *    host answers.
  *
  * Register write rules:
  *  - Only the chip's input-limit register (ilim_reg) and, during ADC
@@ -41,6 +51,7 @@
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -61,6 +72,23 @@
 #define D1946_INSUSP1		0x1c	/* bit 7: input suspend */
 #define D1946_ILIM		0x3d
 #define D1946_ICHG		0x3f
+/*
+ * 12-bit ADC, from 9.3.5 (13G36) K93 AppleD1946PMU::_readADCGated
+ * (0x811082ac) and iBoot-2817.60.2 iBEC (0x9ff0d0d8), which agree:
+ *   - 0x43 is control: bit 5 = START, bits 4:0 = channel.  Channel 6 (USB
+ *     DMON) is started with 0x26.  Bit 6 is a pre-step for channel 3 only.
+ *   - iBEC polls 0x43 until START clears within 50 ms, then clears 0x43.
+ *   - 0x44 low nibble = bits 3:0, 0x45 = bits 11:4;
+ *     ch 6 mV = 40 + (raw * 5000) / 4096 (XNU 0x81108e32).
+ * Not yet exercised from Linux on hardware: see d1946_brickid.
+ */
+#define D1946_ADC_CTL		0x43
+#define D1946_ADC_START		BIT(5)
+#define D1946_ADC_CH_MASK	0x1f
+#define D1946_ADC_LO		0x44
+#define D1946_ADC_HI		0x45
+#define D1946_ADC_CH_DMON	6
+#define D1946_ADC_RAW_MAX	0x0fff
 #define D1946_HARD_MAX_MA	2100
 
 /*
@@ -126,6 +154,14 @@
 
 /* Apple BrickID / BC1.2 thresholds (AppleARMPMUCharger / iBEC) */
 #define BRICK_FLOOR_MV		1000
+#define BRICK_ID_TABLE_MAX	5	/* XNU grants 1000 mA to IDs above it */
+#define BRICK_STRICT_SAMPLE_DELTA_MV	100
+#define BRICK_STRICT_2V0_MIN_MV	1700
+#define BRICK_STRICT_2V0_MAX_MV	2300
+#define BRICK_STRICT_2V7_MIN_MV	2400
+#define BRICK_STRICT_2V7_MAX_MV	3000
+#define BRICK_STRICT_3V3_MIN_MV	2900
+#define BRICK_STRICT_3V3_MAX_MV	3500
 #define BRICK_BIN0_MAX_MV	2220
 #define BRICK_BIN1_MAX_MV	2890
 #define BC12_PRI_MIN_MV		251
@@ -135,6 +171,10 @@
 static bool armed = true;
 module_param(armed, bool, 0644);
 MODULE_PARM_DESC(armed, "write PMU USB input current limit (default on; off: log only)");
+
+static bool d1946_brickid;
+module_param(d1946_brickid, bool, 0444);
+MODULE_PARM_DESC(d1946_brickid, "experimental D1946 BrickID ADC detection (default off)");
 
 static int max_input_ma;
 module_param(max_input_ma, int, 0644);
@@ -163,6 +203,14 @@ struct pmu_chg_chip {
 	u8 log_regs[3];
 	u8 n_log_regs;
 	bool has_chip_rev;
+	/*
+	 * ADC source detection is opt-in and needs the role switch, requires
+	 * two independently validated samples within strict voltage windows,
+	 * grants only BrickID 1..BRICK_ID_TABLE_MAX, has no shorted-DCP grant,
+	 * and re-identifies from 100 mA after ramp drops, disarm, thermal
+	 * derating, or suspend/resume.
+	 */
+	bool strict_detect;
 	unsigned int hard_max_ma;
 	u8 (*ma_to_code)(const struct pmu_chg *c, unsigned int ma);
 	unsigned int (*code_to_ma)(const struct pmu_chg *c, u8 code);
@@ -188,6 +236,16 @@ struct pmu_chg {
 	u8 cur_code;			/* last observed ilim_reg value */
 	u8 last_written;		/* 0 = nothing written while online */
 	u8 ceiling;			/* after a sag, until unplugged; 0xff = none */
+	bool detect;			/* D+/D- source detection is usable */
+	bool stopping;			/* teardown in progress; do not touch HW or requeue */
+	bool park_pending;		/* 100 mA park failed; retry before escalating */
+	bool thermal_parked;		/* derated to 100 mA while hot; re-identify on cool */
+	bool identified_armed;		/* current identification was performed while armed */
+	u8 brick_id;			/* last strict BrickID (1..5), or 0 */
+	enum power_supply_usb_type sag_prev_type;
+	unsigned int sag_prev_ma;
+	u8 sag_prev_brick_id;
+	u8 sag_pending_at;		/* non-zero: ramp dropped, apply sag once source resolves */
 	bool online;
 	bool identified;
 	bool usb_on;
@@ -198,7 +256,14 @@ struct pmu_chg {
 	u8 logged_code;			/* last "would set" logged, to say it once */
 };
 
-/* D1946 iBEC encoding, 0x9ff0c618..0x9ff0c662 */
+/*
+ * D1946 iBEC encoding, 0x9ff0c618..0x9ff0c662 (0x9ff0cf14..0x9ff0cf68 in
+ * the K93's iBoot-2817.60.2).  XNU's AppleD1946PMU (0x8110b2e4) writes the
+ * linear code with no correction: 0xa2 for 2100 mA where this gives 0x9e.
+ * Which one the chip follows is not measured.  The lower code is at most
+ * 2100 mA under both readings (2050 mA if the chip is linear); 0xa2 would be
+ * 2150 mA if iBEC's correction is the true one.  Do not raise it unmeasured.
+ */
 static u8 d1946_ma_to_code(const struct pmu_chg *c, unsigned int ma)
 {
 	unsigned int code;
@@ -286,9 +351,20 @@ static const struct pmu_chg_chip pmu_d1946_chip = {
 	.ramp_step = ILIM_STEP,
 	.log_regs = { D1946_INSUSP0, D1946_INSUSP1, D1946_ICHG },
 	.n_log_regs = 3,
+	.strict_detect = true,
 	.hard_max_ma = D1946_HARD_MAX_MA,
 	.ma_to_code = d1946_ma_to_code,
 	.code_to_ma = d1946_code_to_ma,
+	.adc = {
+		.ctl_reg = D1946_ADC_CTL,
+		.start_bit = D1946_ADC_START,
+		.ch_mask = D1946_ADC_CH_MASK,
+		.lo_reg = D1946_ADC_LO,
+		.hi_reg = D1946_ADC_HI,
+		.dmon_ch = D1946_ADC_CH_DMON,
+		.mv_offset = 40,
+		.mv_fullscale = 5000,
+	},
 };
 
 /*
@@ -351,9 +427,14 @@ static unsigned int pmu_chg_max_ma(const struct pmu_chg *c)
 
 static unsigned int pmu_chg_allowed_ma(const struct pmu_chg *c)
 {
+	unsigned int cap;
+
 	if (!c->online)
 		return 0;
-	return min(max(c->source_ma, c->usb_ma), pmu_chg_max_ma(c));
+	cap = pmu_chg_max_ma(c);
+	if (c->chip->strict_detect && !c->detect)
+		cap = min_t(unsigned int, cap, ILIM_UNDETECTED_MA);
+	return min(max(c->source_ma, c->usb_ma), cap);
 }
 
 static int pmu_chg_write(struct pmu_chg *c, unsigned int reg, u8 val)
@@ -384,15 +465,48 @@ static int pmu_chg_read(struct pmu_chg *c, unsigned int reg, u8 *val)
 }
 
 /*
+ * Park ilim_reg at min_code (100 mA) and confirm via readback on strict
+ * chips.  Tracks unconfirmed parking so later polls retry before any
+ * escalation is permitted.
+ */
+static int pmu_chg_park(struct pmu_chg *c, const char *reason)
+{
+	u8 rb = 0;
+	int ret;
+
+	ret = pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code);
+	if (ret) {
+		c->park_pending = true;
+		dev_err(c->dev, "%s: failed to park 0x%02x at 0x%02x: %d\n",
+			reason, c->chip->ilim_reg, c->chip->min_code, ret);
+		return ret;
+	}
+	if (c->chip->strict_detect) {
+		ret = pmu_chg_read(c, c->chip->ilim_reg, &rb);
+		if (ret || rb > c->chip->min_code) {
+			c->park_pending = true;
+			dev_err(c->dev,
+				"%s: park readback failed (ret=%d, 0x%02x=0x%02x)\n",
+				reason, ret, c->chip->ilim_reg, rb);
+			return ret ? ret : -EIO;
+		}
+		c->cur_code = rb;
+	}
+	c->park_pending = false;
+	return 0;
+}
+
+/*
  * Single 12-bit conversion on the PMU's ADC channel (e.g. D1974 reg 0x44..0x46,
  * iBEC 0xbff0d05c / AppleD1974PMU 0x80f43904).  Always clears ctl_reg on exit.
  */
 static int pmu_chg_adc_read_mv(struct pmu_chg *c, u8 ch, unsigned int *mv_out)
 {
 	const struct pmu_chg_adc *adc = &c->chip->adc;
-	unsigned int v = 0, raw;
+	ktime_t deadline;
+	unsigned int v = adc->start_bit, raw;
 	u8 lo, hi;
-	int ret, i;
+	int ret, clean_ret;
 
 	if (!adc->ctl_reg)
 		return -EOPNOTSUPP;
@@ -401,17 +515,18 @@ static int pmu_chg_adc_read_mv(struct pmu_chg *c, u8 ch, unsigned int *mv_out)
 	if (ret)
 		return ret;
 
-	for (i = 0; i < ADC_TIMEOUT_MS; i++) {
+	deadline = ktime_add_ms(ktime_get(), ADC_TIMEOUT_MS);
+	for (;;) {
 		usleep_range(1000, 1500);
 		ret = regmap_read(c->map, adc->ctl_reg, &v);
 		if (ret)
 			goto clear;
+		if (ktime_after(ktime_get(), deadline)) {
+			ret = -ETIMEDOUT;
+			goto clear;
+		}
 		if (!(v & adc->start_bit))
 			break;
-	}
-	if (v & adc->start_bit) {
-		ret = -ETIMEDOUT;
-		goto clear;
 	}
 
 	ret = pmu_chg_read(c, adc->lo_reg, &lo);
@@ -422,17 +537,29 @@ static int pmu_chg_adc_read_mv(struct pmu_chg *c, u8 ch, unsigned int *mv_out)
 		goto clear;
 
 	raw = ((unsigned int)hi << 4) | (lo & 0x0f);
+	if (c->chip->strict_detect && (raw == 0 || raw >= D1946_ADC_RAW_MAX)) {
+		dev_warn(c->dev, "ADC ch %u saturated/zero raw=0x%03x; rejecting\n",
+			 ch, raw);
+		ret = -ERANGE;
+		goto clear;
+	}
 	*mv_out = adc->mv_offset + (raw * adc->mv_fullscale) / 4096;
 
 clear:
-	regmap_write(c->map, adc->ctl_reg, 0);
+	clean_ret = regmap_write(c->map, adc->ctl_reg, 0);
+	if (clean_ret) {
+		dev_warn(c->dev, "failed to clear ADC ctl 0x%02x: %d\n",
+			 adc->ctl_reg, clean_ret);
+		if (!ret && c->chip->strict_detect)
+			ret = clean_ret;
+	}
 	return ret;
 }
 
 /* Whether the board is wired for D+/D- source detection. */
 static bool pmu_chg_can_detect(const struct pmu_chg *c)
 {
-	return c->dmon_phy && c->chip->adc.ctl_reg;
+	return c->detect;
 }
 
 /* Sample one USB data-monitor mode through the S5L PHY + PMU ADC. */
@@ -441,7 +568,7 @@ static int pmu_chg_measure_dmon(struct pmu_chg *c,
 				unsigned int settle_ms,
 				unsigned int *mv_out)
 {
-	int ret;
+	int ret, off_ret;
 
 	if (!pmu_chg_can_detect(c))
 		return -EOPNOTSUPP;
@@ -452,7 +579,12 @@ static int pmu_chg_measure_dmon(struct pmu_chg *c,
 
 	msleep(settle_ms);
 	ret = pmu_chg_adc_read_mv(c, c->chip->adc.dmon_ch, mv_out);
-	apple_s5l_usbphy_set_dmon(c->dmon_phy, APPLE_S5L_USBPHY_DMON_OFF);
+	off_ret = apple_s5l_usbphy_set_dmon(c->dmon_phy, APPLE_S5L_USBPHY_DMON_OFF);
+	if (off_ret) {
+		dev_warn(c->dev, "failed to turn off USB DMON: %d\n", off_ret);
+		if (!ret && c->chip->strict_detect)
+			ret = off_ret;
+	}
 	return ret;
 }
 
@@ -496,6 +628,34 @@ static unsigned int pmu_chg_classify_brick(unsigned int dp_mv, unsigned int dm_m
 	return 1000;
 }
 
+/*
+ * Validated absolute D+/D- voltage windows for Apple BrickID 1..5 in strict
+ * mode so out-of-range or saturated ratios can never grant high current.
+ */
+static bool pmu_chg_strict_brick_valid(unsigned int id,
+				       unsigned int dp_mv, unsigned int dm_mv)
+{
+	switch (id) {
+	case 1:	/* 2.0 V / 2.0 V -> 500 mA */
+		return dp_mv >= BRICK_STRICT_2V0_MIN_MV && dp_mv <= BRICK_STRICT_2V0_MAX_MV &&
+		       dm_mv >= BRICK_STRICT_2V0_MIN_MV && dm_mv <= BRICK_STRICT_2V0_MAX_MV;
+	case 2:	/* 2.0 V / 2.7 V -> 1000 mA (Apple 5 W) */
+		return dp_mv >= BRICK_STRICT_2V0_MIN_MV && dp_mv <= BRICK_STRICT_2V0_MAX_MV &&
+		       dm_mv >= BRICK_STRICT_2V7_MIN_MV && dm_mv <= BRICK_STRICT_2V7_MAX_MV;
+	case 3:	/* 2.0 V / 3.3 V -> 1000 mA */
+		return dp_mv >= BRICK_STRICT_2V0_MIN_MV && dp_mv <= BRICK_STRICT_2V0_MAX_MV &&
+		       dm_mv >= BRICK_STRICT_3V3_MIN_MV && dm_mv <= BRICK_STRICT_3V3_MAX_MV;
+	case 4:	/* 2.7 V / 2.0 V -> 2100 mA (Apple 10 W) */
+		return dp_mv >= BRICK_STRICT_2V7_MIN_MV && dp_mv <= BRICK_STRICT_2V7_MAX_MV &&
+		       dm_mv >= BRICK_STRICT_2V0_MIN_MV && dm_mv <= BRICK_STRICT_2V0_MAX_MV;
+	case 5:	/* 2.7 V / 2.7 V -> 2100 mA on D1946 (Apple 12 W) */
+		return dp_mv >= BRICK_STRICT_2V7_MIN_MV && dp_mv <= BRICK_STRICT_2V7_MAX_MV &&
+		       dm_mv >= BRICK_STRICT_2V7_MIN_MV && dm_mv <= BRICK_STRICT_2V7_MAX_MV;
+	default:
+		return false;
+	}
+}
+
 static void pmu_chg_set_usb(struct pmu_chg *c, bool on)
 {
 	int ret;
@@ -519,14 +679,35 @@ static void pmu_chg_set_usb(struct pmu_chg *c, bool on)
 	}
 }
 
+/*
+ * Hold the gadget pull-up off for a D+/D- measurement.  A strict chip does
+ * not classify dividers that a pull-up still on may distort.
+ */
+static bool pmu_chg_quiet_usb(struct pmu_chg *c)
+{
+	pmu_chg_set_usb(c, false);
+	return !c->usb_on || !c->chip->strict_detect;
+}
+
+static void pmu_chg_clear_pending_sag(struct pmu_chg *c)
+{
+	c->sag_pending_at = 0;
+	c->sag_prev_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	c->sag_prev_ma = 0;
+	c->sag_prev_brick_id = 0;
+}
+
 static void pmu_chg_reset_session(struct pmu_chg *c)
 {
 	c->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	c->source_ma = 0;
 	c->usb_ma = 0;
+	c->brick_id = 0;
 	c->usb_enumerated = false;
 	c->dcp_checked = false;
 	c->identified = false;
+	c->identified_armed = false;
+	c->thermal_parked = false;
 	c->ceiling = 0xff;
 	c->last_written = 0;
 	c->logged_code = 0;
@@ -558,27 +739,33 @@ static void pmu_chg_log_vbus(struct pmu_chg *c, u8 ilim, bool is_armed)
  */
 static void pmu_chg_identify(struct pmu_chg *c, bool is_armed)
 {
-	unsigned int dp_mv = 0, dm_mv = 0, pri_mv = 0, brick_id = 0, brick_ma;
+	unsigned int dp_mv = 0, dm_mv = 0, dp2_mv = 0, dm2_mv = 0;
+	unsigned int pri_mv = 0, brick_id = 0, brick_id2 = 0;
+	unsigned int brick_ma, brick_ma2;
 	u8 st = 0;
 	int ret;
 
 	pmu_chg_reset_session(c);
 
 	/* Start every attachment conservative at 100 mA. */
-	if (is_armed && c->cur_code > c->chip->min_code)
-		pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code);
+	if (is_armed && (c->cur_code > c->chip->min_code || c->park_pending)) {
+		ret = pmu_chg_park(c, "identify");
+		if (ret && c->chip->strict_detect)
+			return;
+	}
 
 	/*
 	 * Hold USB pull-up off while measuring D+/D- so the 1.5 kOhm D+
 	 * pull-up does not distort Apple BrickID voltage dividers.
 	 */
-	if (pmu_chg_can_detect(c)) {
-		pmu_chg_set_usb(c, false);
+	if (pmu_chg_can_detect(c) && pmu_chg_quiet_usb(c)) {
 		msleep(ATTACH_SETTLE_MS);
 
-		if (pmu_chg_read(c, c->chip->status0_reg, &st) ||
-		    !(st & c->chip->vbus_mask)) {
+		ret = pmu_chg_read(c, c->chip->status0_reg, &st);
+		if (ret || !(st & c->chip->vbus_mask)) {
 			c->online = false;
+			if (!ret)
+				pmu_chg_clear_pending_sag(c);
 			return;
 		}
 
@@ -587,14 +774,52 @@ static void pmu_chg_identify(struct pmu_chg *c, bool is_armed)
 		if (!ret)
 			ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_DP,
 						   DMON_SETTLE_MS, &dp_mv);
+		if (!ret && c->chip->strict_detect) {
+			ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_DM,
+						   DMON_SETTLE_MS, &dm2_mv);
+			if (!ret)
+				ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_DP,
+							   DMON_SETTLE_MS, &dp2_mv);
+			if (!ret && (abs((int)dp_mv - (int)dp2_mv) > BRICK_STRICT_SAMPLE_DELTA_MV ||
+				     abs((int)dm_mv - (int)dm2_mv) > BRICK_STRICT_SAMPLE_DELTA_MV)) {
+				dev_warn(c->dev,
+					 "inconsistent D+/D- samples (%u/%u vs %u/%u mV); rejecting\n",
+					 dp_mv, dm_mv, dp2_mv, dm2_mv);
+				ret = -EAGAIN;
+			}
+		}
+		if (!ret && c->chip->strict_detect) {
+			int st_ret = pmu_chg_read(c, c->chip->status0_reg, &st);
+
+			if (st_ret || !(st & c->chip->vbus_mask)) {
+				c->online = false;
+				if (!st_ret)
+					pmu_chg_clear_pending_sag(c);
+				return;
+			}
+		}
 		if (ret) {
 			dev_warn(c->dev, "D+/D- measurement failed: %d\n", ret);
 		} else {
 			brick_ma = pmu_chg_classify_brick(dp_mv, dm_mv, &brick_id);
+			if (brick_ma && c->chip->strict_detect) {
+				brick_ma2 = pmu_chg_classify_brick(dp2_mv, dm2_mv, &brick_id2);
+				if (!brick_ma2 || brick_id != brick_id2 ||
+				    brick_id > BRICK_ID_TABLE_MAX ||
+				    !pmu_chg_strict_brick_valid(brick_id, dp_mv, dm_mv) ||
+				    !pmu_chg_strict_brick_valid(brick_id2, dp2_mv, dm2_mv)) {
+					dev_info(c->dev,
+						 "BrickID %u/%u (D+ %u/%u mV, D- %u/%u mV) failed strict validation: not granted\n",
+						 brick_id, brick_id2, dp_mv, dp2_mv, dm_mv, dm2_mv);
+					brick_ma = 0;
+				}
+			}
 			if (brick_ma) {
 				c->usb_type = POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID;
+				c->brick_id = brick_id;
 				c->source_ma = min(brick_ma, pmu_chg_max_ma(c));
 				c->identified = true;
+				c->identified_armed = is_armed;
 				dev_info(c->dev,
 					 "source: Apple BrickID %u (D+ %u mV, D- %u mV), %u mA\n",
 					 brick_id, dp_mv, dm_mv, c->source_ma);
@@ -609,6 +834,7 @@ static void pmu_chg_identify(struct pmu_chg *c, bool is_armed)
 				c->source_ma = min_t(unsigned int, ILIM_BC12_DCP_MA,
 						     pmu_chg_max_ma(c));
 				c->identified = true;
+				c->identified_armed = is_armed;
 				pmu_chg_set_usb(c, true);
 				dev_info(c->dev,
 					 "source: BC1.2 charging port (primary %u mV), %u mA\n",
@@ -625,6 +851,7 @@ static void pmu_chg_identify(struct pmu_chg *c, bool is_armed)
 	/* No BrickID or hardware BC1.2: release USB so a host can enumerate. */
 	pmu_chg_set_usb(c, true);
 	c->identified = true;
+	c->identified_armed = is_armed;
 
 	/*
 	 * Without D+/D- wiring nothing here can tell a charger from a host
@@ -660,7 +887,7 @@ static bool pmu_chg_check_no_host(struct pmu_chg *c)
 
 	c->dcp_checked = true;
 
-	if (pmu_chg_can_detect(c)) {
+	if (pmu_chg_can_detect(c) && !c->chip->strict_detect) {
 		ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_DM,
 					   DMON_SETTLE_MS, &dm_mv);
 		if (!ret && dm_mv >= SHORTED_DCP_DM_MV) {
@@ -693,6 +920,35 @@ static void pmu_chg_sagged(struct pmu_chg *c, u8 at)
 		 at, pmu_chg_code_to_ma(c, c->ceiling));
 }
 
+static void pmu_chg_resolve_pending_sag(struct pmu_chg *c)
+{
+	bool resolved = false, same_source = false;
+
+	if (!c->sag_pending_at || !c->identified)
+		return;
+
+	if (c->usb_type == POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID) {
+		resolved = true;
+		same_source = c->sag_prev_type == POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID &&
+			      c->brick_id == c->sag_prev_brick_id &&
+			      c->source_ma == c->sag_prev_ma && c->brick_id > 0;
+	} else if (c->usb_enumerated && c->usb_ma > ILIM_HANDOFF_MA) {
+		resolved = true;
+		same_source = c->sag_prev_type == c->usb_type &&
+			      c->usb_ma == c->sag_prev_ma;
+	} else if (c->dcp_checked && c->source_ma > 0) {
+		resolved = true;
+		same_source = c->sag_prev_type == c->usb_type &&
+			      c->source_ma == c->sag_prev_ma;
+	}
+
+	if (!resolved)
+		return;
+	if (same_source)
+		pmu_chg_sagged(c, c->sag_pending_at);
+	pmu_chg_clear_pending_sag(c);
+}
+
 /* Ramp ilim_reg from cur up to target, ~100 mA every 10 ms, watching for a sag. */
 static void pmu_chg_ramp(struct pmu_chg *c, u8 cur, u8 target)
 {
@@ -706,6 +962,21 @@ static void pmu_chg_ramp(struct pmu_chg *c, u8 cur, u8 target)
 			return;
 		c->cur_code = rb;
 		if (rb == c->chip->min_code && next > c->chip->min_code) {
+			if (c->chip->strict_detect && pmu_chg_can_detect(c)) {
+				dev_warn(c->dev,
+					 "0x%02x fell to 0x%02x during ramp at 0x%02x; staying at 100 mA to re-identify\n",
+					 c->chip->ilim_reg, rb, next);
+				c->sag_prev_type = c->usb_type;
+				c->sag_prev_ma = pmu_chg_allowed_ma(c);
+				c->sag_prev_brick_id = c->brick_id;
+				c->sag_pending_at = next;
+				c->identified = false;
+				c->source_ma = 0;
+				c->brick_id = 0;
+				c->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+				c->last_written = c->chip->min_code;
+				return;
+			}
 			pmu_chg_sagged(c, next);
 			if (c->ceiling < next)
 				pmu_chg_write(c, c->chip->ilim_reg, c->ceiling);
@@ -773,18 +1044,27 @@ static void pmu_chg_work(struct work_struct *w)
 	u8 st, cur, target, old_code;
 
 	mutex_lock(&c->lock);
+	if (c->stopping) {
+		mutex_unlock(&c->lock);
+		return;
+	}
 	old_code = c->cur_code;
 
 	if (c->was_armed && !is_armed) {
-		if (pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code))
+		if (c->chip->strict_detect && pmu_chg_can_detect(c)) {
+			pmu_chg_reset_session(c);
+			pmu_chg_clear_pending_sag(c);
+		} else {
+			c->last_written = 0;
+			c->logged_code = 0;
+		}
+		c->was_armed = false;
+		changed = true;
+		if (pmu_chg_park(c, "disarm"))
 			goto out;
 		dev_info(c->dev, "disarmed: 0x%02x back to 0x%02x (%u mA)\n",
 			 c->chip->ilim_reg, c->chip->min_code,
 			 pmu_chg_code_to_ma(c, c->chip->min_code));
-		c->last_written = 0;
-		c->logged_code = 0;
-		c->was_armed = false;
-		changed = true;
 		goto out;
 	}
 
@@ -800,7 +1080,7 @@ static void pmu_chg_work(struct work_struct *w)
 		if (online) {
 			pmu_chg_log_vbus(c, cur, is_armed);
 			pmu_chg_identify(c, is_armed);
-			if (!c->online)
+			if (!c->online || !c->identified)
 				goto out;
 			if (pmu_chg_read(c, c->chip->ilim_reg, &cur))
 				goto out;
@@ -808,24 +1088,50 @@ static void pmu_chg_work(struct work_struct *w)
 		} else {
 			dev_info(c->dev, "VBUS off: dropping 0x%02x to 0x%02x\n",
 				 c->chip->ilim_reg, c->chip->min_code);
-			if (is_armed && cur > c->chip->min_code)
-				pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code);
+			if (is_armed && (cur > c->chip->min_code || c->park_pending))
+				pmu_chg_park(c, "vbus-off");
 			pmu_chg_reset_session(c);
+			pmu_chg_clear_pending_sag(c);
 			pmu_chg_set_usb(c, false);
 			goto out;
 		}
 	}
 
-	if (!online)
+	if (!online) {
+		if (is_armed && c->park_pending)
+			pmu_chg_park(c, "offline-retry");
 		goto out;
+	}
 
 	poll_ms = POLL_ONLINE_MS;
 
-	/* First work run after probe with VBUS already present. */
+	/*
+	 * In strict mode, never escalate a grant that was established while
+	 * disarmed or while thermally parked at 100 mA: the source could have
+	 * been swapped while parked without triggering an ilim drop.
+	 */
+	if (c->chip->strict_detect && c->park_pending) {
+		c->identified = false;
+		if (is_armed && pmu_chg_park(c, "online-park-retry"))
+			goto out;
+	}
+
+	if (c->chip->strict_detect && pmu_chg_can_detect(c) && c->identified) {
+		if (is_armed && !c->identified_armed && c->source_ma > ILIM_FALLBACK_MA) {
+			dev_info(c->dev, "re-identifying before arming strict grant\n");
+			c->identified = false;
+		} else if (c->thermal_parked && !pmu_chg_battery_hot(c)) {
+			dev_info(c->dev, "re-identifying after thermal derating cleared\n");
+			c->thermal_parked = false;
+			c->identified = false;
+		}
+	}
+
+	/* First work run after probe, resume, disarm/thermal clear, or ramp-drop. */
 	if (!c->identified) {
 		pmu_chg_identify(c, is_armed);
 		changed = true;
-		if (!c->online)
+		if (!c->online || !c->identified)
 			goto out;
 		if (pmu_chg_read(c, c->chip->ilim_reg, &cur))
 			goto out;
@@ -856,18 +1162,20 @@ static void pmu_chg_work(struct work_struct *w)
 		 * sag backoff.
 		 */
 		enum power_supply_usb_type prev_type = c->usb_type;
-		unsigned int prev_source = c->source_ma;
+		unsigned int prev_source = pmu_chg_allowed_ma(c);
+		u8 prev_brick_id = c->brick_id;
 		u8 sagged_at = c->last_written;
 
 		dev_info(c->dev, "0x%02x dropped to 0x%02x from 0x%02x; re-identifying\n",
 			 c->chip->ilim_reg, cur, sagged_at);
+		c->sag_prev_type = prev_type;
+		c->sag_prev_ma = prev_source;
+		c->sag_prev_brick_id = prev_brick_id;
+		c->sag_pending_at = sagged_at;
 		pmu_chg_identify(c, is_armed);
 		changed = true;
-		if (!c->online)
+		if (!c->online || !c->identified)
 			goto out;
-		if (c->usb_type == prev_type && c->source_ma == prev_source &&
-		    prev_source > 0)
-			pmu_chg_sagged(c, sagged_at);
 		if (pmu_chg_read(c, c->chip->ilim_reg, &cur))
 			goto out;
 		c->cur_code = cur;
@@ -876,7 +1184,17 @@ static void pmu_chg_work(struct work_struct *w)
 	if (pmu_chg_check_no_host(c))
 		changed = true;
 
+	pmu_chg_resolve_pending_sag(c);
+
 	target = pmu_chg_target(c);
+	if (c->chip->strict_detect && pmu_chg_can_detect(c) && c->hot) {
+		c->thermal_parked = true;
+		if (c->source_ma > ILIM_FALLBACK_MA) {
+			c->source_ma = 0;
+			c->brick_id = 0;
+			c->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		}
+	}
 	if (!is_armed) {
 		if (cur != target && target != c->logged_code) {
 			dev_info(c->dev, "disarmed: would set 0x%02x 0x%02x -> 0x%02x (%u mA)\n",
@@ -897,10 +1215,12 @@ static void pmu_chg_work(struct work_struct *w)
 		changed = true;
 
 out:
+	if (!c->stopping)
+		queue_delayed_work(system_freezable_wq, &c->work,
+				   msecs_to_jiffies(poll_ms));
 	mutex_unlock(&c->lock);
 	if (changed)
 		power_supply_changed(c->psy);
-	queue_delayed_work(system_freezable_wq, &c->work, msecs_to_jiffies(poll_ms));
 }
 
 static int pmu_chg_get(struct power_supply *psy, enum power_supply_property psp,
@@ -947,6 +1267,10 @@ static int pmu_chg_set(struct power_supply *psy, enum power_supply_property psp,
 		return -EINVAL;
 
 	mutex_lock(&c->lock);
+	if (c->stopping) {
+		mutex_unlock(&c->lock);
+		return 0;
+	}
 	old_ma = c->usb_ma;
 	report_ma = max(val->intval, 0) / 1000;
 	accept_ma = c->online && c->usb_on ? min(report_ma, pmu_chg_max_ma(c)) : 0;
@@ -972,12 +1296,12 @@ static int pmu_chg_set(struct power_supply *psy, enum power_supply_property psp,
 		c->logged_code = 0;
 		changed = true;
 	}
+	if (changed && !c->stopping)
+		mod_delayed_work(system_freezable_wq, &c->work, 0);
 	mutex_unlock(&c->lock);
 
-	if (changed) {
+	if (changed)
 		power_supply_changed(psy);
-		mod_delayed_work(system_freezable_wq, &c->work, 0);
-	}
 	return 0;
 }
 
@@ -1053,6 +1377,13 @@ static int pmu_chg_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	c->detect = c->dmon_phy && chip->adc.ctl_reg;
+	if (chip->strict_detect) {
+		c->detect = c->detect && c->role_sw && d1946_brickid;
+		dev_info(&pdev->dev, "BrickID detection %s\n",
+			 c->detect ? "on (experimental)" : "off");
+	}
+
 	if (pmu_chg_read(c, chip->ilim_reg, &c->probe_code) ||
 	    pmu_chg_read(c, chip->status0_reg, &st))
 		return -EIO;
@@ -1090,19 +1421,55 @@ static int pmu_chg_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static void pmu_chg_teardown(struct pmu_chg *c, const char *reason)
+{
+	mutex_lock(&c->lock);
+	c->stopping = true;
+	mutex_unlock(&c->lock);
+	cancel_delayed_work_sync(&c->work);
+	mutex_lock(&c->lock);
+	if (READ_ONCE(armed))
+		pmu_chg_park(c, reason);
+	pmu_chg_set_usb(c, true);
+	mutex_unlock(&c->lock);
+}
+
+static void pmu_chg_remove(struct platform_device *pdev)
+{
+	struct pmu_chg *c = platform_get_drvdata(pdev);
+
+	if (c)
+		pmu_chg_teardown(c, "remove");
+}
+
 static void pmu_chg_shutdown(struct platform_device *pdev)
 {
 	struct pmu_chg *c = platform_get_drvdata(pdev);
 
-	if (!c)
-		return;
-	cancel_delayed_work_sync(&c->work);
-	mutex_lock(&c->lock);
-	if (READ_ONCE(armed))
-		pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code);
-	pmu_chg_set_usb(c, true);
-	mutex_unlock(&c->lock);
+	if (c)
+		pmu_chg_teardown(c, "shutdown");
 }
+
+static int pmu_chg_resume(struct device *dev)
+{
+	struct pmu_chg *c = dev_get_drvdata(dev);
+
+	if (!c || !c->chip->strict_detect || !c->detect)
+		return 0;
+
+	mutex_lock(&c->lock);
+	if (!c->stopping) {
+		if (READ_ONCE(armed))
+			pmu_chg_park(c, "resume");
+		pmu_chg_reset_session(c);
+		pmu_chg_clear_pending_sag(c);
+		mod_delayed_work(system_freezable_wq, &c->work, 0);
+	}
+	mutex_unlock(&c->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(pmu_chg_pm_ops, NULL, pmu_chg_resume);
 
 static const struct of_device_id pmu_chg_of_match[] = {
 	{ .compatible = "apple,pmu-d1946-charger", .data = &pmu_d1946_chip },
@@ -1114,10 +1481,12 @@ MODULE_DEVICE_TABLE(of, pmu_chg_of_match);
 
 static struct platform_driver pmu_chg_driver = {
 	.probe = pmu_chg_probe,
+	.remove = pmu_chg_remove,
 	.shutdown = pmu_chg_shutdown,
 	.driver = {
 		.name = "apple-pmu-charger",
 		.of_match_table = pmu_chg_of_match,
+		.pm = pm_sleep_ptr(&pmu_chg_pm_ops),
 	},
 };
 module_platform_driver(pmu_chg_driver);
