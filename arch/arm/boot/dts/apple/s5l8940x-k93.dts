@@ -26,8 +26,8 @@
  *   - sensors: LIS331DLH accelerometer, AK8975 compass, TSL2581 light sensor,
  *     an "ap3gdl" gyro
  *   - the NAND: raw MLC behind H2FMI with its BCH engine (the ADT's FMIx-BCH
- *     clocks), not PPN -- the mini's mtd-apple-h2fmi does not apply and must
- *     never be pointed at this flash
+ *     clocks), not PPN -- uses apple,s5l8940x-raw-fmi so PPN mtd-apple-h2fmi
+ *     never binds to this flash
  *
  * ADT GPIO numbers are (port << 8) | pin, eight to a port, so 0x0703 is
  * pin 59.  PMU GPIO n is configured through PMU register 0x61 + n.
@@ -900,6 +900,28 @@
 					       "1", "0", "0",
 					       "0", "0", "1";
 			};
+		};
+
+		/*
+		 * Raw MLC NAND behind H2FMI + hardware BCH-30 (Toshiba
+		 * 98 e7 94 32, 4 CEs across 2 buses). Distinct compatible from
+		 * PPN apple,s5l8940x-fmi so the PPN driver never binds here.
+		 * The seventh window maps the four PMGR FMI/BCH clock-gate
+		 * status registers read-only so the driver verifies iBoot left
+		 * the clocks enabled before touching H2FMI MMIO.
+		 */
+		nand: flash-controller@1200000 {
+			compatible = "apple,s5l8940x-raw-fmi";
+			reg = <0x1200000 0x1000>,	/* FMI0 */
+			      <0x1240000 0x1000>,	/* FMC0 */
+			      <0x1280000 0x1000>,	/* ECC0 */
+			      <0x1300000 0x1000>,	/* FMI1 */
+			      <0x1340000 0x1000>,	/* FMC1 */
+			      <0x1380000 0x1000>,	/* ECC1 */
+			      <0xf1010c4 0x10>;		/* PMGR FMI/BCH gates */
+			interrupts = <33>, <34>;
+			apple,ce-bitmap = <0x303>;
+			status = "okay";
 		};
 	};
 };

@@ -57,6 +57,11 @@ struct apple_ppn_ops {
 	int (*erase_lanes)(void *priv, unsigned int block, u16 lanes, unsigned long deadline);
 };
 
+enum apple_ppn_ftl {
+	APPLE_PPN_FTL_SFTL = 0,		/* default: SwissPPNFTL (PPN boards) */
+	APPLE_PPN_FTL_YAFTL = 1,	/* raw MLC VSVFL + YAFTL (S5L8940X) */
+};
+
 struct apple_ppn {
 	struct device *dev;
 	const struct apple_ppn_ops *ops;
@@ -74,6 +79,8 @@ struct apple_ppn {
 	 * and must remain valid until the provider unregisters its child.
 	 */
 	const struct apple_sftl_checkpoint_ops *checkpoint_ops;
+	/* FTL format stored on the medium (0 = SwissPPNFTL). */
+	enum apple_ppn_ftl ftl;
 };
 
 #endif

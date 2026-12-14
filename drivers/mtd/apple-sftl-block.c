@@ -32,6 +32,7 @@ struct sftl_disk {
 	unsigned int id;
 	unsigned int lpp;
 	bool dead;
+	bool yaftl;
 	bool writable;
 	bool discard;	/* offered to the block layer, see sftl_offer_discard */
 	/*
@@ -445,7 +446,8 @@ static struct sftl_view *sftl_view_alloc(struct platform_device *pdev,
 	if (!ret)
 		ret = apple_sftl_lwvm_decode(header, media, lwvm);
 	if (ret == -EBADMSG) {
-		u32 copy = (1U << (apple_sftl_lwvm_chunk_shift(media) - 12)) - 1;
+		u32 copy = (1U << (apple_sftl_lwvm_chunk_shift(media) - 12)) -
+			   (sftl->yaftl ? 2 : 1);
 
 		ret = apple_sftl_read(sftl->ftl, copy, header);
 		if (!ret)
@@ -629,6 +631,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		goto free_ftl;
 	}
 	sftl->lpp = info.lpp ? info.lpp : 4;
+	sftl->yaftl = provider->ftl == APPLE_PPN_FTL_YAFTL;
 	/* Appending continues the journal; it must end where the map does. */
 	journal_current = info.sequence == info.journal_sequence;
 	sftl->writable = provider->ops->program_page && !info.read_only &&
@@ -648,7 +651,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 					      apple_sftl_layout_checkpoint_ops(sftl->ftl), NULL);
 		dev_info(&pdev->dev, "checkpoints and reclaim by the layout's own FTL policy\n");
 	}
-	if (info.read_only)
+	if (info.read_only && provider->ftl != APPLE_PPN_FTL_YAFTL)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
 	else if (provider->ops->program_page && !journal_current)
 		dev_warn(&pdev->dev, "journal ends before the allocation floor, read-only\n");
@@ -729,7 +732,7 @@ free_ftl:
 	apple_sftl_free(sftl->ftl);
 free_buffer:
 	kfree(sftl->headers);
-	kfree(sftl->buffer);
+	kfree_sensitive(sftl->buffer);
 free_state:
 	kfree(sftl);
 	return ret;
@@ -792,7 +795,7 @@ static void sftl_disk_remove(struct platform_device *pdev)
 	ida_free(&sftl_disk_ids, sftl->id);
 	apple_sftl_free(sftl->ftl);
 	kfree(sftl->headers);
-	kfree(sftl->buffer);
+	kfree_sensitive(sftl->buffer);
 	kfree(sftl);
 }
 

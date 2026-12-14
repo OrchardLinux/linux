@@ -11,8 +11,11 @@ maintainers:
 
 description:
   The H2FMI controller drives the PPN packages used as boot storage on
-  Apple S5L8940X-family devices. Each of its two buses has separate FMI, FMC
-  and ECC register windows. The S5L8950X (A6) controller must not fall
+  Apple S5L8940X-family devices, and the raw MLC NAND packages behind the
+  BCH-30 engine on S5L8940X boards such as the iPad 2 (K93AP). Each of its
+  two buses has separate FMI, FMC and ECC register windows. Raw MLC boards
+  use apple,s5l8940x-raw-fmi and must not fall back to apple,s5l8940x-fmi
+  (which issues PPN commands). The S5L8950X (A6) controller must not fall
   back to apple,s5l8940x-fmi. The S5L8955X (A6X) controller is the A6's,
   as its ADT says ("fmi,s5l8955x", "fmi,s5l8950x"), and falls back to it.
   On these two, page data can also move between the FMI data FIFOs and
@@ -23,6 +26,7 @@ properties:
     oneOf:
       - enum:
           - apple,s5l8940x-fmi
+          - apple,s5l8940x-raw-fmi
           - apple,s5l8950x-fmi
       - items:
           - const: apple,s5l8955x-fmi
@@ -38,8 +42,9 @@ properties:
       - description: FMC of bus 1
       - description: ECC of bus 1
       - description:
-          The CDMA engine, shared with other blocks, for page data. Only
-          with apple,dma-channels.
+          The CDMA engine (on apple,s5l8950x-fmi, with apple,dma-channels),
+          or the four read-only PMGR FMI/BCH clock-gate status registers
+          (on apple,s5l8940x-raw-fmi).
 
   interrupts:
     description:
@@ -55,6 +60,12 @@ properties:
       engine is described), switched on before any register access.
     minItems: 1
     maxItems: 6
+
+  apple,ce-bitmap:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Bitmask of populated chip enables across both buses (bits 0..7 on
+      bus 0, bits 8..15 on bus 1) for raw MLC H2FMI controllers.
 
   apple,dma-channels:
     $ref: /schemas/types.yaml#/definitions/uint32-matrix
@@ -84,13 +95,35 @@ allOf:
     then:
       required:
         - clocks
+      properties:
+        apple,ce-bitmap: false
     else:
       properties:
-        reg:
-          maxItems: 6
         clocks:
           maxItems: 5
         apple,dma-channels: false
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,s5l8940x-raw-fmi
+    then:
+      properties:
+        reg:
+          minItems: 7
+          maxItems: 7
+    else:
+      properties:
+        apple,ce-bitmap: false
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,s5l8940x-fmi
+    then:
+      properties:
+        reg:
+          maxItems: 6
 
 additionalProperties: false
 
@@ -105,6 +138,20 @@ examples:
               <0x1340000 0x1000>,
               <0x1380000 0x1000>;
         interrupts = <33>, <34>;
+    };
+
+  - |
+    flash-controller@1200000 {
+        compatible = "apple,s5l8940x-raw-fmi";
+        reg = <0x1200000 0x1000>,
+              <0x1240000 0x1000>,
+              <0x1280000 0x1000>,
+              <0x1300000 0x1000>,
+              <0x1340000 0x1000>,
+              <0x1380000 0x1000>,
+              <0xf1010c4 0x10>;
+        interrupts = <33>, <34>;
+        apple,ce-bitmap = <0x303>;
     };
 
   - |
