@@ -64,4 +64,12 @@ config SND_SOC_APPLE_J120_SPEAKERS
 	help
 	  Drive the four MAX98723 speaker amplifiers on the J120 iPad Pro.
 
+config SND_SOC_APPLE_MAX98728
+	tristate "Apple MAX98728 4-speaker amplifier array"
+	depends on I2C && GPIOLIB && OF
+	select REGMAP_I2C
+	help
+	  Drive the four coordinated MAX98728 speaker amplifiers sharing a
+	  reset GPIO and fault IRQ line on Apple iPad Pro 3 (J320).
+
 endmenu
