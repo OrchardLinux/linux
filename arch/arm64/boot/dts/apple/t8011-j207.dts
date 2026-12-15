@@ -54,6 +54,15 @@
 	apple,platform-id = <0x9c>;
 };
 
+/*
+ * The camera-end speaker amplifiers sit on i2s-switch pin 1: iOS routes
+ * MCA2 to pin 2 and pin 1 (ADT mca2 function-i2s_route and
+ * function-i2s_route0), the 12.9-inch boards to pin 2 only.
+ */
+&mca2 {
+	apple,i2s-switch = <&i2s_switch 2 2>, <&i2s_switch 2 1>;
+};
+
 &speakers {
 	simple-audio-card,name = "J207 Speakers";
 };
