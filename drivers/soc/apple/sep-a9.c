@@ -4532,6 +4532,17 @@ static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
 	return 0;
 }
 
+/* True after a main SAVE of this boot was answered with an error. */
+static bool sep_gl_save_refused(struct sep_a9 *sep)
+{
+	bool refused;
+
+	mutex_lock(&sep->lock);
+	refused = sep->gl_save_refused;
+	mutex_unlock(&sep->lock);
+	return refused;
+}
+
 /*
  * Shared mode, write-back.  The fingers are those of iOS, but a caller that
  * also writes the result into the two catacomb files of iOS may delete one
@@ -4671,10 +4682,13 @@ int apple_sep_a9_sbio_transfer_ex(u8 command, const void *input,
 	/*
 	 * The Touch ID driver refuses these itself; this is the last gate.
 	 * Write-back opens it for one command at a time, here only: the debug
-	 * files keep the full refusal.
+	 * files keep the full refusal.  It does not open it after a refused
+	 * record save: then nothing is passed on, see sep_gl_shared_check().
 	 */
-	ret = sep_bio_wb_allows(command) ? 0 :
-	      sep_gl_shared_check(sep, ep, command);
+	if (sep_bio_wb_allows(command))
+		ret = sep_gl_save_refused(sep) ? -EPERM : 0;
+	else
+		ret = sep_gl_shared_check(sep, ep, command);
 	if (ret)
 		goto out;
 
