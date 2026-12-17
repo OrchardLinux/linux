@@ -15,7 +15,7 @@ config BLK_DEV_NVME
 	  module will be called nvme.
 
 config NVME_APPLE_ANS_KEYED_READ
-	bool "Apple ANS reads decrypted by the NVMMU"
+	bool "Apple ANS reads decrypted by the NVMMU (EXPERIMENTAL)"
 	depends on BLK_DEV_NVME && PCIE_APPLE_H9P
 	help
 	  The NVMMU in front of the ANS storage controller of Apple A9 SoCs
@@ -27,6 +27,10 @@ config NVME_APPLE_ANS_KEYED_READ
 
 	  The device answers only once the nvme module parameter
 	  apple_ans_keyed_read is set.
+
+	  This is experimental. It was tested on one model, the iPad 5
+	  (j71t) with iPadOS 16.7 installed, where Touch ID reads the
+	  fingerprint files of iPadOS through it. It reads only.
 
 	  If unsure, say N.
 
