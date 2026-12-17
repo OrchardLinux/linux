@@ -106,8 +106,11 @@ properties:
   memory-region:
     maxItems: 1
     description:
-      T8027 only. IOVAs below 1 GiB kept from the DMA allocator, where the
+      On the T8027, IOVAs below 1 GiB kept from the DMA allocator, where the
       loader maps the firmware's DRAM segments and register windows.
+      Without a DART (S8000 to T8015), a fixed shared-dma-pool for the
+      external segment and the buffers shared with the firmware, so that
+      they remain reserved across a kexec while the AOP keeps running.
 
   apple,enable-doppler:
     type: boolean
