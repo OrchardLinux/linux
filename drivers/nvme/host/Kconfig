@@ -35,7 +35,7 @@ config NVME_APPLE_ANS_KEYED_READ
 	  If unsure, say N.
 
 config NVME_APPLE_ANS_KEYED_WRITE
-	bool "Apple ANS writes encrypted by the NVMMU"
+	bool "Apple ANS writes encrypted by the NVMMU (EXPERIMENTAL)"
 	depends on NVME_APPLE_ANS_KEYED_READ
 	help
 	  The NVMMU also encrypts what a write carries when the request has
@@ -46,7 +46,16 @@ config NVME_APPLE_ANS_KEYED_WRITE
 	  in place. A wrong key, IV or block destroys what was there.
 
 	  The device rewrites only once the nvme module parameter
-	  apple_ans_keyed_write is set.
+	  apple_ans_keyed_write is set. The blocks that a growing file of
+	  APFS needs, which include metadata of the volume, also wait for
+	  apple_ans_keyed_meta.
+
+	  This is experimental. It was tested on one model, the iPad 5
+	  (j71t) with iPadOS 16.7 installed, where enrolling and deleting a
+	  Touch ID finger under Linux rewrites the two fingerprint files of
+	  iPadOS and lets them grow. These are writes to the data volume of
+	  the installed iOS: a fault here can cost the fingerprints or the
+	  volume.
 
 	  If unsure, say N.
 
