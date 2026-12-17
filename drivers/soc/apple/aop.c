@@ -30,11 +30,13 @@
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
+#include <linux/kexec.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/random.h>
 #include <linux/sizes.h>
@@ -368,6 +370,8 @@ struct apple_aop {
 	bool removing;
 
 	bool ap_idle;
+	/* The AOP's system memory comes from a reserved pool */
+	bool reserved_pool;
 };
 
 static bool apple_aop_is_started(struct apple_aop *aop)
@@ -1961,7 +1965,20 @@ static int apple_aop_probe(struct platform_device *pdev)
 
 	if (apple_aop_is_started(aop))
 		return dev_err_probe(dev, -EBUSY,
-				     "already started; the AOP starts once per boot\n");
+				     "already started; the AOP starts once per cold boot\n");
+
+	/*
+	 * Without a DART the AOP reaches system memory by physical address.
+	 * Allocate from the device tree's pool if there is one, so that a
+	 * kernel started by kexec keeps that memory away from itself.
+	 */
+	if (!of_property_present(np, "iommus") &&
+	    of_property_present(np, "memory-region")) {
+		ret = devm_of_reserved_mem_device_init(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "memory-region\n");
+		aop->reserved_pool = true;
+	}
 
 	ret = of_property_read_u64(np, "apple,ecid", &ecid);
 	if (ret)
@@ -2188,6 +2205,19 @@ static void apple_aop_shutdown(struct platform_device *pdev)
 
 	if (!aop)
 		return;
+
+	/*
+	 * On the A11, halting the AOP before a kexec leaves the next kernel
+	 * dead before its first console line, and putting the firmware to
+	 * sleep hangs this one. With its memory in a reserved pool the AOP
+	 * can run on instead; the next kernel finds it started and goes
+	 * without it until a cold boot. The children stay registered too:
+	 * their teardown would talk to the firmware.
+	 */
+	if (aop->reserved_pool && kexec_reboot_in_progress()) {
+		dev_info(aop->dev, "kexec: leaving the AOP running\n");
+		return;
+	}
 
 	mutex_lock(&aop->children_lock);
 	aop->removing = true;
