@@ -7078,6 +7078,16 @@ static int sep_ctrl_set_no_ios(struct sep_a9 *sep,
 		return -EINVAL;
 	if (memcmp(arg->confirm, SEP_A9_NO_IOS_CONFIRM, SEP_A9_NO_IOS_LEN))
 		return -EINVAL;
+	/*
+	 * Without the override the Linux-owned xART store cannot be selected.
+	 * On A8 no other store is implemented, so the override is always
+	 * there.  Where the store of an installed iOS can be served instead,
+	 * the override exists only in a kernel that was built for a device
+	 * without iOS.
+	 */
+	if (sep->soc != &sep_t7000 &&
+	    !IS_ENABLED(CONFIG_APPLE_SEP_A9_LINUX_STORE))
+		return -EOPNOTSUPP;
 
 	mutex_lock(&sep->cfg_lock);
 	mutex_lock(&sep->lock);

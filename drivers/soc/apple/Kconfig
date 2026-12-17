@@ -199,6 +199,27 @@ config APPLE_MESA_A9
 
 	  Say Y here for Apple A8/A9/A10 devices with Touch ID.
 
+config APPLE_SEP_A9_LINUX_STORE
+	bool "Apple A9/A10 Secure Enclave: xART store owned by Linux (DANGEROUS)"
+	depends on APPLE_SEP_A9
+	help
+	  Lets SEP_A9_SET_NO_IOS succeed on A9 and A10 devices. That is the
+	  override behind which the driver answers the Secure Enclave's
+	  storage requests from a store that Linux keeps in memory, in place
+	  of the store of the installed iOS. A8 devices always have the
+	  override: serving the store of iOS is not implemented there.
+
+	  When sepOS saves a record into such a store it rolls the
+	  anti-replay nonce in its EEPROM. The record in the store of iOS
+	  was sealed with the old nonce and cannot be opened again: an
+	  installed iOS then fails at every boot until an erase restore.
+	  One boot is enough. It has made an iPad unbootable this way.
+
+	  Touch ID with the fingers of an installed iOS does not need this.
+	  It is for a device that has no iOS to lose.
+
+	  If unsure, say N.
+
 config APPLE_TUNABLE
 	tristate
 	depends on ARCH_APPLE || COMPILE_TEST
