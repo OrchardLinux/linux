@@ -17,6 +17,19 @@
 	};
 };
 
+&{/reserved-memory} {
+	/* The AOP's external segment and shared buffers; see &aop */
+	aop_pool: aop-pool@880000000 {
+		compatible = "shared-dma-pool";
+		reg = <0x8 0x80000000 0x0 0x1000000>;
+		no-map;
+	};
+};
+
+&aop {
+	memory-region = <&aop_pool>;
+};
+
 &i2c3 {
 	status = "okay";
 
