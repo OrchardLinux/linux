@@ -2731,6 +2731,10 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 	static const u8 rep9d[] = { 0x01, 0x00, 0x00, 0x00,
 				    0x00, 0x00, 0x00, 0x00 };
 	u8 repbf[] = { 0x9d, 0x81, 0x09, 0x00 };
+	/* Report 0x72 byte 1 is the "Multitouch high level" power/UI state. */
+	static const u8 rep_hl[] = { 0x00, 0x01, 0x00, 0x00,
+				     0x00, 0x00, 0x00, 0x00 };
+	static const u8 rep_e2[] = { 0x01 };
 	u8 status;
 	u16 len;
 	int error;
@@ -2800,6 +2804,24 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 	} else if (status != 2 || len) {
 		return -EPROTO;
 	}
+
+	/*
+	 * The mode setup above leaves the controller quiet: iOS then enables
+	 * the D11 report set and raises the "Multitouch high level" power/UI
+	 * state. Without both writes the controller boots, answers every
+	 * control read and never raises its report interrupt - the interrupt
+	 * line stays low with a finger held on the panel, and no touch is
+	 * ever delivered.
+	 */
+	error = apple_z2_write_report_locked(z2, APPLE_Z2_D11_REPORT_ENABLE,
+					     rep_e2, sizeof(rep_e2),
+					     "j172-e2");
+	if (error)
+		return error;
+	error = apple_z2_write_report_locked(z2, 0x72, rep_hl, sizeof(rep_hl),
+					     "j172-72");
+	if (error)
+		return error;
 
 	dev_dbg(&z2->spidev->dev, "J172 report initialization complete\n");
 	return apple_z2_advance_protocol(z2, APPLE_Z2_STATE_RUNTIME,
