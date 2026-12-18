@@ -272,6 +272,10 @@
 	status = "okay";
 };
 
+&dart_isp {
+	status = "okay";
+};
+
 /*
  * The two CT821 ambient light sensors (ADT i2c3/als1 at 0x29, interrupt
  * GPIO 79, orientation 6; i2c3/als2 at 0x5c, interrupt GPIO 81,
@@ -298,6 +302,15 @@
 		apple,als-placement = <1>;
 		apple,als-orientation = <5>;
 	};
+};
+
+/*
+ * ADT isp sensor-type, 0x85 on the J98a. The J99a is the same board with a
+ * modem; its value is taken to be the same until a J99a ADT says otherwise.
+ */
+&isp {
+	apple,platform-id = <0x85>;
+	status = "okay";
 };
 
 &ps_dcs4 {
