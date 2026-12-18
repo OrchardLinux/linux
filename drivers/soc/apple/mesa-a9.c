@@ -1213,6 +1213,36 @@ static int mesa_a9_status_once_locked(struct mesa_a9 *mesa,
 	return ret;
 }
 
+/*
+ * Apple completes patch setup asynchronously and reads sensor status from
+ * the IRQ path.  Until that edge, Mesa may return an all-zero frame.  Poll a
+ * malformed reply as "not ready" for the same bounded interval already used
+ * by the patch state machine; a bus error remains terminal.  This helper is
+ * deliberately patch-only so other status callers retain their stricter
+ * three-read contract.
+ */
+static int mesa_a9_patch_status_locked(struct mesa_a9 *mesa,
+				       struct mesa_a9_status *status)
+{
+	u8 rx[MESA_A9_STATUS_XFER_LEN] = { 0 };
+	int ret;
+
+	/* Seen on the S8000 sensor only; the others keep the strict read. */
+	if (mesa->variant->catacomb != MESA_CATACOMB_S8000)
+		return mesa_a9_status_once_locked(mesa, status);
+	ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx, rx, sizeof(rx));
+	if (ret)
+		return ret;
+	return mesa_status_parse(rx, sizeof(rx), status,
+				 mesa->variant->status_mask);
+}
+/* An invalid frame during the patch load means "not ready" on S8000 only. */
+static bool mesa_a9_patch_not_ready(const struct mesa_a9 *mesa, int ret)
+{
+	return ret == -EPROTO &&
+	       mesa->variant->catacomb == MESA_CATACOMB_S8000;
+}
+
 static void mesa_a9_patch_clear_locked(struct mesa_a9 *mesa)
 {
 	if (mesa->patch_buf) {
@@ -1258,9 +1288,20 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	mesa->patch_attempted = true;
 	mesa->patch_result = -EINPROGRESS;
 
-	ret = mesa_a9_status_once_locked(mesa, &st);
-	if (ret)
+	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
+				 MESA_A9_POLL_INTERVAL_MS);
+	for (polls = 0; polls < max_polls; polls++) {
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && !mesa_a9_patch_not_ready(mesa, ret))
+			goto done;
+		if (!ret)
+			break;
+		msleep(MESA_A9_POLL_INTERVAL_MS);
+	}
+	if (polls == max_polls) {
+		ret = -ETIMEDOUT;
 		goto done;
+	}
 	if (!mesa_id_matches(mesa, &st)) {
 		ret = -ENODEV;
 		goto done;
@@ -1275,10 +1316,10 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
 	for (polls = 0; polls < max_polls; polls++) {
-		ret = mesa_a9_status_once_locked(mesa, &st);
-		if (ret)
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && !mesa_a9_patch_not_ready(mesa, ret))
 			goto done;
-		if (st.state == 0)
+		if (!ret && st.state == 0)
 			break;
 		msleep(MESA_A9_POLL_INTERVAL_MS);
 	}
@@ -1296,11 +1337,11 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	max_polls = DIV_ROUND_UP(MESA_A9_PATCH_POLL_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
 	for (polls = 0; polls < max_polls; polls++) {
-		ret = mesa_a9_status_once_locked(mesa, &st);
-		if (ret)
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && !mesa_a9_patch_not_ready(mesa, ret))
 			goto done;
 		/* AppleMesa case 0x19 gates completion only on status 0x29. */
-		if (st.raw[MESA_A9_STATUS_ST_STATUS] ==
+		if (!ret && st.raw[MESA_A9_STATUS_ST_STATUS] ==
 					MESA_A9_PATCH_DONE_STATUS) {
 			WRITE_ONCE(mesa->patch_loaded, true);
 			mesa->patch_version = st.raw[15] |
