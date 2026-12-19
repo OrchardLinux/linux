@@ -20,11 +20,13 @@ config DRM_APPLE_SGX
 	  2D engine copies frames into.  Also fbcon's fills and copies on
 	  the 2D engine, and research tools in debugfs (apple-sgx/).
 
-	  The A6X's (S5L8955X) SGX554MP4 is only identified: switched on
-	  and its master's ID and revision read.  The module parameter
+	  The A6X's (S5L8955X) SGX554MP4 is in bring-up: switched on and
+	  its master's ID and revision read.  The module parameter
 	  a6x_init, or debugfs apple-sgx/a6x a step at a time, initialises
-	  it as iOS 10 does and reads every core back; there is no
-	  microkernel for it.
+	  it as iOS 10 does and reads every core back; debugfs a6x alone
+	  starts iOS 10.2.1's microkernel for it
+	  (/lib/firmware/apple/sgx554-s5l8955x.fw, from the user's own
+	  kernelcache) and sends it a transfer or a 2D fill.
 
 	  Built as a module, fbcon's fills and copies stay on the CPU.
 
