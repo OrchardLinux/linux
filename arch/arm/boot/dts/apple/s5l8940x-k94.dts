@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPad 2 GSM -- iPad2,2 / K94AP / S5L8940X (Apple A5, 45 nm).
+ *
+ * K94 is K93 (iPad2,1) plus the GSM cellular baseband and GPS, which Linux
+ * leaves unclaimed.  PMGR, GPIO, I2C/PMU (D1946), SGX543MP2, SPI1/Z2 touch,
+ * BCM4329 Wi-Fi/BT, CS42L63 audio, bq27540 gas gauge and display are shared
+ * with K93 in s5l8940x-ipad2.dtsi.
+ *
+ * Booted on hardware with Omarchy A over USB NBD from kDFU (ibss-m1n1) on
+ * 2026-12-18/19: display, SGX543MP2 gles2 desktop, Z2 touch, BCM4329 Wi-Fi
+ * and Bluetooth, CS42L63 audio nodes, buttons, battery and USB charging
+ * verified live.
+ */
+
+/dts-v1/;
+
+#include "s5l8940x-ipad2.dtsi"
+
+/ {
+	compatible = "apple,k94ap", "apple,s5l8940x", "apple,arm";
+	model = "Apple iPad 2 GSM (iPad2,2)";
+};
