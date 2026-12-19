@@ -27,6 +27,7 @@ struct apple_wifi_pwrctrl {
 	struct pci_pwrctrl pwrctrl;
 	struct gpio_desc *device_wake;
 	struct regulator *vdd;
+	struct regulator *bt;
 	const struct apple_wifi_pwrctrl_data *data;
 };
 
@@ -79,6 +80,15 @@ static int apple_wifi_set_vdd(struct apple_wifi_pwrctrl *wifi, bool enable)
 			regulator_disable(wifi->vdd);
 }
 
+static int apple_wifi_set_bt(struct apple_wifi_pwrctrl *wifi, bool enable)
+{
+	if (!wifi->bt)
+		return 0;
+
+	return enable ? regulator_enable(wifi->bt) :
+			regulator_disable(wifi->bt);
+}
+
 static int apple_wifi_power_on(struct pci_pwrctrl *pwrctrl)
 {
 	struct apple_wifi_pwrctrl *wifi =
@@ -86,19 +96,23 @@ static int apple_wifi_power_on(struct pci_pwrctrl *pwrctrl)
 	int rollback;
 	int ret;
 
+	ret = apple_wifi_set_bt(wifi, true);
+	if (ret)
+		return ret;
+
 	if (wifi->data->pulse_device_wake) {
 		apple_wifi_step_delay(wifi);
 		ret = apple_wifi_set_device_wake(wifi, 1);
 		if (ret)
-			return ret;
+			goto err_bt;
 		apple_wifi_step_delay(wifi);
 		ret = apple_wifi_set_device_wake(wifi, 0);
 		if (ret)
-			return ret;
+			goto err_bt;
 
 		ret = apple_wifi_set_vdd(wifi, true);
 		if (ret)
-			return ret;
+			goto err_bt;
 
 		apple_wifi_step_delay(wifi);
 		ret = apple_wifi_set_device_wake(wifi, 1);
@@ -108,13 +122,13 @@ static int apple_wifi_power_on(struct pci_pwrctrl *pwrctrl)
 				dev_err(pwrctrl->dev,
 					"failed to roll back VDD: %d\n", rollback);
 			apple_wifi_step_delay(wifi);
-			return ret;
+			goto err_bt;
 		}
 		apple_wifi_step_delay(wifi);
 	} else {
 		ret = apple_wifi_set_vdd(wifi, true);
 		if (ret)
-			return ret;
+			goto err_bt;
 	}
 
 	if (wifi->data->stabilization_delay_ms)
@@ -127,11 +141,18 @@ static int apple_wifi_power_on(struct pci_pwrctrl *pwrctrl)
 			if (rollback)
 				dev_err(pwrctrl->dev,
 					"failed to roll back VDD: %d\n", rollback);
-			return ret;
+			goto err_bt;
 		}
 	}
 
 	return 0;
+
+err_bt:
+	rollback = apple_wifi_set_bt(wifi, false);
+	if (rollback)
+		dev_err(pwrctrl->dev, "failed to roll back BT supply: %d\n",
+			rollback);
+	return ret;
 }
 
 static int apple_wifi_power_off(struct pci_pwrctrl *pwrctrl)
@@ -139,14 +160,16 @@ static int apple_wifi_power_off(struct pci_pwrctrl *pwrctrl)
 	struct apple_wifi_pwrctrl *wifi =
 		container_of(pwrctrl, struct apple_wifi_pwrctrl, pwrctrl);
 	int wake_ret;
+	int bt_ret;
 	int ret;
 
 	wake_ret = apple_wifi_set_device_wake(wifi, 0);
 	apple_wifi_step_delay(wifi);
 	ret = apple_wifi_set_vdd(wifi, false);
+	bt_ret = apple_wifi_set_bt(wifi, false);
 	apple_wifi_step_delay(wifi);
 
-	return ret ?: wake_ret;
+	return ret ?: bt_ret ?: wake_ret;
 }
 
 static int apple_wifi_link_uart_provider(struct device *dev)
@@ -206,6 +229,15 @@ static int apple_wifi_pwrctrl_probe(struct platform_device *pdev)
 	if (IS_ERR(wifi->vdd))
 		return dev_err_probe(dev, PTR_ERR(wifi->vdd),
 				     "failed to get VDD supply\n");
+
+	wifi->bt = devm_regulator_get_optional(dev, "bt");
+	if (IS_ERR(wifi->bt)) {
+		if (PTR_ERR(wifi->bt) == -ENODEV)
+			wifi->bt = NULL;
+		else
+			return dev_err_probe(dev, PTR_ERR(wifi->bt),
+					     "failed to get BT supply\n");
+	}
 
 	ret = apple_wifi_link_uart_provider(dev);
 	if (ret)
