@@ -245,6 +245,7 @@ struct apple_hidspi_ts {
 	u32 hbpp_hz;		/* the device tree's SPI clock */
 	bool kept;		/* replaced: left running over suspend */
 	bool input_ready;
+	bool d221_hbpp_shifted;
 	struct task_struct *thread;
 	unsigned int fingers;	/* down in the last report */
 	DECLARE_BITMAP(prev, 256);	/* finger ids of the last report */
@@ -304,6 +305,13 @@ static int ahts_hbpp_ack(struct apple_hidspi_ts *ts, u16 *reply)
 	return ret;
 }
 
+static bool ahts_hbpp_ack_matches(const struct apple_hidspi_ts *ts,
+				  u16 reply, u16 want)
+{
+	return want == HBPP_ACK_ANY || reply == want ||
+	       (ts->d221_hbpp_shifted && want < 0x8000 && reply == (want << 1));
+}
+
 static int ahts_hbpp_send(struct apple_hidspi_ts *ts, const u8 *pkt,
 			  size_t len, u16 want)
 {
@@ -332,7 +340,7 @@ static int ahts_hbpp_send(struct apple_hidspi_ts *ts, const u8 *pkt,
 			do {
 				usleep_range(200, 300);
 				ret = ahts_hbpp_ack(ts, &reply);
-				if (!ret && (want == HBPP_ACK_ANY || reply == want))
+				if (!ret && ahts_hbpp_ack_matches(ts, reply, want))
 					return 0;
 			} while (time_before(jiffies, end));
 			continue;
@@ -343,7 +351,7 @@ static int ahts_hbpp_send(struct apple_hidspi_ts *ts, const u8 *pkt,
 		else if (ts->variant->hbpp_ack_delay_ms)
 			msleep(ts->variant->hbpp_ack_delay_ms);
 		ret = ahts_hbpp_ack(ts, &reply);
-		if (!ret && (want == HBPP_ACK_ANY || reply == want))
+		if (!ret && ahts_hbpp_ack_matches(ts, reply, want))
 			return 0;
 	}
 	dev_err(&ts->spi->dev, "HBPP packet of %zu bytes: ACK %#06x, want %#06x\n",
@@ -388,6 +396,27 @@ static int ahts_hbpp_read(struct apple_hidspi_ts *ts, u32 addr, u32 *value)
 			 (u32)b[5] << 16;
 		return 0;
 	}
+	/*
+	 * D221 discovery can establish a left-shifted stream. At offset
+	 * zero the known status starts with a zero bit. Recover it without
+	 * relaxing the checksum or changing the regular read path.
+	 */
+	if (ts->d221_hbpp_shifted &&
+	    get_unaligned_be16(rx) == (HBPP_READ_STATUS << 1)) {
+		u8 b[8];
+
+		b[0] = rx[0] >> 1;
+		for (k = 1; k < ARRAY_SIZE(b); k++)
+			b[k] = (rx[k - 1] << 7) | (rx[k] >> 1);
+		if (get_unaligned_be16(b) == HBPP_READ_STATUS &&
+		    (u16)(b[2] + b[3] + b[4] + b[5]) == get_unaligned_be16(b + 6)) {
+			*value = get_unaligned_be16(b + 2) | (u32)b[4] << 24 |
+				 (u32)b[5] << 16;
+			dev_dbg(&ts->spi->dev, "D221: shifted HBPP read %#x = %#x\n",
+				addr, *value);
+			return 0;
+		}
+	}
 	return -EPROTO;
 }
 
@@ -401,9 +430,36 @@ static bool ahts_hbpp_word(u16 w)
 	return false;
 }
 
+static bool d221_shifted_hbpp;
+module_param(d221_shifted_hbpp, bool, 0444);
+MODULE_PARM_DESC(d221_shifted_hbpp, "D221: opt in to validated shifted HBPP replies");
+
+static bool ahts_d221_shifted_discovery(struct apple_hidspi_ts *ts)
+{
+	unsigned int i;
+
+	if (!d221_shifted_hbpp ||
+	    !of_device_is_compatible(ts->spi->dev.of_node, "apple,d221-touchscreen"))
+		return false;
+
+	if (get_unaligned_be16(ts->rx) != (0x1f01 << 1) ||
+	    get_unaligned_be16(ts->rx + 2) != (0x4879 << 1))
+		return false;
+
+	for (i = 0; i < sizeof(hbpp_nop); i += 2) {
+		u16 w = get_unaligned_be16(ts->rx + i);
+
+		if ((w & 1) || !ahts_hbpp_word(w >> 1))
+			return false;
+	}
+	return true;
+}
+
 static int ahts_hbpp_detect(struct apple_hidspi_ts *ts)
 {
 	int ret;
+
+	ts->d221_hbpp_shifted = false;
 
 	ret = ahts_xfer(ts, hbpp_nop, ts->rx, sizeof(hbpp_nop));
 	if (ret)
@@ -411,6 +467,11 @@ static int ahts_hbpp_detect(struct apple_hidspi_ts *ts)
 	if (ahts_hbpp_word(get_unaligned_be16(ts->rx)) &&
 	    ahts_hbpp_word(get_unaligned_be16(ts->rx + 2)))
 		return 0;
+	if (ahts_d221_shifted_discovery(ts)) {
+		ts->d221_hbpp_shifted = true;
+		dev_info(&ts->spi->dev, "D221: validated all eight shifted HBPP words\n");
+		return 0;
+	}
 	dev_dbg(&ts->spi->dev, "no HBPP bootloader: %*ph\n", 4, ts->rx);
 	return -ENODEV;
 }
@@ -1560,6 +1621,10 @@ static void ahts_fill_idle(struct apple_hidspi_ts *ts)
 	put_unaligned_le16(crc16(0, pkt, HIDSPI_PKT - 2), pkt + HIDSPI_PKT - 2);
 }
 
+static bool d221_skip_probe_surface;
+module_param(d221_skip_probe_surface, bool, 0444);
+MODULE_PARM_DESC(d221_skip_probe_surface, "D221: opt in to default dimensions without the initial surface request");
+
 static int ahts_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -1687,8 +1752,15 @@ static int ahts_probe(struct spi_device *spi)
 
 	if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000)))
 		dev_warn(dev, "no boot message from the firmware\n");
-	if (ahts_request_surface(ts) ||
-	    !wait_for_completion_timeout(&ts->surface, msecs_to_jiffies(500))) {
+	if (d221_skip_probe_surface && ts->d221_hbpp_shifted &&
+	    of_device_is_compatible(dev->of_node, "apple,d221-touchscreen") &&
+	    ts->max_x > ts->min_x && ts->max_y > ts->min_y) {
+		/* Match the initial probe delay observed with the surface query. */
+		usleep_range(2200, 2600);
+		msleep(500);
+		dev_info(dev, "D221: initial surface request skipped; using default dimensions\n");
+	} else if (ahts_request_surface(ts) ||
+		   !wait_for_completion_timeout(&ts->surface, msecs_to_jiffies(500))) {
 		if (ts->max_x <= ts->min_x)
 			return dev_err_probe(dev, -ENODEV,
 					     "no surface descriptor: touchscreen left off\n");
