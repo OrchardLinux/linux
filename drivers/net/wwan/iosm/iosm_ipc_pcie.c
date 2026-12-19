@@ -275,6 +275,8 @@ static int ipc_pcie_probe(struct pci_dev *pci,
 	ipc_pcie->dev = &pci->dev;
 	ipc_pcie->is_apple_ice18 = of_device_is_compatible(ipc_pcie->dev->of_node,
 							   "apple,ice18");
+	ipc_pcie->is_apple_ice16 = of_device_is_compatible(ipc_pcie->dev->of_node,
+							   "apple,ice16");
 
 	/* Set the driver specific data. */
 	pci_set_drvdata(pci, ipc_pcie);
@@ -332,7 +334,7 @@ static int ipc_pcie_probe(struct pci_dev *pci,
 		goto imem_init_fail;
 	}
 
-	if (ipc_pcie_is_xmm7480(ipc_pcie) &&
+	if (ipc_pcie_uses_xmmboot(ipc_pcie) &&
 	    test_bit(IOSM_DEVLINK_INIT, &ipc_pcie->imem->flag)) {
 		ret = ipc_xmmboot_register(ipc_pcie->imem);
 		if (ret) {
@@ -420,6 +422,13 @@ int __maybe_unused ipc_pcie_resume(struct iosm_pcie *ipc_pcie)
 	return 0;
 }
 
+static bool __maybe_unused ipc_pcie_is_accessible(struct pci_dev *pdev)
+{
+	return !pci_channel_offline(pdev) &&
+	       pdev->current_state == PCI_D0 &&
+	       pci_device_is_present(pdev);
+}
+
 static int __maybe_unused ipc_pcie_suspend_cb(struct device *dev)
 {
 	struct iosm_pcie *ipc_pcie;
@@ -429,14 +438,25 @@ static int __maybe_unused ipc_pcie_suspend_cb(struct device *dev)
 
 	ipc_pcie = pci_get_drvdata(pdev);
 
-	switch (ipc_pcie->d3l2_support) {
-	case IPC_PCIE_D0L12:
-		ipc_pcie_suspend_s2idle(ipc_pcie);
-		break;
-	case IPC_PCIE_D3L2:
-		ipc_pcie_suspend(ipc_pcie);
-		break;
+	if (ipc_pcie_is_accessible(pdev)) {
+		switch (ipc_pcie->d3l2_support) {
+		case IPC_PCIE_D0L12:
+			ipc_pcie_suspend_s2idle(ipc_pcie);
+			break;
+		case IPC_PCIE_D3L2:
+			ipc_pcie_suspend(ipc_pcie);
+			smp_mb__before_atomic();
+			set_bit(0, &ipc_pcie->suspend);
+			smp_mb__after_atomic();
+			break;
+		}
+	} else {
+		smp_mb__before_atomic();
+		set_bit(0, &ipc_pcie->suspend);
+		smp_mb__after_atomic();
 	}
+
+	ipc_imem_pm_quiesce(ipc_pcie->imem);
 
 	return 0;
 }
@@ -450,11 +470,22 @@ static int __maybe_unused ipc_pcie_resume_cb(struct device *dev)
 
 	ipc_pcie = pci_get_drvdata(pdev);
 
+	if (!ipc_pcie_is_accessible(pdev)) {
+		dev_warn(dev, "device inaccessible on resume, skipping MMIO\n");
+		ipc_imem_pm_unquiesce(ipc_pcie->imem, false);
+		return 0;
+	}
+
 	switch (ipc_pcie->d3l2_support) {
 	case IPC_PCIE_D0L12:
 		ipc_pcie_resume_s2idle(ipc_pcie);
+		ipc_imem_pm_unquiesce(ipc_pcie->imem, true);
 		break;
 	case IPC_PCIE_D3L2:
+		smp_mb__before_atomic();
+		clear_bit(0, &ipc_pcie->suspend);
+		smp_mb__after_atomic();
+		ipc_imem_pm_unquiesce(ipc_pcie->imem, true);
 		ipc_pcie_resume(ipc_pcie);
 		break;
 	}
