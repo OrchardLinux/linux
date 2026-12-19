@@ -36,6 +36,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
@@ -48,6 +49,7 @@
 
 #define AOP_GET_PROPERTY		0xa
 #define AOP_REPORT_FAKEHID		0xc4
+#define AOP_IORETURN_ERROR		0xe00002bc
 
 #define AOP_ALS_PROP_REPORT_INTERVAL	0x00
 #define AOP_ALS_PROP_GAIN		0x07
@@ -70,8 +72,18 @@
 
 /* CT720: the report has R, G, B and clear, then the gain and integration time */
 #define AOP_ALS_CT720_CAL_LEN		0x91
+#define AOP_ALS_CT720_CAL_CHANNELS	0x17
 #define AOP_ALS_CT720_REPORT_LEN	0x37
 #define AOP_ALS_CT720_NUM_CHANNELS	4
+
+#define AOP_ALS_CSCI_V3_VER		3
+#define AOP_ALS_CSCI_V3_SUBVER		1
+#define AOP_ALS_CSCI_V3_HDR_LEN		8
+#define AOP_ALS_CSCI_V3_REC_VER		2
+#define AOP_ALS_CSCI_V3_REC_SUBVER	1
+#define AOP_ALS_CSCI_V3_REC_LEN		4992
+#define AOP_ALS_CSCI_V3_NATIVE_TYPE	3
+#define AOP_ALS_CSCI_V3_DEFAULT_PLACE	1
 #define AOP_ALS_CT720_CLEAR		3
 #define AOP_ALS_CT720_GAIN		0x29	/* le16, the factor */
 #define AOP_ALS_CT720_INTEGRATION	0x2f	/* le32, microseconds */
@@ -97,6 +109,7 @@ struct apple_aop_als_sensor {
 	unsigned int max_us;
 	/* CT709/CT720: max gain exponent (2^n) in test mode, 0 if none */
 	unsigned int gain_max;
+	bool ct720;
 };
 
 static const struct apple_aop_als_sensor apple_aop_als_sensors[] = {
@@ -104,7 +117,8 @@ static const struct apple_aop_als_sensor apple_aop_als_sensors[] = {
 	{ "FireFish", 0x1d, AOP_ALS_CT720_NUM_CHANNELS, AOP_ALS_CT720_REPORT_LEN,
 	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT709_GAIN_MAX },
 	{ "FireFish2", 0x1d, AOP_ALS_CT720_NUM_CHANNELS, AOP_ALS_CT720_REPORT_LEN,
-	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT720_GAIN_MAX },
+	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT720_GAIN_MAX,
+	  .ct720 = true },
 	{ "IceFish", 0x25, AOP_ALS_CT721_NUM_CHANNELS, AOP_ALS_CT721_REPORT_LEN,
 	  AOP_ALS_CT721_CAL_LEN, AOP_ALS_MAX_US },
 	{ "IceFish2", 0x25, AOP_ALS_CT721_NUM_CHANNELS, AOP_ALS_CT721_REPORT_LEN,
@@ -477,16 +491,115 @@ static int apple_aop_als_identify(struct apple_aop_als *als)
 	return -ENODEV;
 }
 
+/*
+ * Unpack an Apple CSCI v3 multi-sensor ALS calibration container into the
+ * 145-byte (0x91) wire calibration payload expected by AOP ALSCT720
+ * ("FireFish2"), or pass through a pre-unpacked 145-byte payload verbatim.
+ */
+static int apple_aop_als_parse_csci_ct720(struct apple_aop_als *als,
+					  const u8 *blob, size_t len,
+					  u8 out[AOP_ALS_CT720_CAL_LEN])
+{
+	u32 placement = AOP_ALS_CSCI_V3_DEFAULT_PLACE;
+	u32 orientation = 0;
+	bool has_placement, has_orientation;
+	const u8 *rec = NULL, *first_valid = NULL;
+	size_t count, total, required, i;
+
+	if (len == AOP_ALS_CT720_CAL_LEN &&
+	    blob[AOP_ALS_CT720_CAL_CHANNELS] == AOP_ALS_CT720_NUM_CHANNELS) {
+		memcpy(out, blob, AOP_ALS_CT720_CAL_LEN);
+		return 0;
+	}
+
+	if (len < AOP_ALS_CSCI_V3_HDR_LEN ||
+	    blob[0] != AOP_ALS_CSCI_V3_VER ||
+	    blob[1] != AOP_ALS_CSCI_V3_SUBVER ||
+	    blob[3] != AOP_ALS_CSCI_V3_HDR_LEN)
+		return -EINVAL;
+
+	count = blob[2];
+	total = get_unaligned_le16(blob + 4);
+	if (!count || total > len ||
+	    check_add_overflow((size_t)AOP_ALS_CSCI_V3_HDR_LEN,
+			       size_mul(count, AOP_ALS_CSCI_V3_REC_LEN),
+			       &required) ||
+	    required > total)
+		return -EINVAL;
+
+	has_placement = !of_property_read_u32(als->dev->of_node,
+					      "apple,als-placement",
+					      &placement);
+	has_orientation = !of_property_read_u32(als->dev->of_node,
+						"apple,als-orientation",
+						&orientation);
+
+	for (i = 0; i < count; i++) {
+		const u8 *r = blob + AOP_ALS_CSCI_V3_HDR_LEN +
+			      i * AOP_ALS_CSCI_V3_REC_LEN;
+
+		if (r[0] != AOP_ALS_CSCI_V3_REC_VER ||
+		    r[1] != AOP_ALS_CSCI_V3_REC_SUBVER ||
+		    get_unaligned_le32(r + 4) != AOP_ALS_CSCI_V3_REC_LEN ||
+		    r[0x13] != AOP_ALS_CT720_NUM_CHANNELS ||
+		    r[0x70] != AOP_ALS_CSCI_V3_NATIVE_TYPE)
+			continue;
+
+		if (!first_valid)
+			first_valid = r;
+
+		if (r[3] != placement)
+			continue;
+		if (!has_orientation || r[2] == orientation) {
+			rec = r;
+			break;
+		}
+	}
+
+	if (!rec && !has_placement && !has_orientation)
+		rec = first_valid;
+	if (!rec)
+		return -ENOENT;
+
+	memset(out, 0, AOP_ALS_CT720_CAL_LEN);
+	memcpy(out + 0x0c, rec + 0x08, 8);
+	memcpy(out + 0x14, rec + 0x10, 3);
+	out[AOP_ALS_CT720_CAL_CHANNELS] = rec[0x13];
+	memcpy(out + 0x19, rec + 0x74, 16);
+	memcpy(out + 0x29, rec + 0x84, 8);
+
+	for (i = 0; i < AOP_ALS_CT720_NUM_CHANNELS; i++) {
+		memcpy(out + 0x32 + 0x18 * i, rec + 0x19 + 0x16 * i, 2);
+		memcpy(out + 0x37 + 0x18 * i, rec + 0x1c + 0x16 * i, 18);
+	}
+
+	dev_dbg(als->dev, "unpacked CSCI v3 CT720 record (placement %u, orientation %u)\n",
+		rec[3], rec[2]);
+	return 0;
+}
+
 static int apple_aop_als_send_calibration(struct apple_aop_als *als, const u8 *blob,
 					  size_t len)
 {
+	u8 ct720_cal[AOP_ALS_CT720_CAL_LEN];
 	u32 status;
 	u8 *buf;
 	int ret;
 
+	if (als->sensor->ct720) {
+		ret = apple_aop_als_parse_csci_ct720(als, blob, len, ct720_cal);
+		if (ret)
+			return ret;
+		blob = ct720_cal;
+		len = sizeof(ct720_cal);
+	}
+
 	if (!len || len > AOP_ALS_CAL_MAX)
 		return -EINVAL;
-	/* The CT720's calibration goes in as it always has */
+	if (als->sensor->ct720 &&
+	    (len != AOP_ALS_CT720_CAL_LEN ||
+	     blob[AOP_ALS_CT720_CAL_CHANNELS] != AOP_ALS_CT720_NUM_CHANNELS))
+		return -EINVAL;
 	if (!als->sensor->gain_max && als->sensor->cal_len && len != als->sensor->cal_len)
 		return -EINVAL;
 	if (als->sensor->num_raw == AOP_ALS_CT721_NUM_CHANNELS &&
@@ -506,11 +619,15 @@ static int apple_aop_als_send_calibration(struct apple_aop_als *als, const u8 *b
 	if (ret)
 		return ret;
 	/*
-	 * A calibration the firmware did not take leaves the sensor
-	 * uncalibrated: the CT720 then runs in test mode (its firmware on the
-	 * A12Z answers 0xe00002bc), the others not at all.
+	 * AOP FireFish2 (CT720) firmware validates len == 145 and
+	 * blob[0x17] == 4, applies the calibration and marks the sensor
+	 * calibrated, then unconditionally returns kIOReturnError
+	 * (0xe00002bc). Dispatcher rejections return other IOReturn
+	 * codes (such as 0xe00002c2).
 	 */
-	return status ? -EIO : 0;
+	if (status == 0 || (als->sensor->ct720 && status == AOP_IORETURN_ERROR))
+		return 0;
+	return -EIO;
 }
 
 /*
@@ -524,13 +641,30 @@ static bool apple_aop_als_calibrate(struct apple_aop_als *als)
 	int len, ret;
 
 	blob = of_get_property(als->dev->of_node, "apple,als-calibration", &len);
-	if (blob) {
+	if (blob && len > 0) {
 		ret = apple_aop_als_send_calibration(als, blob, len);
 		if (!ret) {
 			dev_dbg(als->dev, "applied device tree calibration\n");
 			return true;
 		}
 		dev_dbg(als->dev, "device tree calibration not applied: %d\n", ret);
+	} else if (als->sensor->ct720 && als->dev->of_node &&
+		   of_property_present(als->dev->of_node, "apple,als-orientation")) {
+		struct device_node *sib = of_get_child_by_name(als->dev->of_node->parent, "als");
+
+		if (sib && sib != als->dev->of_node) {
+			blob = of_get_property(sib, "apple,als-calibration", &len);
+			if (blob && len > 0) {
+				ret = apple_aop_als_send_calibration(als, blob, len);
+				if (!ret) {
+					dev_dbg(als->dev, "applied shared CSCI calibration from als\n");
+					of_node_put(sib);
+					return true;
+				}
+				dev_dbg(als->dev, "shared CSCI calibration not applied: %d\n", ret);
+			}
+		}
+		of_node_put(sib);
 	}
 
 	ret = firmware_request_nowarn(&fw, AOP_ALS_CAL_FIRMWARE, als->dev);
@@ -557,7 +691,7 @@ static void apple_aop_als_stop(void *data)
 		apple_aop_als_set_u32(als, AOP_ALS_PROP_REPORT_INTERVAL, 0);
 	apple_aop_unlisten(als->service);
 	cancel_work_sync(&als->gain_work);
-	if (als->sensor->num_raw) {
+	if (als->sensor->num_raw && (!als->sensor->gain_max || !als->calibrated)) {
 		ret = apple_aop_als_set_u32(als, AOP_ALS_PROP_TEST_MODE, 0);
 		if (ret)
 			dev_dbg(als->dev, "failed to clear test mode: %d\n", ret);
@@ -606,7 +740,7 @@ static int apple_aop_als_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (als->sensor->num_raw) {
+	if (als->sensor->num_raw && (!als->sensor->gain_max || !als->calibrated)) {
 		/* Without calibration the firmware only reports in test mode. */
 		ret = apple_aop_als_set_u32(als, AOP_ALS_PROP_TEST_MODE, !als->calibrated);
 		if (ret)
@@ -637,7 +771,7 @@ static int apple_aop_als_probe(struct platform_device *pdev)
 	if (als->sensor->gain_max && !als->calibrated) {
 		indio_dev->channels = apple_aop_als_ct720_channels;
 		indio_dev->num_channels = ARRAY_SIZE(apple_aop_als_ct720_channels);
-	} else if (als->sensor->num_raw) {
+	} else if (als->sensor->num_raw && !als->sensor->gain_max) {
 		indio_dev->num_channels = 1 + als->sensor->num_raw;
 		if (!als->calibrated) {
 			indio_dev->channels++;
