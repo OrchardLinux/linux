@@ -329,6 +329,8 @@ struct apple_z2_n1_info {
  *			before it reports its surface descriptor
  * @keep_reported_mode:	read report 0xbf and write the firmware's value back
  *			instead of writing the active touch mode
+ * @no_idle_data_phase:	skip the 5-byte SPI data phase after an idle J171a
+ *			result length reply (pending == 0)
  */
 struct apple_z2_chip_info {
 	const char *name;
@@ -344,6 +346,7 @@ struct apple_z2_chip_info {
 	unsigned int hbpp_blob_max; /* most payload bytes per HBPP data packet */
 	unsigned int surface_wait_ms;
 	bool keep_reported_mode;
+	bool no_idle_data_phase;
 };
 
 #define APPLE_Z2_K1_MAX_PACKET_SIZE 16384
@@ -1358,6 +1361,8 @@ static int apple_z2_j171a_result_length(struct apple_z2 *z2, size_t *wire_len)
 	if (!apple_z2_z2_checksum_valid(reply, APPLE_Z2_CMD_SIZE))
 		return -EBADMSG;
 	pending = get_unaligned_le16(reply + 1);
+	if (z2->info->no_idle_data_phase && !pending)
+		return 0;
 	total = (size_t)pending + 5;
 	if (total > z2->max_packet_size || total > z2->rx_buf_size)
 		return -EMSGSIZE;
@@ -1394,6 +1399,13 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 		if (error)
 			return error;
 	} while (--queries);
+
+	if (!pkt_len) {
+		/* iOS accepts an idle reply and moves on to the other tag. */
+		z2->runtime_queue_empty = true;
+		z2->index_parity = !z2->index_parity;
+		return 0;
+	}
 
 	/*
 	 * An idle reply opens a data phase too. Without it the controller
@@ -6562,6 +6574,7 @@ static const struct apple_z2_chip_info apple_z2_j320_info = {
 	.variant = APPLE_Z2_VARIANT_J171A,
 	.hbpp_blob_max = 0x3f0,
 	.surface_wait_ms = 600,
+	.no_idle_data_phase = true,
 };
 
 static const struct apple_z2_chip_info apple_z2_j417_info = {
