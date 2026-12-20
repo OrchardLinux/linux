@@ -37,3 +37,58 @@
 &isp {
 	apple,platform-id = <0x82>;
 };
+
+/*
+ * NFC: the NXP 66V10 ("stockholm"), from the ADT uart3/stockholm node of
+ * the N66 and N66m (iOS 15.8.8): uart3 with RTS/CTS, VEN on D2255 line 15
+ * (function-enable), the firmware-download strap DWL_REQ on AP GPIO 50
+ * (function-download_request) and device_wake on AP GPIO 79. The
+ * controller's 19.2 MHz clock comes from the baseband PMIC. The 6s ADTs
+ * show the same wiring, but it has not been tried on one.
+ */
+/ {
+	aliases {
+		serial3 = &serial3;
+	};
+};
+
+&pinctrl_ap {
+	/* ADT uart3: TX 88 and RTS 90; RX and CTS follow them */
+	nfc_uart3_pins: nfc-uart3-pins {
+		pinmux = <APPLE_PINMUX(88, 1)>,
+			 <APPLE_PINMUX(89, 1)>,
+			 <APPLE_PINMUX(90, 1)>,
+			 <APPLE_PINMUX(91, 1)>;
+	};
+
+	/*
+	 * DWL_REQ puts the controller in firmware-download mode. Its firmware
+	 * is never updated from Linux: hold the line low from the moment the
+	 * pin controller probes, so that nothing else can take or raise it.
+	 */
+	nfc-dwl-req-hog {
+		gpio-hog;
+		gpios = <50 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "nfc-dwl-req";
+	};
+};
+
+/* As s800x-6s.dtsi, and line 15 (NFC VEN) is free as well */
+&pmu_gpio {
+	gpio-reserved-ranges = <0 2>, <3 5>, <9 1>, <11 1>, <13 2>, <16 5>;
+};
+
+&serial3 {
+	pinctrl-0 = <&nfc_uart3_pins>;
+	pinctrl-names = "default";
+	uart-has-rtscts;
+	status = "okay";
+
+	nfc {
+		compatible = "nxp,66v10";
+		current-speed = <115200>;
+		enable-gpios = <&pmu_gpio 15 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&pinctrl_ap 79 GPIO_ACTIVE_HIGH>;
+	};
+};
