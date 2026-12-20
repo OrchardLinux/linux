@@ -165,11 +165,22 @@ static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
 #define H2FMI_SANDISK_BLOCKS	1056U
 #define H2FMI_SANDISK_TAIL	10U
 
+/*
+ * 16 GB Hynix PPN package (1064 blocks a CAU): 1055 superblocks
+ * (0..1054), 7-block BFN/syscfg/NVRAM tail (1055..1061), and VFL in
+ * blocks 1062..1063. Keep both program and erase below 1055 so BFN/VFL
+ * stay protected while reclaim can erase superblocks 1032..1054.
+ */
+#define H2FMI_HYNIX_16GB_BLOCKS	1064U
+#define H2FMI_HYNIX_16GB_TAIL	9U
+
 /* Exclusive upper bound on the blocks a page program may address. */
 static inline u32 h2fmi_program_block_limit(const struct h2fmi_geometry *g)
 {
 	if (g->caus == 2 && g->blocks == H2FMI_SANDISK_BLOCKS)
 		return g->blocks - H2FMI_SANDISK_TAIL;
+	if (g->caus == 2 && g->blocks == H2FMI_HYNIX_16GB_BLOCKS)
+		return g->blocks - H2FMI_HYNIX_16GB_TAIL;
 	/* The boot block and both package-reserved tail blocks stay. */
 	return g->blocks > 2 ? g->blocks - 2 : 0;
 }
@@ -189,6 +200,8 @@ static inline u32 h2fmi_erase_block_limit(const struct h2fmi_geometry *g)
 		return H2FMI_N41_SUPERBLOCKS;
 	if (g->caus == 2 && g->blocks == H2FMI_SANDISK_BLOCKS)
 		return g->blocks - H2FMI_SANDISK_TAIL;
+	if (g->caus == 2 && g->blocks == H2FMI_HYNIX_16GB_BLOCKS)
+		return g->blocks - H2FMI_HYNIX_16GB_TAIL;
 	return g->blocks > H2FMI_BOOTSTRAP_BLOCKS ?
 	       g->blocks - H2FMI_BOOTSTRAP_BLOCKS : 0;
 }

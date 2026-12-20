@@ -54,7 +54,7 @@ bool apple_sftl_layout_for(u32 subblocks, u8 lpp, struct apple_sftl_layout *out)
 		layout.map_min = APPLE_SFTL_64GB_8K_MAP_MIN;
 		layout.footer_max = 32;
 	} else if (subblocks + 16 >= APPLE_SFTL_N42_SUBBLOCKS &&
-		   subblocks < APPLE_SFTL_N42_VFL_FIRST && (!lpp || lpp == 4)) {
+		   subblocks < APPLE_SFTL_16GB_VFL_FIRST && (!lpp || lpp == 4)) {
 		/* The superblock count is the VFL header's, as the loader takes
 		 * it (sftl_vfl_load_refs()): within 16 of the profile's and below
 		 * the first VFL block. An iPad mini 1 Global's header says 1047.
