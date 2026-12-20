@@ -331,6 +331,9 @@ struct apple_z2_n1_info {
  *			instead of writing the active touch mode
  * @no_idle_data_phase:	skip the 5-byte SPI data phase after an idle J171a
  *			result length reply (pending == 0)
+ * @short_handover_drain: drain up to 4 packets with the IRQ still masked at
+ *			the boot handover, stopping once a valid frame or empty
+ *			queue is seen, then unmask the IRQ afterward
  */
 struct apple_z2_chip_info {
 	const char *name;
@@ -347,6 +350,7 @@ struct apple_z2_chip_info {
 	unsigned int surface_wait_ms;
 	bool keep_reported_mode;
 	bool no_idle_data_phase;
+	bool short_handover_drain;
 };
 
 #define APPLE_Z2_K1_MAX_PACKET_SIZE 16384
@@ -5354,18 +5358,27 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		 */
 		z2->runtime_resync = true;
 		z2->booted = true;
-		if (z2->upload_irq_masked) {
-			z2->upload_irq_masked = false;
-			apple_z2_irq_on(z2);
+		if (z2->info->short_handover_drain) {
+			for (i = 0; i < 4; i++) {
+				error = apple_z2_read_packet(z2);
+				if (error || z2->runtime_queue_empty ||
+				    z2->runtime_frame_valid)
+					break;
+			}
+		} else {
+			if (z2->upload_irq_masked) {
+				z2->upload_irq_masked = false;
+				apple_z2_irq_on(z2);
+			}
+			for (i = 0; i < APPLE_Z2_HANDOVER_READS; i++) {
+				error = apple_z2_read_packet(z2);
+				if (error || z2->runtime_queue_empty)
+					break;
+			}
+			if (!error && !z2->runtime_queue_empty)
+				dev_warn(&z2->spidev->dev,
+					 "report queue not empty after %u reads\n", i);
 		}
-		for (i = 0; i < APPLE_Z2_HANDOVER_READS; i++) {
-			error = apple_z2_read_packet(z2);
-			if (error || z2->runtime_queue_empty)
-				break;
-		}
-		if (!error && !z2->runtime_queue_empty)
-			dev_warn(&z2->spidev->dev,
-				 "report queue not empty after %u reads\n", i);
 	}
 	if (!error && z2->upload_irq_masked) {
 		z2->upload_irq_masked = false;
@@ -6575,6 +6588,7 @@ static const struct apple_z2_chip_info apple_z2_j320_info = {
 	.hbpp_blob_max = 0x3f0,
 	.surface_wait_ms = 600,
 	.no_idle_data_phase = true,
+	.short_handover_drain = true,
 };
 
 static const struct apple_z2_chip_info apple_z2_j417_info = {
