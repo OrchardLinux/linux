@@ -20,6 +20,15 @@ Description:
 		consuming the attempt. After power-on begins, a subsequent
 		start returns EALREADY and a failed start requests power-off.
 
+		On the A9 (S8000) sensor the start can be repeated within one
+		boot: after a failed start and after a write to disarm. It
+		returns EALREADY only while the session is up (write restart to
+		rebuild a working one) and EBUSY while a recovery is queued or
+		running. Once the service holds this unit's calibration, a
+		later start does not send it again and needs no FSCl.bin. A
+		failed start that a power cycle may fix also queues a recovery
+		(see recovery).
+
 		Successful sensor preparation does not establish that the
 		service has a Linux fingerprint store. Check sensor_present
 		and enroll_capacity separately on the sep-bio misc device.
@@ -31,6 +40,38 @@ Description:
 		Read-only. Prints "1" once calibrated sensor preparation has
 		completed (patch loaded and session ready), or "0" otherwise
 		(including after uncalibrated Sanddollar "session" bring-up).
+
+What:		/sys/bus/spi/devices/spiB.C/restart
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Write-only, restricted to root with CAP_SYS_RAWIO. A9 (S8000)
+		sensor only; the file does not exist for other sensors.
+		Writing "1" runs one recovery of the sensor: a running match
+		or enrolment is cancelled (not replayed), the sensor is power
+		cycled, the previous sensor session of the service is closed
+		and the session and patch are rebuilt. The calibration that
+		the service holds, the stored fingerprints and their labels
+		are not touched. The write waits up to 60 s for that recovery
+		and returns its result.
+
+		Errors: EACCES before the first prepare_sensor of this boot
+		and after disarm; EBUSY while another restart write waits or
+		while a /dev/sep-bio write-back sequence is open; ENOKEY when
+		no calibration was ever accepted (write prepare_sensor
+		instead); ECANCELED when a disarm ended it; EINTR on a signal
+		(the recovery still runs); ETIMEDOUT; otherwise the errno of
+		the failed step.
+
+What:		/sys/bus/spi/devices/spiB.C/disarm
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Write-only, restricted to root with CAP_SYS_RAWIO. A9 (S8000)
+		sensor only. Writing "1" cancels a running match, enrolment,
+		start or recovery, waits for it to end, stops automatic
+		recovery and powers the sensor off. prepare_sensor may be
+		written again afterwards.
 
 What:		/sys/bus/spi/devices/spiB.C/enroll_fresh_allow
 Date:		December 2026
