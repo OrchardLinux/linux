@@ -344,10 +344,25 @@ struct apple_h11p {
 	int low_power_subframes;
 	int cur_idle_subframes;
 	bool adaptive_refresh;
+	bool removing;
 };
 
 #define H11P_IDLE_REFRESH_DELAY_MS	500
 #define H11P_MAX_IDLE_SUBFRAMES		8
+
+static void apple_h11p_set_idle_subframes_locked(struct apple_h11p *h11p,
+						 int subframes)
+{
+	lockdep_assert_held(&h11p->refresh_lock);
+
+	if (h11p->soc->idle_subframes < 0 || h11p->gated ||
+	    h11p->panel_is_off || h11p->removing)
+		return;
+	if (subframes != h11p->cur_idle_subframes) {
+		writel(subframes, h11p->write + VFTG_IDLE_SUBFRAMES);
+		h11p->cur_idle_subframes = subframes;
+	}
+}
 
 static void apple_h11p_set_idle_subframes(struct apple_h11p *h11p,
 					  int subframes)
@@ -355,15 +370,22 @@ static void apple_h11p_set_idle_subframes(struct apple_h11p *h11p,
 	unsigned long flags;
 
 	spin_lock_irqsave(&h11p->refresh_lock, flags);
-	if (h11p->soc->idle_subframes < 0 || h11p->gated ||
-	    h11p->panel_is_off) {
-		spin_unlock_irqrestore(&h11p->refresh_lock, flags);
+	apple_h11p_set_idle_subframes_locked(h11p, subframes);
+	spin_unlock_irqrestore(&h11p->refresh_lock, flags);
+}
+
+static void apple_h11p_schedule_idle_refresh(struct apple_h11p *h11p)
+{
+	unsigned long flags;
+
+	if (!READ_ONCE(h11p->adaptive_refresh))
 		return;
-	}
-	if (subframes != h11p->cur_idle_subframes) {
-		writel(subframes, h11p->write + VFTG_IDLE_SUBFRAMES);
-		h11p->cur_idle_subframes = subframes;
-	}
+
+	spin_lock_irqsave(&h11p->refresh_lock, flags);
+	if (!h11p->gated && !h11p->panel_is_off && !h11p->removing &&
+	    h11p->soc->idle_subframes >= 0)
+		mod_delayed_work(system_wq, &h11p->idle_refresh_work,
+				 msecs_to_jiffies(H11P_IDLE_REFRESH_DELAY_MS));
 	spin_unlock_irqrestore(&h11p->refresh_lock, flags);
 }
 
@@ -373,9 +395,12 @@ static void apple_h11p_idle_refresh_work(struct work_struct *work)
 					       struct apple_h11p,
 					       idle_refresh_work);
 
-	if (READ_ONCE(h11p->adaptive_refresh))
-		apple_h11p_set_idle_subframes(h11p,
-					      READ_ONCE(h11p->low_power_subframes));
+	if (READ_ONCE(h11p->adaptive_refresh)) {
+		int target = max(READ_ONCE(h11p->active_idle_subframes),
+				 READ_ONCE(h11p->low_power_subframes));
+
+		apple_h11p_set_idle_subframes(h11p, target);
+	}
 }
 
 static ssize_t idle_subframes_show(struct device *dev,
@@ -402,9 +427,7 @@ static ssize_t idle_subframes_store(struct device *dev,
 
 	WRITE_ONCE(h11p->active_idle_subframes, (int)val);
 	apple_h11p_set_idle_subframes(h11p, (int)val);
-	if (READ_ONCE(h11p->adaptive_refresh))
-		mod_delayed_work(system_wq, &h11p->idle_refresh_work,
-				 msecs_to_jiffies(H11P_IDLE_REFRESH_DELAY_MS));
+	apple_h11p_schedule_idle_refresh(h11p);
 	return count;
 }
 static DEVICE_ATTR_RW(idle_subframes);
@@ -433,6 +456,26 @@ static ssize_t low_power_subframes_store(struct device *dev,
 		return -EINVAL;
 
 	WRITE_ONCE(h11p->low_power_subframes, (int)val);
+	if (READ_ONCE(h11p->adaptive_refresh)) {
+		unsigned long flags;
+		bool reschedule = false;
+
+		spin_lock_irqsave(&h11p->refresh_lock, flags);
+		if (!h11p->gated && !h11p->panel_is_off && !h11p->removing &&
+		    h11p->soc->idle_subframes >= 0) {
+			int active = READ_ONCE(h11p->active_idle_subframes);
+
+			if (h11p->cur_idle_subframes > active ||
+			    !delayed_work_pending(&h11p->idle_refresh_work))
+				apple_h11p_set_idle_subframes_locked(
+					h11p, max(active, (int)val));
+			else
+				reschedule = true;
+		}
+		spin_unlock_irqrestore(&h11p->refresh_lock, flags);
+		if (reschedule)
+			apple_h11p_schedule_idle_refresh(h11p);
+	}
 	return count;
 }
 static DEVICE_ATTR_RW(low_power_subframes);
@@ -463,8 +506,7 @@ static ssize_t adaptive_refresh_store(struct device *dev,
 		apple_h11p_set_idle_subframes(h11p,
 					      READ_ONCE(h11p->active_idle_subframes));
 	} else {
-		mod_delayed_work(system_wq, &h11p->idle_refresh_work,
-				 msecs_to_jiffies(H11P_IDLE_REFRESH_DELAY_MS));
+		apple_h11p_schedule_idle_refresh(h11p);
 	}
 	return count;
 }
@@ -1044,12 +1086,16 @@ static void apple_h11p_gate_work(struct work_struct *work)
 
 static void apple_h11p_panel_off(struct apple_h11p *h11p)
 {
+	unsigned long flags;
+
 	if (!h11p->panel_supply || h11p->panel_is_off)
 		return;
+	spin_lock_irqsave(&h11p->refresh_lock, flags);
+	h11p->panel_is_off = true;
+	spin_unlock_irqrestore(&h11p->refresh_lock, flags);
 	writel(readl(h11p->tx + TX_SYS_CTL_3) | 0x30, h11p->tx + TX_SYS_CTL_3);
 	gpiod_set_value_cansleep(h11p->panel_supply, 0);
 	h11p->panel_off_time = ktime_get();
-	h11p->panel_is_off = true;
 	if (h11p->ps)
 		schedule_delayed_work(&h11p->gate_work,
 				      msecs_to_jiffies(H11P_GATE_DELAY_MS));
@@ -1057,6 +1103,7 @@ static void apple_h11p_panel_off(struct apple_h11p *h11p)
 
 static void apple_h11p_panel_on(struct apple_h11p *h11p)
 {
+	unsigned long flags;
 	ktime_t t0;
 	int ret = 0, try;
 	s64 off;
@@ -1089,7 +1136,9 @@ static void apple_h11p_panel_on(struct apple_h11p *h11p)
 	if (ret)	/* leave it powered: a later training attempt may still work */
 		gpiod_set_value_cansleep(h11p->panel_supply, 1);
 	h11p->aux_deadline = 0;
+	spin_lock_irqsave(&h11p->refresh_lock, flags);
 	h11p->panel_is_off = false;
+	spin_unlock_irqrestore(&h11p->refresh_lock, flags);
 }
 
 /*
@@ -1115,9 +1164,7 @@ static void apple_h11p_pipe_enable(struct drm_simple_display_pipe *pipe,
 	if (h11p->soc->idle_subframes >= 0) {
 		apple_h11p_set_idle_subframes(h11p,
 					      READ_ONCE(h11p->active_idle_subframes));
-		if (READ_ONCE(h11p->adaptive_refresh))
-			mod_delayed_work(system_wq, &h11p->idle_refresh_work,
-					 msecs_to_jiffies(H11P_IDLE_REFRESH_DELAY_MS));
+		apple_h11p_schedule_idle_refresh(h11p);
 	}
 	/* plane on and what it shows in one commit, a frame after the last */
 	apple_h11p_commit_gap(h11p);
@@ -1185,9 +1232,7 @@ static void apple_h11p_pipe_update(struct drm_simple_display_pipe *pipe,
 	if (h11p->soc->idle_subframes >= 0) {
 		apple_h11p_set_idle_subframes(h11p,
 					      READ_ONCE(h11p->active_idle_subframes));
-		if (READ_ONCE(h11p->adaptive_refresh))
-			mod_delayed_work(system_wq, &h11p->idle_refresh_work,
-					 msecs_to_jiffies(H11P_IDLE_REFRESH_DELAY_MS));
+		apple_h11p_schedule_idle_refresh(h11p);
 	}
 
 	/*
@@ -1763,10 +1808,14 @@ static int apple_h11p_probe(struct platform_device *pdev)
 static void apple_h11p_remove(struct platform_device *pdev)
 {
 	struct apple_h11p *h11p = platform_get_drvdata(pdev);
+	unsigned long flags;
 
-	cancel_delayed_work_sync(&h11p->idle_refresh_work);
+	spin_lock_irqsave(&h11p->refresh_lock, flags);
+	h11p->removing = true;
+	spin_unlock_irqrestore(&h11p->refresh_lock, flags);
 	drm_dev_unplug(&h11p->drm);
 	drm_atomic_helper_shutdown(&h11p->drm);
+	cancel_delayed_work_sync(&h11p->idle_refresh_work);
 	apple_h11p_restore_chain(h11p);
 	/*
 	 * The plane may have been left fetching for the panel power path; the
@@ -1784,6 +1833,11 @@ static void apple_h11p_shutdown(struct platform_device *pdev)
 
 	/* hand over a chain that is clocked, with the panel powered */
 	if (h11p) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&h11p->refresh_lock, flags);
+		h11p->removing = true;
+		spin_unlock_irqrestore(&h11p->refresh_lock, flags);
 		cancel_delayed_work_sync(&h11p->idle_refresh_work);
 		apple_h11p_restore_chain(h11p);
 	}
@@ -1797,6 +1851,7 @@ static int apple_h11p_suspend(struct device *dev)
 	if (!h11p->soc->screen_off_power)
 		return 0;
 	ret = drm_mode_config_helper_suspend(&h11p->drm);
+	cancel_delayed_work_sync(&h11p->idle_refresh_work);
 
 	/* the chain should sleep too: do now what the delayed work would later */
 	if (!ret && cancel_delayed_work_sync(&h11p->gate_work)) {
