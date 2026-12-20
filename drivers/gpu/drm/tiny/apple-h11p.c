@@ -78,8 +78,8 @@
  * The T8027's timing generator runs its panel's 120 Hz timing: a frame is two
  * active subframes plus this many idle ones, which stretch the vertical
  * blank. iBoot writes 2 here (60 Hz) on the iPad Pro; 0 is 120 Hz, 3 is
- * 48 Hz. Bits 31:16 are status. Takes effect at the next frame, no commit
- * needed (measured on J417).
+ * 48 Hz, 6 is 30 Hz, and 8 is 24 Hz. Bits 31:16 are status. Takes effect at
+ * the next frame, no commit needed (measured on J417).
  */
 #define VFTG_IDLE_SUBFRAMES	0x48050
 
@@ -347,7 +347,7 @@ struct apple_h11p {
 };
 
 #define H11P_IDLE_REFRESH_DELAY_MS	500
-#define H11P_MAX_IDLE_SUBFRAMES		3
+#define H11P_MAX_IDLE_SUBFRAMES		8
 
 static void apple_h11p_set_idle_subframes(struct apple_h11p *h11p,
 					  int subframes)
