@@ -112,6 +112,7 @@ struct ausb_usbphy {
 	/* Serialized by the PHY core's phy->mutex. */
 	bool host;
 	bool powered;
+	bool port_dwc3_periph;
 };
 
 static inline void mask32(void __iomem *reg, u32 mask, u32 set)
@@ -151,6 +152,8 @@ static int ausb_phy_usb2_set_mode(struct phy *phy, enum phy_mode mode,
 				  int submode)
 {
 	struct ausb_usbphy *aphy = phy_get_drvdata(phy);
+	bool sig_dev = (aphy->hw && aphy->hw->sig_device_bits) ||
+		       aphy->port_dwc3_periph;
 	bool host;
 
 	guard(mutex)(&aphy->lock);
@@ -183,7 +186,7 @@ static int ausb_phy_usb2_set_mode(struct phy *phy, enum phy_mode mode,
 	if (!aphy->powered)
 		return 0;
 
-	if (host && aphy->hw && aphy->hw->sig_device_bits) {
+	if (host && sig_dev) {
 		clear32(aphy->base + AUSB_SIG, AUSB_SIG_DEVICE_T8011);
 		clear32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
 	}
@@ -198,7 +201,10 @@ static int ausb_phy_usb2_set_mode(struct phy *phy, enum phy_mode mode,
 		clear32(aphy->base + AUSB_SIG, AUSB_SIG_DEVICE_T8011);
 		clear32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
 	}
-	if (!host && aphy->hw && (aphy->hw->sig_device_bits || aphy->hw->host_relock)) {
+	if (!host && (sig_dev || (aphy->hw && aphy->hw->host_relock))) {
+		if (aphy->port_dwc3_periph)
+			clear32(aphy->base + AUSB_SIG,
+				AUSB_SIG_HOST | AUSB_SIG_HOST_OVERRIDES);
 		set32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
 		set32(aphy->base + AUSB_SIG, AUSB_SIG_DEVICE_T8011);
 	}
@@ -245,8 +251,13 @@ static int ausb_phy_usb2_power_on(struct phy *phy)
 	if (aphy->host_active || aphy->want_host)
 		return 0;
 
-	if (aphy->ctl)
-		ausb_phy_port_to_dwc2(aphy);
+	if (aphy->ctl) {
+		if (aphy->port_dwc3_periph)
+			mask32(aphy->ctl + AUSB_PORT_CTL, AUSB_PORT_CTL_MODE,
+			       AUSB_PORT_CTL_MODE_DRD);
+		else
+			ausb_phy_port_to_dwc2(aphy);
+	}
 
 	/* set a sane tunable: device mode unless a host user asked first */
 	ausb_phy_write_tunables(aphy);
@@ -259,10 +270,24 @@ static int ausb_phy_usb2_power_on(struct phy *phy)
 	udelay(1500);
 	if (aphy->hw && aphy->hw->errata)
 		aphy->hw->errata(aphy->base);
-	if (aphy->hw && aphy->hw->sig_host && !aphy->host)
-		clear32(aphy->base + AUSB_SIG,
-			AUSB_SIG_HOST | AUSB_SIG_HOST_OVERRIDES);
-	set32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
+	if (aphy->port_dwc3_periph) {
+		if (aphy->host) {
+			clear32(aphy->base + AUSB_SIG,
+				AUSB_SIG_VBUSDET_FORCE_EN |
+				AUSB_SIG_DEVICE_T8011);
+		} else {
+			clear32(aphy->base + AUSB_SIG,
+				AUSB_SIG_HOST | AUSB_SIG_HOST_OVERRIDES);
+			set32(aphy->base + AUSB_SIG,
+			      AUSB_SIG_VBUSDET_FORCE_EN |
+			      AUSB_SIG_DEVICE_T8011);
+		}
+	} else {
+		if (aphy->hw && aphy->hw->sig_host && !aphy->host)
+			clear32(aphy->base + AUSB_SIG,
+				AUSB_SIG_HOST | AUSB_SIG_HOST_OVERRIDES);
+		set32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
+	}
 	aphy->powered = true;
 
 	return 0;
@@ -271,11 +296,15 @@ static int ausb_phy_usb2_power_on(struct phy *phy)
 static int ausb_phy_usb2_power_off(struct phy *phy)
 {
 	struct ausb_usbphy *aphy = phy_get_drvdata(phy);
+	u32 sig_mask = AUSB_SIG_VBUSDET_FORCE_EN;
 
 	guard(mutex)(&aphy->lock);
 
 	if (aphy->host_active)
 		return 0;
+
+	if (aphy->port_dwc3_periph)
+		sig_mask |= AUSB_SIG_DEVICE_T8011 | AUSB_SIG_HOST;
 
 	set32(aphy->base + AUSB_CTL, AUSB_CTL_RESET);
 	udelay(20);
@@ -283,7 +312,7 @@ static int ausb_phy_usb2_power_off(struct phy *phy)
 	udelay(20);
 	clear32(aphy->base + AUSB_CTL, AUSB_CTL_RESET);
 	udelay(1500);
-	clear32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
+	clear32(aphy->base + AUSB_SIG, sig_mask);
 	aphy->powered = false;
 	/* The device controller never sets a mode: default it for the next user. */
 	aphy->host = false;
@@ -710,6 +739,8 @@ static int ausb_usbphy_probe(struct platform_device *pdev) {
 
 	aphy->dev = dev;
 	aphy->hw = of_device_get_match_data(dev);
+	aphy->port_dwc3_periph = of_property_read_bool(aphy->dev->of_node,
+						       "apple,usb2-port-dwc3");
 
 	aphy->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(aphy->base))
