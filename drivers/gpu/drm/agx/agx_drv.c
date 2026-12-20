@@ -1073,9 +1073,13 @@ static int agx_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, agx_sched_fini, &agx->sched);
 	if (ret)
 		return ret;
+	/* the module parameter callbacks find the device here */
+	agx_fw_set_instance(agx);
 	ret = drm_dev_register(&agx->drm, 0);
-	if (ret)
+	if (ret) {
+		agx_fw_set_instance(NULL);
 		return ret;
+	}
 	agx_kexec_ready(agx);
 	return 0;
 }
@@ -1084,6 +1088,37 @@ static void agx_shutdown(struct platform_device *pdev)
 {
 	agx_kexec_shutdown();
 }
+
+/*
+ * System sleep. The firmware is loaded by iBSS and cannot be started a second
+ * time, so the GPU's power domain has to stay on: being on the wakeup path is
+ * what tells the domain code that. User space is frozen by then, so nothing
+ * new is submitted.
+ */
+static int agx_suspend(struct device *dev)
+{
+	struct agx_device *agx = agx_fw_get_device(dev);
+
+	if (!agx)
+		return 0;
+	drm_sched_wqueue_stop(&agx->sched);
+	agx_fw_suspend(agx);
+	device_set_wakeup_path(dev);
+	return 0;
+}
+
+static int agx_resume(struct device *dev)
+{
+	struct agx_device *agx = agx_fw_get_device(dev);
+
+	if (!agx)
+		return 0;
+	agx_fw_resume(agx);
+	drm_sched_wqueue_start(&agx->sched);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(agx_pm_ops, agx_suspend, agx_resume);
 
 static const struct of_device_id agx_of_match[] = {
 	{ .compatible = "apple,t8020-agx", .data = &agx_t8020_data },
@@ -1096,6 +1131,7 @@ static struct platform_driver agx_driver = {
 	.driver = {
 		.name = "agx",
 		.of_match_table = agx_of_match,
+		.pm = pm_sleep_ptr(&agx_pm_ops),
 		/* The firmware cannot be restarted. */
 		.suppress_bind_attrs = true,
 		.dev_groups = agx_kexec_groups,
