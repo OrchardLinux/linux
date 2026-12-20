@@ -251,8 +251,8 @@
 		 * disk is written at all is decided by the H2FMI geometry table
 		 * (h2fmi_geometry_writable()) and the SFTL layout table, not by
 		 * this node: the 64 GB package (8 CAUs a bus, 2088 blocks), the
-		 * 64 GB iPad mini 1's, is written on an iPad 4 too; the 16 GB
-		 * layout (2 CAUs a bus, 1064 blocks) reads only.  Never add
+		 * 64 GB iPad mini 1's, and the 16 GB Hynix layout (2 CAUs a bus,
+		 * 1064 blocks) are written on an iPad 4 too.  Never add
 		 * apple,s5l8940x-fmi as a fallback; a driver without the S5L8950X
 		 * entry would program the raw MTDs.  Only
 		 * CE0 of each bus is addressed; the package geometry is read from
