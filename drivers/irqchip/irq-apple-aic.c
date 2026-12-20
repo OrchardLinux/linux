@@ -324,6 +324,10 @@ static const struct of_device_id aic_info_match[] = {
 		.data = &aic1_fipi_info,
 	},
 	{
+		.compatible = "apple,t8027-aic",
+		.data = &aic1_fipi_info,
+	},
+	{
 		.compatible = "apple,aic",
 		.data = &aic1_info,
 	},
@@ -494,6 +498,7 @@ static struct irq_chip aic_chip = {
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_affinity = aic_irq_set_affinity,
 	.irq_set_type = aic_irq_set_type,
+	.flags = IRQCHIP_SKIP_SET_WAKE,
 };
 
 static struct irq_chip aic2_chip = {

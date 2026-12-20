@@ -226,6 +226,7 @@ struct apple_pmic_gpio {
 	struct mutex irq_lock;
 	struct delayed_work irq_retry;
 	DECLARE_BITMAP(enabled, APPLE_PMIC_IRQS_MAX);	/* unmasked while awake */
+	DECLARE_BITMAP(require_latched, APPLE_PMIC_EVENTS_MAX);
 	DECLARE_BITMAP(wake, APPLE_PMIC_EVENTS_MAX);	/* unmasked while asleep */
 	DECLARE_BITMAP(wake_only, APPLE_PMIC_EVENTS_MAX); /* apple,wake-events */
 	DECLARE_BITMAP(sleep_armed, APPLE_PMIC_EVENTS_MAX); /* unmasked for this sleep */
@@ -426,6 +427,34 @@ static const struct irq_chip apple_pmic_irq_chip = {
 	.irq_set_wake = apple_pmic_irq_set_wake,
 };
 
+static void apple_pmic_allow_unknown_event(void *arg)
+{
+	struct irq_data *data = arg;
+	struct apple_pmic_gpio *gpio = irq_data_get_irq_chip_data(data);
+
+	clear_bit(irqd_to_hwirq(data), gpio->require_latched);
+}
+
+/* Some consumers need proof of completion, even during event read failures. */
+int devm_apple_pmic_require_latched_event(struct device *dev, unsigned int irq)
+{
+	struct irq_data *data = irq_get_irq_data(irq);
+	struct apple_pmic_gpio *gpio;
+	unsigned int event;
+
+	if (!data || irq_data_get_irq_chip(data) != &apple_pmic_irq_chip)
+		return -EINVAL;
+	gpio = irq_data_get_irq_chip_data(data);
+	event = irqd_to_hwirq(data);
+	if (event >= gpio->nevents)
+		return -EINVAL;
+	if (test_and_set_bit(event, gpio->require_latched))
+		return -EBUSY;
+
+	return devm_add_action_or_reset(dev, apple_pmic_allow_unknown_event, data);
+}
+EXPORT_SYMBOL_GPL(devm_apple_pmic_require_latched_event);
+
 static int apple_pmic_irq_map(struct irq_domain *domain, unsigned int irq,
 			      irq_hw_number_t hwirq)
 {
@@ -542,12 +571,14 @@ static int apple_pmic_event_read(struct apple_pmic_gpio *gpio,
 
 /* Consumers may mask their interrupt, which takes the bus lock. */
 static void apple_pmic_dispatch_events(struct apple_pmic_gpio *gpio,
-				       const unsigned long *pending)
+				       const unsigned long *pending, bool confirmed)
 {
 	unsigned int hwirq;
 
-	for_each_set_bit(hwirq, pending, gpio->nevents)
-		apple_pmic_dispatch(gpio, hwirq);
+	for_each_set_bit(hwirq, pending, gpio->nevents) {
+		if (confirmed || !test_bit(hwirq, gpio->require_latched))
+			apple_pmic_dispatch(gpio, hwirq);
+	}
 }
 
 /*
@@ -557,8 +588,8 @@ static void apple_pmic_dispatch_events(struct apple_pmic_gpio *gpio,
  * sees the lower-numbered ones first.
  *
  * When the events are unknown (read error, storm), every unmasked event is
- * dispatched: consumers must treat a spurious call as "something may have
- * changed". An assertion with nothing unmasked latched reaches only the
+ * dispatched unless its consumer requires a latched event. The others
+ * treat a spurious call as "something may have changed". An assertion with nothing unmasked latched reaches only the
  * consumers of the line.
  */
 static irqreturn_t apple_pmic_event_thread(int irq, void *data)
@@ -609,7 +640,7 @@ hold:
 	mutex_unlock(&gpio->irq_lock);
 
 dispatch:
-	apple_pmic_dispatch_events(gpio, pending);
+	apple_pmic_dispatch_events(gpio, pending, !ret);
 	return IRQ_HANDLED;
 
 unlock:
@@ -822,7 +853,7 @@ static void apple_pmic_wake_only_drop(struct apple_pmic_gpio *gpio,
 		}
 		if (bitmap_intersects(pending, gpio->wake, gpio->nevents))
 			pm_system_wakeup();
-		apple_pmic_dispatch_events(gpio, pending);
+		apple_pmic_dispatch_events(gpio, pending, !ret);
 		if (pass && bitmap_and(again, latched, gpio->wake_only, gpio->nevents)) {
 			bitmap_andnot(quiet, quiet, again, gpio->nevents);
 			dev_dbg(dev, "%*pb: wake-only events active now, not armed\n",
@@ -965,7 +996,7 @@ static int apple_pmic_gpio_resume(struct device *dev)
 			irq_set_irq_wake(gpio->parent_irq, 0);
 			gpio->parent_wake_armed = false;
 		}
-		apple_pmic_dispatch_events(gpio, pending);
+		apple_pmic_dispatch_events(gpio, pending, read);
 	}
 	return 0;
 }
@@ -1315,15 +1346,24 @@ static const struct apple_pmic_event_info d2257_event_info = {
 };
 
 /*
- * D2257 has 22 GPIOs whose input levels sit at 0x186, eight lines per byte,
- * as on the D2333, D2365 and D2400. Leave direction and output setup to the
- * boot firmware for now.
+ * D2257 has 22 GPIOs whose input levels sit at 0x186 (eight lines per byte)
+ * and whose configuration slots match the D2365's split layout (0x900 + 2*n
+ * for lines 0..17, 0x8bc + 6*n for lines 18..21). iOS AppleD2257PMU counts
+ * any mode from 0x40 up as an output and drives one via
+ * cfg = (cfg & ~0x19) | level, preserving boot-configured directions.
  */
 static const struct apple_pmic_gpio_info d2257_gpio_info = {
 	.label = "d2257-pmic-gpio",
 	.ngpio = 22,
 	.input_base = 0x186,
-	.input_only = true,
+	.value_mask = D2333_GPIO_VALUE,
+	.direction_mask = D2333_GPIO_DIRECTION_MASK,
+	.input_mode = D2333_GPIO_INPUT,
+	.output_mode = D2333_GPIO_OUTPUT,
+	.config_reg = d2365_gpio_config_reg,
+	.preserve_boot_direction = true,
+	.output_any_mode = true,
+	.output_update_mask = BIT(4) | BIT(3) | BIT(0),
 	.events = &d2257_event_info,
 };
 
@@ -1367,6 +1407,23 @@ static const struct apple_pmic_event_info d2355_event_info = {
 static const struct apple_pmic_gpio_info d2355_gpio_info = {
 	.label = "d2355-pmic-gpio",
 	.events = &d2355_event_info,
+};
+
+/*
+ * The D2231 charger PMU of the 12.9-inch A9X iPad Pro, as iOS 16
+ * AppleD2231Charger (an AppleDialogPMU) accesses it: it reads the 6 event
+ * bytes at 0x50 without writing them back, which clears them, and sets the
+ * 6 mask bytes at 0x70 to all ones at start (set = masked). Events only.
+ */
+static const struct apple_pmic_event_info d2231_event_info = {
+	.status_base = 0x50,
+	.mask_base = 0x70,
+	.bytes = 6,
+};
+
+static const struct apple_pmic_gpio_info d2231_gpio_info = {
+	.label = "d2231-pmic-gpio",
+	.events = &d2231_event_info,
 };
 
 /* GPIO N is event 0x30 + N, as on the D2365 (ADT /buttons hall sensors). */
@@ -1443,6 +1500,10 @@ static const struct of_device_id d2365_gpio_of_match[] = {
 	{
 		.compatible = "apple,d2186-pmic-gpio",
 		.data = &d2186_gpio_info,
+	},
+	{
+		.compatible = "apple,d2231-pmic-gpio",
+		.data = &d2231_gpio_info,
 	},
 	{
 		.compatible = "apple,d2355-pmic-gpio",

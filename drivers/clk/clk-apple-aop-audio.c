@@ -23,11 +23,22 @@
  * amplifier's MCLK already running) and switches it on and off when its
  * "AmpM" device's property 201 says so. That switch is an ASoC component
  * here, so the speaker card turns the amplifier on with the stream.
+ *
+ * The same AmpManager runs the Taptic Engine's amplifier ('arc '), whose
+ * requests go to property 200 in the same form. It listens on the codec's
+ * amplifier bus like the loudspeaker, so the component offers it as a second
+ * output behind a "Haptics" switch: while that is on, a playing stream turns
+ * the actuator's amplifier on too.
+ *
+ * Other parts of the service, such as the A12Z's microphones, are child
+ * nodes of the service's node, with drivers of their own; this driver
+ * creates their devices. The A12Z's service has no clock to offer here.
  */
 
 #include <linux/clk-provider.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/soc/apple/aop.h>
 #include <sound/soc.h>
@@ -41,6 +52,7 @@
 #define AOP_AUDIO_PROP_MCLK		201
 #define AOP_T8020_MCLK_RATE		24000000
 #define AOP_AUDIO_DEV_AMPM		0x416d704d	/* 'AmpM' */
+#define AOP_AUDIO_PROP_AMP_ARC		200		/* the Taptic Engine amplifier's requests */
 #define AOP_AUDIO_PROP_AMP_BTM		201		/* the bottom amplifier's requests */
 #define AOP_AUDIO_AMP_REQUEST		0x10000		/* requester 1 */
 #define AOP_AUDIO_AMP_ON		3		/* "pwrd", fully on */
@@ -187,19 +199,25 @@ static int aop_audio_attach_dev(struct aop_audio *audio, u32 dev, const char *wh
 	return aop_audio_call(audio, &attach, sizeof(attach), what);
 }
 
-/* The bottom speaker amplifier on (state 3) or off (0), as iOS's AmpS */
-static int aop_audio_amp(struct aop_audio *audio, bool on)
+/* An AmpManager amplifier on (state 3) or off (0), as iOS's AmpS */
+static int aop_audio_amp_request(struct aop_audio *audio, u32 prop, bool on,
+				 const char *what)
 {
 	struct aop_audio_mclk call = {
 		.dev = cpu_to_le32(AOP_AUDIO_DEV_AMPM),
-		.prop = cpu_to_le32(AOP_AUDIO_PROP_AMP_BTM),
+		.prop = cpu_to_le32(prop),
 		.size = cpu_to_le32(sizeof(__le32)),
 		.on = cpu_to_le32(AOP_AUDIO_AMP_REQUEST | (on ? AOP_AUDIO_AMP_ON : 0)),
 	};
 
 	aop_audio_hdr(&call.hdr, AOP_AUDIO_CALL_SET_PROP, sizeof(call));
-	return aop_audio_call(audio, &call, sizeof(call),
-			      on ? "bottom amplifier on" : "bottom amplifier off");
+	return aop_audio_call(audio, &call, sizeof(call), what);
+}
+
+static int aop_audio_amp(struct aop_audio *audio, bool on)
+{
+	return aop_audio_amp_request(audio, AOP_AUDIO_PROP_AMP_BTM, on,
+				     on ? "bottom amplifier on" : "bottom amplifier off");
 }
 
 static int aop_audio_amp_event(struct snd_soc_dapm_widget *w,
@@ -218,16 +236,46 @@ static int aop_audio_amp_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+static int aop_audio_haptic_event(struct snd_soc_dapm_widget *w,
+				  struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct aop_audio *audio = snd_soc_component_get_drvdata(component);
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		return aop_audio_amp_request(audio, AOP_AUDIO_PROP_AMP_ARC, true,
+					     "haptic amplifier on");
+	case SND_SOC_DAPM_POST_PMD:
+		aop_audio_amp_request(audio, AOP_AUDIO_PROP_AMP_ARC, false,
+				      "haptic amplifier off");
+		return 0;
+	}
+	return 0;
+}
+
+/* Off by default: the actuator plays only what is meant for it */
+static const struct snd_kcontrol_new aop_audio_haptic_switch =
+	SOC_DAPM_SINGLE_VIRT("Switch", 1);
+
 static const struct snd_soc_dapm_widget aop_audio_amp_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("RX", "Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_OUT_DRV_E("AMP", SND_SOC_NOPM, 0, 0, NULL, 0, aop_audio_amp_event,
 			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_OUTPUT("SPK"),
+	SND_SOC_DAPM_SWITCH("Haptics", SND_SOC_NOPM, 0, 0, &aop_audio_haptic_switch),
+	SND_SOC_DAPM_OUT_DRV_E("HAPTIC AMP", SND_SOC_NOPM, 0, 0, NULL, 0,
+			       aop_audio_haptic_event,
+			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_OUTPUT("HAPTIC"),
 };
 
 static const struct snd_soc_dapm_route aop_audio_amp_routes[] = {
 	{ "AMP", NULL, "RX" },
 	{ "SPK", NULL, "AMP" },
+	{ "Haptics", "Switch", "RX" },
+	{ "HAPTIC AMP", NULL, "Haptics" },
+	{ "HAPTIC", NULL, "HAPTIC AMP" },
 };
 
 static const struct snd_soc_component_driver aop_audio_amp_component = {
@@ -330,6 +378,10 @@ static int aop_audio_probe(struct platform_device *pdev)
 	if (!service)
 		return -ENODEV;
 
+	/* The A12Z: only the children */
+	if (of_device_is_compatible(dev->of_node, "apple,t8027-aop-audio"))
+		return devm_of_platform_populate(dev);
+
 	audio = devm_kzalloc(dev, sizeof(*audio), GFP_KERNEL);
 	if (!audio)
 		return -ENOMEM;
@@ -368,7 +420,10 @@ static int aop_audio_probe(struct platform_device *pdev)
 	amp = audio->t8020 && of_property_present(dev->of_node, "#sound-dai-cells");
 	if (amp) {
 		ret = aop_audio_attach_dev(audio, AOP_AUDIO_DEV_AMPM, "attach AmpM");
-		if (ret)
+		/* as mca0: attached by an earlier bind, it stays so */
+		if (ret == -EIO)
+			dev_dbg(dev, "AmpM was attached before\n");
+		else if (ret)
 			return ret;
 		ret = devm_snd_soc_register_component(dev, &aop_audio_amp_component,
 						      &aop_audio_amp_dai, 1);
@@ -385,13 +440,18 @@ static int aop_audio_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register the clock\n");
 
-	return devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &audio->hw);
+	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &audio->hw);
+	if (ret)
+		return ret;
+
+	return devm_of_platform_populate(dev);
 }
 
 static const struct of_device_id aop_audio_of_match[] = {
 	{ .compatible = "apple,t8010-aop-audio" },
 	{ .compatible = "apple,t8015-aop-audio" },
 	{ .compatible = "apple,t8020-aop-audio" },
+	{ .compatible = "apple,t8027-aop-audio" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, aop_audio_of_match);

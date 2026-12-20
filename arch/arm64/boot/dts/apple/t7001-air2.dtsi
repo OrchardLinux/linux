@@ -18,6 +18,7 @@
 		 * counter samsung_tty falls back to without an alias is past it */
 		serial1 = &serial8;
 		serial3 = &serial3;
+		sound0 = &sound_speakers;	/* card 0, the default sound card */
 		touchscreen0 = &touchscreen;
 		wifi0 = &wifi0;
 	};
@@ -185,6 +186,17 @@
 			regulator-name = "oscar-sensors";
 		};
 
+		/*
+		 * The Touch ID sensor's supply (ADT mesa function-mesa_pwr,
+		 * pmuL(0x304) on the J81 as on the mini 4). Linux cannot use the
+		 * sensor, so nothing claims this and the regulator core switches
+		 * it off after boot.
+		 */
+		regulator-touch-id {
+			compatible = "apple,d2207-ldo5-regulator";
+			regulator-name = "touch-id";
+		};
+
 		pmu_gpio: gpio {
 			compatible = "apple,d2207-pmic-gpio";
 			gpio-controller;
@@ -214,14 +226,13 @@
 			reg-names = "status", "control", "adc";
 			interrupt-parent = <&pmu_gpio>;
 			/*
-			 * The PMU line and ADC done. No source events: the plug
-			 * event (0) stays unmasked across a reset that bypasses
-			 * iBoot (DFU entered from Linux), latches on the replugs
-			 * of the next boot and froze that boot. The charger's
-			 * 100 ms poll of 0x60 sees plug and unplug.
+			 * The PMU line, ADC done and the D2207's plug event
+			 * (event 0), which wakes the system when the source
+			 * changes during sleep.
 			 */
 			interrupts = <112 IRQ_TYPE_EDGE_RISING>,
-				     <89 IRQ_TYPE_EDGE_RISING>;
+				     <89 IRQ_TYPE_EDGE_RISING>,
+				     <0 IRQ_TYPE_EDGE_RISING>;
 			apple,tristar = <&tristar>;
 			input-current-limit-microamp = <2400000>;
 
@@ -439,7 +450,7 @@
  * (0x34, the right speaker).
  */
 / {
-	sound-speakers {
+	sound_speakers: sound-speakers {
 		compatible = "audio-graph-card2";
 		label = "J81 Speakers";
 		links = <&mca3_port>;

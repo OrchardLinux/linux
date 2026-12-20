@@ -5,9 +5,10 @@
  * Copyright (c) 2026 Berkay Kösebay <brkosebay@users.noreply.github.com>
  *
  * Probe powers the vdec domain, maps the 1 MiB register window, reads the
- * core identity and asks for the DEVA firmware file. The V4L2 decoder is
- * registered once that file is loaded; the firmware boots on demand when a
- * decode job runs and is torn down on runtime suspend (apple-vxd-fw.c).
+ * core identity and asks for the firmware file (FSA on A7/A8, DEVA later).
+ * The V4L2 decoder is registered once that file is loaded; the firmware
+ * boots on demand when a decode job runs and is torn down on runtime
+ * suspend (apple-vxd-fw.c).
  */
 
 #include <linux/delay.h>
@@ -306,11 +307,11 @@ void apple_vxd_watchdog(struct work_struct *work)
 	dev_warn(vxd->dev,
 		 "decode job timed out: no completion for pipe %u fence %#x in %u ms (TO_MTX rd %u wr %u, TO_HOST rd %u wr %u, 0x200c %#x, irq status %#x)\n",
 		 copy.pipe, copy.fences[copy.nfences - 1]->id, APPLE_VXD_JOB_TIMEOUT_MS,
-		 vxd_read(vxd, VXD_REG_TO_MTX_RD_INDEX),
-		 vxd_read(vxd, VXD_REG_TO_MTX_WR_INDEX),
-		 vxd_read(vxd, VXD_REG_TO_HOST_RD_INDEX),
-		 vxd_read(vxd, VXD_REG_TO_HOST_WR_INDEX),
-		 vxd_read(vxd, VXD_REG_FW_PC), vxd_read(vxd, VXD_REG_IRQ_STATUS));
+		 vxd_read(vxd, vxd->comms->to_mtx_rd),
+		 vxd_read(vxd, vxd->comms->to_mtx_wr),
+		 vxd_read(vxd, vxd->comms->to_host_rd),
+		 vxd_read(vxd, vxd->comms->to_host_wr),
+		 apple_vxd_fw_pc(vxd), vxd_read(vxd, vxd->comms->irq_status));
 	vxd_job_complete(vxd, job, &copy, true);
 }
 
@@ -330,6 +331,14 @@ static int apple_vxd_probe_hw(struct apple_vxd_dev *vxd)
 	id = vxd_read(vxd, VXD_REG_CORE_ID);
 	vxd->core_rev = rev;
 	vxd->core_id = id;
+
+	if (vxd->variant->msvdx) {
+		ret = apple_vxd_msvdx_probe_hw(vxd);
+		dev_dbg(vxd->dev, "coreId %#x, coreRev %#x, mtx mem %u KiB\n",
+			id, rev, vxd->mtx_mem_size);
+		pm_runtime_put_autosuspend(vxd->dev);
+		return ret;
+	}
 
 	/*
 	 * AppleD5500::GetCoreRev rejects MSVDX cores whose coreId high half
@@ -477,6 +486,57 @@ static const struct dev_pm_ops apple_vxd_pm_ops = {
 	RUNTIME_PM_OPS(apple_vxd_runtime_suspend, apple_vxd_runtime_resume, NULL)
 };
 
+static const struct apple_vxd_comms pvdec_comms = {
+	.to_host_ring	= VXD_REG_TO_HOST_RING,
+	.to_host_rd	= VXD_REG_TO_HOST_RD_INDEX,
+	.to_host_wr	= VXD_REG_TO_HOST_WR_INDEX,
+	.to_mtx_ring	= VXD_REG_TO_MTX_RING,
+	.to_mtx_rd	= VXD_REG_TO_MTX_RD_INDEX,
+	.to_mtx_wr	= VXD_REG_TO_MTX_WR_INDEX,
+	.doorbell	= VXD_REG_MTX_DOORBELL,
+	.irq_status	= VXD_REG_IRQ_STATUS,
+	.irq_clear	= VXD_REG_IRQ_CLEAR,
+	.irq_enable	= VXD_REG_IRQ_ENABLE,
+	.irq_msg	= VXD_IRQ_FW_MSG,
+};
+
+static const struct apple_vxd_comms msvdx_comms = {
+	.to_host_ring	= VXD_MSVDX_TO_HOST_RING,
+	.to_host_rd	= VXD_MSVDX_TO_HOST_RD,
+	.to_host_wr	= VXD_MSVDX_TO_HOST_WR,
+	.to_mtx_ring	= VXD_MSVDX_TO_MTX_RING,
+	.to_mtx_rd	= VXD_MSVDX_TO_MTX_RD,
+	.to_mtx_wr	= VXD_MSVDX_TO_MTX_WR,
+	.doorbell	= VXD_MSVDX_DOORBELL,
+	.irq_status	= VXD_MSVDX_IRQ_STATUS,
+	.irq_clear	= VXD_MSVDX_IRQ_CLEAR,
+	.irq_enable	= VXD_MSVDX_IRQ_ENABLE,
+	.irq_msg	= VXD_MSVDX_IRQ_MTX,
+};
+
+static const struct apple_vxd_variant s5l8960x_vxd_variant = {
+	.comms		= &msvdx_comms,
+	.fw_name	= APPLE_VXD_FSA_FW_NAME,
+	.vxd_version	= 4,
+	.sg_frames	= true,
+	.msvdx		= true,
+	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
+	.pipes		= 1,
+};
+
+/*
+ * The A8 core: one pipe, H.264 only (AppleVXD393 has no other codec unit),
+ * the FSA image written into MTX RAM.
+ */
+static const struct apple_vxd_variant t7000_vxd_variant = {
+	.comms		= &msvdx_comms,
+	.fw_name	= APPLE_VXD_FSA_FW_NAME,
+	.vxd_version	= 5,
+	.msvdx		= true,
+	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
+	.pipes		= 1,
+};
+
 /*
  * HEVC: AppleD5500 keys its per-SoC HEVC choices on the ADT vxd-version
  * (VACreateDecodeDeviceHEVC 0xfffffff006293f2c): the buffer multiplier
@@ -484,6 +544,8 @@ static const struct dev_pm_ops apple_vxd_pm_ops = {
  * (versions 7 and 9) and the 0x701c line split base (0x1800 from 10 on).
  */
 static const struct apple_vxd_variant s8000_vxd_variant = {
+	.comms		= &pvdec_comms,
+	.fw_name	= APPLE_VXD_FW_NAME,
 	.vxd_version	= 7,
 	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	/*
@@ -502,6 +564,8 @@ static const struct apple_vxd_variant s8000_vxd_variant = {
 
 /* The S8001 (A9X) core reports vxd-version 9 and has the integration block. */
 static const struct apple_vxd_variant s8001_vxd_variant = {
+	.comms		= &pvdec_comms,
+	.fw_name	= APPLE_VXD_FW_NAME,
 	.vxd_version	= 9,
 	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	.pipes		= 2,
@@ -516,6 +580,8 @@ static const struct apple_vxd_variant s8001_vxd_variant = {
 
 /* The T8010 core has two pixel pipes; it reports them in CORE_ID. */
 static const struct apple_vxd_variant t8010_vxd_variant = {
+	.comms		= &pvdec_comms,
+	.fw_name	= APPLE_VXD_FW_NAME,
 	.vxd_version	= 10,
 	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	.pipes		= 2,
@@ -529,6 +595,8 @@ static const struct apple_vxd_variant t8010_vxd_variant = {
 };
 
 static const struct of_device_id apple_vxd_of_match[] = {
+	{ .compatible = "apple,s5l8960x-vxd", .data = &s5l8960x_vxd_variant },
+	{ .compatible = "apple,t7000-vxd", .data = &t7000_vxd_variant },
 	{ .compatible = "apple,s8000-vxd", .data = &s8000_vxd_variant },
 	{ .compatible = "apple,s8001-vxd", .data = &s8001_vxd_variant },
 	{ .compatible = "apple,t8010-vxd", .data = &t8010_vxd_variant },
@@ -554,6 +622,7 @@ static int apple_vxd_probe(struct platform_device *pdev)
 
 	vxd->dev = &pdev->dev;
 	vxd->variant = variant;
+	vxd->comms = variant->comms;
 	platform_set_drvdata(pdev, vxd);
 
 	mutex_init(&vxd->vdev_lock);
@@ -665,9 +734,9 @@ static void apple_vxd_remove(struct platform_device *pdev)
 }
 
 /*
- * Reboot and kexec: stop the decoder's firmware and its GART, so a kernel
- * started next (kexec) finds the coprocessor idle and probes it afresh.
- * The video node stays: user space is gone by now.
+ * Reboot and kexec: stop the decoder's firmware and keep jobs from starting
+ * it again. User space may still run (kexec does not freeze it), so the
+ * video node and the GART stay for its open file handles.
  */
 static void apple_vxd_shutdown(struct platform_device *pdev)
 {
@@ -676,12 +745,20 @@ static void apple_vxd_shutdown(struct platform_device *pdev)
 	if (!vxd)
 		return;
 	apple_vxd_fw_request_cancel(vxd);
+	/*
+	 * As in apple_vxd_suspend(): no job may start the firmware again.
+	 * Hold off a last close, which frees the context this waits on.
+	 */
+	if (vxd->m2m_dev) {
+		mutex_lock(&vxd->mdev.req_queue_mutex);
+		v4l2_m2m_suspend(vxd->m2m_dev);
+		mutex_unlock(&vxd->mdev.req_queue_mutex);
+	}
 	vxd_watchdogs_cancel(vxd);
 	apple_vxd_fw_cleanup(vxd);
 	flush_work(&vxd->job_done_work);
 	vxd_watchdogs_cancel(vxd);
 	cancel_work_sync(&vxd->sched_work);
-	apple_vxd_gart_fini(vxd);
 }
 
 static struct platform_driver apple_vxd_driver = {
@@ -692,11 +769,15 @@ static struct platform_driver apple_vxd_driver = {
 		.name = APPLE_VXD_DRV_NAME,
 		.pm = &apple_vxd_pm_ops,
 		.of_match_table = apple_vxd_of_match,
+		/* Open file handles keep using the device after remove(). */
+		.suppress_bind_attrs = true,
 	},
 };
 module_platform_driver(apple_vxd_driver);
 
 MODULE_DESCRIPTION("Apple VXD (PowerVR MSVDX) video decoder driver");
 MODULE_FIRMWARE(APPLE_VXD_FW_NAME);
+MODULE_FIRMWARE(APPLE_VXD_FSA_FW_NAME);
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_AUTHOR("Berkay Kösebay <brkosebay@users.noreply.github.com>");
 MODULE_LICENSE("GPL");

@@ -25,14 +25,14 @@
  * also be driven from debugfs (t8010-isp/): "power", "boot", "cmd" (raw
  * commands on the IO ring), "queue", "frame", "setfile", "regs", "pins".
  *
- * The A9 (S8000/S8003, "H8" ISP, version 5) runs a 32-bit firmware of the
- * A8's generation through the same handshake, rings and commands. Its DART
- * sits lower in the window, its PMU gates are the A8's, it has two
- * reference clocks and three rails, and it needs three writes before its
- * CPU starts. Its buffer pools follow the A8's numbering, per channel, and
+ * The A9 (S8000/S8003, "H8" ISP, version 5) and A9X (S8001, version 5) run a
+ * 32-bit firmware of the A8's generation through the same handshake, rings and
+ * commands. Its DART sits lower in the window, its PMU gates are the A8's, it
+ * has two reference clocks and three rails, and it needs three writes before
+ * its CPU starts. Its buffer pools follow the A8's numbering, per channel, and
  * it streams with the A8's setup. Its cameras (rear channel 0, front
  * channel 1) are V4L2 devices too, NV12 at the firmware's rate, with the
- * rear's torch as the only controls; debugfs is s8000-isp/.
+ * rear's torch as the only controls; debugfs is s8000-isp/ or s8001-isp/.
  *
  * The A7 (S5L8960X, version 3) runs a firmware of the same generation and
  * protocol. It has the A8's CPU window and control register, two PMU gate
@@ -51,9 +51,17 @@
  * rails belong to a camera PMU the firmware programs: the AP only releases
  * that PMU's reset, and the firmware drives the sensors' reset lines through
  * the ISP's own pads. Debugfs is t8015-isp/.
+ *
+ * The A12 (T8020, ISP version 9) runs the A11's protocol from a Mach-O image
+ * too, with the register blocks lower in its window, the M1's CPU block (a
+ * reset vector register instead of a base and mask) and three fabric
+ * registers in place of the A11's PMU gates. A new firmware boot needs
+ * a power cycle of the ISP, including the ISP_SYS domain shared with its DARTs.
+ * The front camera needs its own signed boot sequence. Debugfs is t8020-isp/.
  */
 
 #include <linux/bitfield.h>
+#include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
@@ -63,6 +71,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/leds.h>
@@ -75,6 +84,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/refcount.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
@@ -102,8 +112,9 @@
 #define ISP_GPIO(isp, n)	((isp)->soc->misc + 0x100 + 4 * (n))
 #define ISP_SENSOR_RESET(n)	(0x204 + 0x20 * (n))	/* in the misc block */
 #define ISP_REFCLK_EN(n)	(0x214 + 0x20 * (n))
-#define ISP_DOORBELL(isp)	((isp)->soc->misc + 0x500)
-#define ISP_IRQ_CLEAR(isp)	((isp)->soc->misc + 0x50c)
+/* the A12 moved the doorbell and the interrupt clear to misc + 0xa00 */
+#define ISP_DOORBELL(isp)	((isp)->soc->misc + ((isp)->soc->doorbell ?: 0x500))
+#define ISP_IRQ_CLEAR(isp)	(ISP_DOORBELL(isp) + 0xc)
 #define ISP_CPU(isp, off)	((isp)->soc->cpu->base + (off))
 #define ISP_CPU_BASE(isp)	ISP_CPU(isp, 0x8)	/* then the window and control, see isp_cpu */
 #define ISP_CPU_IRQMASK(isp, n)	ISP_CPU(isp, 0xa00 + 4 * (n))
@@ -118,7 +129,7 @@
 #define WIN_MB			192	/* the window's size in MB, unless a mode needs more */
 #define SLOT_SIZE		0x40
 #define MAX_CHANS		32
-#define MAX_SMALLOC		64
+#define MAX_SMALLOC		256	/* the A12 firmware holds over 64 (AMDP: 4 KB each) */
 #define MAX_SETFILE		0x20000
 #define CMD_STOP		0x1
 #define CMD_POWER_DOWN		0x10
@@ -153,6 +164,9 @@
 #define CMD_CH_FOCUS_POSITION	0x702	/* u8 0-255; u32 tag */
 #define CMD_CH_AF_CONTINUOUS	0x840f	/* u8 enable, u8 mode */
 #define CMD_CH_SET_FILE_LOAD	0x111
+#define CMD_CH_DATA_FILE_LOAD	0x118
+#define DATA_FILE_BOOT_SEQ	5
+#define BOOT_SEQ_HEADER_SIZE	0x20
 #define CMD_CH_OUTPUT_CONFIG	0xb01
 #define CMD_CH_PREVIEW_STREAM	0xb0d
 #define META_BUFS		4
@@ -207,6 +221,7 @@ struct isp_mode;
 struct isp_cam {
 	const char *name;		/* in the node, media and subdevice names */
 	const char *label;		/* the video device's name */
+	const char *boot_file;		/* required for a provisioned sensor */
 	unsigned int ch;
 	unsigned int shutdown;
 	bool optional;
@@ -227,7 +242,14 @@ struct isp_cpu {
 	u32 zero[6];
 	unsigned int n_zero;
 	u32 mask, ctrl, run;
+	/*
+	 * The A12's (and M1's) CPU block: no base/mask registers after
+	 * ISP_CPU_BASE, but a 64-bit reset vector register (RVBAR) that takes
+	 * the firmware's address, bit 0 and the attribute bits RVBAR_ATTR.
+	 */
+	u32 rvbar;
 };
+#define RVBAR_ATTR		0x0081000000000001ULL
 
 /* a board whose cameras differ from its SoC's phones: by the platform id */
 struct isp_board {
@@ -262,6 +284,12 @@ struct isp_soc {
 	u16 clock_version;
 	u32 args_version;		/* the boot arguments' layout (+0x3c) */
 	/*
+	 * The firmware's boot configuration, words at +0x40 of the boot
+	 * arguments (iOS copies 20 there); unset words are 0
+	 */
+	const u32 *boot_cfg;
+	unsigned int n_boot_cfg;
+	/*
 	 * The width of the addresses the ISP's DART maps, if not 32 bits: the
 	 * A11's is 0x70000000 long (ADT dart-isp, vm-size).
 	 */
@@ -274,9 +302,11 @@ struct isp_soc {
 	bool base0;
 	u16 meta_magic;			/* a metadata buffer's first word, if not META_MAGIC */
 	const u32 *pmu_gates;		/* written 0xffff to stop the CPU, 0 when parked */
+	u32 pmu_stop;			/* the gates' stop value if not 0xffff; then never 0 */
+	u16 doorbell;			/* in misc, if not 0x500; the IRQ clear is 0xc after */
 	unsigned int n_pmu_gates;
-	u16 pmu_busy[2];		/* outstanding transactions */
-	u32 pmu_busy_mask;		/* their bits; 0: the whole register */
+	u16 pmu_busy[2];		/* separate outstanding transaction registers */
+	u32 pmu_busy_mask;		/* outstanding transaction bits in each gate */
 	const struct isp_cpu *cpu;
 	unsigned int n_refclk;		/* the sensors' reference clocks (PMGR) */
 	const struct isp_reg_val *power_on;	/* written once the clocks are on */
@@ -308,6 +338,7 @@ struct isp_soc {
 	 */
 	bool a8_stream;
 	u32 refclk_cfg;			/* the sensors' reference clock setting (PMGR) */
+	u32 refclk_override[3];		/* per clock, zero uses refclk_cfg */
 	/*
 	 * The A8's pool numbering (A9), if chan_pools is set: each channel's
 	 * pools as its CH_BUFFER_POOL_CONFIG_GET reports them. Until it has,
@@ -317,6 +348,16 @@ struct isp_soc {
 	u32 chan_pools, meta_pool, preview_pool, meta_size;
 	u32 pool_records;		/* CH_BUFFER_POOL_CONFIG_GET's records; 0: POOL_RECORDS */
 	u32 buf_entry;			/* a buffer message's entry; 0: BUF_ENTRY_SIZE */
+	bool needs_power_cycle;		/* one firmware boot per power cycle (A12) */
+	bool start_gpio7;		/* the CPU starts with GPIO7 = 1 (A12) */
+	u16 fw_mem_off;			/* the image's own main memory size, at this VA */
+	/*
+	 * CH_AE_FRAME_RATE_MIN/MAX_SET work without the rest of the controls
+	 * (A12: the rear camera goes from the firmware's 120 fps to 30)
+	 */
+	bool rate_cmds;
+	/* the frame metadata's layout is known, without the controls (A12) */
+	bool meta_known;
 };
 
 /* first-fit allocator over part of the window, units of 1 << order bytes */
@@ -433,6 +474,12 @@ struct isp_vbuf {
 	bool own;		/* out of the window: vmalloc'ed, cached */
 };
 
+struct isp_boot_seq {
+	const void *data;
+	u32 size;
+	int status;			/* upload result for this firmware boot */
+};
+
 struct t8010_isp {
 	struct device *dev;
 	const struct isp_soc *soc;
@@ -445,13 +492,18 @@ struct t8010_isp {
 	struct pinctrl_state *pins[3];		/* GPIO, function 1, function 2 */
 	unsigned int pin_func;
 	struct dev_pm_domain_list *pds;
+	struct device *bus_pd;
+	struct notifier_block bus_nb;
+	struct completion bus_off;
 	u32 platform_id;
 	const char *fw_default;
+	struct isp_boot_seq boot_seq[MAX_CAM_CHANS];
 	u32 pool_id[MAX_CAM_CHANS][2];	/* A9: each channel's metadata and frame pools */
 	u32 meta_size[MAX_CAM_CHANS];	/* A9: each channel's metadata size */
 
 	struct mutex lock;		/* the firmware: power, rings, buffers, streams */
 	bool powered, booted;
+	bool fw_started;		/* the CPU has run since the last power-off */
 
 	/* the window: firmware at offset 0, then the IPC memory, then the rest */
 	void *win;
@@ -490,7 +542,7 @@ struct t8010_isp {
 	int irq;
 
 	struct isp_video video[3];	/* the cameras the board has, in cams order */
-	unsigned int n_video;
+	unsigned int n_video;		/* slots to clean up, including a disconnected camera */
 	struct isp_video *streaming;
 	unsigned int users;		/* queues holding the firmware */
 	unsigned int vbufs;		/* vb2 buffers alive (maybe still mmapped) */
@@ -844,24 +896,36 @@ static void isp_capture_time(struct t8010_isp *isp, struct isp_video *v, struct 
 }
 
 /*
- * Whether @len bytes at @off lie in a metadata buffer, after its header. The
- * firmware writes the offsets, so the check must not wrap around.
+ * Whether @len bytes at @off lie in a metadata buffer of @size bytes, after
+ * its header. The firmware writes the offsets, so the check must not wrap
+ * around.
  */
-static inline bool isp_meta_has(u32 off, u32 len)
+static inline bool isp_meta_has(u32 off, u32 len, u32 size)
 {
-	return off >= 0x14 && off <= META_SIZE && len <= META_SIZE - off;
+	return off >= 0x14 && off <= size && len <= size - off;
 }
+
+static u32 isp_meta_size(struct t8010_isp *isp, u32 ch);
 
 /* the AE, AF and AWB results of a returned metadata buffer */
 static void isp_parse_meta(struct t8010_isp *isp, struct isp_buf *b)
 {
 	const u8 *m = isp->win + b->rel;
 	struct isp_meta *md;
-	u32 n, off[5] = { 0 }, i;
+	u32 n, off[5] = { 0 }, i, size;
 
-	if (!isp->soc->controls)	/* the A9's layout is not known */
+	if (!isp->soc->controls && !isp->soc->meta_known)	/* the A9's layout is not known */
 		return;
-	if (!isp->streaming || (size_t)b->rel + META_SIZE > isp->win_size ||
+	if (!isp->streaming)
+		return;
+	/*
+	 * The A12's buffers are larger (0x43c0 bytes) and its white balance
+	 * section lies past META_SIZE: take the size the firmware reports
+	 */
+	size = isp->soc->meta_known ? isp_meta_size(isp, isp->streaming->ch) : META_SIZE;
+	/* the header and the first five section offsets, in the buffer and the window */
+	if (size < 0x14 + sizeof(off) || size > b->size || b->rel > isp->win_size ||
+	    size > isp->win_size - b->rel ||
 	    get_unaligned_le16(m) != (isp->soc->meta_magic ?: META_MAGIC))
 		return;
 	md = &isp->streaming->md;
@@ -872,7 +936,7 @@ static void isp_parse_meta(struct t8010_isp *isp, struct isp_buf *b)
 	md->ts = get_unaligned_le64(m + 0x04);
 	md->frame = get_unaligned_le32(m + 0x0c);
 	isp_capture_time(isp, isp->streaming, md);
-	if (isp_meta_has(off[2], 0x28)) {	/* auto exposure */
+	if (isp_meta_has(off[2], 0x28, size)) {	/* auto exposure */
 		md->exp_us = get_unaligned_le32(m + off[2]);
 		md->again = get_unaligned_le16(m + off[2] + 0x04);
 		md->isp_gain = get_unaligned_le16(m + off[2] + 0x06);
@@ -880,12 +944,12 @@ static void isp_parse_meta(struct t8010_isp *isp, struct isp_buf *b)
 		md->lux = get_unaligned_le32(m + off[2] + 0x24);
 		md->ae_stable = get_unaligned_le32(m + off[2] + 0x10);
 	}
-	if (isp_meta_has(off[3], 0x1aa)) {	/* autofocus */
+	if (isp_meta_has(off[3], 0x1aa, size)) {	/* autofocus */
 		md->af_settled = get_unaligned_le16(m + off[3] + 0x18);
 		md->focus = get_unaligned_le16(m + off[3] + 0x1a);
 		md->af_moving = get_unaligned_le16(m + off[3] + 0x1a8);
 	}
-	if (isp_meta_has(off[4], 0x12)) {	/* white balance */
+	if (isp_meta_has(off[4], 0x12, size)) {	/* white balance */
 		md->cct = get_unaligned_le32(m + off[4] + 0x08);
 		md->wb[0] = get_unaligned_le16(m + off[4] + 0x0c);
 		md->wb[1] = get_unaligned_le16(m + off[4] + 0x0e);
@@ -1204,6 +1268,73 @@ static int isp_cmd_simple(struct t8010_isp *isp, u16 op, u32 len, const u32 *arg
 }
 
 /*
+ * A provisioned IMX414 needs its own signed YonkersPatch.DAT from iOS
+ * Preboot. Check the two section lengths before handing it to the ISP.
+ * The sensor authenticates the sequence.
+ */
+static int isp_request_boot_seq(struct t8010_isp *isp, const struct isp_cam *cam)
+{
+	struct isp_boot_seq *seq = &isp->boot_seq[cam->ch];
+	const struct firmware *fw;
+	u32 first, second;
+	int ret;
+
+	ret = request_firmware_direct(&fw, cam->boot_file, isp->dev);
+	if (ret)
+		return ret;
+
+	ret = -EINVAL;
+	if (fw->size <= BOOT_SEQ_HEADER_SIZE || fw->size > SZ_64K)
+		goto out;
+	first = get_unaligned_le32(fw->data + 4);
+	second = get_unaligned_le32(fw->data + 8);
+	if (!first || !second || (u64)first + second != fw->size - BOOT_SEQ_HEADER_SIZE)
+		goto out;
+
+	seq->data = devm_kmemdup(isp->dev, fw->data, fw->size, GFP_KERNEL);
+	if (!seq->data) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	seq->size = fw->size;
+	ret = 0;
+out:
+	release_firmware(fw);
+	return ret;
+}
+
+/*
+ * The ISP accepts the sequence once per firmware boot, before START.
+ * Keep the copy in the ISP window until shutdown, like the set-files.
+ */
+static void isp_upload_boot_seqs(struct t8010_isp *isp)
+{
+	unsigned int ch;
+
+	for (ch = 0; ch < ARRAY_SIZE(isp->boot_seq); ch++) {
+		struct isp_boot_seq *seq = &isp->boot_seq[ch];
+		u32 args[] = { ch, DATA_FILE_BOOT_SEQ, 0, seq->size };
+		void *p;
+
+		if (!seq->data)
+			continue;
+		p = isp_alloc(isp, &isp->heap, seq->size, &args[2]);
+		if (p) {
+			memcpy(p, seq->data, seq->size);
+			/* Publish the sequence before the firmware reads its address. */
+			wmb();
+			seq->status = isp_cmd_simple(isp, CMD_CH_DATA_FILE_LOAD, 0x18,
+						     args, ARRAY_SIZE(args), NULL);
+		} else {
+			seq->status = -ENOMEM;
+		}
+		if (seq->status)
+			dev_warn(isp->dev, "channel %u: boot sequence upload failed: %d\n",
+				 ch, seq->status);
+	}
+}
+
+/*
  * A set-file (iOS's per-module tuning: lens shading, colour, noise) for channel
  * @ch: its records are tuning commands, which the firmware replays itself.
  * Kept in the window as long as the firmware runs, as iOS keeps it.
@@ -1366,6 +1497,29 @@ static void isp_post(struct t8010_isp *isp, struct isp_chan *c, u16 op, u32 len)
 	isp_doorbell(isp, c);
 }
 
+static void isp_drain_pmu(struct t8010_isp *isp)
+{
+	const struct isp_soc *soc = isp->soc;
+	unsigned int i;
+	u32 v;
+
+	for (i = 0; i < soc->n_pmu_gates; i++)
+		isp_wr(isp, soc->pmu_gates[i], 0);
+	if (soc->pmu_busy_mask) {
+		for (i = 0; i < soc->n_pmu_gates; i++) {
+			u32 gate = soc->pmu_gates[i];
+
+			if (readl_poll_timeout(isp_reg(isp, gate), v, !(v & soc->pmu_busy_mask),
+					       1000, 10000))
+				dev_warn(isp->dev, "ISP transactions still pending at %#x (%#x)\n",
+					 gate, v);
+		}
+	} else if (readl_poll_timeout(isp_reg(isp, soc->pmu_busy[0]), v, !v, 1000, 100000) ||
+		   readl_poll_timeout(isp_reg(isp, soc->pmu_busy[1]), v, !v, 1000, 100000)) {
+		dev_warn(isp->dev, "ISP transactions still pending\n");
+	}
+}
+
 /*
  * iOS's deinit: STOP, then POWER_DOWN with the scratch handshake: the firmware
  * stops its tasks, cleans its caches and parks in wfi. Then nothing in the
@@ -1374,8 +1528,6 @@ static void isp_post(struct t8010_isp *isp, struct isp_chan *c, u16 op, u32 len)
  */
 static bool isp_power_down_fw(struct t8010_isp *isp)
 {
-	u32 busy = isp->soc->pmu_busy_mask ?: ~0U;
-	unsigned int i;
 	u32 v;
 
 	isp_cmd_simple(isp, CMD_STOP, 8, NULL, 0, NULL);
@@ -1387,11 +1539,8 @@ static bool isp_power_down_fw(struct t8010_isp *isp)
 		return false;
 	}
 	usleep_range(10000, 11000);
-	for (i = 0; i < isp->soc->n_pmu_gates; i++)
-		isp_wr(isp, isp->soc->pmu_gates[i], 0);
-	if (readl_poll_timeout(isp_reg(isp, isp->soc->pmu_busy[0]), v, !(v & busy), 1000, 100000) ||
-	    readl_poll_timeout(isp_reg(isp, isp->soc->pmu_busy[1]), v, !(v & busy), 1000, 100000))
-		dev_warn(isp->dev, "ISP transactions still pending\n");
+	if (!isp->soc->pmu_stop)
+		isp_drain_pmu(isp);
 	isp_wr(isp, ISP_IRQ_ENABLE(isp), 0);
 	isp_wr(isp, ISP_GPIO(isp, 1), MAGIC_WARM);	/* the next boot halts the CPU first */
 	dev_dbg(isp->dev, "firmware powered down\n");
@@ -1399,6 +1548,11 @@ static bool isp_power_down_fw(struct t8010_isp *isp)
 }
 
 /* power */
+
+static void isp_unmap(void *addr)
+{
+	iounmap((void __iomem __force *)addr);
+}
 
 /* a reference clock's register, 0 for one the SoC does not have */
 static u32 isp_refclk_rd(struct t8010_isp *isp, unsigned int n)
@@ -1411,10 +1565,16 @@ static void isp_refclk(struct t8010_isp *isp, unsigned int n, bool on)
 	void __iomem *r = isp->refclk + 4 * n;
 	u32 v = readl(r);
 
-	if (on)
-		v = (v & REFCLK_KEEP) | isp->soc->refclk_cfg;
-	else
+	if (on) {
+		u32 cfg = isp->soc->refclk_cfg;
+
+		if (n < ARRAY_SIZE(isp->soc->refclk_override) &&
+		    isp->soc->refclk_override[n])
+			cfg = isp->soc->refclk_override[n];
+		v = (v & REFCLK_KEEP) | cfg;
+	} else {
 		v &= ~REFCLK_EN;
+	}
 	writel(v, r);
 	if (readl_poll_timeout(r, v, !(v & REFCLK_BUSY), 100, 200000))
 		dev_warn(isp->dev, "reference clock %u busy (%#x)\n", n, v);
@@ -1432,10 +1592,60 @@ static u32 isp_version(struct t8010_isp *isp)
 	return isp->soc->version_reg ? isp_rd(isp, isp->soc->version_reg) : 0;
 }
 
+static int isp_bus_notify(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct t8010_isp *isp = container_of(nb, struct t8010_isp, bus_nb);
+
+	if (event == GENPD_NOTIFY_OFF)
+		complete(&isp->bus_off);
+	return NOTIFY_OK;
+}
+
+static void isp_unwatch_bus(void *data)
+{
+	dev_pm_genpd_remove_notifier(data);
+}
+
+static int isp_watch_bus(struct t8010_isp *isp)
+{
+	struct device *dev = isp->dev;
+	int idx, ret;
+
+	if (!isp->soc->needs_power_cycle)
+		return 0;
+
+	idx = of_property_match_string(dev->of_node, "power-domain-names", "bus");
+	if (idx == -ENODATA || idx == -EINVAL)
+		return 0;	/* older device trees lack the shared bus domain */
+	if (idx < 0 || idx >= isp->pds->num_pds)
+		return -EINVAL;
+
+	isp->bus_pd = isp->pds->pd_devs[idx];
+	init_completion(&isp->bus_off);
+	isp->bus_nb.notifier_call = isp_bus_notify;
+	ret = dev_pm_genpd_add_notifier(isp->bus_pd, &isp->bus_nb);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(dev, isp_unwatch_bus, isp->bus_pd);
+}
+
 static int isp_power_on(struct t8010_isp *isp)
 {
 	unsigned int i;
 	int ret;
+
+	/*
+	 * The ISP can be suspended while its DARTs still hold ISP_SYS.
+	 * Wait before resuming the suppliers, or we might cancel their
+	 * pending suspend and try to restart the A12 CPU without a reset.
+	 */
+	if (isp->bus_pd && isp->fw_started) {
+		if (!wait_for_completion_timeout(&isp->bus_off, msecs_to_jiffies(300))) {
+			dev_err_ratelimited(isp->dev, "ISP_SYS still powered\n");
+			return -EBUSY;
+		}
+		isp->fw_started = false;
+	}
 
 	/* dart-isp (and with it ISP_SYS) comes up with us: a device link */
 	ret = pm_runtime_resume_and_get(isp->dev);
@@ -1463,6 +1673,9 @@ static int isp_power_on(struct t8010_isp *isp)
 			return ret;
 		}
 	}
+	/* We now hold the bus on. Discard any earlier off notifications. */
+	if (isp->bus_pd)
+		reinit_completion(&isp->bus_off);
 	isp_wr(isp, ISP_CLOCKS_ON(isp), 1);
 	/* the interrupt only while the ISP is powered: unpowered, its line reads high */
 	isp_wr(isp, ISP_IRQ_ENABLE(isp), 0);
@@ -1515,7 +1728,7 @@ static void isp_stop_cpu(struct t8010_isp *isp)
 	}
 	msleep(50);
 	for (i = 0; i < isp->soc->n_pmu_gates; i++)
-		isp_wr(isp, isp->soc->pmu_gates[i], 0xffff);
+		isp_wr(isp, isp->soc->pmu_gates[i], isp->soc->pmu_stop ?: 0xffff);
 	for (i = 0; i < 3; i++)
 		isp_wr(isp, ISP_CPU_IRQMASK(isp, i), 0xffffffff);
 	if (isp->soc->stop_drain)
@@ -1580,7 +1793,8 @@ static void isp_power_off(struct t8010_isp *isp)
 	for (i = isp->soc->n_rails - 1; i >= 0; i--)
 		regulator_disable(isp->rails[i].consumer);
 	isp->powered = false;
-	pm_runtime_put_sync(isp->dev);	/* the window is gone: dart-isp may go down */
+	/* The window is gone. Drop the DART references so ISP_SYS can turn off. */
+	pm_runtime_put_sync(isp->dev);
 	dev_dbg(isp->dev, "off\n");
 }
 
@@ -1760,12 +1974,17 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	u32 ipc_max = isp->soc->ipc_size ? isp->soc->ipc_size : IPC_SIZE;
 	const struct firmware *fw;
 	u32 n_chan, ipc_size, heap_size, rel, heap_rel = 0, table_rel, *args, args_rel;
+	u32 mem;
 	void *heap = NULL;
 	unsigned int i;
 	int ret;
 
 	if (!isp->powered)
 		return -EIO;
+	if (isp->soc->needs_power_cycle && isp->fw_started) {
+		dev_err(isp->dev, "power cycle the ISP before restarting the firmware\n");
+		return -EIO;
+	}
 	isp_unboot(isp);
 
 	ret = request_firmware(&fw, fw_name, isp->dev);
@@ -1804,6 +2023,17 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		 * it keeps its page tables and its first heap there.
 		 */
 		if (ret > fw_size) {
+			release_firmware(fw);
+			ret = -EFBIG;
+			goto fail;
+		}
+		/* the main memory the firmware assumes is its own (A12 images) */
+		mem = isp->soc->fw_mem_off ?
+		      get_unaligned_le32(isp->win + isp->soc->fw_mem_off) : 0;
+		if (mem > fw_size) {
+			dev_err(isp->dev, "%s wants %#x bytes of its own, the driver gives %#x\n",
+				fw_name, mem, fw_size);
+			release_firmware(fw);
 			ret = -EFBIG;
 			goto fail;
 		}
@@ -1837,15 +2067,37 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		isp_stop_cpu(isp);
 	for (i = 0; i < 8; i++)
 		isp_wr(isp, ISP_GPIO(isp, i), 0);
+	/* iOS (ISP_ResumeFirmware) starts the A12's CPU with GPIO7 = 1 */
+	if (isp->soc->start_gpio7)
+		isp_wr(isp, ISP_GPIO(isp, 7), 1);
 	for (i = 0; i < isp->soc->n_pre_boot; i++)
 		isp_wr(isp, isp->soc->pre_boot[i].off, isp->soc->pre_boot[i].val);
 
 	/* The DART driver sets the SMMU in front of dart-isp to translate. */
 
-	isp_wr(isp, ISP_CPU_BASE(isp), isp_fw_base(isp));
-	for (i = 0; i < cpu->n_zero; i++)
-		isp_wr(isp, cpu->zero[i], 0);
-	isp_wr(isp, cpu->mask, 0xfffff000);
+	if (cpu->rvbar) {
+		/* iOS (AppleH10CamIn, ISP version 9): RVBAR, then run */
+		void __iomem *r = isp_reg(isp, cpu->rvbar);
+
+		/*
+		 * Clear CONTROL in ISP_SYS first so that writing 0x10
+		 * always produces a rising edge.
+		 */
+		isp_wr(isp, cpu->ctrl, 0);
+		/*
+		 * The fabric gates are left alone: writing them 0 here (iOS's
+		 * ISP_Suspend value) kept a cold firmware from waking
+		 */
+		isp->fw_started = true;
+		writeq((isp_fw_base(isp) & 0xfffff800) | RVBAR_ATTR, r);
+		dev_dbg(isp->dev, "RVBAR %#llx\n", readq(r));
+	} else {
+		isp->fw_started = true;
+		isp_wr(isp, ISP_CPU_BASE(isp), isp_fw_base(isp));
+		for (i = 0; i < cpu->n_zero; i++)
+			isp_wr(isp, cpu->zero[i], 0);
+		isp_wr(isp, cpu->mask, 0xfffff000);
+	}
 	isp_wr(isp, cpu->ctrl, cpu->run);
 
 	ret = isp_wait_gpio(isp, 7, MAGIC_WAKE, "wake");
@@ -1889,6 +2141,8 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	if (isp->soc->args_version >= 0x14)
 		args[0xa] = ipc_size;
 	args[0xf] = isp->soc->args_version;
+	if (isp->soc->n_boot_cfg)
+		memcpy(&args[0x10], isp->soc->boot_cfg, isp->soc->n_boot_cfg * sizeof(u32));
 	/* pairs with the firmware's read of the arguments after MAGIC_ARGS */
 	wmb();
 	isp_wr(isp, ISP_GPIO(isp, 0), args_rel);
@@ -1976,6 +2230,7 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		unsigned int o;
 
 		isp_cmd_simple(isp, 0x4, 0xc, &one, 1, NULL);		/* PRINT_ENABLE */
+		isp_upload_boot_seqs(isp);
 		isp_cmd_simple(isp, 0x0, 0x8, NULL, 0, NULL);		/* START */
 		if (!isp_cmd_simple(isp, 0x3, 0x1c, NULL, 0, reply)) {	/* CONFIG_GET */
 			dev_dbg(isp->dev, "config: %*ph\n", 0x1c, reply);
@@ -2076,6 +2331,9 @@ static void isp_off_work(struct work_struct *work)
 {
 	struct t8010_isp *isp = container_of(work, struct t8010_isp, off_work.work);
 
+	/* Without an ISP_SYS notifier we cannot tell when it is safe to restart. */
+	if (isp->soc->needs_power_cycle && !isp->bus_pd)
+		return;
 	mutex_lock(&isp->lock);
 	if (!isp->users && !isp->vbufs && isp->powered)
 		isp_power_off(isp);
@@ -2176,8 +2434,8 @@ static const struct isp_mode isp_s8000_se_front_modes[] = {
 };
 
 /*
- * The iPad 7 (J171, platform 0x28; J172, 0x29): an 8 MP rear and a 1.2 MP
- * front camera.
+ * The iPad 6 (J71b, platform 0x26; J72b, 0x27) and iPad 7 (J171, 0x28;
+ * J172, 0x29): an 8 MP rear and a 1.2 MP front camera.
  * The presets are the firmware's sensor mode tables for the sensors the
  * iPad's capabilities fit (1080p at 30 fps, 720p slow motion at 120 fps):
  * rear (sensor 0x229) 0 3272x2456 and 1 3272x1844 at 30 fps, 2 1636x924
@@ -2200,12 +2458,18 @@ static const struct isp_mode isp_j171_front_modes[] = {
 
 static const unsigned int isp_rates[] = { 240, 120, 60, 30, 24, 15 };
 
+/* whether AE's rate can be set (otherwise the firmware's rate is used) */
+static bool isp_has_rates(const struct t8010_isp *isp)
+{
+	return isp->soc->controls || isp->soc->rate_cmds;
+}
+
 static unsigned int isp_pick_rate(struct isp_video *v, const struct isp_mode *m,
 				  unsigned int fps)
 {
 	unsigned int i;
 
-	if (!v->isp->soc->controls)	/* no rate commands: the firmware's rate */
+	if (!isp_has_rates(v->isp))	/* the firmware's rate */
 		return m->max_fps;
 	for (i = 0; i < ARRAY_SIZE(isp_rates); i++)
 		if (isp_rates[i] <= m->max_fps && isp_rates[i] <= max(fps, 15U))
@@ -2226,7 +2490,7 @@ static int isp_set_rate(struct t8010_isp *isp, struct isp_video *v)
 	u32 max[2] = { v->ch, v->fps * 256 }, low[2] = { v->ch, v->fps * 128 };
 	u32 fixed[2] = { v->ch, v->fps * 256 };
 
-	if (!isp->soc->controls)
+	if (!isp_has_rates(isp))
 		return 0;
 	return isp_cmd_simple(isp, CMD_CH_AE_FPS_MIN, 0x10, low, 2, NULL) ?:
 	       isp_cmd_simple(isp, CMD_CH_AE_FPS_MAX, 0x10, max, 2, NULL) ?:
@@ -2348,7 +2612,7 @@ static unsigned int isp_size_max_fps(struct isp_video *v, const struct isp_mode 
 /* whether @rate is offered for @m's size */
 static bool isp_rate_offered(struct isp_video *v, const struct isp_mode *m, unsigned int rate)
 {
-	if (!v->isp->soc->controls)	/* the firmware's rate only */
+	if (!isp_has_rates(v->isp))	/* the firmware's rate only */
 		return rate == m->max_fps;
 	return rate <= isp_size_max_fps(v, m);
 }
@@ -2651,6 +2915,13 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 		    isp_cmd_simple(isp, CMD_CH_AE_FPS_MAX, 0x10, cap, 2, NULL))
 			dev_warn(isp->dev, "channel %u: AE rate %u..%u fps not taken\n", ch,
 				 m->max_fps / 2, m->max_fps);
+	}
+	if (!ret && v->cam->af) {
+		u32 af_en[2] = { ch, 1 };
+
+		if (isp_cmd_simple(isp, CMD_CH_AF_CONTINUOUS, 0x10, af_en, 2, NULL) ||
+		    isp_cmd_simple(isp, CMD_CH_AF_ONE_SHOT, 0xc, &ch, 1, NULL))
+			dev_warn(isp->dev, "channel %u: continuous AF not taken\n", ch);
 	}
 	return ret;
 }
@@ -3186,6 +3457,8 @@ static int isp_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	mutex_lock(&isp->lock);
 	ret = isp->streaming ? -EBUSY : isp->booted ? 0 : -EIO;
+	if (!ret && v->cam->boot_file)
+		ret = isp->boot_seq[v->ch].status;
 	if (!ret) {
 		v->stopping = false;
 		v->sequence = 0;
@@ -3835,7 +4108,17 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 	} else {
 		if (cam->torch && isp_has_torch(isp))	/* the A9: the torch only */
 			isp_torch_ctrls(v);
+		if (isp->soc->rate_cmds && !cam->front)	/* the A12 rear camera has 4K */
+			v4l2_ctrl_new_custom(&v->ctrls, &isp_uhd_ctrl, NULL);
 		ret = v->ctrls.error;
+		/*
+		 * the stream start still applies 3A: auto exposure at no bias
+		 * (index 0 is -2 EV) and auto white balance (else locked at 0 K)
+		 */
+		v->set.exp_auto = V4L2_EXPOSURE_AUTO;
+		v->set.again = 0x100;	/* 1x, the divisor isp_apply_exposure() needs */
+		v->set.ev = 6;
+		v->set.awb = true;
 	}
 	if (ret)
 		return ret;
@@ -4040,8 +4323,7 @@ static int isp_sensor_register(struct t8010_isp *isp, unsigned int i)
 	return ret;
 }
 
-/* undo isp_video_register() and isp_sensor_register(), however far they got */
-static void isp_camera_unregister(struct isp_video *v)
+static void isp_camera_disconnect(struct isp_video *v)
 {
 	struct v4l2_subdev *sd = &v->sensor;
 
@@ -4049,10 +4331,16 @@ static void isp_camera_unregister(struct isp_video *v)
 		media_device_unregister(&v->mdev);
 	if (sd->v4l2_dev)
 		v4l2_device_unregister_subdev(sd);
-	v4l2_subdev_cleanup(sd);
-	media_entity_cleanup(&sd->entity);
 	if (video_is_registered(&v->vdev))
 		video_unregister_device(&v->vdev);
+}
+
+/* undo isp_video_register() and isp_sensor_register(), however far they got */
+static void isp_camera_unregister(struct isp_video *v)
+{
+	isp_camera_disconnect(v);
+	v4l2_subdev_cleanup(&v->sensor);
+	media_entity_cleanup(&v->sensor.entity);
 	v4l2_ctrl_handler_free(&v->ctrls);
 	if (v->v4l2.dev)
 		v4l2_device_unregister(&v->v4l2);
@@ -4175,8 +4463,8 @@ static int isp_regs_show(struct seq_file *m, void *unused)
 	if (isp->powered) {
 		seq_printf(m, "version %08x cpu %08x base %08x irq pending %08x enable %08x\n",
 			   isp_version(isp), isp_rd(isp, isp->soc->cpu->ctrl),
-			   isp_rd(isp, ISP_CPU_BASE(isp)), isp_rd(isp, ISP_IRQ_PENDING(isp)),
-			   isp_rd(isp, ISP_IRQ_ENABLE(isp)));
+			   isp_rd(isp, isp->soc->cpu->rvbar ?: ISP_CPU_BASE(isp)),
+			   isp_rd(isp, ISP_IRQ_PENDING(isp)), isp_rd(isp, ISP_IRQ_ENABLE(isp)));
 		seq_puts(m, "gpio");
 		for (i = 0; i < 8; i++)
 			seq_printf(m, " %08x", isp_rd(isp, ISP_GPIO(isp, i)));
@@ -4389,9 +4677,19 @@ static int isp_probe(struct platform_device *pdev)
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pmgr-refclk");
 	if (!res)
 		return -EINVAL;
-	isp->refclk = devm_ioremap(dev, res->start, resource_size(res));
-	if (!isp->refclk)
-		return -ENOMEM;
+	/* not requested, so map it as the bus asks (nonposted-mmio) ourselves */
+	if (res->flags & IORESOURCE_MEM_NONPOSTED) {
+		isp->refclk = ioremap_np(res->start, resource_size(res));
+		if (!isp->refclk)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(dev, isp_unmap, (void __force *)isp->refclk);
+		if (ret)
+			return ret;
+	} else {
+		isp->refclk = devm_ioremap(dev, res->start, resource_size(res));
+		if (!isp->refclk)
+			return -ENOMEM;
+	}
 
 	if (WARN_ON(isp->soc->n_rails > ARRAY_SIZE(isp->rails)))
 		return -EINVAL;
@@ -4420,6 +4718,9 @@ static int isp_probe(struct platform_device *pdev)
 	ret = devm_pm_domain_attach_list(dev, &pd_data, &isp->pds);
 	if (ret <= 0)
 		return dev_err_probe(dev, ret ? ret : -ENODEV, "no power domains\n");
+	ret = isp_watch_bus(isp);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot monitor the ISP bus domain\n");
 	of_property_read_u32(dev->of_node, "apple,platform-id", &isp->platform_id);
 	if (of_property_read_string(dev->of_node, "firmware-name", &isp->fw_default))
 		isp->fw_default = isp->soc->fw_name;
@@ -4433,6 +4734,27 @@ static int isp_probe(struct platform_device *pdev)
 	isp->irq = platform_get_irq(pdev, 0);
 	if (isp->irq < 0)
 		return isp->irq;
+
+	cams = isp->soc->cams;
+	n_cams = isp->soc->n_cams;
+	for (i = 0; i < isp->soc->n_boards; i++)
+		if (isp->soc->boards[i].platform_id == isp->platform_id) {
+			cams = isp->soc->boards[i].cams;
+			n_cams = isp->soc->boards[i].n_cams;
+		}
+	/* Even a rear-only client can boot the ISP as soon as its node exists. */
+	for (i = 0; i < n_cams; i++) {
+		const struct isp_cam *cam = &cams[i];
+
+		if (!cam->boot_file)
+			continue;
+		if (WARN_ON(cam->ch >= ARRAY_SIZE(isp->boot_seq)))
+			return -EINVAL;
+		ret = isp_request_boot_seq(isp, cam);
+		if (ret)
+			dev_info(dev, "%s unavailable: %s: %pe\n",
+				 cam->label, cam->boot_file, ERR_PTR(ret));
+	}
 
 	isp->dbg = debugfs_create_dir(isp->soc->name, NULL);
 	debugfs_create_file("power", 0200, isp->dbg, isp, &isp_power_fops);
@@ -4452,16 +4774,11 @@ static int isp_probe(struct platform_device *pdev)
 
 	if (isp->soc->chan_pools)
 		isp_pool_defaults(isp);
-	cams = isp->soc->cams;
-	n_cams = isp->soc->n_cams;
-	for (i = 0; i < isp->soc->n_boards; i++)
-		if (isp->soc->boards[i].platform_id == isp->platform_id) {
-			cams = isp->soc->boards[i].cams;
-			n_cams = isp->soc->boards[i].n_cams;
-		}
 	for (i = 0; i < n_cams; i++) {
 		const struct isp_cam *cam = &cams[i];
 
+		if (cam->boot_file && !isp->boot_seq[cam->ch].data)
+			continue;
 		if (cam->optional && !isp->shutdown[cam->shutdown] &&
 		    !of_property_read_bool(dev->of_node, "apple,telephoto"))
 			continue;	/* not on this board */
@@ -4470,8 +4787,22 @@ static int isp_probe(struct platform_device *pdev)
 		ret = isp_video_register(isp, isp->n_video++, cam);
 		if (!ret)
 			ret = isp_sensor_register(isp, isp->n_video - 1);
-		if (ret)
+		if (!ret)
+			continue;
+		if (!cam->boot_file || isp->n_video == 1)
 			goto err_cameras;
+
+		/*
+		 * The rear camera may already be streaming. Withdraw only the
+		 * provisioned camera, keeping its state until remove in case
+		 * someone opened its video node before sensor registration failed.
+		 */
+		isp_camera_disconnect(&isp->video[isp->n_video - 1]);
+		mutex_lock(&isp->lock);
+		isp->boot_seq[cam->ch] = (struct isp_boot_seq){ .status = ret };
+		mutex_unlock(&isp->lock);
+		dev_warn(dev, "%s unavailable: registration failed: %pe\n",
+			 cam->label, ERR_PTR(ret));
 	}
 	/* desktop torch toggles look for a "*:flash" LED */
 	isp->torch_led.name = "white:flash";
@@ -4484,8 +4815,9 @@ static int isp_probe(struct platform_device *pdev)
 	dev_info(dev, "%u power domains, platform %#x; debugfs %s/\n",
 		 isp->pds->num_pds, isp->platform_id, isp->soc->name);
 	for (i = 0; i < isp->n_video; i++)
-		dev_info(dev, "%s camera: %s\n", isp->video[i].cam->name,
-			 video_device_node_name(&isp->video[i].vdev));
+		if (video_is_registered(&isp->video[i].vdev))
+			dev_info(dev, "%s camera: %s\n", isp->video[i].cam->name,
+				 video_device_node_name(&isp->video[i].vdev));
 	return 0;
 
 err_cameras:
@@ -4614,8 +4946,9 @@ static const struct isp_cam isp_t8010_cams[] = {
 };
 
 /*
- * The iPad 7: its front camera is wired where the 7 Plus has its telephoto
- * (the ADT's second shutdown line and clock pad), so it is channel 1.
+ * The iPad 6 and iPad 7: the front camera is wired where the 7 Plus has its
+ * telephoto (the ADT's second shutdown line and clock pad), so it is
+ * channel 1.
  */
 static const struct isp_cam isp_j171_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
@@ -4628,6 +4961,8 @@ static const struct isp_cam isp_j171_cams[] = {
 
 /* the boards whose cameras differ from their SoC's phones */
 static const struct isp_board isp_t8010_boards[] = {
+	{ 0x26, isp_j171_cams, ARRAY_SIZE(isp_j171_cams) },	/* J71b, iPad 6 */
+	{ 0x27, isp_j171_cams, ARRAY_SIZE(isp_j171_cams) },	/* J72b, iPad 6 cellular */
 	{ 0x28, isp_j171_cams, ARRAY_SIZE(isp_j171_cams) },
 	{ 0x29, isp_j171_cams, ARRAY_SIZE(isp_j171_cams) },	/* J172, cellular */
 };
@@ -4771,8 +5106,53 @@ static const struct isp_soc isp_s8000 = {
 };
 
 /*
+ * The A9X (S8001, iPad Pro 1st gen): AppleH6CamIn's version 5 ISP, sharing
+ * the A9's register layout, pre-boot writes, PMU gates, CPU window, stop
+ * drain and PMGR reference clock setup (0x20e040210, ADT ISPC byte 0x58:
+ * source 1, divider 24; verified in iPadOS 16.7.16 20H392 AppleH6CamIn and
+ * AppleS8001PMGR). Its camera rails differ from the A9 phones' (ADT
+ * cam_avdd_ldo, cam0_ldo, cam1_ldo).
+ */
+static const char * const isp_s8001_rails[] = { "cam-avdd", "cam0", "cam1" };
+
+static const struct isp_soc isp_s8001 = {
+	.name = "s8001-isp",
+	.fw_name = "apple/isp-s8000.bin",
+	.fw_size = 0x400000,
+	.lo_end = 0x22000,		/* first window: 0..0x22000 */
+	.hi_start = 0x28000,		/* second window: 0x28000..0x140000 */
+	.pmu_gates = isp_s8000_pmu_gates,
+	.n_pmu_gates = ARRAY_SIZE(isp_s8000_pmu_gates),
+	.pmu_busy = { 0x44, 0x68 },
+	.cpu = &isp_cpu_a9,
+	.clocks_on = 0x20080,
+	.irq = 0x40100,
+	.misc = 0xc0000,
+	.version_reg = 0xa0000,
+	.args_version = 0xc,
+	.n_refclk = 2,
+	.refclk_cfg = 0x81000018,	/* ADT byte 0x58: source 1, divider 24 */
+	.rails = isp_s8001_rails,
+	.n_rails = ARRAY_SIZE(isp_s8001_rails),
+	.version = 5,
+	.pre_boot = isp_s8000_pre_boot,
+	.n_pre_boot = ARRAY_SIZE(isp_s8000_pre_boot),
+	.stop_drain = 0x10081c,
+	.model = "S8001",
+	.cams = isp_s8000_cams,
+	.n_cams = ARRAY_SIZE(isp_s8000_cams),
+	.a8_stream = true,
+	.torch_max = ARRAY_SIZE(isp_s8000_torch_levels),
+	.torch_levels = isp_s8000_torch_levels,
+	.chan_pools = 15,
+	.meta_pool = 1,
+	.preview_pool = 2,
+	.meta_size = 0x2c40,
+};
+
+/*
  * The A7 (S5L8960X, version 3): AppleH6CamIn's other path, the A8's CPU
- * window, two PMU gate pairs with the busy count in 0x1c's top byte, the
+ * window, two PMU gate pairs with a busy count in each gate's top byte, the
  * reference clocks lower in the PMGR, no rails in the ADT and a 3 MB firmware
  * buffer.
  *
@@ -4827,7 +5207,6 @@ static const struct isp_soc isp_s5l8960x = {
 	.hi_start = 0x28000,		/* second window: 0x28000..0x140000 */
 	.pmu_gates = isp_s5l8960x_pmu_gates,
 	.n_pmu_gates = ARRAY_SIZE(isp_s5l8960x_pmu_gates),
-	.pmu_busy = { 0x1c, 0x1c },
 	.pmu_busy_mask = 0xff000000,
 	.cpu = &isp_cpu_a7,
 	.clocks_on = 0x20080,
@@ -4898,11 +5277,67 @@ static const struct isp_soc isp_t7001 = {
  * driver (linux#231) booted it the A8X's way: the A7's CPU window, the A8's
  * PMU gates, no pre-boot writes and a 3 MB firmware buffer. The reference
  * clock registers are the kext's version 4 ones, as on the A8X; their
- * setting is ADT ISPC byte 0x28, the A7's. The iPhones'
- * sensors have a supply of their own (ADT cam_avdd_ldo). Untested here: the
- * modes are the A7's, so a larger preset is cropped at its top left.
+ * setting is ADT ISPC byte 0x28, the A7's. The iPhones' sensors have supplies
+ * of their own (ADT cam_avdd_ldo and focus_ldo); the 6 Plus (0x1a) uses its
+ * IMX237 / IMX190 mode tables, while the other A8 boards fall back to the
+ * A7's.
  */
 static const char * const isp_t7000_rails[] = { "cam-avdd", "cam-focus" };
+
+#define T7000_MODE(w, h, preset, fps, pw, ph, win, raw, ...)	\
+	{ w, h, preset, fps, win, raw, ##__VA_ARGS__, .crop_w = pw, .crop_h = ph }
+
+/*
+ * iPhone 6 Plus (N56, platform 0x1a):
+ * Rear IMX237 (0x237, 8 MP) presets from Athena firmware:
+ *   0: 3264x2448 @ 30 fps (full 8 MP 4:3)
+ *   4: 1632x916  @ 120 fps (2x2 binned 16:9)
+ *  10: 3264x1836 @ 30 fps (full 16:9)
+ *  11: 1632x1224 @ 60 fps (2x2 binned 4:3)
+ * Front IMX190 (0x190) presets from Athena firmware:
+ *   0: 1376x968  @ 60 fps (4:3)
+ *   4: 1376x776  @ 30 fps (16:9)
+ */
+static const struct isp_mode isp_t7000_n56_rear_modes[] = {
+	T7000_MODE(1920, 1080, 10, 30, 3264, 1836, 192, 80),
+	T7000_MODE(1280, 720, 4, 30, 1632, 916, 192, 32),
+	T7000_MODE(640, 360, 4, 30, 1632, 916, 192, 32),
+	T7000_MODE(1632, 916, 4, 30, 1632, 916, 192, 32, .unlisted = true),
+	T7000_MODE(1600, 1200, 11, 30, 1632, 1224, 192, 32),
+	T7000_MODE(1296, 972, 11, 30, 1632, 1224, 192, 32),
+	T7000_MODE(1024, 768, 11, 30, 1632, 1224, 192, 32),
+	T7000_MODE(640, 480, 11, 30, 1632, 1224, 192, 32),
+	T7000_MODE(1632, 1224, 11, 30, 1632, 1224, 192, 32, .unlisted = true),
+	T7000_MODE(3264, 2448, 0, 30, 3264, 2448, 224, 112),
+};
+
+static const struct isp_mode isp_t7000_n56_front_modes[] = {
+	T7000_MODE(1280, 720, 4, 30, 1376, 776, 192, 32),
+	T7000_MODE(640, 360, 4, 30, 1376, 776, 192, 32),
+	T7000_MODE(1376, 776, 4, 30, 1376, 776, 192, 32, .unlisted = true),
+	T7000_MODE(1280, 960, 0, 30, 1376, 968, 192, 32),
+	T7000_MODE(1024, 768, 0, 30, 1376, 968, 192, 32),
+	T7000_MODE(640, 480, 0, 30, 1376, 968, 192, 32),
+};
+
+static const struct isp_cam isp_t7000_n56_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
+	  .modes = isp_t7000_n56_rear_modes,
+	  .n_modes = ARRAY_SIZE(isp_t7000_n56_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2, .front = true,
+	  .modes = isp_t7000_n56_front_modes,
+	  .n_modes = ARRAY_SIZE(isp_t7000_n56_front_modes) },
+};
+
+/*
+ * The tables are chosen by the ADT isp sensor-type. The iPhone 6 (N61)
+ * reports 0x2a, not the 6 Plus's 0x1a (t7000-n61.dts, t7000-n56.dts), and
+ * which sensor that is, with which presets, is not known: it keeps the A7's
+ * table, which streams on it, until its sensor's presets are read.
+ */
+static const struct isp_board isp_t7000_boards[] = {
+	{ 0x1a, isp_t7000_n56_cams, ARRAY_SIZE(isp_t7000_n56_cams) },
+};
 
 static const struct isp_soc isp_t7000 = {
 	.name = "t7000-isp",
@@ -4928,6 +5363,8 @@ static const struct isp_soc isp_t7000 = {
 	.model = "T7000",
 	.cams = isp_s5l8960x_cams,
 	.n_cams = ARRAY_SIZE(isp_s5l8960x_cams),
+	.boards = isp_t7000_boards,
+	.n_boards = ARRAY_SIZE(isp_t7000_boards),
 	.a8_stream = true,
 	/* CH_BUFFER_POOL_CONFIG_GET: the A9's numbering, as on the A7 */
 	.chan_pools = 15,
@@ -5007,11 +5444,182 @@ static const struct isp_soc isp_t8015 = {
 	.torch_max = 255,
 };
 
+/*
+ * The A12 (XR, XS; iOS's AppleH10CamIn, ISP version 9): the A11's ISP and
+ * handshake, the A11's register blocks lower in a 0x1e8d000 window, and the
+ * M1's CPU block at 0x1400000 (RVBAR at 0x1050000). Offsets from iOS 17.7's
+ * per-version tables (AppleH10CameraInterface). Stopping writes 0xff00ff to
+ * three fabric registers instead of the A11's gates, and they are never
+ * written 0.
+ */
+static const struct isp_cpu isp_cpu_a12 = {
+	.base = 0x1400000, .ctrl = 0x1400044, .run = 0x10, .rvbar = 0x1050000,
+};
+
+static const u32 isp_t8020_fabric[] = { 0x71c, 0x758, 0x794 };
+/*
+ * The boot configuration iOS (AppleH10CamIn::start, 08a3e66c) gives the
+ * XR (platform 0xc4): 20 words, all 0 but word 14, "no AHFD" (1 unless
+ * the ADT isp node has cam-ahfd-available; n841's has not). The firmware
+ * reads it at 0x1d9a98: with 0 it treats the AHFD block (ISP+0x1870000,
+ * its power domain pmgr+0x84048 off) as present and takes a data abort
+ * saving its registers when the front camera powers up. Words 12/13
+ * (rcam0-ansel-ldo20, -svdd-enable) and 15 (SOC_SPMI, platforms with
+ * byte 0x34e of their table entry set; 0xc4's is 0) stay 0 here.
+ */
+static const u32 isp_t8020_boot_cfg[20] = { [14] = 1 };
+/*
+ * iOS's ISP power-on (08a42688..08a428b8) after CLOCKS_ON, before the
+ * firmware starts: EnableSensorRefClockForChannel for each camera of the
+ * platform (0xc4: rear clock 0, front 1, infrared 2) writes 1 to the
+ * clock's enable in misc (v9: +0x200, +0x220, +0x240) and switches its AP
+ * pin to the peripheral function (the "func1" pin state); then
+ * EnableCamPMU raises the camera PMU's reset line (pmu-reset-gpios). Its
+ * other power-on (08a530c4), version 9 on a platform whose entry has byte
+ * 0x34d set (0xc4 has), also sets the sensor pad at 0x1aa8018 to 0x41 (0x40
+ * when off; the A11's is misc+0x204 = 1).
+ */
+static const struct isp_reg_val isp_t8020_power_on[] = {
+	{ 0x1aa4200, 1 }, { 0x1aa4220, 1 }, { 0x1aa4240, 1 },
+	{ 0x1aa8018, 0x41 },
+};
+
+/*
+ * The XR's cameras by CH_CAMERA_CONFIG_GET: channel 0 is the
+ * rear wide (sensor 0x403; presets 0 4224x3176 60 fps, 1 4224x6336 (two
+ * 4224x3168 exposures) 30, 2 4224x2376 60, 3 4224x3176 60, 4 2112x1188
+ * binned 240, 5 4224x2376 120, 6 2112x1588 binned 60, 7 4224x6048 (2 x
+ * 4224x3024) 30, 8 4032x3024 60); channel 2 the front colour camera
+ * (sensor 0x414, provisioned); channel 3 the infrared camera (1104x1312).
+ * Rates are the reply's u16 at +0x1c / 256. The rear runs its binned presets and 4K
+ * from preset 2 (4224x2376), AE capped at 30 fps (the firmware's own rate
+ * on preset 4 is 120; 4K runs at about 23); raw_mb is what CH_START
+ * allocates (preset 6: 160 MB, preset 8: 224 MB). win_mb stays at WIN_MB:
+ * win_pad_mb covers the largest preset so switching modes doesn't require
+ * a power cycle. With less, preset 8's start asserts when its 12 MB 'TATS'
+ * buffer does not fit.
+ */
+static const struct isp_mode isp_t8020_rear_modes[] = {
+	{ 1920, 1080, 4, 30, 192, 160 }, { 1280, 720, 4, 30, 192, 160 },
+	{ 640, 360, 4, 30, 192, 160 }, { 2112, 1188, 4, 30, 192, 160, true },
+	{ 1600, 1200, 6, 30, 192, 160 }, { 1024, 768, 6, 30, 192, 160 },
+	{ 640, 480, 6, 30, 192, 160 }, { 2112, 1588, 6, 30, 192, 160, true },
+	{ 3840, 2160, 2, 30, 192, 176, .uhd = true },
+	{ 4032, 3024, 8, 30, 192, 232, true },
+};
+
+/*
+ * IMX414: binned 1696x956 (preset 2) and 1776x1220 (7), 3392x1908
+ * (1) for 1080p, and 3392x2324 (0) for full resolution. Use preset 7
+ * at its own size only: scaling it to 4:3 would need a crop.
+ */
+static const struct isp_mode isp_t8020_front_modes[] = {
+	{ 1280, 720, 2, 30, 192, 160 }, { 640, 360, 2, 30, 192, 160 },
+	{ 1696, 956, 2, 30, 192, 160, true },
+	{ 1776, 1220, 7, 30, 192, 160, true },
+	{ 1920, 1080, 1, 30, 192, 176 },
+	{ 3392, 2324, 0, 30, 192, 232, true },
+};
+
+static const struct isp_cam isp_t8020_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
+	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
+	  .boot_file = "apple/isp-t8020-yonkers.dat",
+	  .modes = isp_t8020_front_modes, .n_modes = ARRAY_SIZE(isp_t8020_front_modes) },
+};
+
+static const struct isp_soc isp_t8020 = {
+	.name = "t8020-isp",
+	.fw_name = "apple/isp-t8020.bin",
+	/*
+	 * The image's header (VA 0x4014) gives its main memory as 17 MB: the
+	 * firmware's first heap runs from its BSS up to there. With 16 MB here
+	 * our IPC memory and the extra heap sat inside that heap's last 1 MB and
+	 * the two overwrote each other (firmware 36.500: malloc failed).
+	 */
+	.fw_size = 0x1100000,
+	.ipc_size = 0x20000,
+	.lo_end = 0x1a88000,		/* first window: 0..0x1a88000 */
+	.hi_start = 0x1a9c000,		/* second window: 0x1a9c000..0x1e8d000 */
+	.pmu_gates = isp_t8020_fabric,
+	.n_pmu_gates = ARRAY_SIZE(isp_t8020_fabric),
+	.pmu_stop = 0xff00ff,
+	.doorbell = 0xa00,
+	.clocks_on = 0x1a80080,
+	.irq = 0x1aa0100,
+	.misc = 0x1aa4000,
+	.version_reg = 0x1800000,
+	.version = 9,
+	.cpu = &isp_cpu_a12,
+	.cpu_reset = 0x1010310,
+	.clock = 0x18000d0,
+	.clock_id = 0x1800000,
+	.clock_version = 9,
+	.args_version = 0x14,		/* iOS v9 writes 0x14 too (08a6ebf4) */
+	.boot_cfg = isp_t8020_boot_cfg,
+	.n_boot_cfg = ARRAY_SIZE(isp_t8020_boot_cfg),
+	.power_on = isp_t8020_power_on,
+	.n_power_on = ARRAY_SIZE(isp_t8020_power_on),
+	/*
+	 * PMGR ISP_REF0..2_CLK_CFG (pmgr + 0x40210, AppleT8020PMGR). iOS's
+	 * conf_isp_refN_clk_freq writes source 3 (the 24 MHz crystal, divider
+	 * unused) for the rear camera's clock 0; iBoot leaves 0 and 1 on
+	 * source 0 (PLL0 / 5), which no sensor answers on, and 2 (infrared,
+	 * the one sensor found) on source 3. iOS gives clocks 1 and 2 (the
+	 * iPhone XR's front and infrared sensors) source 2 (PLL1 / 5),
+	 * divider 30; on the crystal the front camera's LPDP link does not
+	 * train and the infrared sensor does not boot.
+	 */
+	.n_refclk = 3,
+	.refclk_cfg = 0x83000001,
+	.refclk_override = { [1] = 0x8200001e, [2] = 0x8200001e },
+	.dma_bits = 31,
+	.base0 = true,
+	/*
+	 * 0x43c0-byte buffers, 64 section offsets from +0x14; sections 2-4
+	 * (AE, AF, AWB) as on the A11: 24999 us at 30 fps, 8172 us at 120,
+	 * AE stable, AWB 2500 K
+	 */
+	.meta_magic = 0xd41,
+	.meta_known = true,
+	.stop_drain = 0x140081c,
+	.model = "T8020",
+	.chan_pools = 30,
+	.meta_pool = 0,
+	.preview_pool = 1,
+	.meta_size = 0x43c0,		/* until CH_BUFFER_POOL_CONFIG_GET says */
+	.pool_records = 30,
+	.buf_entry = BUF_ENTRY_MAX,
+	/*
+	 * 98 MB at boot; CH_START (rear preset 4) then takes 125 MB
+	 * more, sized for the largest preset (4224x3176): five 'YRYP' 4.3 MB,
+	 * five 'URYP' 8.6 MB, twelve 3 MB raw buffers and a 22 MB 'CPF' (fails
+	 * in 224 MB: ASSERT CImageFlowH11.cpp:5445 icFPCBufferMem != 0).
+	 * Preset 8 (12 MP) takes 224 MB: a 448 MB window leaves 64 MB for its
+	 * 18 MB frames.
+	 */
+	.win_pad_mb = 256,
+	/*
+	 * Restarting the CPU while ISP_SYS stays on times out at GPIO7.
+	 * The three DARTs use runtime PM and can now suspend with the ISP.
+	 */
+	.needs_power_cycle = true,
+	.start_gpio7 = true,
+	.fw_mem_off = 0x4014,
+	/* the rear camera: 120 -> 30.01 fps, the same scene twice as bright */
+	.rate_cmds = true,
+	.cams = isp_t8020_cams,
+	.n_cams = ARRAY_SIZE(isp_t8020_cams),
+};
+
 static const struct of_device_id isp_of_match[] = {
+	{ .compatible = "apple,t8020-isp", .data = &isp_t8020 },
 	{ .compatible = "apple,t8015-isp", .data = &isp_t8015 },
 	{ .compatible = "apple,t8010-isp", .data = &isp_t8010 },
 	{ .compatible = "apple,t8011-isp", .data = &isp_t8011 },
 	{ .compatible = "apple,s8000-isp", .data = &isp_s8000 },
+	{ .compatible = "apple,s8001-isp", .data = &isp_s8001 },
 	{ .compatible = "apple,s5l8960x-isp", .data = &isp_s5l8960x },
 	{ .compatible = "apple,t7000-isp", .data = &isp_t7000 },
 	{ .compatible = "apple,t7001-isp", .data = &isp_t7001 },
@@ -5030,6 +5638,6 @@ static struct platform_driver isp_driver = {
 };
 module_platform_driver(isp_driver);
 
-MODULE_DESCRIPTION("Apple A7 (S5L8960X), A8 (T7000), A8X (T7001), A9 (S8000), A10 (T8010) and A11 (T8015) camera ISP");
+MODULE_DESCRIPTION("Apple A7 (S5L8960X), A8 (T7000), A8X (T7001), A9 (S8000), A9X (S8001), A10 (T8010), A11 (T8015) and A12 (T8020) camera ISP");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_IMPORT_NS("DMA_BUF");

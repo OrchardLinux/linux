@@ -134,6 +134,15 @@
 #endif
 	};
 
+	/*
+	 * The GPU's performance states. The bootloader (m1n1) fills one entry
+	 * per powered state from the Apple device tree's sgx node: opp-hz,
+	 * opp-microvolt and opp-level, the state number Fender takes.
+	 */
+	gpu_opp: opp-table-gpu {
+		compatible = "operating-points-v2";
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
@@ -141,10 +150,165 @@
 		nonposted-mmio;
 		ranges;
 
+		/*
+		 * The A9X GPU (G5G, 12-cluster Series7XT): a PowerVR Rogue core
+		 * behind Apple's Fender block, with Apple's META firmware
+		 * (AGXFirmwareKextG5G) on the core's own processor. Fender sits
+		 * at 0x201d00000; IRQ 194 is the firmware's AIC software
+		 * interrupt (ADT meta-sw-interrupt).
+		 */
+		gpu: gpu@201000000 {
+			compatible = "apple,s8001-gpu";
+			reg = <0x2 0x01000000 0x0 0x100000>,
+			      <0x2 0x01d00000 0x0 0x100000>;
+			reg-names = "rgx", "fender";
+			power-domains = <&ps_gfx>;
+			operating-points-v2 = <&gpu_opp>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 190 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 191 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 192 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 193 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 194 IRQ_TYPE_LEVEL_HIGH>;
+			firmware-name = "apple/gfx-s8001.bin";
+		};
+
 		cpufreq: performance-controller@202220000 {
 			compatible = "apple,s8000-cluster-cpufreq", "apple,t8103-cluster-cpufreq", "apple,cluster-cpufreq";
 			reg = <0x2 0x02220000 0 0x1000>;
 			#performance-domain-cells = <0>;
+		};
+
+		/*
+		 * ADT disp0 ("disp0,s8001") and dart-disp0 ("dart,s8001").
+		 * iBoot leaves the pipe and eDP link running with dart-disp0
+		 * in bypass. Board files add the DisplayPort transmitter
+		 * window, panel supply and backlight.
+		 */
+		disp0: display-controller@206200000 {
+			compatible = "apple,s8001-display-pipe";
+			reg = <0x2 0x06200000 0x0 0x100000>,
+			      <0x2 0x06304000 0x0 0x4000>,
+			      <0x2 0x06300000 0x0 0x4000>;
+			reg-names = "adp", "dart0", "dart1";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 154 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 157 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 159 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 160 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_disp0>, <&ps_dp0>;
+			status = "disabled";
+
+			scanout {
+				iommus = <&disp0_dart 0>, <&disp0_dart 1>,
+					 <&disp0_dart 2>, <&disp0_dart 3>;
+				apple,dart-deferred-attach;
+			};
+		};
+
+		disp0_dart: iommu@206304000 {
+			compatible = "apple,s8000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x06304000 0x0 0x4000>,
+			      <0x2 0x06300000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 155 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 156 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_disp0>;
+			apple,error-reflector = /bits/ 64 <0x20fffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "disabled";
+		};
+
+		/*
+		 * ADT scaler0 ("scaler,s8001", hardware-version 3): the M2 scaler
+		 * and colour space converter, a memory to memory engine with no
+		 * firmware. It reaches memory through dart-scaler, stream 0.
+		 * Part of the SoC: every A9X device has it.
+		 */
+		msr: scaler@207900000 {
+			compatible = "apple,s8000-scaler";
+			reg = <0x2 0x07900000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 205 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_msr>;
+			iommus = <&dart_msr 0>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT dart-scaler: the scaler's DART and the SMMU in front of it,
+		 * on the scaler's power state (the PMGR's MSR_DART device has no
+		 * power state of its own). The ADT lists three interrupts,
+		 * 0xcf 0xce 0xd0; the first two are taken as the DART's and the
+		 * SMMU's, as dart-disp0's are, and the third is not used.
+		 */
+		dart_msr: iommu@207908000 {
+			compatible = "apple,s8000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07908000 0x0 0x4000>,
+			      <0x2 0x07904000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 207 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 206 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_msr>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20fffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "okay";
+		};
+
+		/*
+		 * The camera ISP (ADT isp, "isp,s8001" / "isp,s5l8960x",
+		 * AppleH6CamIn version 5): a CPU of its own running Apple's
+		 * firmware. Its window is 0x140000 bytes with dart-isp and its
+		 * SMMU at 0x22000-0x27fff. "pmgr-refclk" are the sensors' two
+		 * reference clock controls in the PMGR (0x20e040210). The
+		 * board files add the rails, pins, GPIOs and platform id.
+		 */
+		isp: isp@205b00000 {
+			compatible = "apple,s8001-isp";
+			reg = <0x2 0x05b00000 0x0 0x22000>,
+			      <0x2 0x05b28000 0x0 0x118000>,
+			      <0x2 0x0e040210 0x0 0x8>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 108 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 109 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 110 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 111 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp>, <&ps_isp_sens0>, <&ps_isp_sens1>;
+			power-domain-names = "sys", "sens0", "sens1";
+			iommus = <&dart_isp 0>, <&dart_isp 1>, <&dart_isp 2>, <&dart_isp 3>;
+			status = "disabled";
+		};
+
+		/*
+		 * ADT dart-isp: the camera ISP's DART and the SMMU in front of
+		 * it, which the DART's one interrupt (AIC 112) covers. Both go
+		 * off with the ISP.
+		 */
+		dart_isp: iommu@205b22000 {
+			compatible = "apple,s8000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x05b22000 0x0 0x2000>,
+			      <0x2 0x05b24000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 112 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20fffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "disabled";
 		};
 
 		/*
@@ -391,6 +555,7 @@
 				power-domains = <&ps_usbotg>;
 				resets = <&ps_usbotg>;
 				dr_mode = "peripheral";
+				wakeup-source;
 			};
 #if 0
 			ehci0: usb-ehci@20c200000 {

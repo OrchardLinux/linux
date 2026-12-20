@@ -147,6 +147,12 @@
 		nonposted-mmio;
 		ranges;
 
+		mcc: memory-controller@200000000 {
+			compatible = "apple,t7000-mcc";
+			reg = <0x2 0x00000000 0x0 0x200000>;
+			apple,power-config = <0x11>;
+		};
+
 		gpu: gpu@201000000 {
 			compatible = "apple,t7000-gpu";
 			reg = <0x2 0x01000000 0x0 0x100000>,
@@ -197,6 +203,7 @@
 				iommus = <&disp0_dart 0>, <&disp0_dart 1>,
 					 <&disp0_dart 2>, <&disp0_dart 3>;
 				apple,dart-deferred-attach;
+				apple,dart-scanout-default;
 			};
 		};
 
@@ -271,10 +278,61 @@
 			status = "disabled";
 		};
 
+		/*
+		 * ADT scaler0 ("scaler,t7000", hardware-version 2): the M2
+		 * scaler and colour space converter, through dart-scaler,
+		 * stream 0.
+		 */
+		msr: scaler@207900000 {
+			compatible = "apple,t7000-scaler";
+			reg = <0x2 0x07900000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 143 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_msr>;
+			iommus = <&dart_msr 0>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT dart-scaler: the DART and its SMMU, on the scaler's power
+		 * state. Of its interrupts, 0x91 0x90 0x92, the first two are
+		 * taken as the DART's and the SMMU's, as on the A9.
+		 */
+		dart_msr: iommu@207908000 {
+			compatible = "apple,t7000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07908000 0x0 0x4000>,
+			      <0x2 0x07904000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 145 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 144 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_msr>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "okay";
+		};
+
 		cpufreq: performance-controller@202220000 {
 			compatible = "apple,t7000-cluster-cpufreq", "apple,s5l8960x-cluster-cpufreq";
 			reg = <0x2 0x02220000 0 0x1000>;
 			#performance-domain-cells = <0>;
+		};
+
+		/*
+		 * Imagination MSVDX ("VXD393") H.264 decoder, ADT vxd@7F00000
+		 * (vxd-version 5). It has its own two-level GART, so no DART.
+		 * Part of the SoC: every A8 device has it.
+		 */
+		vxd: video-codec@207f00000 {
+			compatible = "apple,t7000-vxd";
+			reg = <0x2 0x07f00000 0x0 0x100000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 120 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_vdec>;
 		};
 
 		ans: block@208040000 {
@@ -570,22 +628,45 @@
 				resets = <&ps_usbotg>;
 				power-domains = <&ps_usbotg>;
 				dr_mode = "peripheral";
+				wakeup-source;
+			};
+
+			/*
+			 * Moves the PHY between usbdev and the EHCI/OHCI pair:
+			 * USB_CTL, the second range of the ADT's otgphyctrl, as
+			 * on the A9 (one iOS driver for both).
+			 */
+			usb_role: usb-role-switch@20e031000 {
+				compatible = "apple,t7000-usb-role-switch",
+					     "apple,s8000-usb-role-switch";
+				reg = <0x2 0x0e031000 0x0 0x1000>;
+				#address-cells = <2>;
+				#size-cells = <2>;
+				ranges;
+				/* The usb-complex dma-ranges apply to the host pair. */
+				dma-ranges;
+				nonposted-mmio;
+				phys = <&ausbphy0 PHY_TYPE_USB2>;
+				phy-names = "usb2-phy";
+				apple,usb-device = <&usbdev>;
+				status = "disabled";
+
+				/* Created by the switch in the host role only. */
+				usb@20c200000 {
+					compatible = "apple,t7000-ehci", "generic-ehci";
+					reg = <0x2 0x0c200000 0x0 0x10000>;
+					interrupts = <AIC_IRQ 183 IRQ_TYPE_LEVEL_HIGH>;
+					power-domains = <&ps_usb2host0>;
+				};
+
+				usb@20c300000 {
+					compatible = "apple,t7000-ohci", "generic-ohci";
+					reg = <0x2 0x0c300000 0x0 0x10000>;
+					interrupts = <AIC_IRQ 184 IRQ_TYPE_LEVEL_HIGH>;
+					power-domains = <&ps_usb2host0_ohci>;
+				};
 			};
 #if 0
-			ehci0: usb-ehci@20c200000 {
-				compatible = "apple,t7000-ehci", "generic-ehci";
-				reg = <0x2 0x0c200000 0x0 0x10000>;
-				interrupts = <AIC_IRQ 183 IRQ_TYPE_LEVEL_HIGH>;
-				power-domains = <&ps_usb2host0>;
-			};
-
-			ohci0: usb-ohci@20c300000 {
-				compatible = "apple,t7000-ohci", "generic-ohci";
-				reg = <0x2 0x0c300000 0x0 0x10000>;
-				interrupts = <AIC_IRQ 184 IRQ_TYPE_LEVEL_HIGH>;
-				power-domains = <&ps_usb2host0_ohci>;
-			};
-
 			ehci1: usb-ehci@20c400000 {
 				compatible = "apple,t7000-ehci", "generic-ehci";
 				reg = <0x2 0x0c400000 0x0 0x10000>;

@@ -1448,22 +1448,46 @@ static const u16 drm_srgb_to_apple_linear[256] = {
 	13819, 13889, 13960, 14031, 14103, 14175, 14247, 14320,
 };
 
+/*
+ * The conversion keeps the dither remainder of the three channels in one 64-bit
+ * accumulator, a 16-bit field each: red at bit 32, green at 16, blue at 0. The
+ * table values are shifted into their field as they are added, so that one
+ * pixel costs three loads and three additions, with no carry between the
+ * fields (the largest sum is 14335), and the remainders (the low four bits of
+ * each field) are all that are kept for the next pixel. The result is the same
+ * as keeping the remainders in separate variables.
+ */
+#define DRM_APPLE_LINEAR_KEEP	0x0000000f000f000fULL
+
+static __always_inline u32 drm_apple_linear_pixel(u64 *acc, u32 pix)
+{
+	const u16 *lut = drm_srgb_to_apple_linear;
+	u64 sum = ((u64)lut[(pix >> 16) & 0xff] << 32) +
+		  (((u64)lut[(pix >> 8) & 0xff] << 16) + lut[pix & 0xff]);
+	u64 a = (*acc & DRM_APPLE_LINEAR_KEEP) + sum;
+
+	*acc = a;
+	return ((a >> 16) & 0x3ff00000) | ((a >> 10) & 0x000ffc00) | ((a >> 4) & 0x000003ff);
+}
+
 static void drm_fb_xrgb8888_to_xrgb2101010_apple_linear_line(void *dbuf, const void *sbuf,
 							     unsigned int pixels)
 {
 	__le32 *dbuf32 = dbuf;
 	const __le32 *sbuf32 = sbuf;
-	const u16 *lut = drm_srgb_to_apple_linear;
-	u32 r = 8, g = 8, b = 8;
+	u64 acc = 0x0000000800080008ULL;
 
-	while (pixels--) {
-		u32 pix = le32_to_cpup(sbuf32++);
+	for (; pixels >= 2; pixels -= 2) {
+		u32 p0 = le32_to_cpu(sbuf32[0]);
+		u32 p1 = le32_to_cpu(sbuf32[1]);
 
-		r = (r & 15) + lut[(pix >> 16) & 0xff];
-		g = (g & 15) + lut[(pix >> 8) & 0xff];
-		b = (b & 15) + lut[pix & 0xff];
-		*dbuf32++ = cpu_to_le32((r >> 4) << 20 | (g >> 4) << 10 | (b >> 4));
+		dbuf32[0] = cpu_to_le32(drm_apple_linear_pixel(&acc, p0));
+		dbuf32[1] = cpu_to_le32(drm_apple_linear_pixel(&acc, p1));
+		sbuf32 += 2;
+		dbuf32 += 2;
 	}
+	if (pixels)
+		dbuf32[0] = cpu_to_le32(drm_apple_linear_pixel(&acc, le32_to_cpu(sbuf32[0])));
 }
 
 /**

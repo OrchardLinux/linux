@@ -307,6 +307,7 @@ static void dwc2_set_stm32mp15_hsotg_params(struct dwc2_hsotg *hsotg)
 static const char *const dwc2_wake_on_unplug[] = {
 	"apple,j71", "apple,j72", "apple,j73",
 	"apple,j85", "apple,j86", "apple,j87",
+	"apple,j81", "apple,j82", "apple,j96", "apple,j97",
 	NULL
 };
 
@@ -323,8 +324,8 @@ static void dwc2_set_apple_silicon_params(struct dwc2_hsotg *hsotg)
 	 */
 	p->s2idle_keep_session = true;
 	/*
-	 * The iPad Air and iPad mini 2 wake when their Lightning source
-	 * disappears.  The session is no longer valid then, so use the
+	 * The iPad Air, iPad Air 2 and iPad mini 2 and 4 wake when their
+	 * Lightning source disappears.  The session is no longer valid then, so use the
 	 * normal disconnect and reset path.
 	 */
 	if (of_machine_compatible_match(dwc2_wake_on_unplug))
@@ -340,6 +341,21 @@ static void dwc2_set_apple_silicon_params(struct dwc2_hsotg *hsotg)
 	p->g_tx_fifo_size[0] = 64;
 	for(fifo = 1; fifo <= fifo_count; fifo++)
 		p->g_tx_fifo_size[fifo] = 244;
+}
+
+/*
+ * T8027 (A12X/A12Z): with internal DMA the SETUP packet is ACKed but left in
+ * the RX FIFO (GINTSTS.RxFLvl set, data stage never sent). iBoot leaves the
+ * port's DMA remap cleared, so run the core in slave (PIO) mode.
+ */
+static void dwc2_set_apple_t8027_params(struct dwc2_hsotg *hsotg)
+{
+	struct dwc2_core_params *p = &hsotg->params;
+
+	dwc2_set_apple_silicon_params(hsotg);
+	p->g_dma = false;
+	p->g_dma_desc = false;
+	p->host_dma = false;
 }
 
 const struct of_device_id dwc2_of_match_table[] = {
@@ -386,6 +402,8 @@ const struct of_device_id dwc2_of_match_table[] = {
 	  .data = dwc2_set_stm32mp15_hsotg_params },
 	{ .compatible = "intel,socfpga-agilex-hsotg",
 	  .data = dwc2_set_socfpga_agilex_params },
+	{ .compatible = "apple,t8027-dwc2",
+	  .data = dwc2_set_apple_t8027_params },
 	{ .compatible = "apple,dwc2",
 	  .data = dwc2_set_apple_silicon_params },
 	{},

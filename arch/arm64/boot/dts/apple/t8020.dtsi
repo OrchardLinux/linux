@@ -575,6 +575,7 @@
 				resets = <&ps_usb2dev>;
 				iommus = <&dart_usb 0>;
 				dr_mode = "peripheral";
+				wakeup-source;
 			};
 		};
 
@@ -881,7 +882,9 @@
 		 * The display pipe (ADT disp0, reg[0] 0x230000000 + 0x2f0000):
 		 * its register block read through the first view, written
 		 * through the mirror 0x200000 in. iBoot leaves every disp0
-		 * domain on; the driver holds them before it evicts simpledrm.
+		 * domain listed here on; the driver holds them before it evicts
+		 * simpledrm. disp0_hilo, which iBoot leaves off on some boards,
+		 * is held from t8020-common.dtsi where it is on.
 		 * It takes over only boot formats it keeps as they are (the
 		 * iPad 8's 8-bit word); elsewhere simpledrm stays.
 		 */
@@ -893,9 +896,9 @@
 			power-domains = <&ps_disp0_busif>, <&ps_disp0_fe>,
 					<&ps_disp0_be>, <&ps_disp0_gp0>,
 					<&ps_disp0_gp1>, <&ps_disp0_ppp>,
-					<&ps_disp0_hilo>, <&ps_mipi_dsi>;
+					<&ps_mipi_dsi>;
 			power-domain-names = "busif", "fe", "be", "gp0", "gp1",
-					     "ppp", "hilo", "mipi";
+					     "ppp", "mipi";
 		};
 
 		/*
@@ -1202,6 +1205,78 @@
 			interrupts = <AIC_IRQ 478 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&ps_apcie_gp>;
+			status = "disabled";
+		};
+
+		/*
+		 * The camera ISP's DARTs (ADT dart-isp: LLT, BLK and RT, with an
+		 * SMMU after the first two that is left alone), one stream each,
+		 * on one interrupt. They hang off ISP_SYS. Only the ISP uses them,
+		 * and it needs its board's camera platform, so a board with
+		 * cameras enables them with it. iBoot leaves ISP_SYS with its
+		 * device-disable bit set, and these DARTs probing behind it
+		 * hung the iPhone XR at boot until ISP_SYS cleared the bit at
+		 * power-on (apple,bus-enable).
+		 */
+		dart_isp0: iommu@22ba88000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2ba88000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		dart_isp1: iommu@22ba90000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2ba90000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		dart_isp2: iommu@22ba98000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2ba98000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		/*
+		 * The camera ISP (ADT isp, isp,t8020): its registers split around
+		 * the DARTs as on the A11, and the PMGR's ISP_REF0..2_CLK_CFG, the
+		 * sensors' reference clocks. The ISP uses the last of its core
+		 * power states and also shares ISP_SYS with the DARTs. The CPU
+		 * needs ISP_SYS to turn off between firmware boots.
+		 * The board gives its camera platform (ADT isp
+		 * sensor-type), the camera PMU's reset line, the reference
+		 * clock pads and its firmware (iOS's adc-petra-<board>), and
+		 * enables it.
+		 */
+		isp: isp@22a000000 {
+			compatible = "apple,t8020-isp";
+			reg = <0x2 0x2a000000 0x0 0x1a88000>,
+			      <0x2 0x2ba9c000 0x0 0x3f1000>,
+			      <0x2 0x3b040210 0x0 0xc>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 153 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp_c8>, <&ps_ispsens0>, <&ps_ispsens1>,
+					<&ps_ispsens2>, <&ps_isp_sys>;
+			power-domain-names = "sys", "sens0", "sens1", "sens2", "bus";
+			iommus = <&dart_isp0 0>, <&dart_isp1 0>, <&dart_isp2 0>;
 			status = "disabled";
 		};
 	};

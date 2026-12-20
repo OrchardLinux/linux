@@ -146,8 +146,8 @@ int apple_vxd_mbox_open(struct apple_vxd_dev *vxd)
 	unsigned int i;
 	int ret;
 
-	raw_mtx = vxd_read(vxd, VXD_REG_TO_MTX_RING);
-	raw_host = vxd_read(vxd, VXD_REG_TO_HOST_RING);
+	raw_mtx = vxd_read(vxd, vxd->comms->to_mtx_ring);
+	raw_host = vxd_read(vxd, vxd->comms->to_host_ring);
 
 	ret = vxd_ring_parse(vxd, "TO_MTX", raw_mtx, &to_mtx);
 	if (!ret)
@@ -190,13 +190,15 @@ int apple_vxd_mbox_open(struct apple_vxd_dev *vxd)
 int apple_vxd_msg_push(struct apple_vxd_dev *vxd, const u32 *msg,
 		       struct apple_vxd_msg_ticket *ticket)
 {
-	u32 nwords = FIELD_GET(VXD_MSG_NWORDS, msg[0]);
-	u32 rd, wr, cap, i;
+	const struct apple_vxd_comms *c = vxd->comms;
+	u32 nwords = apple_vxd_msg_words(vxd, msg[0]);
+	u32 rd, wr, cap, pad, i;
 	unsigned long flags;
 	ktime_t deadline;
 
 	might_sleep();
-	if (!nwords || nwords > VXD_MSG_TO_MTX_MAX_WORDS || msg[0] & BIT(7))
+	if (!nwords || nwords > VXD_MSG_TO_MTX_MAX_WORDS ||
+	    (!vxd->variant->msvdx && msg[0] & BIT(7)))
 		return -EINVAL;
 
 	deadline = ktime_add_us(ktime_get(), VXD_MSG_PUSH_TIMEOUT_US);
@@ -208,8 +210,8 @@ int apple_vxd_msg_push(struct apple_vxd_dev *vxd, const u32 *msg,
 		}
 
 		cap = vxd->to_mtx.cap;
-		rd = vxd_read(vxd, VXD_REG_TO_MTX_RD_INDEX);
-		wr = vxd_read(vxd, VXD_REG_TO_MTX_WR_INDEX);
+		rd = vxd_read(vxd, vxd->comms->to_mtx_rd);
+		wr = vxd_read(vxd, vxd->comms->to_mtx_wr);
 		if (rd >= cap || wr >= cap) {
 			spin_unlock_irqrestore(&vxd->mbox_lock, flags);
 			dev_err(vxd->dev,
@@ -217,7 +219,14 @@ int apple_vxd_msg_push(struct apple_vxd_dev *vxd, const u32 *msg,
 				rd, wr, cap);
 			return -EIO;
 		}
-		if (vxd_ring_free(rd, wr, cap) >= nwords)
+		/*
+		 * An MSVDX message never wraps: MTXMsgSend first fills the
+		 * rest of the ring with a type-0 pad message.  (The FSA
+		 * firmware's 460-word ring takes whole 5-word messages, so
+		 * this only matters for another ring size.)
+		 */
+		pad = vxd->variant->msvdx && wr + nwords > cap ? cap - wr : 0;
+		if (vxd_ring_free(rd, wr, cap) >= pad + nwords)
 			break;
 		spin_unlock_irqrestore(&vxd->mbox_lock, flags);
 
@@ -230,6 +239,14 @@ int apple_vxd_msg_push(struct apple_vxd_dev *vxd, const u32 *msg,
 		usleep_range(100, 200);
 	}
 
+	if (pad) {
+		vxd_write(vxd, vxd_ring_reg(&vxd->to_mtx, wr),
+			  apple_vxd_msg_hdr(0, 0, pad * 4));
+		for (i = 1; i < pad; i++)
+			vxd_write(vxd, vxd_ring_reg(&vxd->to_mtx, wr + i), 0);
+		wr = 0;
+	}
+
 	ticket->start = wr;
 	ticket->nwords = nwords;
 	for (i = 0; i < nwords; i++) {
@@ -237,15 +254,16 @@ int apple_vxd_msg_push(struct apple_vxd_dev *vxd, const u32 *msg,
 		wr = vxd_ring_next(wr, cap);
 	}
 	ticket->end = wr;
-	vxd_write(vxd, VXD_REG_TO_MTX_WR_INDEX, wr);
+	vxd_write(vxd, vxd->comms->to_mtx_wr, wr);
 
 	/* APB flush reads, doorbell, final flush: the kext's sequence. */
-	vxd_read(vxd, VXD_REG_TO_MTX_RD_INDEX);
-	vxd_read(vxd, VXD_REG_TO_MTX_WR_INDEX);
-	vxd_read(vxd, VXD_REG_TO_HOST_RD_INDEX);
-	vxd_read(vxd, VXD_REG_TO_HOST_WR_INDEX);
-	vxd_write(vxd, VXD_REG_MTX_DOORBELL, 1);
-	vxd_read(vxd, VXD_REG_COMMS_STATE);
+	vxd_read(vxd, vxd->comms->to_mtx_rd);
+	vxd_read(vxd, vxd->comms->to_mtx_wr);
+	vxd_read(vxd, vxd->comms->to_host_rd);
+	vxd_read(vxd, vxd->comms->to_host_wr);
+	vxd_write(vxd, c->doorbell, 1);
+	if (!vxd->variant->msvdx)
+		vxd_read(vxd, VXD_REG_COMMS_STATE);
 	spin_unlock_irqrestore(&vxd->mbox_lock, flags);
 
 	return 0;
@@ -254,8 +272,8 @@ int apple_vxd_msg_push(struct apple_vxd_dev *vxd, const u32 *msg,
 static bool vxd_msg_is_consumed(struct apple_vxd_dev *vxd,
 				const struct apple_vxd_msg_ticket *ticket)
 {
-	u32 rd = vxd_read(vxd, VXD_REG_TO_MTX_RD_INDEX);
-	u32 wr = vxd_read(vxd, VXD_REG_TO_MTX_WR_INDEX);
+	u32 rd = vxd_read(vxd, vxd->comms->to_mtx_rd);
+	u32 wr = vxd_read(vxd, vxd->comms->to_mtx_wr);
 
 	if (rd >= vxd->to_mtx.cap || wr >= vxd->to_mtx.cap)
 		return false;
@@ -392,8 +410,8 @@ static void vxd_fences_fail_all(struct apple_vxd_dev *vxd)
 static int vxd_msg_pop(struct apple_vxd_dev *vxd, u32 *msg)
 {
 	u32 cap = vxd->to_host.cap;
-	u32 rd = vxd_read(vxd, VXD_REG_TO_HOST_RD_INDEX);
-	u32 wr = vxd_read(vxd, VXD_REG_TO_HOST_WR_INDEX);
+	u32 rd = vxd_read(vxd, vxd->comms->to_host_rd);
+	u32 wr = vxd_read(vxd, vxd->comms->to_host_wr);
 	u32 n, i;
 
 	if (rd >= cap || wr >= cap) {
@@ -406,7 +424,7 @@ static int vxd_msg_pop(struct apple_vxd_dev *vxd, u32 *msg)
 		return 0;
 
 	msg[0] = vxd_read(vxd, vxd_ring_reg(&vxd->to_host, rd));
-	n = FIELD_GET(VXD_MSG_NWORDS, msg[0]);
+	n = apple_vxd_msg_words(vxd, msg[0]);
 	if (n > VXD_MSG_TO_HOST_MAX_WORDS || n > vxd_ring_dist(rd, wr, cap)) {
 		/*
 		 * The kext logs "received oversize fw->host msg" and stops;
@@ -415,7 +433,7 @@ static int vxd_msg_pop(struct apple_vxd_dev *vxd, u32 *msg)
 		dev_err_ratelimited(vxd->dev,
 				    "TO_HOST message %#010x at %u claims %u words (%u queued); dropping the queue\n",
 				    msg[0], rd, n, vxd_ring_dist(rd, wr, cap));
-		vxd_write(vxd, VXD_REG_TO_HOST_RD_INDEX, wr);
+		vxd_write(vxd, vxd->comms->to_host_rd, wr);
 		return -EIO;
 	}
 	if (!n) {
@@ -428,7 +446,7 @@ static int vxd_msg_pop(struct apple_vxd_dev *vxd, u32 *msg)
 		msg[i] = vxd_read(vxd, vxd_ring_reg(&vxd->to_host, rd));
 		rd = vxd_ring_next(rd, cap);
 	}
-	vxd_write(vxd, VXD_REG_TO_HOST_RD_INDEX, rd);
+	vxd_write(vxd, vxd->comms->to_host_rd, rd);
 	return n;
 }
 
@@ -454,7 +472,7 @@ static void vxd_msg_completion(struct apple_vxd_dev *vxd, const u32 *msg,
 	if (status & VXD_COMPLETION_REATTEMPT)
 		dev_warn_ratelimited(vxd->dev,
 				     "completion fence %#x asks for REATTEMPT_SINGLEPIPE (0x200c %#x)\n",
-				     id, vxd_read(vxd, VXD_REG_FW_PC));
+				     id, apple_vxd_fw_pc(vxd));
 
 	for (i = 0; i < APPLE_VXD_NUM_FENCES; i++) {
 		struct apple_vxd_fence *fence = &vxd->fences[i];
@@ -492,6 +510,11 @@ static void vxd_msg_dispatch(struct apple_vxd_dev *vxd, const u32 *msg, u32 n)
 				    n > 1 ? msg[1] : 0);
 		vxd_fences_fail_all(vxd);
 		break;
+	case 0:
+		/* MSVDX: the firmware's pad to the end of the ring. */
+		if (vxd->variant->msvdx)
+			break;
+		fallthrough;
 	default:
 		/* The kext drops 0xd1..0xd4 and 0xe1..0xe4 without a word. */
 		if ((type >= 0xd1 && type <= 0xd4) ||
@@ -500,7 +523,7 @@ static void vxd_msg_dispatch(struct apple_vxd_dev *vxd, const u32 *msg, u32 n)
 			break;
 		}
 		dev_warn_ratelimited(vxd->dev,
-				     "unknown message %#010x from the DEVA firmware (%u words)\n",
+				     "unknown message %#010x from the firmware (%u words)\n",
 				     msg[0], n);
 		break;
 	}
@@ -540,20 +563,20 @@ irqreturn_t apple_vxd_irq(int irq, void *data)
 		return IRQ_NONE;
 	}
 
-	status = vxd_read(vxd, VXD_REG_IRQ_STATUS);
-	if (!(status & VXD_IRQ_FW_MSG)) {
+	status = vxd_read(vxd, vxd->comms->irq_status);
+	if (!(status & vxd->comms->irq_msg)) {
 		spin_unlock(&vxd->mbox_lock);
 		return IRQ_NONE;
 	}
 
-	vxd_write(vxd, VXD_REG_IRQ_CLEAR, VXD_IRQ_FW_MSG);
+	vxd_write(vxd, vxd->comms->irq_clear, vxd->comms->irq_msg);
 	if (vxd_mbox_drain_locked(vxd)) {
 		vxd->irq_empty = 0;
 	} else if (++vxd->irq_empty == VXD_IRQ_STORM_LIMIT) {
 		disable_irq_nosync(irq);
 		vxd->irq_storm = true;
 		dev_err(vxd->dev,
-			"IRQ %d: %u interrupts in a row with nothing to drain (0x410 %#x); IRQ disabled\n",
+			"IRQ %d: %u interrupts in a row with nothing to drain (status %#x); IRQ disabled\n",
 			irq, VXD_IRQ_STORM_LIMIT, status);
 	}
 	spin_unlock(&vxd->mbox_lock);
@@ -567,14 +590,14 @@ static void vxd_mbox_log_state(struct apple_vxd_dev *vxd, const char *what)
 {
 	dev_err(vxd->dev,
 		"%s: TO_MTX rd %u wr %u, TO_HOST rd %u wr %u, 0x200c %#x, 0x0 %#x, comms state %#x, irq status %#x\n",
-		what, vxd_read(vxd, VXD_REG_TO_MTX_RD_INDEX),
-		vxd_read(vxd, VXD_REG_TO_MTX_WR_INDEX),
-		vxd_read(vxd, VXD_REG_TO_HOST_RD_INDEX),
-		vxd_read(vxd, VXD_REG_TO_HOST_WR_INDEX),
-		vxd_read(vxd, VXD_REG_FW_PC),
-		vxd_read(vxd, VXD_REG_MTX_MSG_CONSUMED),
-		vxd_read(vxd, VXD_REG_COMMS_STATE),
-		vxd_read(vxd, VXD_REG_IRQ_STATUS));
+		what, vxd_read(vxd, vxd->comms->to_mtx_rd),
+		vxd_read(vxd, vxd->comms->to_mtx_wr),
+		vxd_read(vxd, vxd->comms->to_host_rd),
+		vxd_read(vxd, vxd->comms->to_host_wr),
+		apple_vxd_fw_pc(vxd),
+		vxd->variant->msvdx ? 0 : vxd_read(vxd, VXD_REG_MTX_MSG_CONSUMED),
+		vxd->variant->msvdx ? 0 : vxd_read(vxd, VXD_REG_COMMS_STATE),
+		vxd_read(vxd, vxd->comms->irq_status));
 }
 
 /*
@@ -590,8 +613,11 @@ int apple_vxd_mbox_start(struct apple_vxd_dev *vxd)
 	unsigned int waited;
 	int ret;
 
-	apple_vxd_build_init_msg(msg, vxd->fw_dev_va, vxd->fw_blob_size,
-				 vxd->init_seq);
+	if (vxd->variant->msvdx)
+		apple_vxd_msvdx_init_msg(vxd, msg);
+	else
+		apple_vxd_build_init_msg(msg, vxd->fw_dev_va, vxd->fw_blob_size,
+					 vxd->init_seq);
 	ret = apple_vxd_msg_push(vxd, msg, &ticket);
 	if (ret) {
 		dev_err(vxd->dev, "init message push failed: %d\n", ret);
@@ -629,8 +655,8 @@ void apple_vxd_mbox_stop(struct apple_vxd_dev *vxd)
 	spin_lock_irqsave(&vxd->mbox_lock, flags);
 	if (vxd->mbox_ready) {
 		/* Quiesce the line the way known state does. */
-		vxd_write(vxd, VXD_REG_IRQ_ENABLE, 0);
-		vxd_write(vxd, VXD_REG_IRQ_CLEAR, 0xffffffff);
+		vxd_write(vxd, vxd->comms->irq_enable, 0);
+		vxd_write(vxd, vxd->comms->irq_clear, 0xffffffff);
 	}
 	vxd->mbox_ready = false;
 	vxd_fences_fail_all(vxd);
@@ -733,7 +759,7 @@ int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb,
 	gart_dirty = vxd->gart.dirty;
 	vxd->gart.dirty = false;
 	mutex_unlock(&vxd->gart.lock);
-	if (gart_dirty)
+	if (gart_dirty && !vxd->variant->msvdx)
 		vxd_write(vxd, VXD_REG_MMU_CONTROL1, VXD_MMU_INVALDC_ALL);
 
 	for (i = 0, off = 0; i < n; i++) {
@@ -743,6 +769,13 @@ int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb,
 		off += VXD_PKT_HDR_BYTES + pkt[1];
 		type = apple_vxd_packet_msg(vxd, pkt, vxd_fence_id(seq, i, run->pipe),
 					    ctx->hw_ctx, i == n - 1, msg);
+		/*
+		 * The A8 has no such register (0x1008 is its operating mode);
+		 * its firmware invalidates the MMU for a decode message with
+		 * flag 0x10.
+		 */
+		if (!i && gart_dirty && vxd->variant->msvdx)
+			msg[1] |= VXD_MSVDX_FLAG_INVALIDATE_MMU;
 		if (i >= first_armed)
 			fences[i - first_armed]->type = type;
 		ret = apple_vxd_msg_push(vxd, msg, &ticket);
@@ -753,6 +786,12 @@ int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb,
 	if (ret) {
 		dev_err(vxd->dev, "decode: push %u of %d failed: %d%s\n", pushed + 1,
 			n, ret, pushed ? "; the command buffer stays quarantined" : "");
+		if (!pushed && gart_dirty && vxd->variant->msvdx) {
+			/* The A8's invalidate never reached the firmware. */
+			mutex_lock(&vxd->gart.lock);
+			vxd->gart.dirty = true;
+			mutex_unlock(&vxd->gart.lock);
+		}
 		spin_lock_irqsave(&vxd->job_lock, flags);
 		job->submitted = false;
 		job->nfences = 0;

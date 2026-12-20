@@ -7,6 +7,8 @@
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/io-64-nonatomic-lo-hi.h>
+#include <linux/iommu.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 
 #include "iosm_ipc_mmio.h"
@@ -38,6 +40,9 @@
 #define MMIO_OFFSET_BASE_ADDR 0x6C
 
 #define MMIO_OFFSET_END_ADDR 0x74
+
+/* XMM7480 pipe assignment bitmap, cleared for the default layout */
+#define MMIO_OFFSET_PIPE_MAP 0x7C
 
 #define MMIO_OFFSET_CP_VERSION 0xF0
 
@@ -80,6 +85,26 @@ void ipc_mmio_update_cp_capability(struct iosm_mmio *ipc_mmio)
 		(ver >= IOSM_CP_VERSION) && (cp_cap & UL_FLOW_CREDIT);
 }
 
+/* Use the range enforced by the IOMMU, never widen it for the modem. */
+static int ipc_mmio_xmm7480_window(struct iosm_mmio *mmio)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(mmio->dev);
+	const struct iommu_domain_geometry *geometry;
+
+	if (!domain || !iommu_is_dma_domain(domain))
+		return -ENODEV;
+
+	geometry = &domain->geometry;
+	if (!geometry->force_aperture ||
+	    geometry->aperture_end < geometry->aperture_start ||
+	    geometry->aperture_end - geometry->aperture_start != SZ_32M - 1)
+		return -EINVAL;
+
+	mmio->ap_win_base = geometry->aperture_start;
+	mmio->ap_win_end = geometry->aperture_end;
+	return 0;
+}
+
 struct iosm_mmio *ipc_mmio_init(void __iomem *mmio, struct device *dev)
 {
 	struct iosm_mmio *ipc_mmio = kzalloc_obj(*ipc_mmio);
@@ -90,6 +115,12 @@ struct iosm_mmio *ipc_mmio_init(void __iomem *mmio, struct device *dev)
 		return NULL;
 
 	ipc_mmio->dev = dev;
+
+	if (to_pci_dev(dev)->device == INTEL_CP_DEVICE_7480_ID &&
+	    ipc_mmio_xmm7480_window(ipc_mmio)) {
+		dev_err(dev, "XMM7480 requires a translated 32 MiB DMA window\n");
+		goto init_fail;
+	}
 
 	ipc_mmio->base = mmio;
 
@@ -189,12 +220,21 @@ void ipc_mmio_config(struct iosm_mmio *ipc_mmio)
 
 	/* AP memory window (full window is open and active so that modem checks
 	 * each AP address) 0 means don't check on modem side.
+	 *
+	 * These MMIO fields sit at 4-byte, not 8-byte, offsets (0x6c, 0x74,
+	 * 0x64). An unaligned 64-bit store to device memory causes an
+	 * alignment fault on arm64, so write two 32-bit halves, low first.
 	 */
-	iowrite64(0, ipc_mmio->base + ipc_mmio->offset.ap_win_base);
-	iowrite64(0, ipc_mmio->base + ipc_mmio->offset.ap_win_end);
+	lo_hi_writeq(ipc_mmio->ap_win_base,
+		     ipc_mmio->base + ipc_mmio->offset.ap_win_base);
+	lo_hi_writeq(ipc_mmio->ap_win_end,
+		     ipc_mmio->base + ipc_mmio->offset.ap_win_end);
 
-	iowrite64(ipc_mmio->context_info_addr,
-		  ipc_mmio->base + ipc_mmio->offset.context_info);
+	if (to_pci_dev(ipc_mmio->dev)->device == INTEL_CP_DEVICE_7480_ID)
+		lo_hi_writeq(0, ipc_mmio->base + MMIO_OFFSET_PIPE_MAP);
+
+	lo_hi_writeq(ipc_mmio->context_info_addr,
+		     ipc_mmio->base + ipc_mmio->offset.context_info);
 }
 
 void ipc_mmio_set_psi_addr_and_size(struct iosm_mmio *ipc_mmio, dma_addr_t addr,
@@ -203,7 +243,8 @@ void ipc_mmio_set_psi_addr_and_size(struct iosm_mmio *ipc_mmio, dma_addr_t addr,
 	if (!ipc_mmio)
 		return;
 
-	iowrite64(addr, ipc_mmio->base + ipc_mmio->offset.psi_address);
+	/* psi_address sits at 4-byte-aligned offset 0x54; see ipc_mmio_config(). */
+	lo_hi_writeq(addr, ipc_mmio->base + ipc_mmio->offset.psi_address);
 	iowrite32(size, ipc_mmio->base + ipc_mmio->offset.psi_size);
 }
 

@@ -10,6 +10,7 @@
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#include <linux/kexec.h>
 #include <linux/math.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/macsmc.h>
@@ -47,6 +48,7 @@
 #define SMC_TYPE_T8012		0x8012
 #define SMC_TYPE_T8015		0x8015
 #define SMC_TYPE_T8020		0x8020
+#define SMC_TYPE_T8027		0x8027
 #define SMC_TYPE_T8030		0x8030
 #define SMC_TYPE_T8103		0x8103
 
@@ -67,6 +69,16 @@ static const struct mfd_cell apple_smc_t8020_devs[] = {
 	MFD_CELL_OF("macsmc-hwmon", NULL, NULL, 0, 0, "apple,smc-hwmon"),
 	MFD_CELL_OF("macsmc-reboot", NULL, NULL, 0, 0, "apple,t8015-smc-reboot"),
 	MFD_CELL_OF("macsmc-regulator", NULL, NULL, 0, 0, "apple,t8020-smc-regulator"),
+};
+
+/* As the A12's, with the A12X/Z's own switched rails */
+static const struct mfd_cell apple_smc_t8027_devs[] = {
+	MFD_CELL_NAME("macsmc-input"),
+	MFD_CELL_NAME("macsmc-power"),
+	MFD_CELL_OF("macsmc-gpio", NULL, NULL, 0, 0, "apple,smc-gpio"),
+	MFD_CELL_OF("macsmc-hwmon", NULL, NULL, 0, 0, "apple,smc-hwmon"),
+	MFD_CELL_OF("macsmc-reboot", NULL, NULL, 0, 0, "apple,t8015-smc-reboot"),
+	MFD_CELL_OF("macsmc-regulator", NULL, NULL, 0, 0, "apple,t8027-smc-regulator"),
 };
 
 /* As the M1's, with the A13's own switched rails */
@@ -162,6 +174,10 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 		return -EINVAL;
 	if (wsize > SMC_MAX_SIZE)
 		return -EINVAL;
+
+	/* Reject late requests before they can overwrite shared SRAM. */
+	if (smc->atomic_mode)
+		return -EIO;
 
 	if (rsize && wsize) {
 		cmd = SMC_MSG_RW_KEY;
@@ -435,6 +451,26 @@ static void apple_smc_rtkit_shutdown(void *data)
 		apple_rtkit_quiesce(smc->rtk);
 }
 
+static void apple_smc_shutdown(struct platform_device *pdev)
+{
+	struct apple_smc *smc = platform_get_drvdata(pdev);
+	int ret;
+
+	/* Normal restart and poweroff still need the SMC for the final command. */
+	if (!kexec_reboot_in_progress() || !apple_rtkit_is_running(smc->rtk))
+		return;
+
+	/*
+	 * Kexec shuts devices down without unbinding them. Stop notifications
+	 * and block new sleeping commands before quiescing RTKit so the next
+	 * kernel can wake the SMC and discover its endpoints again.
+	 */
+	apple_smc_enter_atomic(smc);
+	ret = apple_rtkit_quiesce(smc->rtk);
+	if (ret)
+		dev_warn(&pdev->dev, "Failed to quiesce SMC for kexec: %d\n", ret);
+}
+
 static void apple_smc_disable_notifications(void *data)
 {
 	struct apple_smc *smc = data;
@@ -466,6 +502,10 @@ static int apple_smc_probe(struct platform_device *pdev)
 		case SMC_TYPE_T8020:
 			devs = apple_smc_t8020_devs;
 			dev_cnt = ARRAY_SIZE(apple_smc_t8020_devs);
+			break;
+		case SMC_TYPE_T8027:
+			devs = apple_smc_t8027_devs;
+			dev_cnt = ARRAY_SIZE(apple_smc_t8027_devs);
 			break;
 		case SMC_TYPE_T8030:
 			devs = apple_smc_t8030_devs;
@@ -558,6 +598,7 @@ static const struct of_device_id apple_smc_of_match[] = {
 	{ .compatible = "apple,t8012-smc", .data = (void*)SMC_TYPE_T8012 },
 	{ .compatible = "apple,t8015-smc", .data = (void*)SMC_TYPE_T8015 },
 	{ .compatible = "apple,t8020-smc", .data = (void*)SMC_TYPE_T8020 },
+	{ .compatible = "apple,t8027-smc", .data = (void *)SMC_TYPE_T8027 },
 	{ .compatible = "apple,t8030-smc", .data = (void *)SMC_TYPE_T8030 },
 	{ .compatible = "apple,t8103-smc", .data = (void*)SMC_TYPE_T8103 },
 	{ .compatible = "apple,smc", .data = (void*)SMC_TYPE_T8103 },
@@ -570,6 +611,7 @@ static struct platform_driver apple_smc_driver = {
 		.name = "macsmc",
 		.of_match_table = apple_smc_of_match,
 	},
+	.shutdown = apple_smc_shutdown,
 	.probe = apple_smc_probe,
 };
 module_platform_driver(apple_smc_driver);

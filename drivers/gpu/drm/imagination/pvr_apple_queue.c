@@ -74,7 +74,8 @@ static enum drm_gpu_sched_stat pvr_apple_timedout_job(struct drm_sched_job *sche
 
 	/*
 	 * Report the hang, restart the GPU (every job in flight ends with
-	 * -ETIMEDOUT) and accept no further jobs on the guilty context: its
+	 * -ETIMEDOUT) and accept no further jobs on the guilty context, the
+	 * one whose job the GPU is stuck on (pvr_apple_mark_guilty()): its
 	 * owner sees the device lost, every other client goes on.
 	 *
 	 * The scheduler took the job off its pending list; drm_sched_stop()
@@ -86,7 +87,7 @@ static enum drm_gpu_sched_stat pvr_apple_timedout_job(struct drm_sched_job *sche
 	else
 		drm_err(from_pvr_device(job->pvr_dev), "Apple GPU job timed out\n");
 	pvr_apple_report_hang(job->pvr_dev, sched_job->s_fence->parent);
-	atomic_set(&job->ctx->faulty, 1);
+	pvr_apple_mark_guilty(job->pvr_dev, sched_job->s_fence->parent, job->ctx);
 	drm_sched_stop(sched, sched_job);
 	err = pvr_apple_reset(job->pvr_dev);
 	drm_sched_start(sched, 0);
@@ -187,11 +188,17 @@ int pvr_apple_queue_job_init(struct pvr_job *job, u64 drm_client_id)
 	queue = pvr_context_get_queue_for_job(job->ctx, job->type);
 	if (!queue)
 		return -EINVAL;
+	job->apple_fence = pvr_apple_job_fence_alloc();
+	if (!job->apple_fence)
+		return -ENOMEM;
 	return drm_sched_job_init(&job->base, &queue->entity, 1, THIS_MODULE, drm_client_id);
 }
 
 void pvr_apple_queue_job_cleanup(struct pvr_job *job)
 {
+	/* a job that never ran still holds its fence; one that ran gave it to the firmware's list */
+	kfree(job->apple_fence);
+	job->apple_fence = NULL;
 	if (job->base.s_fence)
 		drm_sched_job_cleanup(&job->base);
 }

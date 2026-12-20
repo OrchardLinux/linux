@@ -6,9 +6,11 @@
 #include <linux/acpi.h>
 #include <linux/bitfield.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/suspend.h>
 #include <net/rtnetlink.h>
 
+#include "iosm_ipc_devlink.h"
 #include "iosm_ipc_imem.h"
 #include "iosm_ipc_pcie.h"
 #include "iosm_ipc_protocol.h"
@@ -271,6 +273,8 @@ static int ipc_pcie_probe(struct pci_dev *pci,
 
 	/* Initialize ipc dbg component for the PCIe device */
 	ipc_pcie->dev = &pci->dev;
+	ipc_pcie->is_apple_ice18 = of_device_is_compatible(ipc_pcie->dev->of_node,
+							   "apple,ice18");
 
 	/* Set the driver specific data. */
 	pci_set_drvdata(pci, ipc_pcie);
@@ -301,6 +305,14 @@ static int ipc_pcie_probe(struct pci_dev *pci,
 	}
 
 	ipc_pcie_config_aspm(ipc_pcie);
+	if (ipc_pcie->is_apple_ice18) {
+		ret = pci_enable_link_state(pci, PCIE_LINK_STATE_L1 |
+					    PCIE_LINK_STATE_L1_1 |
+					    PCIE_LINK_STATE_L1_1_PCIPM);
+		if (ret)
+			dev_warn(ipc_pcie->dev,
+				 "failed to enable PCIe L1 and L1.1: %d\n", ret);
+	}
 	dev_dbg(ipc_pcie->dev, "PCIe device enabled.");
 
 	/* Read WWAN RTD3 BIOS Setting
@@ -320,6 +332,16 @@ static int ipc_pcie_probe(struct pci_dev *pci,
 		goto imem_init_fail;
 	}
 
+	if (ipc_pcie_is_xmm7480(ipc_pcie) &&
+	    test_bit(IOSM_DEVLINK_INIT, &ipc_pcie->imem->flag)) {
+		ret = ipc_xmmboot_register(ipc_pcie->imem);
+		if (ret) {
+			ipc_pcie_cleanup(ipc_pcie);
+			ipc_pcie_deinit(ipc_pcie);
+			return ret;
+		}
+	}
+
 	return 0;
 
 imem_init_fail:
@@ -336,6 +358,7 @@ ret_fail:
 static const struct pci_device_id iosm_ipc_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_INTEL, INTEL_CP_DEVICE_7560_ID) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_INTEL, INTEL_CP_DEVICE_7360_ID) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_INTEL, INTEL_CP_DEVICE_7480_ID) },
 	{}
 };
 MODULE_DEVICE_TABLE(pci, iosm_ipc_ids);
@@ -510,6 +533,10 @@ struct sk_buff *ipc_pcie_alloc_skb(struct iosm_pcie *ipc_pcie, size_t size,
 		dev_kfree_skb(skb);
 		return NULL;
 	}
+
+	/* The caller fills uplink buffers after they are mapped. */
+	if (direction == DMA_TO_DEVICE)
+		dma_sync_single_for_cpu(ipc_pcie->dev, *mapping, size, direction);
 
 	BUILD_BUG_ON(sizeof(*IPC_CB(skb)) > sizeof(skb->cb));
 

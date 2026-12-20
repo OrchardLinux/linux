@@ -206,18 +206,19 @@
 
 		tristar_charger: charger@180 {
 			compatible = "apple,j71t-tristar-charger", "apple,tristar-charger";
-			reg = <0x180 0x10>, <0xa00 0x04>, <0x4000 0x03>;
-			reg-names = "status", "control", "adc";
+			reg = <0x180 0x10>, <0xa00 0x04>;
+			reg-names = "status", "control";
 			/* Its voltage maximum bounds the pack window. */
 			monitored-battery = <&battery_info>;
+			io-channels = <&pmu_adc 1>;
+			io-channel-names = "adc";
 			interrupt-parent = <&pmu_gpio>;
 			/*
-			 * The PMU line, ADC done, then the events the iPadOS
+			 * The PMU line, then the events the iPadOS
 			 * charger subscribes to, except RTC event 16, which
 			 * belongs to the RTC alarm.
 			 */
 			interrupts = <240 IRQ_TYPE_EDGE_RISING>,
-				     <176 IRQ_TYPE_EDGE_RISING>,
 				     <40 IRQ_TYPE_EDGE_RISING>,
 				     <41 IRQ_TYPE_EDGE_RISING>,
 				     <42 IRQ_TYPE_EDGE_RISING>,
@@ -226,6 +227,19 @@
 				     <77 IRQ_TYPE_EDGE_RISING>;
 			apple,tristar = <&tristar>;
 			input-current-limit-microamp = <2400000>;
+			/*
+			 * The ADT charger node's battery charge-current table,
+			 * byte for byte (iOS 16.7.10, the same on J71s, J71t,
+			 * J72s and J72t): three temperature bands (centi-degrees
+			 * C) of three voltage tiers each (mV, mA). iOS charges
+			 * 10-45 C and lowers the current by temperature and
+			 * voltage instead of cutting the USB input.
+			 */
+			apple,charge-currents = [
+				e8 03 dc 05 03 00 00 00 04 10 f5 03 68 10 f5 03 ff ff f5 03
+				dc 05 d0 07 03 00 00 00 04 10 e4 09 68 10 e9 07 ff ff f5 03
+				d0 07 94 11 03 00 00 00 04 10 e4 09 68 10 e4 09 ff ff e9 07
+			];
 
 			/* The charger decides when USB data may come on. */
 			port {
@@ -251,6 +265,14 @@
 			regulator-name = "touch-analog";
 		};
 
+		pmu_adc: adc@4000 {
+			compatible = "apple,d2365-adc";
+			reg = <0x4000 0x14a>;
+			interrupt-parent = <&pmu_gpio>;
+			interrupts = <176 IRQ_TYPE_EDGE_RISING>;
+			#io-channel-cells = <1>;
+		};
+
 		nvmem@5000 {
 			compatible = "apple,pmic-nvmem";
 			reg = <0x5000 0x28>;
@@ -264,6 +286,12 @@
 					reg = <0x4 0x4>;
 				};
 			};
+		};
+
+		/* The PMIC powers the iPad 5 off; the charger can keep it on. */
+		poweroff {
+			compatible = "apple,d2365-poweroff";
+			power-supplies = <&tristar_charger>;
 		};
 	};
 };
@@ -506,4 +534,18 @@
 			remote-endpoint = <&tristar_charger_usb>;
 		};
 	};
+};
+
+/ {
+	/* The tdev1 thermistor input (0x5a) is unpopulated: it reads full scale. */
+	pmu_hwmon: iio-hwmon {
+		compatible = "iio-hwmon";
+		io-channels = <&pmu_adc 0x5b>, <&pmu_adc 0x5c>, <&pmu_adc 0x5d>,
+			      <&pmu_adc 0x5e>, <&pmu_adc 0x5f>, <&pmu_adc 0x60>,
+			      <&pmu_adc 0x61>, <&pmu_adc 0x58>, <&pmu_adc 0x59>;
+	};
+};
+
+&mcc {
+	apple,power-config = <0x1>;
 };

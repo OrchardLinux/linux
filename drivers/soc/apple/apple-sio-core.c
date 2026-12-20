@@ -1281,15 +1281,15 @@ static const struct apple_sio_hw apple_sio_s8000_hw = {
 };
 
 /*
- * SPI3 touch TX, MCA2 speaker TX, MCA4 headphone TX and PDM microphone RX,
- * each described by the J71b ADT, and MCA0 TX and RX and MCA1 TX, by the
- * D10's.
+ * SPI3 touch TX, MCA2 speaker TX, MCA4 headphone TX and RX (the headset
+ * microphone) and PDM microphone RX, each described by the J71b ADT, and MCA0
+ * TX and RX and MCA1 TX, by the D10's.
  */
 static const struct apple_sio_dma_range apple_sio_t8010_dma_ranges[] = {
 	{ 0x1a, 0x1a },
 	{ 0x28, 0x2a },
 	{ 0x2c, 0x2c },
-	{ 0x30, 0x30 },
+	{ 0x30, 0x31 },
 	{ 0x5b, 0x5b },
 };
 
@@ -1398,7 +1398,9 @@ module_platform_driver(apple_sio_driver);
 MODULE_FIRMWARE("apple/s5l8960x-smartio.bin");
 MODULE_FIRMWARE("apple/t7000-smartio.bin");
 MODULE_FIRMWARE("apple/s8000-smartio.bin");
+MODULE_FIRMWARE("apple/s8001-smartio.bin");
 MODULE_FIRMWARE("apple/t8010-smartio.bin");
 MODULE_FIRMWARE("apple/t8011-smartio.bin");
+MODULE_FIRMWARE("apple/t8015-smartio.bin");
 MODULE_DESCRIPTION("Apple S5L8960X/T7000/S8000/T8010/T8011 SmartIO coprocessor driver");
 MODULE_LICENSE("Dual MIT/GPL");

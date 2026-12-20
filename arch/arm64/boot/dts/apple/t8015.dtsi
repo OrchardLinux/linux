@@ -13,11 +13,16 @@
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/pinctrl/apple.h>
 #include <dt-bindings/spmi/spmi.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	interrupt-parent = <&aic>;
 	#address-cells = <2>;
 	#size-cells = <2>;
+
+	aliases {
+		gpu = &gpu;	/* the bootloader fills its OPP table */
+	};
 
 	clkref: clock-ref {
 		compatible = "fixed-clock";
@@ -39,6 +44,13 @@
 	};
 
 	cpus {
+		/*
+		 * PMGR CPU start block: the PMGR's first ADT range (0x232000000,
+		 * 0x100000 long) + m1n1 smp.c CPU_START_OFF_S8000. Lets secondary
+		 * cores go offline and power down, and be restarted through
+		 * m1n1 (smp_spin_table.c).
+		 */
+		apple,cpu-start = <0x2 0x320d4000>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 
@@ -80,6 +92,7 @@
 			next-level-cache = <&l2_cache_0>;
 			i-cache-size = <0x8000>;
 			d-cache-size = <0x8000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e1: cpu@1 {
@@ -94,6 +107,7 @@
 			next-level-cache = <&l2_cache_0>;
 			i-cache-size = <0x8000>;
 			d-cache-size = <0x8000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e2: cpu@2 {
@@ -108,6 +122,7 @@
 			next-level-cache = <&l2_cache_0>;
 			i-cache-size = <0x8000>;
 			d-cache-size = <0x8000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e3: cpu@3 {
@@ -122,6 +137,7 @@
 			next-level-cache = <&l2_cache_0>;
 			i-cache-size = <0x8000>;
 			d-cache-size = <0x8000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p0: cpu@10004 {
@@ -136,6 +152,7 @@
 			next-level-cache = <&l2_cache_1>;
 			i-cache-size = <0x10000>;
 			d-cache-size = <0x10000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p1: cpu@10005 {
@@ -150,6 +167,7 @@
 			next-level-cache = <&l2_cache_1>;
 			i-cache-size = <0x10000>;
 			d-cache-size = <0x10000>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache_0: l2-cache-0 {
@@ -261,9 +279,9 @@
 	};
 
 	/*
-	 * The GPU's performance states (Fender power states 1 and 2, ADT sgx
-	 * gpu-num-perf-states). Left empty: without entries the driver runs
-	 * the GPU in its fastest state.
+	 * m1n1 fills one OPP per powered state from the Apple device tree's
+	 * sgx node, with opp-level giving the Fender state number. Without
+	 * that table the GPU driver falls back to state 2.
 	 */
 	gpu_opp: opp-table-gpu {
 		compatible = "operating-points-v2";
@@ -275,6 +293,11 @@
 		#size-cells = <2>;
 		nonposted-mmio;
 		ranges;
+
+		mcc: memory-controller@200000000 {
+			compatible = "apple,t8015-mcc";
+			reg = <0x2 0x00000000 0x0 0x300000>;
+		};
 
 		cpufreq_e: performance-controller@208e20000 {
 			compatible = "apple,t8015-cluster-cpufreq", "apple,t8103-cluster-cpufreq", "apple,cluster-cpufreq";
@@ -488,6 +511,7 @@
 				power-domains = <&ps_usb2dev>;
 				resets = <&ps_usb2dev>;
 				dr_mode = "peripheral";
+				wakeup-source;
 			};
 
 #if 0
@@ -542,6 +566,29 @@
 			reg = <0x2 0x32000000 0 0x8c000>;
 		};
 
+		/*
+		 * The display pipe, with the display DART and its SMMU after
+		 * it, which the driver only reads to check for bypass. It is on
+		 * for every A11 board: the driver takes over only if the pipe
+		 * scans out the boot framebuffer as iBoot left it, and leaves
+		 * the display to simpledrm otherwise.
+		 */
+		disp0: display-controller@218000000 {
+			compatible = "apple,t8015-display-pipe";
+			reg = <0x2 0x18000000 0x0 0x2a6000>,
+			      <0x2 0x18704000 0x0 0x4000>,
+			      <0x2 0x18700000 0x0 0x4000>;
+			reg-names = "disp", "dart", "smmu";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 220 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 217 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 218 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 219 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 216 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_disp0_be>, <&ps_mipi_dsi>,
+					<&ps_disp0_ppp>;
+		};
+
 		dsi_bl: backlight@218400000 {
 			compatible = "apple,t8015-dsi-bl", "apple,dsi-bl";
 			reg = <0x2 0x18400000 0x0 0x100>;
@@ -591,6 +638,15 @@
 			clocks = <&nco_clkref>;
 			#clock-cells = <1>;
 			status = "disabled";
+		};
+
+		/* Four PMGR channels, followed by three 64-bit ACC channels. */
+		tempsensor: thermal-sensor@2320bc000 {
+			compatible = "apple,t8015-thermal";
+			reg = <0x2 0x320bc000 0x0 0x8000>,
+			      <0x2 0x08eb0000 0x0 0x8000>;
+			reg-names = "soc", "tcc";
+			#thermal-sensor-cells = <1>;
 		};
 
 		pinctrl_ap: pinctrl@233100000 {
@@ -752,6 +808,69 @@
 			power-domain-names = "sys", "pipe4", "pipe5", "me0", "me1";
 			iommus = <&dart_ave 0>;
 			firmware-name = "apple/ave-t8015.bin";
+		};
+
+		/* ADT dart-avd: DART, DAPF and SMMU in the AVD power domain. */
+		dart_avd: iommu@229020000 {
+			compatible = "apple,t8015-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x29020000 0x0 0x4000>,
+			      <0x2 0x29010000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 242 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 241 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_avd_sys>;
+			apple,error-reflector = /bits/ 64 <0x233ffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x80000100>;
+			apple,runtime-pm;
+		};
+
+		/* The second DART shares the first DART's interrupt. */
+		dart_avd_dapf: iommu@229030000 {
+			compatible = "apple,t8015-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x29030000 0x0 0x4000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 242 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_avd_sys>;
+			apple,error-reflector = /bits/ 64 <0x233ffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x80000100>;
+			apple,runtime-pm;
+		};
+
+		/*
+		 * The HEVC decoder uses the upper half of the ADT avd range.
+		 * Keep the translation units outside the decoder's resources.
+		 */
+		video-decoder@229000000 {
+			compatible = "apple,t8015-avd";
+			reg = <0x2 0x29000000 0x0 0x4000>,
+			      <0x2 0x29070000 0x0 0x4000>,
+			      <0x2 0x290a0000 0x0 0x14000>,
+			      <0x2 0x29100000 0x0 0x10000>,
+			      <0x2 0x29400000 0x0 0x4000>;
+			reg-names = "control", "dma", "cpu", "decoder", "reset";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 234 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 235 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_avd_sys>;
+			/* ADT sid-mask-override covers all 16 streams on both DARTs. */
+			iommus = <&dart_avd 0>, <&dart_avd 1>, <&dart_avd 2>, <&dart_avd 3>,
+				 <&dart_avd 4>, <&dart_avd 5>, <&dart_avd 6>, <&dart_avd 7>,
+				 <&dart_avd 8>, <&dart_avd 9>, <&dart_avd 10>, <&dart_avd 11>,
+				 <&dart_avd 12>, <&dart_avd 13>, <&dart_avd 14>, <&dart_avd 15>,
+				 <&dart_avd_dapf 0>, <&dart_avd_dapf 1>, <&dart_avd_dapf 2>,
+				 <&dart_avd_dapf 3>, <&dart_avd_dapf 4>, <&dart_avd_dapf 5>,
+				 <&dart_avd_dapf 6>, <&dart_avd_dapf 7>, <&dart_avd_dapf 8>,
+				 <&dart_avd_dapf 9>, <&dart_avd_dapf 10>, <&dart_avd_dapf 11>,
+				 <&dart_avd_dapf 12>, <&dart_avd_dapf 13>, <&dart_avd_dapf 14>,
+				 <&dart_avd_dapf 15>;
+			firmware-name = "apple/avd-t8015.bin";
+			status = "okay";
 		};
 
 		/*
@@ -973,6 +1092,7 @@
 			power-domains = <&ps_gfx>;
 			resets = <&ps_gfx>;
 			operating-points-v2 = <&gpu_opp>;
+			#cooling-cells = <2>;
 			firmware-name = "apple/gfx-t8015.bin";
 		};
 
@@ -1030,6 +1150,10 @@
 			 */
 			aop_compass: compass {
 				compatible = "apple,t8015-aop-compass";
+			};
+
+			aop_als: als {
+				compatible = "apple,t8015-aop-als";
 			};
 
 			/*
@@ -1209,6 +1333,218 @@
 		compatible = "apple,monsoon-pmu";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_FIQ AIC_CPU_PMU_P IRQ_TYPE_LEVEL_HIGH>;
+	};
+};
+
+/*
+ * D211 ADT dietempctl0 groups the sensors by the domain they limit:
+ * TCC0 for the efficiency cluster, TCC1/2 and SOC0/1 for the performance
+ * cluster, and SOC2/3 for the GPU. Keep the physical sensor names.
+ * SOC2 stops converting during GPU runtime suspend on D211. SOC3
+ * remains available. Either zone can limit the GPU through devfreq.
+ */
+/ {
+	thermal-zones {
+		soc0-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 0>;
+
+			trips {
+				soc0_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc0_passive>;
+					cooling-device =
+						<&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc1-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 1>;
+
+			trips {
+				soc1_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc1_passive>;
+					cooling-device =
+						<&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc2-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 2>;
+
+			trips {
+				soc2_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc2_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc3-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 3>;
+
+			trips {
+				soc3_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc3_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		tcc0-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 4>;
+
+			trips {
+				tcc0_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&tcc0_passive>;
+					cooling-device =
+						<&cpu_e0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		tcc1-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 5>;
+
+			trips {
+				tcc1_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&tcc1_passive>;
+					cooling-device =
+						<&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		tcc2-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 6>;
+
+			trips {
+				tcc2_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&tcc2_passive>;
+					cooling-device =
+						<&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 };
 

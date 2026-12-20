@@ -27,6 +27,7 @@ struct pvr_vm_context;
 
 extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_apple;
 extern const struct pvr_apple_chip pvr_apple_chip_s5l8960x;
+extern const struct pvr_apple_chip pvr_apple_chip_s8001;
 extern const struct pvr_apple_chip pvr_apple_chip_s8003;
 extern const struct pvr_apple_chip pvr_apple_chip_t7000;
 extern const struct pvr_apple_chip pvr_apple_chip_t7001;
@@ -242,6 +243,7 @@ bool pvr_apple_takes_jobs(struct pvr_device *pvr_dev);
 bool pvr_apple_free_list_has_pages(struct pvr_device *pvr_dev);
 u32 pvr_apple_stream_musthave(struct pvr_device *pvr_dev, enum pvr_stream_type type,
 			      u32 *ext_type);
+void *pvr_apple_job_fence_alloc(void);
 struct dma_fence *pvr_apple_submit_job(struct pvr_job *job);
 struct dma_fence *pvr_apple_submit_compute_job(struct pvr_device *pvr_dev,
 					       struct pvr_vm_context *vm_ctx, u64 stream,

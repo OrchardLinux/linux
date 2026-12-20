@@ -35,7 +35,8 @@
 #define APPLE_PMGR_PS_CLKGATE   0x4
 #define APPLE_PMGR_PS_PWRGATE   0x0
 
-#define APPLE_PMGR_PS_SET_TIMEOUT 100
+/* In us. The S5L8960X's display bus domain takes about 150 us to come up from a power-gate. */
+#define APPLE_PMGR_PS_SET_TIMEOUT 1000
 #define APPLE_PMGR_RESET_TIME 1
 struct apple_pmgr_ps;
 
@@ -58,6 +59,8 @@ struct apple_pmgr_ps {
 	u32 min_state;
 	bool has_genpd;
 	bool manual_pm;
+	/* The boot loader leaves the domain's bus disabled; see bus_enable() */
+	bool bus_enable;
 	/* Read the reset back; checked on the A10X only so far */
 	bool verify_reset;
 };
@@ -119,14 +122,84 @@ static bool apple_pmgr_ps_is_active(struct apple_pmgr_ps *ps)
 		 reg & APPLE_PMGR_AUTO_ENABLE));
 }
 
+/*
+ * Open the bus of a domain that is on. iBoot leaves some domains it does not
+ * use with the device-disable bit set, and powering such a domain on keeps
+ * it: no device behind it can be reached. The devices there cannot clear the
+ * bit through the reset themselves when the first of them to probe, a DART,
+ * has to read its registers before it can do anything else. Called with the
+ * lock held.
+ */
+static int apple_pmgr_ps_bus_enable(struct apple_pmgr_ps *ps)
+{
+	u32 reg;
+	int ret;
+
+	ret = regmap_read(ps->regmap, ps->offset, &reg);
+	if (ret < 0)
+		return ret;
+
+	/* Whoever holds the block in reset opens the bus by releasing it */
+	if (reg & APPLE_PMGR_RESET)
+		return -EBUSY;
+
+	if (!(reg & APPLE_PMGR_DEV_DISABLE))
+		return 0;
+
+	dev_dbg(ps->dev, "PS %s: enabling the bus (0x%x)\n", ps->name, reg);
+
+	ret = regmap_update_bits(ps->regmap, ps->offset,
+				 APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE, 0);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_read(ps->regmap, ps->offset, &reg);
+	if (ret < 0)
+		return ret;
+
+	return reg & APPLE_PMGR_DEV_DISABLE ? -EIO : 0;
+}
+
 static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 {
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
 	unsigned long flags;
+	u32 reg = 0;
 	int ret;
 
 	spin_lock_irqsave(&ps->lock, flags);
+
+	/*
+	 * A domain held in reset is not powered on for its bus to stay
+	 * closed, and not powered off again with the reset asserted: leave
+	 * it as it is.
+	 */
+	if (ps->bus_enable) {
+		ret = regmap_read(ps->regmap, ps->offset, &reg);
+		if (ret) {
+			spin_unlock_irqrestore(&ps->lock, flags);
+			return ret;
+		}
+		if (reg & APPLE_PMGR_RESET) {
+			spin_unlock_irqrestore(&ps->lock, flags);
+			dev_err(ps->dev, "PS %s: not powered on, in reset (0x%x)\n",
+				ps->name, reg);
+			return -EBUSY;
+		}
+	}
+
 	ret = apple_pmgr_ps_set(ps, APPLE_PMGR_PS_ACTIVE, !ps->manual_pm);
+	if (!ret && ps->bus_enable) {
+		ret = apple_pmgr_ps_bus_enable(ps);
+		if (ret) {
+			dev_err(ps->dev, "PS %s: bus stays disabled: %d\n",
+				ps->name, ret);
+			/* The caller takes the domain as off: make it so */
+			if (apple_pmgr_ps_set(ps, APPLE_PMGR_PS_PWRGATE, false))
+				dev_err(ps->dev, "PS %s: and it stays on\n",
+					ps->name);
+		}
+	}
 	spin_unlock_irqrestore(&ps->lock, flags);
 
 	return ret;
@@ -365,13 +438,50 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 
 	active = apple_pmgr_ps_is_active(ps);
 	ps->manual_pm = of_property_read_bool(node, "apple,manual-pm");
+	ps->bus_enable = !clock_only &&
+			 of_property_read_bool(node, "apple,bus-enable");
 	if (!clock_only && of_property_read_bool(node, "apple,always-on")) {
 		ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 		if (!active) {
+			u32 boot_state = 0;
+
 			dev_warn(dev, "always-on domain %s is not on at boot\n", name);
+			regmap_read(regmap, ps->offset, &boot_state);
 			/* Turn it on so pm_genpd_init does not fail */
 			active = apple_pmgr_ps_power_on(&ps->genpd) == 0;
+			if (!active) {
+				/*
+				 * Some domains cannot be raised once the boot
+				 * loader left them off. Leave such a domain as
+				 * it was and register it off rather than fail
+				 * the provider, which would hold up every
+				 * consumer of it for good.
+				 */
+				dev_err(dev, "always-on domain %s cannot be powered on, leaving it off\n",
+					name);
+				regmap_write(regmap, ps->offset, boot_state & ~APPLE_PMGR_FLAGS);
+				ps->genpd.flags &= ~GENPD_FLAG_ALWAYS_ON;
+			}
 		}
+	}
+
+	/*
+	 * genpd does not call power_on for a domain that is registered as on,
+	 * so open the bus of such a domain here, before any consumer can find
+	 * the provider. If that fails the domain is left and registered as it
+	 * was found, which is what happened before this was done at all.
+	 */
+	if (ps->bus_enable && active) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&ps->lock, flags);
+		ret = apple_pmgr_ps_set(ps, APPLE_PMGR_PS_ACTIVE, !ps->manual_pm);
+		if (!ret)
+			ret = apple_pmgr_ps_bus_enable(ps);
+		spin_unlock_irqrestore(&ps->lock, flags);
+
+		if (ret)
+			dev_warn(dev, "bus of %s stays disabled: %d\n", name, ret);
 	}
 
 	/* Turn on auto-PM if the domain is already on */

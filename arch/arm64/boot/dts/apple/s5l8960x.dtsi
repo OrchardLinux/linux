@@ -67,6 +67,13 @@
 	};
 
 	cpus {
+		/*
+		 * PMGR CPU start block: the PMGR's first ADT range (0x20e000000,
+		 * 0x40000 long) + m1n1 smp.c CPU_START_OFF_S5L8960X. Lets secondary
+		 * cores go offline and power down, and be restarted through
+		 * m1n1 (smp_spin_table.c).
+		 */
+		apple,cpu-start = <0x2 0x0e030000>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 
@@ -121,6 +128,11 @@
 		#size-cells = <2>;
 		nonposted-mmio;
 		ranges;
+
+		mcc: memory-controller@200000000 {
+			compatible = "apple,s5l8960x-mcc";
+			reg = <0x2 0x00000000 0x0 0x10000>;
+		};
 
 		/*
 		 * The G6430 (Apple's G3). Registers, interrupts and power
@@ -196,6 +208,34 @@
 			apple,fetch-config = <0x000e0000>;
 			apple,diag-config = <0x00000100>;
 			status = "disabled";
+		};
+
+		/*
+		 * Apple's disp0 (adbe0,s5l8960x): the display pipe and the
+		 * back end with the timing generator, which the boot loader
+		 * leaves running. Boards with an eDP panel add the
+		 * transmitter (Apple's displayport), whose state the driver
+		 * saves and restores over system sleep with the pipe's, so
+		 * that the display's domains can go off then.
+		 */
+		disp0: display-pipe@206200000 {
+			compatible = "apple,s5l8960x-display-pipe";
+			reg = <0x2 0x06200000 0x0 0x100000>,
+			      <0x2 0x06300000 0x0 0x100000>;
+			reg-names = "adp", "be";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 64 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 66 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_disp0>;
+		};
+
+		vxd: video-codec@207f00000 {
+			compatible = "apple,s5l8960x-vxd";
+			reg = <0x2 0x07f00000 0x0 0x100000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 80 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_vdec>;
+			status = "okay";
 		};
 
 		ans: block@208040000 {
@@ -522,6 +562,7 @@
 				power-domains = <&ps_usbotg>;
 				resets = <&ps_usbotg>;
 				dr_mode = "peripheral";
+				wakeup-source;
 			};
 #if 0
 			ehci0: usb-ehci@20c200000 {

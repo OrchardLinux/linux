@@ -2015,8 +2015,8 @@ static irqreturn_t apple_z2_d21_irq(int irq, void *data)
 	 * calibration.
 	 */
 	complete(&z2->boot_irq);
-	dev_info_ratelimited(&z2->spidev->dev, "D21: touch IRQ edge, booted=%d\n",
-			     z2->booted);
+	dev_dbg_ratelimited(&z2->spidev->dev, "D21: touch IRQ edge, booted=%d\n",
+			    z2->booted);
 
 	/*
 	 * Liveness for the no-frames watchdog: an interrupt edge means the
@@ -3477,7 +3477,7 @@ MODULE_PARM_DESC(d21_probe_id, "Read this report id repeatedly after init (diagn
 static int d21_probe_times = 40;
 module_param_named(d21_probe_times, d21_probe_times, int, 0444);
 MODULE_PARM_DESC(d21_probe_times, "How many times to read probe_id");
-static bool d21_poll = true;
+static bool d21_poll;
 module_param_named(d21_poll, d21_poll, bool, 0444);
 MODULE_PARM_DESC(d21_poll, "Poll the interrupt-data queue after init (probe_times x 100 ms)");
 static char *d21_watch_ids;

@@ -88,10 +88,21 @@ MODULE_PARM_DESC(apple_perf_state,
 		 "Apple GPU performance state: 0 uses the chip default; "
 		 "a nonzero value requests a fixed state");
 
+static bool pvr_apple_devfreq_param;
+module_param_named(apple_devfreq, pvr_apple_devfreq_param, bool, 0444);
+MODULE_PARM_DESC(apple_devfreq,
+		 "Apple GPU: scale the clock with devfreq on chips that run at a fixed state by default (A7) (default 0)");
+
 static bool pvr_apple_fw_deps_param = true;
 module_param_named(apple_fw_deps, pvr_apple_fw_deps_param, bool, 0644);
 MODULE_PARM_DESC(apple_fw_deps,
 		 "Apple A9: order a render job behind earlier render jobs in the firmware (stamp waits) instead of on the CPU; read when a job is armed (default 1)");
+
+/* The chip runs at one state, unless apple_devfreq asks for scaling */
+static bool pvr_apple_fixed_perf_state(struct pvr_apple *apple)
+{
+	return apple->chip->fixed_perf_state && !pvr_apple_devfreq_param;
+}
 
 static struct pvr_apple *to_apple(struct pvr_device *pvr_dev)
 {
@@ -131,7 +142,7 @@ u32 pvr_apple_start_power_state(struct pvr_apple *apple)
 {
 	u32 state;
 
-	if (apple->chip->fixed_perf_state)
+	if (pvr_apple_fixed_perf_state(apple))
 		return apple->perf_state_max ?: 1;
 
 	if (pvr_apple_perf_state)
@@ -264,10 +275,10 @@ static void pvr_apple_opp_init(struct pvr_apple *apple)
 
 	apple->perf_state_max = apple->chip->perf_state_max;
 	err = devm_pm_opp_of_add_table(dev);
-	if (apple->chip->fixed_perf_state) {
-		u32 level = pvr_apple_perf_state;
+	if (pvr_apple_fixed_perf_state(apple)) {
+		u32 level = pvr_apple_perf_state ?: apple->chip->fixed_perf_state_limit;
 
-		if (level <= apple->perf_state_max)
+		if (!level || level == apple->perf_state_max)
 			return;
 		if (level > apple->chip->fixed_perf_state_limit) {
 			dev_warn(dev,
@@ -284,7 +295,7 @@ static void pvr_apple_opp_init(struct pvr_apple *apple)
 		}
 		dev_pm_opp_put(opp);
 		apple->perf_state_max = level;
-		dev_info(dev, "fixed GPU start state %u requested from the OPP table\n", level);
+		dev_info(dev, "fixed GPU start state %u from the OPP table\n", level);
 		return;
 	}
 	if (err || dev_pm_opp_get_opp_count(dev) <= 0)
@@ -330,7 +341,7 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 	unsigned long freq = 0;
 	struct dev_pm_opp *opp;
 
-	if (apple->devfreq || apple->chip->fixed_perf_state || pvr_apple_perf_state ||
+	if (apple->devfreq || pvr_apple_fixed_perf_state(apple) || pvr_apple_perf_state ||
 	    dev_pm_opp_get_opp_count(dev) <= 0)
 		return;
 	opp = dev_pm_opp_find_freq_ceil(dev, &freq);
@@ -468,6 +479,7 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	atomic_set(&apple->fault_pending, 0);
 	spin_lock_init(&apple->fence_lock);
 	spin_lock_init(&apple->event_lock);
+	init_waitqueue_head(&apple->geom_done_wq);
 	for (i = 0; i < APPLE_ENGINES; i++)
 		INIT_LIST_HEAD(&apple->pending[i]);
 	INIT_DELAYED_WORK(&apple->poll_work, pvr_apple_poll_work);
@@ -727,6 +739,8 @@ static int pvr_apple_gpu_pages_init(struct pvr_apple *apple)
 	return 0;
 }
 
+static void pvr_apple_write_out(struct pvr_apple *apple, enum pvr_apple_engine engine);
+
 static void pvr_apple_switch_vm(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx)
 {
 	struct pvr_device *pvr_dev = apple->pvr_dev;
@@ -736,6 +750,10 @@ static void pvr_apple_switch_vm(struct pvr_apple *apple, struct pvr_vm_context *
 	lockdep_assert_held(&apple->submit_lock);
 	if (root == apple->vm_root)
 		return;
+	if (apple->chip->write_out) {
+		pvr_apple_write_out(apple, APPLE_ENGINE_FRAG);
+		pvr_apple_write_out(apple, APPLE_ENGINE_COMPUTE);
+	}
 	if (apple->chip->switch_vm) {
 		apple->chip->switch_vm(apple, root);
 	} else {
@@ -1145,15 +1163,20 @@ static void pvr_apple_write_out(struct pvr_apple *apple, enum pvr_apple_engine e
 static int pvr_apple_submit_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx,
 				    u64 stream, u64 ctx_state)
 {
-	/* with a host write-out, no compute job may run during it */
-	unsigned int slots = apple->chip->write_out ? 1 : apple->chip->compute_slots;
 	u32 seq;
 	int err;
 
 	mutex_lock(&apple->submit_lock);
-	err = pvr_apple_wait(apple, apple->last_seq - (slots - 1), 5000000);
-	if (!err && pvr_vm_get_page_table_root_addr(vm_ctx) != apple->vm_root)
-		err = pvr_apple_wait_idle(apple, 5000000);
+	while (apple->geom_pending && !READ_ONCE(apple->fault)) {
+		mutex_unlock(&apple->submit_lock);
+		if (!wait_event_timeout(apple->geom_done_wq,
+					!READ_ONCE(apple->geom_pending) ||
+					READ_ONCE(apple->fault),
+					msecs_to_jiffies(5000)))
+			return -ETIMEDOUT;
+		mutex_lock(&apple->submit_lock);
+	}
+	err = pvr_apple_wait_idle(apple, 5000000);
 	if (err) {
 		dev_err(apple_dev(apple), "GPU did not retire job %u\n",
 			pvr_apple_completed_seq(apple) + 1);
@@ -1234,6 +1257,46 @@ bool pvr_apple_fence_faulted(struct dma_fence *base)
 		return false;
 	fence = container_of(base, struct pvr_apple_fence, base);
 	return READ_ONCE(fence->firmware_fault);
+}
+
+/**
+ * pvr_apple_mark_guilty() - Mark the context whose job hung the GPU
+ * @pvr_dev: Target device.
+ * @fence: Hardware fence of the job whose scheduler timed out.
+ * @ctx: That job's context.
+ *
+ * Each queue's scheduler times out on its own, so the job that timed out
+ * may be one that waited on a firmware ring behind another context's hung
+ * job. An engine runs its jobs in order: the oldest pending one on @fence's
+ * engine is the one the GPU is stuck on. Its context accepts no more jobs
+ * (its owner sees the device lost); the others only lose the jobs that the
+ * reset cancels. With no such job, @ctx is the guilty one.
+ */
+void pvr_apple_mark_guilty(struct pvr_device *pvr_dev, struct dma_fence *fence,
+			   struct pvr_context *ctx)
+{
+	struct pvr_apple *apple = to_apple(pvr_dev);
+	u64 engine = fence && fence->ops == &pvr_apple_fence_ops ?
+		     fence->context - apple->fence_context : APPLE_ENGINES;
+	struct pvr_apple_fence *head;
+	unsigned long flags;
+
+	spin_lock_irqsave(&apple->fence_lock, flags);
+	head = engine < APPLE_ENGINES ?
+	       list_first_entry_or_null(&apple->pending[engine], struct pvr_apple_fence, node) :
+	       NULL;
+	/* a fence with a scheduler is a queue's job (pvr_apple_fence_bind()) */
+	if (head && head->sched && &head->base != fence) {
+		struct pvr_queue *queue = container_of(head->sched, struct pvr_queue, scheduler);
+
+		atomic_set(&queue->ctx->faulty, 1);
+		if (queue->ctx != ctx)
+			drm_warn(from_pvr_device(pvr_dev),
+				 "Apple GPU job of another context hung: this one goes on\n");
+	} else {
+		atomic_set(&ctx->faulty, 1);
+	}
+	spin_unlock_irqrestore(&apple->fence_lock, flags);
 }
 
 /* Bind only hardware fences returned by a successful Apple submission. */
@@ -1697,11 +1760,16 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 		pvr_apple_firmware_fault(apple);
 	if (atomic_xchg(&apple->fault_pending, 0))
 		pvr_apple_fault_pending(apple);
-	if (apple->chip->write_out) {
-		if (!list_empty_careful(&apple->pending[APPLE_ENGINE_COMPUTE]))
-			pvr_apple_write_out(apple, APPLE_ENGINE_COMPUTE);
-		if (!list_empty_careful(&apple->pending[APPLE_ENGINE_FRAG]))
-			pvr_apple_write_out(apple, APPLE_ENGINE_FRAG);
+	if (apple->chip->write_out &&
+	    (!list_empty_careful(&apple->pending[APPLE_ENGINE_COMPUTE]) ||
+	     !list_empty_careful(&apple->pending[APPLE_ENGINE_FRAG]))) {
+		if (mutex_trylock(&apple->submit_lock)) {
+			if (!list_empty_careful(&apple->pending[APPLE_ENGINE_COMPUTE]))
+				pvr_apple_write_out(apple, APPLE_ENGINE_COMPUTE);
+			if (!list_empty_careful(&apple->pending[APPLE_ENGINE_FRAG]))
+				pvr_apple_write_out(apple, APPLE_ENGINE_FRAG);
+			mutex_unlock(&apple->submit_lock);
+		}
 	}
 	spin_lock_irq(&apple->fence_lock);
 	now = ktime_get();
@@ -1903,6 +1971,8 @@ static void pvr_apple_forget_scenes(struct pvr_apple *apple)
 	apple->prev_frag = NULL;
 	dma_fence_put(apple->last_geom);
 	apple->last_geom = NULL;
+	dma_fence_put(apple->last_compute);
+	apple->last_compute = NULL;
 }
 
 static unsigned int pvr_apple_cancel_fences(struct pvr_apple *apple, int error)
@@ -2002,6 +2072,33 @@ static struct dma_fence *pvr_apple_job_fence(struct pvr_apple *apple, struct pvr
 static gfp_t pvr_apple_job_gfp(struct pvr_apple *apple)
 {
 	return apple->chip->vm_evictable ? GFP_NOWAIT : GFP_KERNEL;
+}
+
+/**
+ * pvr_apple_job_fence_alloc() - Allocate a job's fence with the job
+ *
+ * Called in the submitting process, which may wait for memory. The job
+ * worker could only allocate without reclaim on a chip whose BOs can be
+ * evicted, and under memory pressure that failed: the job then never ran,
+ * while the job paired with it still reached the firmware.
+ *
+ * Return: the fence for pvr_apple_take_fence(), or NULL.
+ */
+void *pvr_apple_job_fence_alloc(void)
+{
+	return kzalloc(sizeof(struct pvr_apple_fence), GFP_KERNEL);
+}
+
+/* The job's own fence if it has one, else one allocated here, in the job worker */
+static struct pvr_apple_fence *pvr_apple_take_fence(struct pvr_apple *apple, struct pvr_job *job)
+{
+	struct pvr_apple_fence *fence = job->apple_fence;
+
+	if (fence) {
+		job->apple_fence = NULL;
+		return fence;
+	}
+	return kzalloc(sizeof(*fence), pvr_apple_job_gfp(apple));
 }
 
 struct dma_fence *pvr_apple_submit_compute_job(struct pvr_device *pvr_dev,
@@ -2157,12 +2254,16 @@ static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context
 				  enum pvr_apple_engine engine, const void *job,
 				  struct pvr_free_list *fl)
 {
+	bool vm_switch;
 	u32 seq;
 	int err;
 
 	mutex_lock(&apple->submit_lock);
 	err = pvr_apple_wait_engine(apple, engine, pvr_apple_engine_last(apple, engine), 5000000);
-	if (!err && pvr_vm_get_page_table_root_addr(vm_ctx) != apple->vm_root)
+	vm_switch = pvr_vm_get_page_table_root_addr(vm_ctx) != apple->vm_root;
+	if (!err && (vm_switch || engine == APPLE_ENGINE_GEOM))
+		err = pvr_apple_wait(apple, apple->last_seq, 5000000);
+	if (!err && vm_switch)
 		err = pvr_apple_wait_idle(apple, 5000000);
 	if (err) {
 		dev_err(apple_dev(apple), "GPU did not retire its %s job\n",
@@ -2171,44 +2272,51 @@ static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context
 	}
 	/*
 	 * A fragment job's stamp is written before the firmware retires it, and
-	 * the retirement unregisters the free list (fw 0x13144: table[id] = 0,
-	 * current ids -1). The next geometry job registers it again when it is
-	 * dispatched, so it must not be dispatched before that: otherwise its
-	 * Start3D finds no free list and the firmware crashes (fw 0x1703c).
+	 * the retirement unregisters the free list (fw 0x13144 / 0x8d6c).
+	 * Before reusing a scene slot, wait for the fragment job on that slot
+	 * (frag_seq with one scene or on a VM switch, frag_seq - 1 with two
+	 * alternating scenes on the same VM) to retire.
 	 */
 	if (!err && engine == APPLE_ENGINE_GEOM) {
-		u32 retired;
+		bool two_scenes = !vm_switch && apple->chip->scenes > 1 &&
+				  (!apple->chip->vm_scenes ||
+				   apple->chip->vm_scenes(apple, vm_ctx) > 1);
+		u32 next_ta = apple->ta_seq + 1;
+		u32 wait_frag = two_scenes ? (next_ta > 2 ? next_ta - 2 : 0) : apple->frag_seq;
 
-		err = read_poll_timeout(pvr_apple_frag_retired, retired,
-					!((retired ^ apple->frag_seq) & 0xff), 20, 1000000, false,
-					apple);
-		if (err)
-			dev_err(apple_dev(apple), "firmware did not retire fragment job %u\n",
-				apple->frag_seq);
-		/*
-		 * The ring index advances before the retirement has unregistered
-		 * the free list: a geometry job dispatched in between had its
-		 * registration cleared, and the next Start3D loaded a null entry and
-		 * crashed the firmware (fw 0x16634, Hyprland every few thousand
-		 * renders). The retirement stamp is written after the unregister.
-		 */
-		if (!err) {
-			u32 events;
+		if (wait_frag) {
+			u32 retired;
 
-			err = read_poll_timeout(pvr_apple_frag_events, events,
-						(s32)(events - apple->frag_seq) >= 0, 20, 1000000, false,
-						apple);
-			if (err) {
+			err = read_poll_timeout(pvr_apple_frag_retired, retired,
+						(s8)((retired & 0xff) - (wait_frag & 0xff)) >= 0,
+						20, 1000000, false, apple);
+			if (err)
 				dev_err(apple_dev(apple),
-					"fragment job %u not retired (retirement stamp %u)\n",
-					apple->frag_seq, events);
-				err = 0;
+					"firmware did not retire fragment job %u\n",
+					wait_frag);
+			/*
+			 * The ring index advances before the retirement has unregistered
+			 * the free list; the retirement stamp is written after.
+			 */
+			if (!err) {
+				u32 events;
+
+				err = read_poll_timeout(pvr_apple_frag_events, events,
+							(s32)(events - wait_frag) >= 0,
+							20, 1000000, false, apple);
+				if (err) {
+					dev_err(apple_dev(apple),
+						"fragment job %u not retired (retirement stamp %u)\n",
+						wait_frag, events);
+					err = 0;
+				}
 			}
 		}
 	}
 	if (err)
 		goto out_unlock;
-	if (apple->chip->write_out && engine == APPLE_ENGINE_GEOM)
+	if (apple->chip->write_out && engine == APPLE_ENGINE_GEOM &&
+	    pvr_apple_engine_wb_done(apple, APPLE_ENGINE_FRAG) == apple->frag_seq)
 		pvr_apple_write_out(apple, APPLE_ENGINE_FRAG);
 	/*
 	 * A fragment job without its geometry job crashes the firmware: its
@@ -2217,18 +2325,24 @@ static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context
 	 * cancelled geometry fences still release the fragment jobs waiting
 	 * on them. End such a job instead.
 	 */
-	if (engine == APPLE_ENGINE_FRAG && !apple->geom_pending) {
+	if (engine == APPLE_ENGINE_FRAG &&
+	    (!apple->geom_pending ||
+	     apple->geom_vm_root != pvr_vm_get_page_table_root_addr(vm_ctx))) {
 		dev_warn_ratelimited(apple_dev(apple),
 				     "fragment job without a geometry job: not run\n");
 		err = -ECANCELED;
 		goto out_unlock;
 	}
 	pvr_apple_switch_vm(apple, vm_ctx);
-	apple->geom_pending = engine == APPLE_ENGINE_GEOM;
 	if (engine == APPLE_ENGINE_GEOM) {
+		apple->geom_pending++;
+		apple->geom_vm_root = pvr_vm_get_page_table_root_addr(vm_ctx);
 		seq = ++apple->ta_seq;
 		apple->chip->write_geom(apple, seq, job);
 	} else {
+		apple->geom_pending--;
+		if (!apple->geom_pending)
+			wake_up_all(&apple->geom_done_wq);
 		seq = ++apple->frag_seq;
 		apple->chip->write_frag(apple, seq, job);
 	}
@@ -2265,7 +2379,7 @@ struct dma_fence *pvr_apple_submit_render_job(struct pvr_job *job)
 	if (apple->chip->submit)
 		return pvr_apple_submit_job(job);
 
-	fence = kzalloc(sizeof(*fence), pvr_apple_job_gfp(apple));
+	fence = pvr_apple_take_fence(apple, job);
 	hw = kmalloc(apple->chip->render_job_size, pvr_apple_job_gfp(apple));
 	if (!fence || !hw) {
 		kfree(fence);
@@ -2303,7 +2417,7 @@ struct dma_fence *pvr_apple_submit_job(struct pvr_job *job)
 	struct pvr_apple_fence *fence;
 	s64 irqs_before;
 
-	fence = kzalloc(sizeof(*fence), pvr_apple_job_gfp(apple));
+	fence = pvr_apple_take_fence(apple, job);
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
 	irqs_before = atomic64_read(&apple->irqs);
@@ -2335,39 +2449,54 @@ struct dma_fence *pvr_apple_submit_job(struct pvr_job *job)
 int pvr_apple_job_add_deps(struct pvr_job *job)
 {
 	struct pvr_apple *apple = to_apple(job->pvr_dev);
-	struct dma_fence *last, *last_sched = NULL;
+	struct dma_fence *last, *last_sched = NULL, *last_comp = NULL;
 	unsigned int scenes = 1;
 	int err;
 
-	if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY && job->type != DRM_PVR_JOB_TYPE_FRAGMENT)
+	if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY &&
+	    job->type != DRM_PVR_JOB_TYPE_FRAGMENT &&
+	    job->type != DRM_PVR_JOB_TYPE_COMPUTE)
 		return 0;
 	spin_lock_irq(&apple->fence_lock);
+	if (job->type == DRM_PVR_JOB_TYPE_COMPUTE) {
+		last = dma_fence_get(apple->last_frag);
+		spin_unlock_irq(&apple->fence_lock);
+		return last ? drm_sched_job_add_dependency(&job->base, last) : 0;
+	}
 	/* Take this VM's first scene even when another VM rendered last. */
 	if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY && apple->chip->vm_scenes)
 		scenes = apple->chip->vm_scenes(apple, job->ctx->vm_ctx);
 	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT) {
 		last = apple->last_geom;
-	} else if (apple->chip->scenes > 1 && apple->last_frag_vm == job->ctx->vm_ctx &&
-		   scenes > 1) {
-		last = apple->prev_frag;
-		/*
-		 * Keep the previous pair's fragment job scheduled before this
-		 * geometry job runs, even across contexts in the same VM or
-		 * uncombined submits, so s8003_submit_geom() cannot reclaim
-		 * that scene's PM set while its td_seq is still 0.
-		 */
-		if (apple->last_frag) {
-			struct drm_sched_fence *s = to_drm_sched_fence(apple->last_frag);
-
-			if (s)
-				last_sched = dma_fence_get(&s->scheduled);
-		}
 	} else {
-		last = apple->last_frag;
+		last_comp = dma_fence_get(apple->last_compute);
+		if (apple->chip->scenes > 1 && apple->last_frag_vm == job->ctx->vm_ctx &&
+		    scenes > 1) {
+			last = apple->prev_frag;
+			/*
+			 * Keep the previous pair's fragment job scheduled before this
+			 * geometry job runs, even across contexts in the same VM or
+			 * uncombined submits, so s8003_submit_geom() cannot reclaim
+			 * that scene's PM set while its td_seq is still 0.
+			 */
+			if (apple->last_frag) {
+				struct drm_sched_fence *s = to_drm_sched_fence(apple->last_frag);
+
+				if (s)
+					last_sched = dma_fence_get(&s->scheduled);
+			}
+		} else {
+			last = apple->last_frag;
+		}
 	}
 	last = dma_fence_get(last);
 	spin_unlock_irq(&apple->fence_lock);
 	err = last ? drm_sched_job_add_dependency(&job->base, last) : 0;
+	if (!err && last_comp) {
+		err = drm_sched_job_add_dependency(&job->base, last_comp);
+		last_comp = NULL;
+	}
+	dma_fence_put(last_comp);
 	if (err) {
 		dma_fence_put(last_sched);
 		return err;
@@ -2390,9 +2519,12 @@ bool pvr_apple_fw_dep(struct pvr_job *job, struct dma_fence *f)
 	struct pvr_apple *apple = to_apple(job->pvr_dev);
 	struct drm_sched_fence *s;
 	struct pvr_queue *queue;
+	bool joint_only;
 
-	if (!apple || !apple->chip->fw_render_deps ||
-	    !READ_ONCE(pvr_apple_fw_deps_param))
+	if (!apple || !READ_ONCE(pvr_apple_fw_deps_param))
+		return false;
+	joint_only = !apple->chip->fw_render_deps;
+	if (joint_only && !(apple->chip->joint && apple->chip->joint(apple)))
 		return false;
 	if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY &&
 	    job->type != DRM_PVR_JOB_TYPE_FRAGMENT)
@@ -2405,6 +2537,9 @@ bool pvr_apple_fw_dep(struct pvr_job *job, struct dma_fence *f)
 	if (!pvr_apple_sched_is_render(s->sched))
 		return false;
 	queue = container_of(s->sched, struct pvr_queue, scheduler);
+	if (joint_only && (job->type != DRM_PVR_JOB_TYPE_FRAGMENT ||
+			   queue->type != DRM_PVR_JOB_TYPE_GEOMETRY))
+		return false;
 	return queue->ctx->pvr_dev == job->pvr_dev &&
 	       queue->ctx->vm_ctx == job->ctx->vm_ctx;
 }
@@ -2581,7 +2716,7 @@ int pvr_apple_job_fw_deps(struct pvr_job *job, struct pvr_apple_fw_deps *deps,
 void pvr_apple_job_armed(struct pvr_job *job, struct dma_fence *finished)
 {
 	struct pvr_apple *apple = to_apple(job->pvr_dev);
-	bool joint = apple->chip->scenes > 1 || (apple->chip->joint && apple->chip->joint(apple));
+	bool joint = apple->chip->joint ? apple->chip->joint(apple) : (apple->chip->scenes > 1);
 	struct dma_fence **last, *old;
 
 	job->apple_armed = ktime_get();	/* statistics: pvr_apple_job_ran() */
@@ -2590,6 +2725,8 @@ void pvr_apple_job_armed(struct pvr_job *job, struct dma_fence *finished)
 		last = &apple->last_geom;
 	else if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT)
 		last = &apple->last_frag;
+	else if (job->type == DRM_PVR_JOB_TYPE_COMPUTE)
+		last = &apple->last_compute;
 	else
 		return;
 	/* The firmware orders a fragment job after its geometry job itself */
@@ -2648,7 +2785,9 @@ static int pvr_apple_fw_start(struct pvr_apple *apple)
 	apple->ta_seq = 0;
 	apple->frag_seq = 0;
 	apple->frag_events = 0;
-	apple->geom_pending = false;
+	apple->geom_pending = 0;
+	apple->geom_vm_root = 0;
+	wake_up_all(&apple->geom_done_wq);
 	apple->fault_reported = false;
 	WRITE_ONCE(apple->fault, false);
 	return apple->chip->start(apple);
@@ -2995,6 +3134,7 @@ void pvr_apple_device_info_init(struct pvr_device *pvr_dev)
 	case PVR_PACKED_BVNC(1, 70, 4, 3):	/* A7 */
 		pvr_dev->features.num_clusters = 4;
 		break;
+	case PVR_PACKED_BVNC(9, 13, 12, 1):	/* A9X */
 	case PVR_PACKED_BVNC(13, 7, 12, 2):	/* A10X */
 		pvr_dev->features.num_clusters = 12;
 		break;
@@ -3012,7 +3152,9 @@ void pvr_apple_device_info_init(struct pvr_device *pvr_dev)
 	pvr_dev->features.tile_size_y = 32;
 	/* TE_AA as the iOS 10 kext sets it: 1, 5, 7 for 2, 4, 8 samples */
 	pvr_dev->features.has_isp_samples_per_pixel = true;
-	pvr_dev->features.isp_samples_per_pixel = 2;
+	pvr_dev->features.isp_samples_per_pixel =
+		pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id) ==
+		PVR_PACKED_BVNC(14, 10, 6, 2) ? 4 : 2;
 }
 
 /**

@@ -286,6 +286,23 @@ APPLE_ANTIGUA_CAM_RAIL(cam_avdd, "antigua-cam-avdd", 0x311);
 APPLE_ANTIGUA_CAM_RAIL(cam0, "antigua-cam0", 0x306);
 
 /*
+ * Aria (D2257, A9X iPad Pro): cam1_ldo pmuL(0x208), LDO index 8 (LDO9),
+ * enable-only through register 0x313 bit 0 (iPadOS 16.7.16 20H392
+ * AppleD2257PMU::_setLDO at 0xfffffff006c53dc4, 12-byte LDO table at
+ * 0xfffffff00576a738).
+ */
+static const struct regulator_desc apple_aria_cam1 = {
+	.name = "aria-cam1",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x313,
+	.enable_mask = 0x01,
+	.enable_val = 0x01,
+	.disable_val = 0,
+};
+
+/*
  * Autumn (D2401, iPad Pro 2 / A10X): the cameras' rails, enable-only, bit 0
  * of their LDO enable registers (iPadOS 17.7.11 21H461 AppleD2401PMU::_setLDO
  * LDO table at 0xfffffff005596094):
@@ -470,6 +487,59 @@ static const struct regulator_desc apple_d2207_ldo14 = {
 	.enable_reg = 0x83,
 	.enable_mask = 0x40,
 	.enable_val = 0x40,
+	.disable_val = 0,
+};
+
+/*
+ * D2207 LDO5 (LDO index 4), the supply of the Touch ID sensor of the iPad
+ * mini 4 and iPad Air 2 (Apple's mesa node, function-mesa_pwr = pmuL(0x304)
+ * on the J81, J96 and J97). Entry 4 of the iOS 15.8.8 D2207 LDO table:
+ * enable at register 0x82 bit 5, voltage at 0x328 (1200 mV and up). Nothing
+ * else in those device trees uses it. Linux cannot run the sensor, whose
+ * data only the Secure Enclave can read, so it only needs switching off.
+ */
+static const struct regulator_desc apple_d2207_ldo5 = {
+	.name = "d2207-ldo5",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x82,
+	.enable_mask = 0x20,
+	.enable_val = 0x20,
+	.disable_val = 0,
+};
+
+/*
+ * D2257 (Aria, A9X iPad Pro) LDO8 (LDO index 7) and LDO16 (LDO index 15),
+ * the two supplies of the 9.7-inch iPad Pro's Touch ID sensor (Apple's
+ * /arm-io/spi2/mesa node: function-mesa_pwr = pmuL(0x307) and
+ * function-mesa_pwr1v8 = pmuL(0x30f) on the J128). Entries 7 and 15 of the
+ * iPadOS 16.7.16 (20H392) AppleD2257PMU LDO table (12-byte entries at
+ * 0xfffffff00576a738, read by _setLDO at 0xfffffff006c53da4): enable at
+ * registers 0x312 bit 0 and 0x319 bit 0 respectively, voltage from 1200 mV
+ * up. Nothing else in the J128 device tree uses either rail. Linux cannot
+ * run the sensor, whose data only the Secure Enclave can read, so both
+ * rails only need switching off.
+ */
+static const struct regulator_desc apple_d2257_ldo8 = {
+	.name = "d2257-ldo8",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x312,
+	.enable_mask = 0x01,
+	.enable_val = 0x01,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_d2257_ldo16 = {
+	.name = "d2257-ldo16",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x319,
+	.enable_mask = 0x01,
+	.enable_val = 0x01,
 	.disable_val = 0,
 };
 
@@ -685,6 +755,10 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 		.data = &apple_antigua_touch_core,
 	},
 	{
+		.compatible = "apple,aria-cam1-regulator",
+		.data = &apple_aria_cam1,
+	},
+	{
 		.compatible = "apple,angel-touch-analog-regulator",
 		.data = &apple_angel_touch_analog,
 	},
@@ -709,6 +783,10 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 		.data = &apple_d2207_ldo14,
 	},
 	{
+		.compatible = "apple,d2207-ldo5-regulator",
+		.data = &apple_d2207_ldo5,
+	},
+	{
 		.compatible = "apple,d2207-oscar-core-regulator",
 		.data = &apple_d2207_oscar_core,
 	},
@@ -719,6 +797,14 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,d2207-oscar-sensors-regulator",
 		.data = &apple_d2207_oscar_sensors,
+	},
+	{
+		.compatible = "apple,d2257-ldo8-regulator",
+		.data = &apple_d2257_ldo8,
+	},
+	{
+		.compatible = "apple,d2257-ldo16-regulator",
+		.data = &apple_d2257_ldo16,
 	},
 	{
 		.compatible = "apple,acorn-touch-analog-regulator",

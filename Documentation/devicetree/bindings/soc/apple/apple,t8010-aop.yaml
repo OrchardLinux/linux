@@ -28,6 +28,7 @@ properties:
           - apple,t8011-aop
           - apple,t8015-aop
           - apple,t8020-aop
+          - apple,t8027-aop
       - items:
           - const: apple,d10-aop
           - const: apple,t8010-aop
@@ -102,6 +103,18 @@ properties:
       The SoC's chip revision, filled in by the bootloader. The S8000
       firmware's boot arguments carry it.
 
+  memory-region:
+    maxItems: 1
+    description:
+      T8027 only. IOVAs below 1 GiB kept from the DMA allocator, where the
+      loader maps the firmware's DRAM segments and register windows.
+
+  apple,enable-doppler:
+    type: boolean
+    description:
+      From the Apple device tree's AOP nub (enable-doppler), as iBoot passes
+      it to the A12X/Z's firmware (boot argument "pxen").
+
   apple,aop-memory-alignment:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
@@ -112,9 +125,9 @@ properties:
     type: boolean
     description:
       The device has a cellular modem. From the Apple device tree's AOP nub,
-      as iBoot passes it to the A12's and the iPhone 7's (apple,d10-aop)
-      firmware (boot argument "bbOn"). The iPhone 7's firmware serves its
-      loudspeaker amplifiers only when it is set.
+      as iBoot passes it to the A11, A12 and iPhone 7 (apple,d10-aop)
+      firmware in the "bbOn" boot argument. This enables the baseband UART
+      on the A11 and the loudspeaker amplifiers on the iPhone 7.
 
   apple,pmu-arc-reset:
     type: boolean
@@ -194,6 +207,7 @@ properties:
           - enum:
               - apple,t8015-aop-audio
               - apple,t8020-aop-audio
+              - apple,t8027-aop-audio
 
       "#clock-cells":
         const: 0
@@ -201,11 +215,45 @@ properties:
       "#sound-dai-cells":
         const: 0
         description:
-          A12 only. The speaker amplifier the firmware runs, as a DAI.
+          A12 only. The amplifiers the firmware runs, the bottom speaker's
+          and the Taptic Engine's, as a DAI.
+
+      microphones:
+        type: object
+        description:
+          A12X/Z only. The PDM microphones the firmware captures (the Apple
+          device tree's alc0), whose samples SmartIO carries.
+        properties:
+          compatible:
+            const: apple,t8027-aop-mic
+          apple,pmgr:
+            $ref: /schemas/types.yaml#/definitions/phandle
+            description: The mini PMGR with the LEAP block's clock and power words.
+          dmas:
+            maxItems: 1
+          dma-names:
+            const: rx
+        required:
+          - compatible
+          - apple,pmgr
+          - dmas
+          - dma-names
+        additionalProperties: false
 
     required:
       - compatible
-      - "#clock-cells"
+    allOf:
+      - if:
+          properties:
+            compatible:
+              not:
+                contains:
+                  const: apple,t8027-aop-audio
+        then:
+          required:
+            - "#clock-cells"
+          properties:
+            microphones: false
     additionalProperties: false
 
   spuapp:
@@ -254,7 +302,7 @@ properties:
     additionalProperties: false
 
 patternProperties:
-  "^(accel|gyro|compass|pressure|als)$":
+  "^(accel|gyro|compass|pressure|als|als2)$":
     type: object
     description:
       A sensor served by the AOP firmware, named like the firmware's service.
@@ -271,6 +319,7 @@ patternProperties:
               - apple,t8010-aop-compass
               - apple,t8010-aop-pressure
               - apple,t8015-aop-compass
+              - apple,t8015-aop-als
               - apple,t8020-aop-als
           - items:
               - const: apple,t8020-aop-compass
@@ -284,7 +333,7 @@ patternProperties:
         maxItems: 1024
         description:
           The unit's light sensor calibration from the Apple device tree.
-          No bootloader sets this property on A12 devices yet. The driver
+          No bootloader sets this property on A11 or A12 devices yet. The driver
           hands the calibration to the firmware as a property of the als
           service.
 
@@ -297,7 +346,9 @@ patternProperties:
             compatible:
               not:
                 contains:
-                  const: apple,t8020-aop-als
+                  enum:
+                    - apple,t8015-aop-als
+                    - apple,t8020-aop-als
         then:
           properties:
             apple,als-calibration: false
@@ -328,7 +379,9 @@ allOf:
   - if:
       properties:
         compatible:
-          const: apple,t8020-aop
+          enum:
+            - apple,t8020-aop
+            - apple,t8027-aop
     then:
       properties:
         firmware-name:

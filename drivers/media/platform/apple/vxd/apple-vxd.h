@@ -26,6 +26,7 @@
 #include <linux/io.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/scatterlist.h>
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -46,6 +47,8 @@
 #define APPLE_VXD_DRV_NAME		"apple-vxd"
 #define APPLE_VXD_FW_NAME		"apple/vxd-deva.bin"
 #define APPLE_VXD_FW_MAX_WORDS		0x10000
+/* A7 and A8: AppleVXD393's FSA image, text and data laid out as in MTX RAM. */
+#define APPLE_VXD_FSA_FW_NAME		"apple/vxd-fsa.bin"
 
 struct firmware;
 
@@ -71,9 +74,33 @@ enum apple_vxd_image_fmt {
 /* One per codec unit (H.264, HEVC). */
 #define APPLE_VXD_MAX_CODED_FMTS	2
 
+/*
+ * Where a core keeps its message rings and host interrupt.  The A9 and
+ * later (PVDEC, DEVA firmware) and A7/A8 (MSVDX, FSA firmware) run the
+ * same ring protocol through different registers; an MSVDX header counts
+ * bytes, not words, and an MSVDX message never wraps the ring.
+ */
+struct apple_vxd_comms {
+	u32 to_host_ring;
+	u32 to_host_rd;
+	u32 to_host_wr;
+	u32 to_mtx_ring;
+	u32 to_mtx_rd;
+	u32 to_mtx_wr;
+	u32 doorbell;
+	u32 irq_status;
+	u32 irq_clear;
+	u32 irq_enable;
+	u32 irq_msg;
+};
+
 /* SoC variant data (compatible table). */
 struct apple_vxd_variant {
+	const struct apple_vxd_comms *comms;
+	const char *fw_name;
 	unsigned int vxd_version;	/* ADT "vxd-version" */
+	bool msvdx;
+	bool sg_frames;			/* vb2 SG buffers in a separate GART window */
 	u32 num_gart_pts;		/* max page tables (1024 = 4 GiB) */
 	bool hevc_supported;
 	bool has_integration;		/* second reg range, see VXD_INTEG_CTRL */
@@ -99,7 +126,7 @@ struct apple_vxd_variant {
  * message carries (MMU_DIR_ADR value & ~0xff) | hwContextID in one word
  * (SubmitCommandBufferInternal, ds-vxd-decode-protocol.md correction).
  *
- * We identity-map the low 32 bits of every DMA address, so device address
+ * Except for SG frames we map the low 32 bits of each DMA address: VA
  * == dma_addr & 0xffffffff for the 4 GiB VXD VA space on this device, and
  * the mapped page tables (indices 0..num_gart_pts) cover it.
  */
@@ -118,7 +145,8 @@ struct apple_vxd_mapping {
 	struct list_head list;
 	dma_addr_t dma;
 	size_t size;
-	u32 va;				/* device address, == low 32 of dma */
+	u32 va;				/* address in the VXD GART */
+	bool from_sg_pool;
 };
 
 /*
@@ -143,6 +171,7 @@ struct apple_vxd_dev_buf {
 };
 
 struct apple_vxd_gart {
+	struct gen_pool *sg_pool;
 	struct mutex lock;		/* serializes table updates */
 	struct apple_vxd_dma_buf dir_buf; /* directory, 64 KiB aligned */
 	u32 *dir;			/* directory table, VXD_GART_DIR_ENTRIES */
@@ -255,6 +284,7 @@ struct apple_vxd_buffer {
 	 * register 0x62ec), allocated with the buffer.
 	 */
 	struct apple_vxd_dev_buf aux;
+	struct sg_table colocated_sgt;	/* A7 device-only H.264 side data */
 	/* DPB identity when this CAPTURE's H.264 stored motion was written. */
 	u64 h264_ref_ts[V4L2_H264_NUM_DPB_ENTRIES];
 	u16 h264_ref_valid;
@@ -324,6 +354,7 @@ struct apple_vxd_dev {
 	struct device *dev;
 	const struct apple_vxd_variant *variant;
 
+	const struct apple_vxd_comms *comms;	/* variant->comms */
 	void __iomem *regs;
 	resource_size_t regs_size;	/* bounds every ring access */
 	void __iomem *integ;		/* integration registers, or NULL */
@@ -337,6 +368,7 @@ struct apple_vxd_dev {
 	u32 num_entropy_pipes;
 	u32 num_pixel_pipes;
 	u32 mtx_mem_size;		/* KiB, from MTX_MEM_CFG */
+	u32 mtx_bank_size;		/* MSVDX: bytes per MTX RAM bank */
 	bool mmu_40bit;
 	bool mmu_tiling_ctx;
 	u32 pipe_status;		/* raw 0x40c0 after power-up */
@@ -353,6 +385,10 @@ struct apple_vxd_dev {
 	size_t fw_blob_size;		/* image bytes (init message pages) */
 	u32 fw_dev_va;
 	struct apple_vxd_mapping fw_map;	/* GART mapping of fw_dev_va */
+
+	/* MSVDX: the rendec ring buffers and NALU buffer named in INIT. */
+	struct apple_vxd_dev_buf rendec[2];
+	struct apple_vxd_dev_buf nalu;
 
 	struct apple_vxd_gart gart;
 
@@ -462,6 +498,15 @@ static inline u32 apple_vxd_msg_hdr(u16 fence, u8 type, u32 nwords)
 	       FIELD_PREP(VXD_MSG_NWORDS, nwords);
 }
 
+/* Words in a message, from its header. */
+static inline u32 apple_vxd_msg_words(const struct apple_vxd_dev *vxd, u32 hdr)
+{
+	u32 n = FIELD_GET(VXD_MSG_NWORDS, hdr);
+
+	/* An MSVDX header counts bytes; bit 7 is a flag (0x8c: 12 bytes). */
+	return vxd->variant->msvdx ? DIV_ROUND_UP(n, 4) : n;
+}
+
 /* Register access (CPVDECCore::ReadReg/WriteReg [E], native endian). */
 static inline void vxd_write(struct apple_vxd_dev *vxd, u32 off, u32 val)
 {
@@ -471,6 +516,12 @@ static inline void vxd_write(struct apple_vxd_dev *vxd, u32 off, u32 val)
 static inline u32 vxd_read(struct apple_vxd_dev *vxd, u32 off)
 {
 	return readl(vxd->regs + off);
+}
+
+/* The DEVA firmware's stored PC, for diagnostics; MSVDX has no such word. */
+static inline u32 apple_vxd_fw_pc(struct apple_vxd_dev *vxd)
+{
+	return vxd->variant->msvdx ? 0 : vxd_read(vxd, VXD_REG_FW_PC);
 }
 
 /* core.c */
@@ -503,6 +554,8 @@ int apple_vxd_gart_map(struct apple_vxd_dev *vxd, dma_addr_t dma, size_t size,
 int apple_vxd_gart_map_at(struct apple_vxd_dev *vxd, dma_addr_t dma,
 			  size_t size, u32 va_base,
 			  struct apple_vxd_mapping *map);
+int apple_vxd_gart_map_sg(struct apple_vxd_dev *vxd, struct sg_table *sgt,
+			  size_t size, struct apple_vxd_mapping *map);
 void apple_vxd_gart_unmap(struct apple_vxd_dev *vxd,
 			  struct apple_vxd_mapping *map);
 int apple_vxd_dev_buf_alloc(struct apple_vxd_dev *vxd, size_t size,
@@ -516,6 +569,10 @@ void apple_vxd_fw_request_cancel(struct apple_vxd_dev *vxd);
 void apple_vxd_fw_release(struct apple_vxd_dev *vxd);
 int apple_vxd_boot_firmware(struct apple_vxd_dev *vxd);
 void apple_vxd_fw_cleanup(struct apple_vxd_dev *vxd);
+int apple_vxd_msvdx_probe_hw(struct apple_vxd_dev *vxd);
+int apple_vxd_msvdx_boot(struct apple_vxd_dev *vxd);
+void apple_vxd_msvdx_stop(struct apple_vxd_dev *vxd);
+void apple_vxd_msvdx_init_msg(struct apple_vxd_dev *vxd, u32 *msg);
 
 /* mbox.c */
 int apple_vxd_mbox_open(struct apple_vxd_dev *vxd);

@@ -34,6 +34,8 @@
 
 /* LRU order is reclaim policy only; refresh at most this often per VM. */
 #define PVR_VM_LRU_REFRESH_JIFFIES msecs_to_jiffies(250)
+/* Longest quiet time a VM can earn; an eviction that lasts under half of it was a loss. */
+#define PVR_VM_QUIET_MAX_MS 32000
 
 /**
  * DOC: Memory context
@@ -63,6 +65,10 @@ struct pvr_vm_context {
 
 	/* Latest published job retirement, updated under lock when checking idle. */
 	ktime_t last_retired;
+
+	/* Latest eviction, and the quiet time the VM has earned before the next. */
+	ktime_t evicted_at;
+	unsigned int quiet_ms;
 
 	/* jiffies after which a submit refreshes LRU recency of all VM BOs. */
 	unsigned long lru_next;
@@ -559,6 +565,7 @@ static int
 pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 {
 	struct pvr_vm_bind_op *ctx = op_ctx;
+	struct pvr_vm_gpuva *old_va;
 	u64 va_start = 0, va_range = 0;
 	int err;
 
@@ -568,15 +575,25 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 		if (err)
 			return err;
 	}
-	ctx->prev_va->evicted = to_pvr_vm_gpuva(op->remap.unmap->va)->evicted;
-	ctx->next_va->evicted = ctx->prev_va->evicted;
+	/*
+	 * The parts kept take the old mapping's state. Only those parts have their
+	 * preallocated gpuva: one unmap that cuts the end of one mapping and the
+	 * start of the next remaps twice, and the first remap took prev_va.
+	 */
+	old_va = to_pvr_vm_gpuva(op->remap.unmap->va);
+	if (op->remap.prev) {
+		ctx->prev_va->evicted = old_va->evicted;
+		ctx->prev_va->pinned = old_va->pinned;
+	}
+	if (op->remap.next) {
+		ctx->next_va->evicted = old_va->evicted;
+		ctx->next_va->pinned = old_va->pinned;
+	}
 	/* prev and next keep their part of the pin; only the removed middle is dropped. */
-	ctx->prev_va->pinned = to_pvr_vm_gpuva(op->remap.unmap->va)->pinned;
-	ctx->next_va->pinned = ctx->prev_va->pinned;
-	if (ctx->prev_va->pinned) {
+	if (old_va->pinned) {
 		struct drm_gpuva *old = op->remap.unmap->va;
 
-		if (ctx->prev_va->evicted)
+		if (old_va->evicted)
 			ctx->unpins_need_flush = true;
 		pvr_vm_defer_unpin(ctx, old->gem.obj,
 				   old->gem.offset + (va_start - old->va.addr), va_range);
@@ -587,15 +604,20 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 	 */
 	drm_gpuva_remap(&ctx->prev_va->base, &ctx->next_va->base, &op->remap);
 
+	/*
+	 * The kept parts belong to the split mapping's BO, which is not the op's
+	 * own BO when a map overlaps another BO's mapping (an imported dma-buf
+	 * mapped over, say): link them to that mapping's vm_bo.
+	 */
 	if (op->remap.prev) {
 		pvr_gem_object_get(gem_to_pvr_gem(ctx->prev_va->base.gem.obj));
-		drm_gpuva_link(&ctx->prev_va->base, ctx->gpuvm_bo);
+		drm_gpuva_link(&ctx->prev_va->base, op->remap.unmap->va->vm_bo);
 		ctx->prev_va = NULL;
 	}
 
 	if (op->remap.next) {
 		pvr_gem_object_get(gem_to_pvr_gem(ctx->next_va->base.gem.obj));
-		drm_gpuva_link(&ctx->next_va->base, ctx->gpuvm_bo);
+		drm_gpuva_link(&ctx->next_va->base, op->remap.unmap->va->vm_bo);
 		ctx->next_va = NULL;
 	}
 
@@ -1083,8 +1105,11 @@ pvr_vm_unmap_obj_locked(struct pvr_vm_context *vm_ctx,
 	struct pvr_vm_bind_op bind_op = {0};
 	struct drm_gpuvm_exec vm_exec = {
 		.vm = &vm_ctx->gpuvm_mgr,
-		.flags = DRM_EXEC_INTERRUPTIBLE_WAIT |
-			 DRM_EXEC_IGNORE_DUPLICATES,
+		/*
+		 * Not interruptible: teardown must succeed, and a killed
+		 * task still has its signal pending when it gets here.
+		 */
+		.flags = DRM_EXEC_IGNORE_DUPLICATES,
 		.extra = {
 			.fn = pvr_vm_lock_extra,
 			.priv = &bind_op,
@@ -1750,7 +1775,8 @@ static bool pvr_vm_quiet(struct pvr_vm_context *vm, unsigned int idle_ms)
 		vm->last_retired = max(vm->last_retired, dma_fence_timestamp(fence));
 	}
 	dma_resv_iter_end(&cursor);
-	return idle && ktime_ms_delta(ktime_get(), vm->last_retired) >= idle_ms;
+	return idle && ktime_ms_delta(ktime_get(), vm->last_retired) >=
+	       max(idle_ms, vm->quiet_ms);
 }
 
 /* BO resv stabilizes its vm_bo list; all VM locks are trylocked before edits. */
@@ -1804,6 +1830,7 @@ bool pvr_vm_evict_bo(struct drm_gem_object *obj, unsigned int idle_ms,
 		/* On any partial failure keep pages and validate all cleared VAs. */
 		if (!vm_bo->evicted)
 			drm_gpuvm_bo_evict(vm_bo, true);
+		vm->evicted_at = ktime_get();
 		drm_gpuvm_bo_for_each_va(va, vm_bo) {
 			struct pvr_vm_gpuva *pva = to_pvr_vm_gpuva(va);
 
@@ -2057,6 +2084,14 @@ int pvr_vm_validate(struct pvr_vm_context *vm, struct drm_exec *exec)
 
 	lockdep_assert_held(&vm->lock);
 	if (vm->submit_restore) {
+		ktime_t now = ktime_get();
+
+		/* Wanted back this soon, the eviction was a loss: outwait twice this gap next time. */
+		if (2 * ktime_ms_delta(now, vm->evicted_at) < PVR_VM_QUIET_MAX_MS)
+			vm->quiet_ms = min(2 * ktime_ms_delta(now, vm->last_retired),
+					   PVR_VM_QUIET_MAX_MS);
+		else
+			vm->quiet_ms = 0;
 		err = drm_gpuvm_validate(&vm->gpuvm_mgr, exec);
 		if (err) {
 			atomic64_inc(&vm->pvr_dev->gem_reclaim.restore_fail);

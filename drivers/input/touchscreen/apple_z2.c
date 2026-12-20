@@ -12,6 +12,7 @@
 #include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/fixp-arith.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
@@ -93,6 +94,28 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_J172_CONTACT_SIZE        48
 #define APPLE_Z2_J172_MAX_CONTACTS        32
 #define APPLE_Z2_J172_FLOAT_FORMAT        BIT(1)
+/*
+ * iOS MultitouchSupport (MTParse_V4PrecisePathAndImage) reads Apple Pencil
+ * tip contacts from report 0x77, in the 0x76 frame layout with longer
+ * records. Byte 2 of every contact is its identity: 1-5 fingers, 6-11 palm,
+ * 12-14 edge; iOS turns neither palms nor edge contacts into touches.
+ */
+#define APPLE_Z2_PEN_REPORT_ID            0x77
+#define APPLE_Z2_PEN_MAX_CONTACTS         2
+/*
+ * A pen contact runs to 60 bytes. It holds the pen's angle from the surface
+ * normal in radians at 48, and the pen's shadow on the surface (its length
+ * there in micrometres, in sensor x and y) at 52 and 56, all as floats.
+ */
+#define APPLE_Z2_PEN_TILT_OFFSET          48
+#define APPLE_Z2_PEN_SHADOW_X_OFFSET      52
+#define APPLE_Z2_PEN_SHADOW_Y_OFFSET      56
+#define APPLE_Z2_PEN_TILT_CONTACT_SIZE    60
+#define APPLE_Z2_IDENTITY_PALM_FIRST      6
+#define APPLE_Z2_IDENTITY_EDGE_FIRST      12
+#define APPLE_Z2_IDENTITY_EDGE_LAST       14
+#define APPLE_Z2_STATE_HOVER_FIRST        1
+#define APPLE_Z2_STATE_OUT_OF_RANGE       7
 #define APPLE_Z2_REPORT_SURFACE           0xd9
 #define APPLE_Z2_SURFACE_DESCRIPTOR_SIZE  16
 #define APPLE_Z2_CMD_DEVICE_INFO         0xE2
@@ -108,6 +131,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_CONTROL_GAP_MS          250
 #define APPLE_Z2_CONTROL_RESTARTS        3
 #define APPLE_Z2_CONTROL_RETRY_MS        1000
+/* iPads: reads at the handover that must reach an empty report queue. */
+#define APPLE_Z2_HANDOVER_READS          16
 #define APPLE_Z2_CMD_SIZE                16
 #define APPLE_Z2_RAW_XFER_MAX_SIZE       64
 #define APPLE_Z2_GEN2_MIN_RESULT_SIZE    64
@@ -118,6 +143,14 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 /* ADT power-sequence delays of the iPhone 7 controllers */
 #define APPLE_Z2_IPHONE7_ON_DELAY_MS     10
 #define APPLE_Z2_IPHONE7_OFF_DELAY_MS    10
+/*
+ * Some iPhone 7 Plus replacement panels never raise the boot interrupt and
+ * answer the HBPP readiness poll only on the third try, about 130 ms after
+ * the first: poll for up to half a second. The iPhone 7 (D10, D101) runs on
+ * the same backend (apple_z2_is_iphone7_plus()), so its panels get it too.
+ */
+#define APPLE_Z2_IPHONE7_READY_POLLS     10
+#define APPLE_Z2_IPHONE7_READY_POLL_MS   50
 #define LOAD_COMMAND_INIT_PAYLOAD        0
 #define LOAD_COMMAND_SEND_BLOB           1
 #define LOAD_COMMAND_SEND_CALIBRATION    2
@@ -125,6 +158,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define LOAD_COMMAND_SET_CONFIG          4
 #define LOAD_COMMAND_RAW_XFER            5
 #define LOAD_COMMAND_SEND_CALIBRATION_V2 6
+#define LOAD_COMMAND_POLL                7
+#define APPLE_Z2_POLL_TIMEOUT_MAX_MS     60000
 #define APPLE_Z2_RAW_XFER_RX_BIT_REVERSE BIT(0)
 #define CAL_PROP_NAME                    "apple,z2-cal-blob"
 #define ORB_GAP_CAL_PROP_NAME            "apple,z2-orb-gap-cal-blob"
@@ -138,6 +173,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define PROX_CAL_PROP_NAME               "apple,z2-prox-cal-blob"
 #define PBR_CAL_PROP_NAME                "apple,z2-pbr-cal-blob"
 #define KONA_2H_CAL_PROP_NAME            "apple,z2-kona-2h-cal-blob"
+#define TTW_TOUCH_CAL_PROP_NAME          "apple,z2-ttw-touch-cal-blob"
+#define TTW_FIREFLY_CAL_PROP_NAME        "apple,z2-ttw-firefly-cal-blob"
 
 /* Classic contact reports (iPad 5), parsed like MTParse_BinaryPathOrImage. */
 #define APPLE_Z2_CLASSIC_REPORT_FIRST    0x43
@@ -151,6 +188,13 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_HBPP_ACK_BLOB           0x4bc1
 #define APPLE_Z2_HBPP_ACK_WRITE          0x4ad1
 #define APPLE_Z2_HBPP_ATTEMPTS           5
+/*
+ * The bootloader checks a packet after chip select goes up and only then
+ * loads its reply. Read earlier, the reply comes back a byte late (0x004b
+ * for 0x4bc1, 0x794a for 0x4ad1 after the 0x4879 before it) or is the
+ * previous one. 125 us was enough on an iPhone 6s Plus.
+ */
+#define APPLE_Z2_HBPP_REPLY_DELAY_US     500
 #define APPLE_Z2_N1_VERSION_REG          0x10008ffc
 #define APPLE_Z2_N1_APU_EN_REG           0x10003800
 #define APPLE_Z2_N1_CONST_CAL_REG        0x10003000
@@ -201,7 +245,10 @@ enum apple_z2_variant {
 	APPLE_Z2_VARIANT_D20,
 	APPLE_Z2_VARIANT_D201,
 	APPLE_Z2_VARIANT_D21,
-	/* iPad 8: the iPad 7's runtime on the HID-transport HBPP 0x104 bootloader */
+	/*
+	 * iPad 8 and iPad Pro 2020: the iPad 7's runtime on the HID-transport
+	 * HBPP bootloader (0x104 and 0x105)
+	 */
 	APPLE_Z2_VARIANT_J171A,
 };
 
@@ -218,6 +265,8 @@ struct apple_z2_hbpp_reg {
  * @execute_arg:	execute command argument
  * @firmware_delay_ms:	delay before the final firmware packet
  * @execute_delay_ms:	delay after execute; zero retains the 40 ms + 2 ms default
+ * @boot_hz:		most SPI clock for the bootloader's commands and packets;
+ *			zero for the device's
  * @cal_size:		size of the unit's multi-touch calibration (MtCl)
  * @cal_chunk_size:	largest calibration payload per HBPP packet
  * @control_delay_us:	delay between the two phases of a control command
@@ -244,6 +293,7 @@ struct apple_z2_n1_info {
 	u32 execute_arg;
 	unsigned int firmware_delay_ms;
 	unsigned int execute_delay_ms;
+	unsigned int boot_hz;
 	unsigned int cal_size;
 	unsigned int cal_chunk_size;
 	unsigned int control_delay_us;
@@ -276,6 +326,8 @@ struct apple_z2_n1_info {
  *			packet; 0 for no limit
  * @surface_wait_ms:	time the firmware needs after the ready interrupt
  *			before it reports its surface descriptor
+ * @keep_reported_mode:	read report 0xbf and write the firmware's value back
+ *			instead of writing the active touch mode
  */
 struct apple_z2_chip_info {
 	const char *name;
@@ -289,6 +341,7 @@ struct apple_z2_chip_info {
 	unsigned int upload_hz;	/* firmware upload clock, if above the device's */
 	unsigned int hbpp_blob_max; /* most payload bytes per HBPP data packet */
 	unsigned int surface_wait_ms;
+	bool keep_reported_mode;
 };
 
 #define APPLE_Z2_K1_MAX_PACKET_SIZE 16384
@@ -301,6 +354,7 @@ struct apple_z2 {
 	struct gpio_desc *power_ldo_gpio;
 	struct gpio_desc *display_sync_gpio;
 	struct gpio_desc *display_sync1_gpio;
+	struct gpio_desc *display_eb_gpio;
 	struct pinctrl *j172_sync_pinctrl;
 	struct pinctrl_state *j172_sync_active_state;
 	struct regulator *hv_supply;
@@ -344,6 +398,10 @@ struct apple_z2 {
 	bool stopping;
 	struct clk *clk;
 	struct input_dev *input_dev;
+	struct input_dev *pen_dev;	/* Apple Pencil, iPad float boards */
+	struct touchscreen_properties pen_props;
+	bool pen_registered;
+	bool pen_in_range;
 	struct completion boot_irq;
 	struct mutex io_lock; /* Serializes command and IRQ transfers. */
 	enum apple_z2_variant variant;
@@ -408,6 +466,11 @@ static bool apple_z2_is_k1(const struct apple_z2 *z2)
 static bool apple_z2_is_j71b(const struct apple_z2 *z2)
 {
 	return z2->variant == APPLE_Z2_VARIANT_J71B;
+}
+
+static bool apple_z2_is_j172(const struct apple_z2 *z2)
+{
+	return z2->variant == APPLE_Z2_VARIANT_J172;
 }
 
 static bool apple_z2_is_n61(const struct apple_z2 *z2)
@@ -553,6 +616,15 @@ struct apple_z2_fw_calibration {
 	__le32 provider;
 };
 
+struct apple_z2_fw_poll {
+	__le32 address;
+	__le32 mask;
+	__le32 value;
+	__le32 timeout_ms;
+	__le32 read_on_error;
+} __packed;
+static_assert(sizeof(struct apple_z2_fw_poll) == 20);
+
 enum apple_z2_calibration_provider {
 	APPLE_Z2_CAL_MULTI_TOUCH,
 	APPLE_Z2_CAL_ORB_GAP,
@@ -566,6 +638,8 @@ enum apple_z2_calibration_provider {
 	APPLE_Z2_CAL_PROX = 9,
 	APPLE_Z2_CAL_PBR,
 	APPLE_Z2_CAL_KONA_2H,
+	APPLE_Z2_CAL_TTW_TOUCH = 12,
+	APPLE_Z2_CAL_TTW_FIREFLY = 13,
 };
 
 static void apple_z2_apply_z2_delays(struct apple_z2 *z2);
@@ -586,6 +660,7 @@ static int apple_z2_j72_finish_boot(struct apple_z2 *z2);
 static void apple_z2_j72_work(struct work_struct *work);
 static void apple_z2_resume_work(struct work_struct *work);
 static void apple_z2_stop(struct apple_z2 *z2);
+static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev);
 static int apple_z2_set_surface(struct apple_z2 *z2, const u8 *descriptor);
 
 static bool apple_z2_float_to_integer(const u8 *raw, s64 *value)
@@ -671,6 +746,198 @@ static bool apple_z2_scale_iphone7_coord(s16 coordinate, s16 maximum,
 	return true;
 }
 
+/* A resting palm: libinput ignores MT_TOOL_PALM. */
+static int apple_z2_contact_tool(u8 identity)
+{
+	return identity >= APPLE_Z2_IDENTITY_PALM_FIRST &&
+	       identity < APPLE_Z2_IDENTITY_EDGE_FIRST ?
+	       MT_TOOL_PALM : MT_TOOL_FINGER;
+}
+
+/*
+ * A finger that lands on the edge of the surface is an edge contact for its
+ * first few frames (a grip stays one), then a finger. Like iOS, report no
+ * touch while it is an edge contact, and begin it once it is a finger. A palm
+ * tool would end the whole touch for libinput, which never takes back a touch
+ * that began as a palm: a swipe in from the edge would be lost. A touch that
+ * has begun stays a finger when it reaches the edge.
+ */
+static bool apple_z2_contact_held(struct input_dev *input, int slot,
+				  u8 identity)
+{
+	return identity >= APPLE_Z2_IDENTITY_EDGE_FIRST &&
+	       identity <= APPLE_Z2_IDENTITY_EDGE_LAST &&
+	       !input_mt_is_active(&input->mt->slots[slot]);
+}
+
+static void apple_z2_pen_out_of_range(struct apple_z2 *z2)
+{
+	if (!z2->pen_in_range)
+		return;
+	z2->pen_in_range = false;
+	input_report_key(z2->pen_dev, BTN_TOUCH, 0);
+	input_report_key(z2->pen_dev, BTN_TOOL_PEN, 0);
+	input_sync(z2->pen_dev);
+}
+
+/* atan(2^-i) in degrees, in 1/65536 degree, for the CORDIC steps below */
+static const u32 apple_z2_atan_table[] = {
+	2949120, 1740967, 919879, 466945, 234379, 117304, 58666, 29335,
+	14668, 7334, 3667, 1833, 917, 458, 229, 115,
+};
+
+/* atan2(y, x) in whole degrees, for x >= 0, by CORDIC vectoring */
+static int apple_z2_atan2_degrees(s64 y, s64 x)
+{
+	s64 angle = 0, next;
+	unsigned int i;
+
+	/* Vectoring cannot place y = 0 when x is 0 too (a pen lying flat). */
+	if (!y)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(apple_z2_atan_table); i++) {
+		if (y > 0) {
+			next = x + (y >> i);
+			y -= x >> i;
+			angle += apple_z2_atan_table[i];
+		} else {
+			next = x - (y >> i);
+			y += x >> i;
+			angle -= apple_z2_atan_table[i];
+		}
+		x = next;
+	}
+
+	return angle >= 0 ? (angle + BIT(15)) >> 16 :
+			    -((-angle + BIT(15)) >> 16);
+}
+
+/*
+ * The tilt as the input layer takes it (Wacom's convention): the pen's angle
+ * from the normal in the x-z and the y-z planes, in degrees, positive when
+ * the top leans to the right and toward the user. The contact gives the
+ * angle from the normal and, through the shadow, its direction.
+ */
+static void apple_z2_report_pen_tilt(struct apple_z2 *z2, const u8 *contact)
+{
+	u32 bits = get_unaligned_le32(contact + APPLE_Z2_PEN_TILT_OFFSET);
+	s64 angle, shadow_x, shadow_y, sine, cosine;
+	int tilt_x = 0, tilt_y = 0;
+	unsigned int decidegrees;
+	u32 shadow;
+	u8 raw[4];
+
+	/* Scale the angle by 2^16 through its exponent, before the rounding. */
+	if (((bits >> 23) & 0xff) && ((bits >> 23) & 0xff) < 0xff - 16)
+		bits += 16 << 23;
+	put_unaligned_le32(bits, raw);
+	if (!apple_z2_float_to_integer(raw, &angle) ||
+	    !apple_z2_float_to_integer(contact + APPLE_Z2_PEN_SHADOW_X_OFFSET,
+				       &shadow_x) ||
+	    !apple_z2_float_to_integer(contact + APPLE_Z2_PEN_SHADOW_Y_OFFSET,
+				       &shadow_y))
+		return;
+
+	/* 2^16 radians over pi * 2^16, in tenths of a degree, 0 to 90 degrees */
+	decidegrees = clamp_val(div_s64(angle * 1800 + 102944, 205887), 0, 900);
+	shadow = int_sqrt64(shadow_x * shadow_x + shadow_y * shadow_y);
+	if (shadow) {
+		sine = fixp_sin32_rad(decidegrees, 3600);
+		cosine = fixp_cos32_rad(decidegrees, 3600);
+		tilt_x = apple_z2_atan2_degrees(div_s64(sine * shadow_x, shadow),
+						cosine);
+		/* Sensor y grows away from the user. */
+		tilt_y = -apple_z2_atan2_degrees(div_s64(sine * shadow_y, shadow),
+						 cosine);
+	}
+
+	if (z2->pen_props.invert_x)
+		tilt_x = -tilt_x;
+	if (z2->pen_props.invert_y)
+		tilt_y = -tilt_y;
+	if (z2->pen_props.swap_x_y)
+		swap(tilt_x, tilt_y);
+	input_report_abs(z2->pen_dev, ABS_TILT_X, tilt_x);
+	input_report_abs(z2->pen_dev, ABS_TILT_Y, tilt_y);
+}
+
+/*
+ * Report 0x77: Apple Pencil contacts in the 0x76 frame layout, up to two
+ * records whose length is the contact bytes over the count. iOS takes the
+ * pen as in range from hover (state 1) to linger (6) and touching in make
+ * (3) and touch (4). The controller reports no tip force: the Pencil sends
+ * it over Bluetooth.
+ */
+static void apple_z2_parse_pen(struct apple_z2 *z2, const u8 *msg,
+			       size_t msg_len)
+{
+	unsigned int offset, bytes, count, stride, i, x, y;
+	const u8 *contact = NULL;
+
+	if (!z2->pen_registered || msg_len < APPLE_Z2_J172_HEADER_SIZE)
+		return;
+
+	offset = msg[2] + msg[14];
+	bytes = get_unaligned_le16(msg + 16);
+	count = msg[22];
+	stride = count ? bytes / count : 0;
+	if (msg[2] < APPLE_Z2_J172_HEADER_SIZE ||
+	    !(get_unaligned_le16(msg + 12) & APPLE_Z2_J172_FLOAT_FORMAT) ||
+	    count > APPLE_Z2_PEN_MAX_CONTACTS || offset > msg_len ||
+	    bytes > msg_len - offset ||
+	    (count && (bytes % count || stride < APPLE_Z2_J172_CONTACT_SIZE))) {
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "invalid pen report len=%zu header=%u contacts=%u bytes=%u\n",
+				     msg_len, msg[2], count, bytes);
+		return;
+	}
+	if (count && !z2->surface_descriptor_valid)
+		return;
+
+	for (i = 0; i < count; i++) {
+		const u8 *c = msg + offset + i * stride;
+
+		if (c[1] >= APPLE_Z2_STATE_HOVER_FIRST &&
+		    c[1] < APPLE_Z2_STATE_OUT_OF_RANGE) {
+			contact = c;
+			break;
+		}
+	}
+
+	if (!contact ||
+	    !apple_z2_scale_j172_coord(contact + 4, z2->sensor_max_x,
+				       z2->sensor_min_x, z2->props.max_x, &x) ||
+	    !apple_z2_scale_j172_coord(contact + 8, z2->sensor_max_y,
+				       z2->sensor_min_y, z2->props.max_y, &y)) {
+		apple_z2_pen_out_of_range(z2);
+		return;
+	}
+
+	z2->pen_in_range = true;
+	touchscreen_report_pos(z2->pen_dev, &z2->pen_props, x,
+			       z2->props.max_y - y, false);
+	if (stride >= APPLE_Z2_PEN_TILT_CONTACT_SIZE)
+		apple_z2_report_pen_tilt(z2, contact);
+	input_report_key(z2->pen_dev, BTN_TOOL_PEN, 1);
+	input_report_key(z2->pen_dev, BTN_TOUCH,
+			 contact[1] == APPLE_Z2_TOUCH_STARTED ||
+			 contact[1] == APPLE_Z2_TOUCH_MOVED);
+	input_sync(z2->pen_dev);
+}
+
+/* Report 0x77 is the Pencil; which interface carries it is not yet known. */
+static bool apple_z2_report_pen(struct apple_z2 *z2, u8 interface,
+				const u8 *report, size_t report_len)
+{
+	if (!report_len || report[0] != APPLE_Z2_PEN_REPORT_ID)
+		return false;
+	dev_info_once(&z2->spidev->dev, "pen report on interface %#x\n",
+		      interface);
+	apple_z2_parse_pen(z2, report, report_len);
+	return true;
+}
+
 static void apple_z2_parse_j172_touches(struct apple_z2 *z2,
 					const u8 *msg, size_t msg_len)
 {
@@ -742,10 +1009,13 @@ static void apple_z2_parse_j172_touches(struct apple_z2 *z2,
 			continue;
 		}
 
-		active = contact[1] == APPLE_Z2_TOUCH_STARTED ||
-			 contact[1] == APPLE_Z2_TOUCH_MOVED;
+		active = (contact[1] == APPLE_Z2_TOUCH_STARTED ||
+			  contact[1] == APPLE_Z2_TOUCH_MOVED) &&
+			 !apple_z2_contact_held(z2->input_dev, slot, contact[2]);
 		input_mt_slot(z2->input_dev, slot);
-		if (!input_mt_report_slot_state(z2->input_dev, MT_TOOL_FINGER, active))
+		if (!input_mt_report_slot_state(z2->input_dev,
+						apple_z2_contact_tool(contact[2]),
+						active))
 			continue;
 
 		if (!apple_z2_is_k1(z2) &&
@@ -1000,7 +1270,9 @@ static void apple_z2_dispatch_frame(struct apple_z2 *z2, const u8 *payload,
 			if (report_len > payload_len - 4)
 				goto malformed;
 			report = payload + 4;
-			if ((payload[1] & APPLE_Z2_INTERFACE_GRAPE) && report_len &&
+			if (!apple_z2_report_pen(z2, payload[1], report,
+						 report_len) &&
+			    (payload[1] & APPLE_Z2_INTERFACE_GRAPE) && report_len &&
 			    report[0] == APPLE_Z2_HID_REPORT_ID)
 				apple_z2_parse_touches(z2, report, report_len);
 			payload += 4 + report_len;
@@ -1025,10 +1297,13 @@ malformed:
 		return;
 	}
 
+	report = payload + 4;
+	if (apple_z2_report_pen(z2, payload[1], report, report_len))
+		return;
+
 	if (!(payload[1] & APPLE_Z2_INTERFACE_GRAPE) || !report_len)
 		return;
 
-	report = payload + 4;
 	if (report[0] != APPLE_Z2_HID_REPORT_ID)
 		return;
 
@@ -1067,7 +1342,7 @@ static bool apple_z2_gen2_packet_valid(const u8 *buf, size_t buf_len,
  * The iPad 8's result length (iOS deviceGetResultLength, Round To Bytes 1):
  * an E1 reply with a valid checksum, the pending byte count at 1, and a
  * transfer of exactly that count and the five header bytes. Zero pending is
- * a valid idle reply.
+ * a valid idle reply, and its data phase is the five header bytes alone.
  */
 static int apple_z2_j171a_result_length(struct apple_z2 *z2, size_t *wire_len)
 {
@@ -1081,8 +1356,6 @@ static int apple_z2_j171a_result_length(struct apple_z2 *z2, size_t *wire_len)
 	if (!apple_z2_z2_checksum_valid(reply, APPLE_Z2_CMD_SIZE))
 		return -EBADMSG;
 	pending = get_unaligned_le16(reply + 1);
-	if (!pending)
-		return 0;
 	total = (size_t)pending + 5;
 	if (total > z2->max_packet_size || total > z2->rx_buf_size)
 		return -EMSGSIZE;
@@ -1120,13 +1393,12 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 			return error;
 	} while (--queries);
 
-	if (!pkt_len) {
-		/* iOS accepts an idle reply and moves on to the other tag. */
-		z2->runtime_queue_empty = true;
-		z2->index_parity = !z2->index_parity;
-		return 0;
-	}
-
+	/*
+	 * An idle reply opens a data phase too. Without it the controller
+	 * takes the next length request as that data phase, and stays a
+	 * transfer ahead: it answers the requests after it with zeros or
+	 * with the frame itself, and touch is dead until the next boot.
+	 */
 	memset(z2->rx_buf, 0xa5, pkt_len);
 	xfer.tx_buf = z2->rx_buf;
 	xfer.rx_buf = z2->rx_buf;
@@ -1134,6 +1406,13 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 	error = apple_z2_spi_transfer(z2, &xfer, 1);
 	if (error)
 		return error;
+
+	if (pkt_len == 5) {
+		/* iOS accepts an idle reply and moves on to the other tag. */
+		z2->runtime_queue_empty = true;
+		z2->index_parity = !z2->index_parity;
+		return 0;
+	}
 
 	if (!apple_z2_gen2_packet_valid(z2->rx_buf, pkt_len, counter, true,
 					true))
@@ -1234,7 +1513,7 @@ static int apple_z2_k1_short_xfer(struct apple_z2 *z2, u8 *buffer, size_t length
 	return spi_sync_transfer(z2->spidev, chunks, count);
 }
 
-/* Only the K1 float-contact report envelope reaches Linux input. */
+/* Only the K1 float-contact and pen reports reach Linux input. */
 static void apple_z2_k1_report_input(struct apple_z2 *z2, const u8 *wire)
 {
 	size_t length = get_unaligned_le16(wire + 2) - 2;
@@ -1243,11 +1522,14 @@ static void apple_z2_k1_report_input(struct apple_z2 *z2, const u8 *wire)
 	size_t report_len;
 
 	if (!z2->k1_input_registered || length < 4 ||
-	    payload[0] != APPLE_Z2_FRAME_INPUT_REPORT ||
-	    !(payload[1] & APPLE_Z2_INTERFACE_GRAPE))
+	    payload[0] != APPLE_Z2_FRAME_INPUT_REPORT)
 		return;
 	report_len = get_unaligned_le16(payload + 2);
-	if (report_len < APPLE_Z2_J172_HEADER_SIZE || report_len != length - 4 ||
+	if (report_len != length - 4 ||
+	    apple_z2_report_pen(z2, payload[1], report, report_len))
+		return;
+	if (!(payload[1] & APPLE_Z2_INTERFACE_GRAPE) ||
+	    report_len < APPLE_Z2_J172_HEADER_SIZE ||
 	    report[0] != APPLE_Z2_HID_REPORT_ID || report[3] != 4)
 		return;
 	apple_z2_parse_j172_touches(z2, report, report_len);
@@ -1376,6 +1658,16 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 	}
 
 	payload_len = get_unaligned_le16(z2->rx_buf + 1);
+	/*
+	 * iPad 7: a header without a length announces nothing. The iPad 6 and
+	 * 8 paths clock no data phase after it. One clocked here anyway could
+	 * only be refused as a frame, and may leave the controller a transfer
+	 * out of step with the driver.
+	 */
+	if (apple_z2_is_j172(z2) && !payload_len) {
+		z2->runtime_queue_empty = true;
+		return 0;
+	}
 data_phase:
 	if (apple_z2_uses_gen1_data(z2) && !payload_len) {
 		z2->runtime_queue_empty = true;
@@ -1970,6 +2262,8 @@ static int apple_z2_set_surface(struct apple_z2 *z2, const u8 *descriptor)
 	unsigned int y_pixels;
 	unsigned int x_res;
 	unsigned int y_res;
+	u32 x_size;
+	u32 y_size;
 	s16 max_x;
 	s16 min_x;
 	s16 max_y;
@@ -1996,14 +2290,22 @@ static int apple_z2_set_surface(struct apple_z2 *z2, const u8 *descriptor)
 		   input_abs_get_min(z2->input_dev, ABS_MT_POSITION_X) + 1;
 	y_pixels = input_abs_get_max(z2->input_dev, ABS_MT_POSITION_Y) -
 		   input_abs_get_min(z2->input_dev, ABS_MT_POSITION_Y) + 1;
-	x_res = max(DIV_ROUND_CLOSEST(x_pixels * 100, width), 1U);
-	y_res = max(DIV_ROUND_CLOSEST(y_pixels * 100, height), 1U);
+	/* With the axes swapped, the input's x runs along the sensor's height. */
+	x_size = z2->props.swap_x_y ? height : width;
+	y_size = z2->props.swap_x_y ? width : height;
+	x_res = max(DIV_ROUND_CLOSEST(x_pixels * 100, x_size), 1U);
+	y_res = max(DIV_ROUND_CLOSEST(y_pixels * 100, y_size), 1U);
 	input_abs_set_res(z2->input_dev, ABS_MT_POSITION_X, x_res);
 	input_abs_set_res(z2->input_dev, ABS_MT_POSITION_Y, y_res);
 	if (test_bit(ABS_X, z2->input_dev->absbit))
 		input_abs_set_res(z2->input_dev, ABS_X, x_res);
 	if (test_bit(ABS_Y, z2->input_dev->absbit))
 		input_abs_set_res(z2->input_dev, ABS_Y, y_res);
+	/* The pen shares the surface; libinput ignores a pen without resolution. */
+	if (z2->pen_dev) {
+		input_abs_set_res(z2->pen_dev, ABS_X, x_res);
+		input_abs_set_res(z2->pen_dev, ABS_Y, y_res);
+	}
 
 	dev_dbg(&z2->spidev->dev,
 		"surface %ux%u, bounds x=%d..%d y=%d..%d, resolution %ux%u units/mm\n",
@@ -2465,8 +2767,14 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 		return error;
 	if (status || len != sizeof(repbf))
 		return -EPROTO;
-	/* The iPad 8 writes back the mode its firmware reports. */
-	if (apple_z2_is_j171a(z2)) {
+	/*
+	 * The iPad 8 writes back the mode its firmware reports. On J320
+	 * (K1F18,4), the firmware boots with tap-to-wake standby mode
+	 * (9d 31 09 00, bit 12 set), so writing back the reported mode
+	 * leaves scanning parked in standby; write the active touch mode
+	 * (9d 81 09 00) as on J172.
+	 */
+	if (z2->info->keep_reported_mode) {
 		error = apple_z2_read_report_locked(z2, 0xbf, len, "bf-read");
 		if (error)
 			return error;
@@ -2481,8 +2789,17 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 						 "af");
 	if (error)
 		return error;
-	if (status != 2 || len)
+	/*
+	 * J172 and J171a report 0xaf as unsupported (status 2, length 0),
+	 * while J320 (K1F18,4) exposes a 38-byte readable report.
+	 */
+	if (apple_z2_is_j171a(z2) && !status && len && len <= 512) {
+		error = apple_z2_read_report_locked(z2, 0xaf, len, "af-read");
+		if (error)
+			return error;
+	} else if (status != 2 || len) {
 		return -EPROTO;
+	}
 
 	dev_dbg(&z2->spidev->dev, "J172 report initialization complete\n");
 	return apple_z2_advance_protocol(z2, APPLE_Z2_STATE_RUNTIME,
@@ -2597,6 +2914,7 @@ static void apple_z2_release_contacts(struct apple_z2 *z2)
 	}
 	input_mt_sync_frame(z2->input_dev);
 	input_sync(z2->input_dev);
+	apple_z2_pen_out_of_range(z2);
 }
 
 /*
@@ -3012,6 +3330,16 @@ static int apple_z2_j172_sync_claim_gpios(struct apple_z2 *z2)
 		}
 	}
 
+	if (!z2->display_eb_gpio) {
+		z2->display_eb_gpio =
+			devm_gpiod_get_optional(dev, "display-eb", flags);
+		if (IS_ERR(z2->display_eb_gpio)) {
+			error = PTR_ERR(z2->display_eb_gpio);
+			z2->display_eb_gpio = NULL;
+			return error;
+		}
+	}
+
 	if (!z2->display_sync_gpio || !z2->display_sync1_gpio)
 		return -ENODEV;
 
@@ -3041,6 +3369,12 @@ static int apple_z2_j172_sync_set_inactive(struct apple_z2 *z2)
 	if (error)
 		return error;
 
+	if (z2->display_eb_gpio) {
+		error = gpiod_direction_input(z2->display_eb_gpio);
+		if (error)
+			return error;
+	}
+
 	dev_dbg(&z2->spidev->dev, "display-sync pins inactive\n");
 	return 0;
 }
@@ -3054,6 +3388,10 @@ static int apple_z2_j172_sync_set_active(struct apple_z2 *z2)
 	if (error)
 		return error;
 
+	if (z2->display_eb_gpio) {
+		devm_gpiod_put(dev, z2->display_eb_gpio);
+		z2->display_eb_gpio = NULL;
+	}
 	devm_gpiod_put(dev, z2->display_sync1_gpio);
 	z2->display_sync1_gpio = NULL;
 	devm_gpiod_put(dev, z2->display_sync_gpio);
@@ -3220,6 +3558,7 @@ static void apple_z2_platform_power_off(struct apple_z2 *z2)
 				 "failed to set display-sync inactive: %d\n",
 				 error);
 	} else {
+		apple_z2_set_gpio(z2->display_eb_gpio, 0);
 		apple_z2_set_gpio(z2->display_sync1_gpio, 0);
 		apple_z2_set_gpio(z2->display_sync_gpio, 0);
 	}
@@ -3294,6 +3633,7 @@ static int apple_z2_j171a_power_on(struct apple_z2 *z2)
 			return dev_err_probe(&z2->spidev->dev, error,
 					     "analog supply enable failed\n");
 		z2->ana_enabled = true;
+		usleep_range(10000, 11000);
 	}
 	if (!z2->core_enabled) {
 		error = regulator_enable(z2->core_supply);
@@ -3624,6 +3964,10 @@ static const char *apple_z2_calibration_property(u32 provider)
 		return PBR_CAL_PROP_NAME;
 	case APPLE_Z2_CAL_KONA_2H:
 		return KONA_2H_CAL_PROP_NAME;
+	case APPLE_Z2_CAL_TTW_TOUCH:
+		return TTW_TOUCH_CAL_PROP_NAME;
+	case APPLE_Z2_CAL_TTW_FIREFLY:
+		return TTW_FIREFLY_CAL_PROP_NAME;
 	default:
 		return NULL;
 	}
@@ -3840,6 +4184,13 @@ static u16 apple_z2_hbpp_sum(const u8 *p, size_t len)
 	return sum;
 }
 
+/* The N1 bootloader's transfers run at most at its boot clock. */
+static void apple_z2_hbpp_speed(struct apple_z2 *z2, struct spi_transfer *xfer)
+{
+	if (apple_z2_uses_n1(z2) && z2->info->n1->boot_hz)
+		xfer->speed_hz = z2->info->n1->boot_hz;
+}
+
 /* Full-duplex transfer of the first @len bytes of tx_buf into rx_buf. */
 static int apple_z2_hbpp_xfer(struct apple_z2 *z2, unsigned int len)
 {
@@ -3850,8 +4201,17 @@ static int apple_z2_hbpp_xfer(struct apple_z2 *z2, unsigned int len)
 		.bits_per_word = 8,
 	};
 
+	apple_z2_hbpp_speed(z2, &xfer);
 	memset(z2->rx_buf, 0, len);
 	return apple_z2_spi_transfer(z2, &xfer, 1);
+}
+
+/* Give the N1 bootloader time to load the reply to the previous transfer. */
+static void apple_z2_hbpp_reply_wait(struct apple_z2 *z2)
+{
+	if (apple_z2_uses_n1(z2))
+		usleep_range(APPLE_Z2_HBPP_REPLY_DELAY_US,
+			     APPLE_Z2_HBPP_REPLY_DELAY_US + 100);
 }
 
 /* ATN_ACK (iOS 0xfffffff005ea23c0): 1a a1, the reply is a BE16 status. */
@@ -3859,6 +4219,7 @@ static int apple_z2_hbpp_ack(struct apple_z2 *z2, u16 *reply)
 {
 	int error;
 
+	apple_z2_hbpp_reply_wait(z2);
 	z2->tx_buf[0] = 0x1a;
 	z2->tx_buf[1] = 0xa1;
 	error = apple_z2_hbpp_xfer(z2, 2);
@@ -3916,6 +4277,7 @@ static int apple_z2_hbpp_read_reg(struct apple_z2 *z2, u32 addr, u32 *value)
 	if (error)
 		return error;
 
+	apple_z2_hbpp_reply_wait(z2);
 	memcpy(z2->tx_buf, result, sizeof(result));
 	error = apple_z2_hbpp_xfer(z2, sizeof(result));
 	if (!error && apple_z2_is_j72(z2) &&
@@ -3972,6 +4334,8 @@ static int apple_z2_hbpp_send(struct apple_z2 *z2, const u8 *data, size_t len)
 	unsigned int i;
 	u16 reply = 0;
 	int error = 0;
+
+	apple_z2_hbpp_speed(z2, &xfer);
 
 	for (i = 0; i < (apple_z2_is_j72(z2) ? 1 : APPLE_Z2_HBPP_ATTEMPTS); i++) {
 		if (i)
@@ -4325,6 +4689,12 @@ retry:
 
 	if (apple_z2_uses_hbpp14(z2) && init) {
 		ready = z2->rx_buf[0] == 0x1f && z2->rx_buf[1] == 0x01;
+		if (!ready && apple_z2_is_iphone7_plus(z2) &&
+		    attempt < APPLE_Z2_IPHONE7_READY_POLLS) {
+			msleep(APPLE_Z2_IPHONE7_READY_POLL_MS);
+			memset(z2->rx_buf, 0, size);
+			goto retry;
+		}
 		if (!ready)
 			return dev_err_probe(&z2->spidev->dev, -EPROTO,
 					     "touch controller not ready\n");
@@ -4756,6 +5126,75 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 					return error;
 			}
 			break;
+		case LOAD_COMMAND_POLL: {
+			struct apple_z2_fw_poll poll;
+			u32 mask, expected, read_on_error, val = 0;
+			unsigned long deadline;
+
+			if (apple_z2_is_n61(z2))
+				return -EINVAL;
+			if (size != sizeof(poll) || size > fw->size - fw_idx)
+				return -EINVAL;
+
+			memcpy(&poll, fw->data + fw_idx, sizeof(poll));
+			fw_idx += size;
+
+			address = le32_to_cpu(poll.address);
+			mask = le32_to_cpu(poll.mask);
+			expected = le32_to_cpu(poll.value);
+			timeout_ms = le32_to_cpu(poll.timeout_ms);
+			read_on_error = le32_to_cpu(poll.read_on_error);
+
+			if ((expected & ~mask) ||
+			    timeout_ms > APPLE_Z2_POLL_TIMEOUT_MAX_MS)
+				return -EINVAL;
+
+			if (!mask && !expected) {
+				error = apple_z2_hbpp_read_reg(z2, address,
+							       &val);
+				if (error)
+					return error;
+				break;
+			}
+
+			deadline = jiffies + msecs_to_jiffies(timeout_ms);
+			for (;;) {
+				error = apple_z2_hbpp_read_reg(z2, address,
+							       &val);
+				if (error)
+					return error;
+				if ((val & mask) == expected)
+					break;
+				if (time_after_eq(jiffies, deadline)) {
+					if (read_on_error) {
+						u32 err_val = 0;
+
+						if (!apple_z2_hbpp_read_reg(z2,
+									    read_on_error,
+									    &err_val))
+							dev_err(&z2->spidev->dev,
+								"HBPP poll %#x timed out (val=%#x mask=%#x expected=%#x err[%#x]=%#x)\n",
+								address, val,
+								mask, expected,
+								read_on_error,
+								err_val);
+						else
+							dev_err(&z2->spidev->dev,
+								"HBPP poll %#x timed out (val=%#x mask=%#x expected=%#x)\n",
+								address, val,
+								mask, expected);
+					} else {
+						dev_err(&z2->spidev->dev,
+							"HBPP poll %#x timed out (val=%#x mask=%#x expected=%#x)\n",
+							address, val, mask,
+							expected);
+					}
+					return -ETIMEDOUT;
+				}
+				usleep_range(1000, 2000);
+			}
+			break;
+		}
 		default:
 			return -EINVAL;
 		}
@@ -4777,6 +5216,12 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 			if (error)
 				return error;
 			z2->k1_input_registered = true;
+		}
+		if (!z2->pen_registered) {
+			error = input_register_device(z2->pen_dev);
+			if (error)
+				return error;
+			z2->pen_registered = true;
 		}
 		mutex_lock(&z2->io_lock);
 		/* Stopped while this boot ran (suspend, unbind): stay off. */
@@ -4826,7 +5271,13 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		    (!z2->runtime_frame_valid ||
 		     z2->rx_buf[5] != APPLE_Z2_D11_STATUS_REPORT))
 			error = -EPROTO;
-		if (!error && apple_z2_is_d11(z2))
+		/*
+		 * Some iPhone 7 (D101) panels emit the same 0x50 startup status
+		 * report as D11 and stay silent until report E2 is enabled.
+		 */
+		if (!error && (apple_z2_is_d11(z2) ||
+			       (z2->runtime_frame_valid &&
+				z2->rx_buf[5] == APPLE_Z2_D11_STATUS_REPORT)))
 			error = apple_z2_enable_d11_reports_locked(z2);
 		mutex_unlock(&z2->io_lock);
 		return error;
@@ -4865,22 +5316,42 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 	 * another header, and after the wake the controller stopped
 	 * interrupting for good. The iPad 7 shows the same dead touch after
 	 * resume, and the iPad 8 shares its boot sequence. Masked, the touches
-	 * wait in the controller instead; an edge seen meanwhile is replayed
-	 * when the interrupt is enabled.
+	 * wait in the controller instead and are read at the handover below.
 	 * The J71b takes the wake command at once; the J172 sequence waits.
 	 */
 	if (!apple_z2_is_j71b(z2))
 		msleep(2260);
 	mutex_lock(&z2->io_lock);
 	error = apple_z2_j172_init_writes_locked(z2);
-	if (!error && apple_z2_is_j171a(z2)) {
+	if (!error && (apple_z2_is_j171a(z2) || apple_z2_is_j172(z2))) {
+		unsigned int i;
+
 		/*
-		 * Control replies can still be queued at the handoff, and an
-		 * edge during setup was taken as a boot interrupt: read once.
+		 * Touches during the boot leave reports queued, and the
+		 * controller holds its falling-edge interrupt line low until
+		 * the queue is read empty. Their edges came while the pin was
+		 * masked, and a masked Apple GPIO latches no edge, so enabling
+		 * the interrupt with the line already low gives no interrupt
+		 * at all: touch stays dead until the controller is booted
+		 * again. Arm the interrupt first, then read until the
+		 * controller reports an empty queue. The line goes high, and
+		 * any report queued after that is a new edge on an armed pin.
+		 * The interrupt thread waits for io_lock meanwhile.
 		 */
 		z2->runtime_resync = true;
 		z2->booted = true;
-		error = apple_z2_read_packet(z2);
+		if (z2->upload_irq_masked) {
+			z2->upload_irq_masked = false;
+			apple_z2_irq_on(z2);
+		}
+		for (i = 0; i < APPLE_Z2_HANDOVER_READS; i++) {
+			error = apple_z2_read_packet(z2);
+			if (error || z2->runtime_queue_empty)
+				break;
+		}
+		if (!error && !z2->runtime_queue_empty)
+			dev_warn(&z2->spidev->dev,
+				 "report queue not empty after %u reads\n", i);
 	}
 	if (!error && z2->upload_irq_masked) {
 		z2->upload_irq_masked = false;
@@ -4933,7 +5404,8 @@ static int apple_z2_apply_initial_config(struct apple_z2 *z2)
 		if (load_cmd != LOAD_COMMAND_INIT_PAYLOAD &&
 		    load_cmd != LOAD_COMMAND_SEND_BLOB &&
 		    load_cmd != LOAD_COMMAND_RAW_XFER &&
-		    load_cmd != LOAD_COMMAND_WAIT_IRQ)
+		    load_cmd != LOAD_COMMAND_WAIT_IRQ &&
+		    load_cmd != LOAD_COMMAND_POLL)
 			return -EINVAL;
 
 		fw_idx = round_up(fw_idx + size, 4);
@@ -5129,12 +5601,20 @@ static int apple_z2_boot(struct apple_z2 *z2)
 	if (error)
 		goto err_stop;
 
-	/* The iPad 8's bootloader may not interrupt; HBPP readiness decides. */
+	/*
+	 * The iPad 8's bootloader may not interrupt, nor may the controller of
+	 * some iPhone 7 and 7 Plus replacement panels; HBPP readiness decides.
+	 */
 	if (!wait_for_completion_timeout(&z2->boot_irq,
 					 msecs_to_jiffies(z2->boot_timeout_ms)) &&
 	    !apple_z2_is_j171a(z2)) {
-		error = -ETIMEDOUT;
-		goto err_stop;
+		if (apple_z2_is_iphone7_plus(z2)) {
+			dev_info(&z2->spidev->dev,
+				 "no boot interrupt, polling the bootloader\n");
+		} else {
+			error = -ETIMEDOUT;
+			goto err_stop;
+		}
 	}
 	if (apple_z2_uses_hbpp14(z2)) {
 		error = apple_z2_advance_protocol(z2,
@@ -5921,7 +6401,11 @@ static const struct apple_z2_chip_info apple_z2_j72_info = {
 	.n1 = &apple_z2_j72_n1,
 };
 
-/* iPod touch 6 (N102), AppleMultitouchN1SPI personality C1F58,1. */
+/*
+ * iPod touch 6 (N102), AppleMultitouchN1SPI personality C1F58,1, and the
+ * A9 iPhones' C1F5x. An iPhone 6s Plus took its boot at 2 MHz with the
+ * reply delay; at 1 or 2 MHz without that delay it failed as at 8 MHz.
+ */
 static const struct apple_z2_hbpp_reg apple_z2_n102_calib_regs[] = {
 	{ 0x10003060, 6099 },	/* fll-mval */
 	{ 0x1000305c, 2 },	/* ref-clk-div */
@@ -5935,6 +6419,7 @@ static const struct apple_z2_n1_info apple_z2_n102_n1 = {
 	.num_calib_regs = ARRAY_SIZE(apple_z2_n102_calib_regs),
 	.execute_addr = 0x10003400,
 	.execute_arg = 0x100,
+	.boot_hz = 2000000,
 	.cal_size = 0x400,
 	.cal_chunk_size = 0x3f0,
 	.control_delay_us = 25,
@@ -6047,6 +6532,24 @@ static const struct apple_z2_chip_info apple_z2_j171a_info = {
 	 * 500 ms "Normal Boot" time before it talks to it.
 	 */
 	.surface_wait_ms = 600,
+	.keep_reported_mode = true,
+};
+
+/*
+ * iPad Pro (11-inch, 2nd generation), J417 and J418, and (12.9-inch, 4th
+ * generation), J420 and J421: one K1 controller behind the iPad 8's
+ * HID-transport, the same ADT multi-touch node on all four boards but for
+ * the personality (K1F19,7 on the 11-inch, K1F18,5 on the 12.9-inch). Their
+ * firmware's configuration matches the iPad 8's (Z2 protocol, SPI mode 3,
+ * 41 ns clock period, 10 us chip-select postamble, results rounded to one
+ * byte, 500 ms normal boot); only its bootloader is HBPP 0x105, which the
+ * firmware file carries.
+ */
+static const struct apple_z2_chip_info apple_z2_j417_info = {
+	.name = "iPad Pro (2020) Touchscreen",
+	.variant = APPLE_Z2_VARIANT_J171A,
+	.hbpp_blob_max = 0x3f0,
+	.surface_wait_ms = 600,
 };
 
 static const struct apple_z2_chip_info apple_z2_d11_info = {
@@ -6148,6 +6651,17 @@ static const struct apple_z2_chip_info apple_z2_n56_info = {
 	.cs_hold_us = 1000,
 	.cs_inactive_us = 1000,
 };
+
+/* J171a/J320 supplies stay on across boots; drop them on probe error or unbind. */
+static void apple_z2_j171a_disable_supplies(struct apple_z2 *z2)
+{
+	if (!apple_z2_is_j171a(z2))
+		return;
+	if (z2->core_enabled && !regulator_disable(z2->core_supply))
+		z2->core_enabled = false;
+	if (z2->ana_enabled && !regulator_disable(z2->ana_supply))
+		z2->ana_enabled = false;
+}
 
 static int apple_z2_probe(struct spi_device *spi)
 {
@@ -6353,6 +6867,13 @@ static int apple_z2_probe(struct spi_device *spi)
 	if (IS_ERR(z2->display_sync1_gpio))
 		return dev_err_probe(dev, PTR_ERR(z2->display_sync1_gpio),
 				     "unable to get display-sync1 GPIO\n");
+	z2->display_eb_gpio =
+		devm_gpiod_get_optional(dev, "display-eb",
+					apple_z2_is_j171a(z2) ? GPIOD_IN :
+								GPIOD_OUT_LOW);
+	if (IS_ERR(z2->display_eb_gpio))
+		return dev_err_probe(dev, PTR_ERR(z2->display_eb_gpio),
+				     "unable to get display-eb GPIO\n");
 
 	if (apple_z2_is_n61(z2) || apple_z2_is_j72(z2) || apple_z2_is_k1(z2) ||
 	    apple_z2_is_j171a(z2))
@@ -6434,6 +6955,9 @@ static int apple_z2_probe(struct spi_device *spi)
 		touchscreen_parse_properties(z2->input_dev, true, &z2->props);
 		if (!z2->props.max_x || !z2->props.max_y)
 			return -EINVAL;
+		error = apple_z2_alloc_pen(z2, dev);
+		if (error)
+			return error;
 		error = input_mt_init_slots(z2->input_dev, APPLE_Z2_J172_MAX_CONTACTS,
 					    INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
 		if (error)
@@ -6484,6 +7008,9 @@ static int apple_z2_probe(struct spi_device *spi)
 
 	if (apple_z2_uses_ipad_protocol(z2)) {
 		slots = APPLE_Z2_J172_MAX_CONTACTS;
+		error = apple_z2_alloc_pen(z2, dev);
+		if (error)
+			return error;
 	} else if (apple_z2_uses_n1(z2)) {
 		slots = apple_z2_is_j72(z2) ? APPLE_Z2_J72_MAX_CONTACTS :
 			APPLE_Z2_CLASSIC_MAX_CONTACTS;
@@ -6505,7 +7032,62 @@ static int apple_z2_probe(struct spi_device *spi)
 				     "unable to register input device\n");
 
 	usleep_range(5000, 10000);
-	return apple_z2_boot(z2);
+	error = apple_z2_boot(z2);
+	if (error) {
+		apple_z2_j171a_disable_supplies(z2);
+		return error;
+	}
+
+	/*
+	 * The pen takes its resolution from the surface the boot read, and
+	 * libinput looks at a tablet only once, when it appears: register it
+	 * now, as the K1 boot does.
+	 */
+	if (z2->pen_dev) {
+		error = input_register_device(z2->pen_dev);
+		if (error)
+			dev_warn(dev, "unable to register pen device: %d\n",
+				 error);
+		else
+			z2->pen_registered = true;
+	}
+	return 0;
+}
+
+/*
+ * Every board with the float contact format takes an Apple Pencil. Its tip
+ * is a pen device beside the touchscreen, on the same parent and phys, so
+ * libinput pairs them and ignores the hand while the pen is in range. Palm
+ * contacts carry MT_TOOL_PALM; edge contacts wait to be fingers.
+ */
+static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev)
+{
+	struct input_dev *pen;
+
+	input_set_abs_params(z2->input_dev, ABS_MT_TOOL_TYPE, 0, MT_TOOL_MAX,
+			     0, 0);
+
+	pen = devm_input_allocate_device(dev);
+	if (!pen)
+		return -ENOMEM;
+	pen->name = devm_kasprintf(dev, GFP_KERNEL, "%s Pen", z2->info->name);
+	if (!pen->name)
+		return -ENOMEM;
+	pen->phys = z2->input_dev->phys;
+	pen->id.bustype = BUS_SPI;
+	__set_bit(INPUT_PROP_DIRECT, pen->propbit);
+	input_set_capability(pen, EV_KEY, BTN_TOOL_PEN);
+	input_set_capability(pen, EV_KEY, BTN_TOUCH);
+	input_set_abs_params(pen, ABS_X, 0, 0, 0, 0);
+	input_set_abs_params(pen, ABS_Y, 0, 0, 0, 0);
+	/* in degrees: 57 per radian, as Wacom pens report it */
+	input_set_abs_params(pen, ABS_TILT_X, -90, 90, 0, 0);
+	input_set_abs_params(pen, ABS_TILT_Y, -90, 90, 0, 0);
+	input_abs_set_res(pen, ABS_TILT_X, 57);
+	input_abs_set_res(pen, ABS_TILT_Y, 57);
+	touchscreen_parse_properties(pen, false, &z2->pen_props);
+	z2->pen_dev = pen;
+	return 0;
 }
 
 static void apple_z2_stop(struct apple_z2 *z2)
@@ -6566,13 +7148,7 @@ static void apple_z2_remove(struct spi_device *spi)
 	cancel_work_sync(&z2->resume_work);
 	apple_z2_cancel_runtime_stop(z2);
 	apple_z2_stop(z2);
-	/* The iPad 8's supplies stay on across boots; drop them on unbind. */
-	if (apple_z2_is_j171a(z2)) {
-		if (z2->core_enabled && !regulator_disable(z2->core_supply))
-			z2->core_enabled = false;
-		if (z2->ana_enabled && !regulator_disable(z2->ana_supply))
-			z2->ana_enabled = false;
-	}
+	apple_z2_j171a_disable_supplies(z2);
 }
 
 static void apple_z2_shutdown(struct spi_device *spi)
@@ -6683,6 +7259,7 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,j208-touchscreen", .data = &apple_z2_j208_info },
 	{ .compatible = "apple,j172-touchscreen", .data = &apple_z2_j172_info },
 	{ .compatible = "apple,j171a-touchscreen", .data = &apple_z2_j171a_info },
+	{ .compatible = "apple,j417-touchscreen", .data = &apple_z2_j417_info },
 	{ .compatible = "apple,d11-touchscreen", .data = &apple_z2_d11_info },
 	{ .compatible = "apple,d111-touchscreen", .data = &apple_z2_d111_info },
 	{ .compatible = "apple,d10-touchscreen", .data = &apple_z2_d10_info },
@@ -6719,6 +7296,7 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "j208-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j208_info },
 	{ .name = "j172-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j172_info },
 	{ .name = "j171a-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j171a_info },
+	{ .name = "j417-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j417_info },
 	{ .name = "d11-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d11_info },
 	{ .name = "d111-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d111_info },
 	{ .name = "d10-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d10_info },
@@ -6743,7 +7321,7 @@ static struct spi_driver apple_z2_driver = {
 		.name	= "apple-z2",
 		.pm	= pm_sleep_ptr(&apple_z2_pm),
 		.of_match_table = apple_z2_of_match,
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.probe_type = PROBE_FORCE_SYNCHRONOUS,
 	},
 	.id_table = apple_z2_of_id,
 	.probe    = apple_z2_probe,

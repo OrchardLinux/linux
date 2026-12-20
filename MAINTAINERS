@@ -2058,6 +2058,15 @@ L:	linux-pci@vger.kernel.org
 S:	Maintained
 F:	drivers/pci/controller/pcie-apple.c
 
+APPLE S8000 M2 SCALER DRIVER
+M:	Jeroen Trappers <jeroen.trappers@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/apple,s8000-scaler.yaml
+F:	Documentation/userspace-api/media/drivers/apple-msr.rst
+F:	drivers/media/platform/apple/msr/
+F:	include/uapi/linux/apple-msr.h
+
 APPLE SMC DRIVER
 M:	Henrik Rydberg <rydberg@bitmath.org>
 L:	linux-hwmon@vger.kernel.org
@@ -2073,6 +2082,13 @@ F:	drivers/iio/light/apple_aop_als.c
 F:	drivers/iio/pressure/apple_aop_pressure.c
 F:	drivers/soc/apple/aop.c
 F:	include/linux/soc/apple/aop.h
+
+APPLE T8015 DISPLAY PIPE DRIVER
+M:	Dugs <dugahol@protonmail.com>
+L:	dri-devel@lists.freedesktop.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/display/apple,t8015-display-pipe.yaml
+F:	drivers/gpu/drm/adbe/adbe_h10p.c
 
 APPLETALK NETWORK LAYER
 L:	netdev@vger.kernel.org
@@ -2651,6 +2667,7 @@ F:	Documentation/devicetree/bindings/gpu/apple,agx.yaml
 F:	Documentation/devicetree/bindings/hwmon/apple,smc-hwmon.yaml
 F:	Documentation/devicetree/bindings/i2c/apple,i2c.yaml
 F:	Documentation/devicetree/bindings/iio/imu/apple,s5l8960x-oscar.yaml
+F:	Documentation/devicetree/bindings/input/apple,bellatrix-smart-connector.yaml
 F:	Documentation/devicetree/bindings/input/touchscreen/apple,z2-multitouch.yaml
 F:	Documentation/devicetree/bindings/interrupt-controller/apple,*
 F:	Documentation/devicetree/bindings/iommu/apple,dart.yaml
@@ -13708,6 +13725,7 @@ F:	drivers/platform/x86/intel/wmi/thunderbolt.c
 INTEL WWAN IOSM DRIVER
 L:	netdev@vger.kernel.org
 S:	Orphan
+F:	Documentation/devicetree/bindings/net/wwan/intel,xmm7480-pci.yaml
 F:	drivers/net/wwan/iosm/
 
 INTEL(R) FLEXIBLE RETURN AND EVENT DELIVERY

@@ -298,6 +298,9 @@ static int cs42l75_wake(struct cs42l75 *cs)
 	return 0;
 }
 
+/* Router sources: ASP3 RX channel n (ch8 0x3a and ch9 0x3b feed the mixer) */
+#define CS42L75_SRC_ASP3_RX(n)	(0x32 + (n))
+
 struct cs42l75_op {
 	char kind;	/* 'W' write, 'M' update, 'R' read, 'B' bridge init */
 	u32 reg;
@@ -353,6 +356,16 @@ static const struct cs42l75_op cs42l75_speaker_ops[] = {
 	{ 'M', 0x010004, 0x20, 0x20 },			/* mixer on */
 	{ 'W', 0x320001, 0, 0x58 }, { 'W', 0x320000, 0, 0x59 },
 	{ 'W', 0x41000a, 0, 0x0d },
+	/*
+	 * The Taptic Engine: the SoC's third channel (ASP3 RX ch7, slot 14 at
+	 * bit clock 224) straight to ASP1 TX ch2 at bit clock 0xa0 (slot 10),
+	 * where the AOP's 'arc ' amplifier listens (its RX location in the AOP
+	 * firmware's amplifier table). The actuator's amplifier is the AOP's
+	 * to switch; here it only gets its samples.
+	 */
+	{ 'W', 0x460007, 0, 0xe0 }, { 'W', 0x460011, 0, 0x05 },
+	{ 'W', 0x320002, 0, CS42L75_SRC_ASP3_RX(7) },
+	{ 'W', 0x410002, 0, 0xa0 }, { 'W', 0x41000c, 0, 0x0d },
 	/* tdmC(TopS) */
 	{ 'W', 0x410014, 0, 0x04 }, { 'M', 0x010009, 0x03, 0x03 },
 	{ 'R', 0x030006 }, { 'R', 0x030005 },
@@ -749,51 +762,16 @@ static void cs42l75_shutdown(void *data)
 	clk_disable_unprepare(cs->mclk);
 }
 
-static int cs42l75_probe(struct spi_device *spi)
+/*
+ * The whole start: reset, clocks and power, the CLP with its firmware, the
+ * speaker path. The CLP often needs more than one go, so up to three.
+ */
+static int cs42l75_start(struct cs42l75 *cs)
 {
-	struct device *dev = &spi->dev;
+	struct device *dev = &cs->spi->dev;
 	static const u8 running[] = { 2 };
-	struct cs42l75 *cs;
-	int ret, try;
+	int ret = 0, try;
 	u8 st;
-
-	cs = devm_kzalloc(dev, sizeof(*cs), GFP_KERNEL);
-	if (!cs)
-		return -ENOMEM;
-	cs->spi = spi;
-	mutex_init(&cs->lock);
-	spi_set_drvdata(spi, cs);
-
-	cs->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
-	if (IS_ERR(cs->reset))
-		return dev_err_probe(dev, PTR_ERR(cs->reset), "reset GPIO\n");
-	/* MCLK1, which the codec runs on once it leaves its oscillator */
-	cs->mclk = devm_clk_get(dev, "mclk");
-	if (IS_ERR(cs->mclk))
-		return dev_err_probe(dev, PTR_ERR(cs->mclk), "MCLK\n");
-	/* MCLK2, for the CLP's clock doubler */
-	cs->mclk2 = devm_clk_get(dev, "mclk2");
-	if (IS_ERR(cs->mclk2))
-		return dev_err_probe(dev, PTR_ERR(cs->mclk2), "MCLK2\n");
-
-	if (spi->max_speed_hz > CS42L75_MAX_SPI_HZ) {
-		spi->max_speed_hz = CS42L75_MAX_SPI_HZ;
-		ret = spi_setup(spi);
-		if (ret)
-			return dev_err_probe(dev, ret, "SPI setup\n");
-	}
-
-	/*
-	 * The speaker path runs through the CLP, which drives ASP1, the
-	 * amplifiers' bus; it takes its firmware once the codec runs on MCLK
-	 * with its power up, and its clock doubler runs from the AOP's MCLK2.
-	 */
-	ret = clk_prepare_enable(cs->mclk);
-	if (ret)
-		return dev_err_probe(dev, ret, "MCLK\n");
-	ret = devm_add_action_or_reset(dev, cs42l75_shutdown, cs);
-	if (ret)
-		return ret;
 
 	for (try = 0; try < 3; try++) {
 		if (try) {
@@ -834,6 +812,82 @@ static int cs42l75_probe(struct spi_device *spi)
 		dev_info(dev, "CLP not running (state %02x), starting the codec again\n", st);
 		ret = -ETIMEDOUT;
 	}
+	return ret;
+}
+
+/*
+ * System sleep takes the MCA's power, and with it MCLK, which the codec and
+ * its SPI bridge run on once they leave the oscillator: afterwards no read
+ * completes ("not ready"), no port clocks, neither playback nor recording.
+ * The MCA gives MCLK back first (we consume it); then start the codec over,
+ * as at probe. The firmware is cached across the sleep by the firmware core.
+ */
+static int cs42l75_suspend(struct device *dev)
+{
+	struct cs42l75 *cs = dev_get_drvdata(dev);
+
+	if (cs->reset)
+		gpiod_set_value_cansleep(cs->reset, 1);
+	return 0;
+}
+
+static int cs42l75_resume(struct device *dev)
+{
+	struct cs42l75 *cs = dev_get_drvdata(dev);
+	int ret = cs42l75_start(cs);
+
+	if (ret)
+		dev_err(dev, "codec start after resume: %d\n", ret);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(cs42l75_pm_ops, cs42l75_suspend, cs42l75_resume);
+
+static int cs42l75_probe(struct spi_device *spi)
+{
+	struct device *dev = &spi->dev;
+	struct cs42l75 *cs;
+	int ret;
+
+	cs = devm_kzalloc(dev, sizeof(*cs), GFP_KERNEL);
+	if (!cs)
+		return -ENOMEM;
+	cs->spi = spi;
+	mutex_init(&cs->lock);
+	spi_set_drvdata(spi, cs);
+
+	cs->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(cs->reset))
+		return dev_err_probe(dev, PTR_ERR(cs->reset), "reset GPIO\n");
+	/* MCLK1, which the codec runs on once it leaves its oscillator */
+	cs->mclk = devm_clk_get(dev, "mclk");
+	if (IS_ERR(cs->mclk))
+		return dev_err_probe(dev, PTR_ERR(cs->mclk), "MCLK\n");
+	/* MCLK2, for the CLP's clock doubler */
+	cs->mclk2 = devm_clk_get(dev, "mclk2");
+	if (IS_ERR(cs->mclk2))
+		return dev_err_probe(dev, PTR_ERR(cs->mclk2), "MCLK2\n");
+
+	if (spi->max_speed_hz > CS42L75_MAX_SPI_HZ) {
+		spi->max_speed_hz = CS42L75_MAX_SPI_HZ;
+		ret = spi_setup(spi);
+		if (ret)
+			return dev_err_probe(dev, ret, "SPI setup\n");
+	}
+
+	/*
+	 * The speaker path runs through the CLP, which drives ASP1, the
+	 * amplifiers' bus; it takes its firmware once the codec runs on MCLK
+	 * with its power up, and its clock doubler runs from the AOP's MCLK2.
+	 */
+	ret = clk_prepare_enable(cs->mclk);
+	if (ret)
+		return dev_err_probe(dev, ret, "MCLK\n");
+	ret = devm_add_action_or_reset(dev, cs42l75_shutdown, cs);
+	if (ret)
+		return ret;
+
+	ret = cs42l75_start(cs);
 	if (!ret)
 		ret = devm_snd_soc_register_component(dev, &cs42l75_component, &cs42l75_dai, 1);
 	if (ret)
@@ -857,6 +911,7 @@ static struct spi_driver cs42l75_driver = {
 	.driver = {
 		.name = "cs42l75",
 		.of_match_table = cs42l75_of_match,
+		.pm = pm_sleep_ptr(&cs42l75_pm_ops),
 	},
 	.probe = cs42l75_probe,
 	.id_table = cs42l75_id,

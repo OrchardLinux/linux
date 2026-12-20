@@ -69,10 +69,22 @@
 #define ASP_LBA_SHIFT	12
 #define ASP_LBA_SIZE	BIT(ASP_LBA_SHIFT)
 
+/*
+ * max_hw_sectors counts 512-byte sectors and every segment is at least one
+ * block, so this is the most segments a request can have.
+ */
+#define ASP_MAX_SEGS	((ASP_CMD_MAX_SECTORS) >> (ASP_LBA_SHIFT - SECTOR_SHIFT))
+/* Requests of up to this many segments need no allocation */
+#define ASP_INLINE_SEGS	32
+
+/* An unmap command carries at most this many ranges */
+#define ASP_UNMAP_MAX_RANGES	30
+
 /* ASP Commands */
 #define ASP_CMD_IDENTIFY	0x0
 #define ASP_CMD_READ_USERAREA	0x10
 #define ASP_CMD_WRITE_USERAREA	0x11
+#define ASP_CMD_UNMAP		0x12
 #define ASP_CMD_FLUSH		0x13
 
 #define ASP_CMD_FORMAT_ALL	0x15
@@ -207,6 +219,11 @@ struct asp_rw {
 	u32 sglist[ASP_CMD_MAX_SECTORS];
 };
 
+struct asp_unmap_range {
+	u32 slba;
+	u32 length;
+};
+
 struct asp_cmd_hdr {
 	u8 op;
 	u8 tag;
@@ -250,6 +267,7 @@ struct asp_iod {
 	void *buffer;
 	size_t buf_len;
 	u8 status;
+	struct scatterlist inline_sg[ASP_INLINE_SEGS];
 };
 
 //static int asp_major;
@@ -341,7 +359,7 @@ static bool asp_is_write(struct asp_cmd_hdr *cmd)
 
 /*
  * The only commands that may reach the controller: identify, the user
- * area's read, write and flush, the write unlock, and reads of the
+ * area's read, write, unmap and flush, the write unlock, and reads of the
  * auxiliary namespaces. The write unlock opens the whole controller, not
  * one namespace, so this is what keeps writes to the auxiliary namespaces
  * (0x40-0x48: LLB, firmware, defect maps, control bits, effaceable
@@ -355,6 +373,7 @@ static bool asp_cmd_allowed(const struct asp_cmd_hdr *cmd)
 	case ASP_CMD_IDENTIFY:
 	case ASP_CMD_READ_USERAREA:
 	case ASP_CMD_WRITE_USERAREA:
+	case ASP_CMD_UNMAP:
 	case ASP_CMD_FLUSH:
 	case ASP_CMD_WRITE_UNLOCK:
 	case ASP_CMD_OP_READ_LLB:
@@ -398,6 +417,13 @@ static void *asp_q_cmd_hdr(struct apple_asp *asp, struct asp_cmd_hdr *cmd)
 static void *asp_q_cmd_data(struct apple_asp *asp, struct asp_cmd_hdr *cmd)
 {
 	return asp->q + (cmd->tag * ASP_TAG_SIZE) + ASP_CMD_HDR_SIZE;
+}
+
+static void asp_free_sg(struct apple_asp *asp, struct asp_iod *iod)
+{
+	if (iod->sg != iod->inline_sg)
+		mempool_free(iod->sg, asp->iod_mempool);
+	iod->sg = NULL;
 }
 
 static blk_status_t asp_setup_rw(struct asp_queue *qd, struct request *req,
@@ -446,7 +472,10 @@ static blk_status_t asp_setup_rw(struct asp_queue *qd, struct request *req,
 	cmd->slba = blk_rq_pos(req) >> 3;
 	cmd->length = blk_rq_bytes(req) >> ASP_LBA_SHIFT;
 
-	iod->sg = mempool_alloc(asp->iod_mempool, GFP_ATOMIC);
+	if (blk_rq_nr_phys_segments(req) <= ASP_INLINE_SEGS)
+		iod->sg = iod->inline_sg;
+	else
+		iod->sg = mempool_alloc(asp->iod_mempool, GFP_ATOMIC);
 	if (!iod->sg)
 		return BLK_STS_RESOURCE;
 
@@ -481,9 +510,44 @@ static blk_status_t asp_setup_rw(struct asp_queue *qd, struct request *req,
 	return BLK_STS_OK;
 
 out_free_sg:
-	mempool_free(iod->sg, asp->iod_mempool);
-	iod->sg = NULL;
+	asp_free_sg(asp, iod);
 	return BLK_STS_RESOURCE;
+}
+
+/*
+ * The ranges follow the header where reads and writes keep their block list,
+ * and the header's length is the number of ranges.
+ */
+static blk_status_t asp_setup_discard(struct asp_queue *qd, struct request *req)
+{
+	struct asp_iod *iod = blk_mq_rq_to_pdu(req);
+	struct asp_cmd_hdr *cmd = &iod->cmd;
+	struct apple_asp *asp = queue_to_apple_asp(qd);
+	struct asp_unmap_range *range;
+	struct bio *bio;
+	u32 n = 0;
+
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->tag = req->tag;
+	cmd->op = ASP_CMD_UNMAP;
+
+	range = asp_q_cmd_data(asp, cmd);
+
+	__rq_for_each_bio(bio, req) {
+		if (WARN_ON_ONCE(n >= ASP_UNMAP_MAX_RANGES))
+			return BLK_STS_IOERR;
+
+		range[n].slba = bio->bi_iter.bi_sector >> 3;
+		range[n].length = bio->bi_iter.bi_size >> ASP_LBA_SHIFT;
+		n++;
+	}
+
+	if (!n)
+		return BLK_STS_IOERR;
+
+	cmd->length = n;
+
+	return BLK_STS_OK;
 }
 
 /*
@@ -528,7 +592,8 @@ static blk_status_t asp_setup_cmd(struct asp_queue *qd, struct request *req)
 	 */
 	if (req_op(req) == REQ_OP_DRV_OUT)
 		return BLK_STS_NOTSUPP;
-	if ((req_op(req) == REQ_OP_WRITE || req_op(req) == REQ_OP_FLUSH) &&
+	if ((req_op(req) == REQ_OP_WRITE || req_op(req) == REQ_OP_FLUSH ||
+	     req_op(req) == REQ_OP_DISCARD) &&
 	    qd->type != ASP_QUEUE_TYPE_USERAREA)
 		return BLK_STS_NOTSUPP;
 
@@ -547,6 +612,9 @@ static blk_status_t asp_setup_cmd(struct asp_queue *qd, struct request *req)
 			cmd->tag = req->tag;
 			cmd->op = ASP_CMD_FLUSH;
 			ret = BLK_STS_OK;
+			break;
+		case REQ_OP_DISCARD:
+			ret = asp_setup_discard(qd, req);
 			break;
 
 		default:
@@ -671,8 +739,7 @@ static blk_status_t apple_asp_queue_rq(struct blk_mq_hw_ctx *hctx,
 			/* asp_setup_rw() mapped it; nothing was sent */
 			dma_unmap_sg(asp->dev, iod->sg, iod->nents,
 				     rq_dma_dir(req));
-			mempool_free(iod->sg, asp->iod_mempool);
-			iod->sg = NULL;
+			asp_free_sg(asp, iod);
 		}
 		return BLK_STS_NOTSUPP;
 	}
@@ -783,8 +850,7 @@ static void apple_asp_complete_rq(struct request *rq)
 
 	if (iod->sg) {
 		dma_unmap_sg(asp->dev, iod->sg, iod->nents, rq_dma_dir(rq));
-		mempool_free(iod->sg, asp->iod_mempool);
-		iod->sg = NULL;
+		asp_free_sg(asp, iod);
 	}
 
 	switch (iod->status) {
@@ -858,7 +924,7 @@ static const struct blk_mq_ops apple_asp_queue_ops = {
  */
 static inline size_t apple_asp_iod_alloc_size(void)
 {
-	return (ASP_CMD_MAX_SECTORS * sizeof(struct scatterlist));
+	return ASP_MAX_SEGS * sizeof(struct scatterlist);
 }
 
 static const struct block_device_operations asp_fops = {
@@ -976,16 +1042,24 @@ static int apple_asp_start_disk(struct apple_asp *asp)
 	struct queue_limits lim = {
 		.logical_block_size = ASP_LBA_SIZE,
 		.max_hw_sectors = ASP_CMD_MAX_SECTORS,
-		/* only constrianted by max_hw_sectors */
-		.max_segments = USHRT_MAX,
+		.max_segments = ASP_MAX_SEGS,
 		.max_segment_size = UINT_MAX,
+		/* the command lists whole blocks */
+		.dma_alignment = ASP_LBA_SIZE - 1,
 		.features = BLK_FEAT_WRITE_CACHE,
 	};
 
 	for (int i = ASP_QUEUE_TYPE_USERAREA; i < ASP_QUEUE_TYPE_COUNT; i++) {
 		struct gendisk *disk;
+		struct queue_limits qlim = lim;
 
-		asp->q_data[i].disk = blk_mq_alloc_disk(&asp->tagset, &lim,
+		if (i == ASP_QUEUE_TYPE_USERAREA) {
+			qlim.max_hw_discard_sectors = UINT_MAX >> SECTOR_SHIFT;
+			qlim.max_discard_segments = ASP_UNMAP_MAX_RANGES;
+			qlim.discard_granularity = ASP_LBA_SIZE;
+		}
+
+		asp->q_data[i].disk = blk_mq_alloc_disk(&asp->tagset, &qlim,
 							&asp->q_data[i]);
 		disk = asp->q_data[i].disk;
 
@@ -1271,6 +1345,24 @@ static void apple_asp_rtkit_recv(void *cookie, u8 endpoint, u64 message)
 	apple_asp_handle_cq(asp, tag, status);
 }
 
+/*
+ * Complete commands here: a message passed to the worker thread is lost if
+ * its allocation fails, and the command would never end.
+ */
+static bool apple_asp_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
+{
+	struct apple_asp *asp = cookie;
+	u8 tag = FIELD_GET(ASP_COMPLETION_TAG, message);
+
+	if (endpoint != asp->ep || asp->init_ret < 0 ||
+	    FIELD_GET(ASP_MSG_TYPE, message) != ASP_MSG_TYPE_COMPLETE ||
+	    tag >= ASP_NUM_TAGS)
+		return false;
+
+	apple_asp_handle_cq(asp, tag, FIELD_GET(ASP_COMPLETION_STATUS, message));
+	return true;
+}
+
 static void apple_asp_rtkit_epmap_done(void *cookie)
 {
 	struct apple_asp *asp = cookie;
@@ -1299,6 +1391,7 @@ static void apple_asp_rtkit_epmap_done(void *cookie)
 static const struct apple_rtkit_ops apple_asp_rtkit_ops = {
 	.crashed = apple_asp_rtkit_crashed,
 	.recv_message = apple_asp_rtkit_recv,
+	.recv_message_early = apple_asp_rtkit_recv_early,
 	.epmap_done = apple_asp_rtkit_epmap_done,
 };
 
