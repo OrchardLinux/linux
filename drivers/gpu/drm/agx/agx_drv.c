@@ -25,6 +25,7 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_syncobj.h>
 #include <drm/gpu_scheduler.h>
+#include <linux/dma-fence-array.h>
 #include <linux/dma-fence-chain.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmapool.h>
@@ -595,6 +596,24 @@ static void agx_job_free(struct agx_job *job)
 	kfree(job);
 }
 
+static int agx_order_dep(struct drm_sched_job *job, struct dma_fence *fence)
+{
+	struct dma_fence **fences;
+	struct dma_fence_array *array;
+
+	fences = kmalloc(sizeof(*fences), GFP_KERNEL);
+	if (!fences)
+		return -ENOMEM;
+	fences[0] = dma_fence_get(fence);
+	array = dma_fence_array_create(1, fences, dma_fence_context_alloc(1), 0);
+	if (!array) {
+		dma_fence_put(fences[0]);
+		kfree(fences);
+		return -ENOMEM;
+	}
+	return drm_sched_job_add_dependency(job, &array->base);
+}
+
 static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct drm_asahi_submit *args = data;
@@ -707,9 +726,10 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		bool kind = jobs[i]->render;
 
 		if (agx->last[!kind] && !dma_fence_is_signaled(agx->last[!kind]) &&
-		    drm_sched_job_add_dependency(&jobs[i]->base, dma_fence_get(agx->last[!kind])))
+		    agx_order_dep(&jobs[i]->base, agx->last[!kind]))
 			dev_warn_once(drm->dev, "job without its order dependency\n");
 		drm_sched_job_arm(&jobs[i]->base);
+		set_bit(DRM_SCHED_FENCE_DONT_PIPELINE, &jobs[i]->base.s_fence->finished.flags);
 		dma_fence_put(agx->last[kind]);
 		agx->last[kind] = dma_fence_get(&jobs[i]->base.s_fence->finished);
 		if (i == n - 1)
