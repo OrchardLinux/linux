@@ -78,6 +78,7 @@
 #include <linux/sched/task_stack.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/regulator/consumer.h>
@@ -732,6 +733,8 @@ static int mesa_a9_fresh_optin_next(bool allowed, bool used, bool on,
 #define MESA_A9_RECOVERY_SPACING_MS	1000
 /* An explicit restart waits this long for its own recovery pass. */
 #define MESA_A9_RESTART_WAIT_MS		60000
+/* How long a system sleep waits for a recovery pass and the sensor lock. */
+#define MESA_A9_PM_WAIT_MS		2000
 /*
  * SBIO teardown of the volatile AP session after reset status.  It keeps the
  * calibration, sensor identity, catacomb configuration, identities and
@@ -964,6 +967,18 @@ struct mesa_a9 {
 	bool stopping;			/* remove/shutdown: nothing requeues */
 	bool rec_enabled;		/* armed and not stopping */
 	bool rec_auto;			/* sysfs recovery: a fault queues a pass */
+	/*
+	 * System sleep, under rec_lock: rec_enabled is clear from
+	 * PM_SUSPEND_PREPARE to PM_POST_SUSPEND and comes back as
+	 * rec_was_enabled.  Unlike a disarm the request that waits is kept,
+	 * and a pass that the sleep cut short is asked for again
+	 * (rec_pause_cut).
+	 */
+	bool rec_paused;
+	bool rec_was_enabled;
+	bool rec_pause_cut;
+	bool pm_irq_off;		/* under mesa->lock: the sleep disabled the IRQ */
+	struct notifier_block pm_nb;
 	bool bringup_running;		/* a start from sysfs is in the flow */
 	struct work_struct state_work;	/* sysfs_notify of sensor_state */
 	bool rec_pending;
@@ -1240,11 +1255,16 @@ static unsigned long mesa_a9_rec_delay_locked(struct mesa_a9 *mesa)
 	return time_before(jiffies, next) ? next - jiffies : 0;
 }
 
-/* rec_lock held: queue the pass at the earliest allowed start. */
+/*
+ * rec_lock held: queue the pass at the earliest allowed start.  Over a system
+ * sleep the request is only kept; mesa_a9_pm_resume() queues it.
+ */
 static void mesa_a9_rec_queue_locked(struct mesa_a9 *mesa)
 {
 	lockdep_assert_held(&mesa->rec_lock);
 	mesa->rec_pending = true;
+	if (mesa->rec_paused)
+		return;
 	queue_delayed_work(mesa->rec_queue, &mesa->rec_work,
 			   mesa_a9_rec_delay_locked(mesa));
 }
@@ -1259,17 +1279,19 @@ static void mesa_a9_rec_queue_locked(struct mesa_a9 *mesa)
 static void mesa_a9_recovery_request(struct mesa_a9 *mesa,
 				     enum mesa_a9_rec_reason reason)
 {
-	bool accepted = false, held = false;
+	bool accepted = false, held = false, armed;
 
 	if (!mesa->variant->restartable)
 		return;
 	spin_lock(&mesa->rec_lock);
-	if (mesa->rec_enabled && !mesa->rec_auto) {
+	/* Over a system sleep an armed sensor keeps the request for the resume. */
+	armed = mesa->rec_enabled || (mesa->rec_paused && mesa->rec_was_enabled);
+	if (armed && !mesa->rec_auto) {
 		/* recovery=off: the sensor stays failed until a restart. */
 		held = true;
 		mesa->rec_requests++;
 		mesa->rec_last_request = reason;
-	} else if (mesa->rec_enabled) {
+	} else if (armed) {
 		accepted = true;
 		mesa->rec_requests++;
 		mesa->rec_last_request = reason;
@@ -1299,6 +1321,7 @@ static void mesa_a9_rec_disable(struct mesa_a9 *mesa, bool stopping)
 {
 	spin_lock(&mesa->rec_lock);
 	WRITE_ONCE(mesa->rec_enabled, false);
+	mesa->rec_was_enabled = false;	/* a system sleep does not re-arm */
 	if (stopping)
 		WRITE_ONCE(mesa->stopping, true);
 	mesa->rec_pending = false;
@@ -3447,6 +3470,11 @@ static void mesa_a9_recovery_work(struct work_struct *work)
 	int ret;
 
 	spin_lock(&mesa->rec_lock);
+	if (mesa->rec_paused) {
+		/* The request stays for mesa_a9_pm_resume(). */
+		spin_unlock(&mesa->rec_lock);
+		return;
+	}
 	if (!mesa->rec_pending || !mesa->rec_enabled) {
 		mesa->rec_pending = false;
 		mesa->rec_explicit_pending = false;
@@ -3466,6 +3494,7 @@ static void mesa_a9_recovery_work(struct work_struct *work)
 	mesa->rec_explicit_pending = false;
 	mesa->rec_running = true;
 	mesa->rec_flushing = true;
+	mesa->rec_pause_cut = false;
 	generation = ++mesa->rec_generation;
 	mesa->rec_last_start = jiffies;
 	mesa->rec_attempts++;
@@ -3494,7 +3523,19 @@ static void mesa_a9_recovery_work(struct work_struct *work)
 		mesa->rec_failures++;
 	else
 		mesa->rec_successes++;
-	if (!mesa->rec_enabled) {
+	if (mesa->rec_pause_cut && ret) {
+		/*
+		 * A system sleep stopped this pass and left the sensor cold.
+		 * Ask for it again, also if the sleep was refused meanwhile.
+		 */
+		if (!mesa->rec_pending) {
+			mesa->rec_reason = retry != MESA_A9_REC_NONE ? retry :
+									reason;
+			mesa->rec_pending = true;
+		}
+	} else if (mesa->rec_paused) {
+		/* What was asked for during the pass waits for the resume. */
+	} else if (!mesa->rec_enabled) {
 		mesa->rec_pending = false;
 		mesa->rec_explicit_pending = false;
 	} else if (ret && retry != MESA_A9_REC_NONE && !mesa->rec_pending &&
@@ -3502,6 +3543,7 @@ static void mesa_a9_recovery_work(struct work_struct *work)
 		mesa->rec_reason = retry;
 		mesa->rec_pending = true;
 	}
+	mesa->rec_pause_cut = false;
 	if (mesa->rec_pending)
 		mesa_a9_rec_queue_locked(mesa);
 	spin_unlock(&mesa->rec_lock);
@@ -3528,6 +3570,134 @@ static void mesa_a9_quiesce(struct mesa_a9 *mesa, bool stopping)
 	wake_up_all(&mesa->irq_wait);
 	flush_work(&bio->work);
 	cancel_delayed_work_sync(&mesa->rec_work);
+}
+
+static bool mesa_a9_rec_running(struct mesa_a9 *mesa)
+{
+	bool running;
+
+	spin_lock(&mesa->rec_lock);
+	running = mesa->rec_running;
+	spin_unlock(&mesa->rec_lock);
+	return running;
+}
+
+/*
+ * The resume half, and the undo of a refused sleep: the IRQ comes back if the
+ * sensor still has its rails, recovery is enabled again unless the sensor was
+ * disarmed meanwhile, and a request that was kept is queued.  Returns whether
+ * a pass was queued.
+ */
+static bool mesa_a9_pm_resume(struct mesa_a9 *mesa)
+{
+	bool queued = false;
+
+	mutex_lock(&mesa->lock);
+	if (mesa->pm_irq_off) {
+		mesa->pm_irq_off = false;
+		if (mesa->powered)
+			mesa_a9_irq_enable_locked(mesa);
+	}
+	mutex_unlock(&mesa->lock);
+
+	spin_lock(&mesa->rec_lock);
+	if (mesa->rec_paused) {
+		mesa->rec_paused = false;
+		WRITE_ONCE(mesa->rec_enabled,
+			   mesa->rec_was_enabled && !mesa->stopping);
+		if (!mesa->rec_enabled) {
+			mesa->rec_pending = false;
+			mesa->rec_explicit_pending = false;
+		} else if (mesa->rec_pending) {
+			mesa_a9_rec_queue_locked(mesa);
+			queued = true;
+		}
+	}
+	spin_unlock(&mesa->rec_lock);
+	wake_up_all(&mesa->rec_wait);
+	return queued;
+}
+
+/*
+ * Before a system sleep, and before the freezer: no recovery pass, no sensor
+ * command and no sensor interrupt may run into the suspend of the SPI
+ * controller, the SEP mailbox or the disk.  Both workers are not freezable.
+ *
+ * Recovery is paused like a disarm pauses it, so a running pass gives up at its
+ * next check and leaves the sensor cold, but the request that waits is kept
+ * and a pass that was cut short is asked for again at the resume.  A match or
+ * an enrolment that runs is not cancelled: the sleep is refused.
+ */
+static int mesa_a9_pm_prepare(struct mesa_a9 *mesa)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(MESA_A9_PM_WAIT_MS);
+	const char *why;
+
+	/* As mesa_bio_lock_idle(): never wait behind a finger wait. */
+	if (READ_ONCE(mesa->bio.active)) {
+		dev_warn(mesa->dev, "sleep refused: sensor operation running\n");
+		return -EBUSY;
+	}
+
+	spin_lock(&mesa->rec_lock);
+	if (mesa->stopping) {
+		spin_unlock(&mesa->rec_lock);
+		return 0;
+	}
+	mesa->rec_was_enabled = mesa->rec_enabled;
+	mesa->rec_paused = true;
+	WRITE_ONCE(mesa->rec_enabled, false);
+	if (mesa->rec_running)
+		mesa->rec_pause_cut = true;
+	spin_unlock(&mesa->rec_lock);
+	/* A command wait of the running pass gives up; a restart writer waits on. */
+	wake_up_all(&mesa->irq_wait);
+
+	why = "recovery pass running";
+	if (!wait_event_timeout(mesa->rec_wait, !mesa_a9_rec_running(mesa),
+				msecs_to_jiffies(MESA_A9_PM_WAIT_MS)))
+		goto refuse;
+	/* Not running, so this only takes a queued pass off its timer. */
+	cancel_delayed_work_sync(&mesa->rec_work);
+
+	why = "sensor busy";
+	while (!mutex_trylock(&mesa->lock)) {
+		if (!time_before(jiffies, deadline))
+			goto refuse;
+		msleep(20);
+	}
+	if (READ_ONCE(mesa->bio.active)) {
+		mutex_unlock(&mesa->lock);
+		why = "sensor operation running";
+		goto refuse;
+	}
+	mesa->pm_irq_off = mesa->irq_enabled;
+	mesa_a9_irq_disable_locked(mesa);
+	mutex_unlock(&mesa->lock);
+	return 0;
+
+refuse:
+	mesa_a9_pm_resume(mesa);
+	dev_warn(mesa->dev, "sleep refused: %s\n", why);
+	return -EBUSY;
+}
+
+/* A notifier that refuses gets no PM_POST_SUSPEND: the refusal undoes itself. */
+static int mesa_a9_pm_notify(struct notifier_block *nb, unsigned long action,
+			     void *data)
+{
+	struct mesa_a9 *mesa = container_of(nb, struct mesa_a9, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		return notifier_from_errno(mesa_a9_pm_prepare(mesa));
+	case PM_POST_SUSPEND:
+		dev_info(mesa->dev, "resumed, recovery queued=%d\n",
+			 mesa_a9_pm_resume(mesa));
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
 }
 
 /* After mesa_a9_quiesce(), with mesa->lock held: leave the sensor cold. */
@@ -5488,7 +5658,11 @@ static int mesa_a9_start_arm_locked(struct mesa_a9 *mesa)
 
 	mesa->armed = true;
 	spin_lock(&mesa->rec_lock);
-	WRITE_ONCE(mesa->rec_enabled, !mesa->stopping);
+	/* Over a system sleep the resume enables it. */
+	if (mesa->rec_paused)
+		mesa->rec_was_enabled = !mesa->stopping;
+	else
+		WRITE_ONCE(mesa->rec_enabled, !mesa->stopping);
 	spin_unlock(&mesa->rec_lock);
 	WRITE_ONCE(mesa->bringup_running, true);
 	mesa_a9_state_changed(mesa);
@@ -5576,7 +5750,7 @@ static bool mesa_a9_restart_settled(struct mesa_a9 *mesa, u64 ticket)
 
 	spin_lock(&mesa->rec_lock);
 	settled = mesa->rec_explicit_done >= ticket || mesa->stopping ||
-		  !mesa->rec_enabled;
+		  (!mesa->rec_enabled && !mesa->rec_paused);
 	spin_unlock(&mesa->rec_lock);
 	return settled;
 }
@@ -5636,7 +5810,7 @@ static ssize_t restart_store(struct device *dev, struct device_attribute *attr,
 		ret = mesa->rec_explicit_ret;
 	else if (mesa->stopping)
 		ret = -ENODEV;
-	else if (!mesa->rec_enabled)
+	else if (!mesa->rec_enabled && !mesa->rec_paused)
 		ret = -ECANCELED;
 	else if (left < 0)
 		ret = -EINTR;	/* the pass still runs; do not restart it */
@@ -6117,6 +6291,10 @@ static int mesa_a9_probe(struct spi_device *spi)
 		goto err_rec_queue;
 	}
 	if (mesa->variant->restartable) {
+		mesa->pm_nb.notifier_call = mesa_a9_pm_notify;
+		if (register_pm_notifier(&mesa->pm_nb))
+			dev_warn(dev,
+				 "no sleep notifier: recovery is not ordered against system sleep\n");
 		mesa->dbg = debugfs_create_dir("mesa-a9", NULL);
 		debugfs_create_file("state", 0400, mesa->dbg, mesa,
 				    &mesa_a9_state_fops);
@@ -6148,8 +6326,10 @@ static void mesa_a9_remove(struct spi_device *spi)
 	 * writer's wait, then cancel the operation and the recovery work with
 	 * no driver lock held; nothing is queued again after that.
 	 */
-	if (mesa->variant->restartable)
+	if (mesa->variant->restartable) {
+		unregister_pm_notifier(&mesa->pm_nb);
 		mesa_a9_quiesce(mesa, true);
+	}
 	apple_sep_a9_bio_unregister(mesa);
 	if (mesa->variant->restartable) {
 		debugfs_remove_recursive(mesa->dbg);
@@ -6173,8 +6353,10 @@ static void mesa_a9_shutdown(struct spi_device *spi)
 {
 	struct mesa_a9 *mesa = spi_get_drvdata(spi);
 
-	if (mesa->variant->restartable)
+	if (mesa->variant->restartable) {
+		unregister_pm_notifier(&mesa->pm_nb);
 		mesa_a9_quiesce(mesa, true);
+	}
 	apple_sep_a9_bio_unregister(mesa);
 	mutex_lock(&mesa->lock);
 	mesa_a9_patch_clear_locked(mesa);
