@@ -69,7 +69,7 @@ static int idle_off_set(const char *val, const struct kernel_param *kp)
 	if (!ret && READ_ONCE(idle_off)) {
 		spin_lock_irqsave(&pstate_lock, flags);
 		if (pstate_agx && READ_ONCE(pstate_agx->ready))
-			mod_delayed_work(system_wq, &pstate_agx->idle_off_dwork,
+			mod_delayed_work(system_dfl_wq, &pstate_agx->idle_off_dwork,
 					 msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
 		spin_unlock_irqrestore(&pstate_lock, flags);
 	}
@@ -504,7 +504,7 @@ static void agx_power_hold(struct agx_device *agx)
 			idle_slow++;
 	}
 	if (READ_ONCE(idle_off) && !agx->idle_susp)
-		mod_delayed_work(system_wq, &agx->idle_off_dwork,
+		mod_delayed_work(system_dfl_wq, &agx->idle_off_dwork,
 				 msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
 }
 
@@ -535,7 +535,7 @@ static void agx_idle_off_work(struct work_struct *work)
 		return;
 	mutex_lock(&agx->q_lock);
 	if (READ_ONCE(agx->ready) && !agx->idle_susp && !agx_idle_off(agx))
-		mod_delayed_work(system_wq, &agx->idle_off_dwork,
+		mod_delayed_work(system_dfl_wq, &agx->idle_off_dwork,
 				 msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
 	mutex_unlock(&agx->q_lock);
 }
@@ -2090,6 +2090,6 @@ void agx_fw_resume(struct agx_device *agx)
 	agx->idle_susp = false;
 	mutex_unlock(&agx->q_lock);
 	if (READ_ONCE(idle_off))
-		mod_delayed_work(system_wq, &agx->idle_off_dwork,
+		mod_delayed_work(system_dfl_wq, &agx->idle_off_dwork,
 				 msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
 }
