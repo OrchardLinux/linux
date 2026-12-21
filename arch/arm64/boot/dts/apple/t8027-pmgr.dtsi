@@ -581,6 +581,16 @@
 		power-domains = <&ps_usb>;
 	};
 
+	ps_c0_usb2dev: power-controller@80318 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80318 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "c0_usb2dev";
+		power-domains = <&ps_usb>;
+	};
+
 	ps_c0_usb31drd: power-controller@80338 {
 		compatible = "apple,t8027-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";
