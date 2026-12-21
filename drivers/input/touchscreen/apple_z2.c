@@ -121,6 +121,7 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_CMD_DEVICE_INFO         0xE2
 #define APPLE_Z2_CMD_REPORT_INFO         0xE3
 #define APPLE_Z2_CMD_CTRL_WRITE_SHORT    0xE4
+#define APPLE_Z2_CMD_CTRL_WRITE_LONG     0xE5
 #define APPLE_Z2_CMD_CTRL_READ_SHORT     0xE6
 #define APPLE_Z2_CMD_CTRL_READ_LONG      0xE7
 #define APPLE_Z2_CMD_LAST                0xE1
@@ -328,6 +329,8 @@ struct apple_z2_n1_info {
  *			before it reports its surface descriptor
  * @keep_reported_mode:	read report 0xbf and write the firmware's value back
  *			instead of writing the active touch mode
+ * @pen_scan:		the Pencil scan can be armed through the pen_scan
+ *			attribute
  */
 struct apple_z2_chip_info {
 	const char *name;
@@ -342,6 +345,7 @@ struct apple_z2_chip_info {
 	unsigned int hbpp_blob_max; /* most payload bytes per HBPP data packet */
 	unsigned int surface_wait_ms;
 	bool keep_reported_mode;
+	bool pen_scan;
 };
 
 #define APPLE_Z2_K1_MAX_PACKET_SIZE 16384
@@ -402,6 +406,8 @@ struct apple_z2 {
 	struct touchscreen_properties pen_props;
 	bool pen_registered;
 	bool pen_in_range;
+	struct delayed_work pen_scan_work;
+	bool pen_scan;		/* userspace wants the Pencil scan armed */
 	struct completion boot_irq;
 	struct mutex io_lock; /* Serializes command and IRQ transfers. */
 	enum apple_z2_variant variant;
@@ -2094,6 +2100,58 @@ static int apple_z2_write_report_locked(struct apple_z2 *z2, u8 report,
 	return 0;
 }
 
+/*
+ * Long control write (iOS AppleHIDTransportDeviceSPI, opcode 0xE5): the
+ * command carries the report and length, the data phase repeats them in
+ * phase 1 with the payload and a checksum, then the status command.
+ */
+static int apple_z2_write_report_long_locked(struct apple_z2 *z2, u8 report,
+					     const u8 *data, u16 len,
+					     const char *tag)
+{
+	struct spi_transfer xfer = { };
+	char last_tag[32];
+	size_t data_len = (size_t)len + 5;
+	int error;
+
+	if (!len || data_len > APPLE_Z2_RX_BUF_SIZE)
+		return -EMSGSIZE;
+
+	memset(z2->tx_buf, 0, APPLE_Z2_CMD_SIZE);
+	memset(z2->rx_buf, 0, APPLE_Z2_CMD_SIZE);
+	z2->tx_buf[0] = APPLE_Z2_CMD_CTRL_WRITE_LONG;
+	z2->tx_buf[1] = report;
+	put_unaligned_le16(len, z2->tx_buf + 3);
+	error = apple_z2_z2_xfer_locked(z2, tag);
+	if (error)
+		return error;
+
+	apple_z2_apply_z2_delays(z2);
+	memset(z2->rx_buf, 0, data_len);
+	z2->rx_buf[0] = APPLE_Z2_CMD_CTRL_WRITE_LONG;
+	z2->rx_buf[1] = report;
+	z2->rx_buf[2] = 1;
+	memcpy(z2->rx_buf + 3, data, len);
+	apple_z2_z2_checksum(z2->rx_buf, data_len);
+	if (apple_z2_uses_gen1_data(z2)) {
+		error = apple_z2_gen1_exchange(z2, z2->rx_buf, data_len);
+	} else {
+		xfer.tx_buf = z2->rx_buf;
+		xfer.rx_buf = z2->rx_buf;
+		xfer.len = data_len;
+		error = apple_z2_spi_transfer(z2, &xfer, 1);
+	}
+	if (error)
+		return error;
+	apple_z2_post_z2_xfer_delay(z2);
+
+	memset(z2->tx_buf, 0, APPLE_Z2_CMD_SIZE);
+	memset(z2->rx_buf, 0, APPLE_Z2_CMD_SIZE);
+	z2->tx_buf[0] = APPLE_Z2_CMD_LAST;
+	snprintf(last_tag, sizeof(last_tag), "%s-last", tag);
+	return apple_z2_z2_xfer_locked(z2, last_tag);
+}
+
 static int apple_z2_enable_d11_reports_locked(struct apple_z2 *z2)
 {
 	static const u8 enable = 1;
@@ -3059,6 +3117,136 @@ static void apple_z2_n1_irq_locked(struct apple_z2 *z2)
 }
 
 /*
+ * Arming the Apple Pencil scan, as iOS does when the Pencil connects over
+ * Bluetooth (iPad7,5, captured on iOS 17): a Firefly host message in report
+ * 0x62, then report 0x60 = 2 (0 and the short message to disarm). Until
+ * then the controller sends no report 0x77. Writing the arm alone after
+ * boot does not take; disarming first and arming a second later does.
+ */
+#define APPLE_Z2_REPORT_FIREFLY_HOST	0x62
+#define APPLE_Z2_REPORT_PEN_SCAN	0x60
+#define APPLE_Z2_FIREFLY_HOST_LEN	512
+#define APPLE_Z2_PEN_SCAN_SETTLE_MS	1000
+#define APPLE_Z2_PEN_SCAN_DRAIN_READS	16
+
+static const u8 apple_z2_pen_scan_on[] = {
+	0x53, 0x02, 0x2c, 0x00, 0x03, 0x00, 0x01, 0x0a, 0x00, 0x00, 0x02, 0x00,
+	0x00, 0x00, 0x10, 0x27, 0x00, 0x00, 0x70, 0x11, 0x01, 0x00, 0x88, 0x13,
+	0x00, 0x00, 0x00, 0x7d, 0x00, 0x00, 0x50, 0xfe, 0x0b, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x64,
+};
+
+static const u8 apple_z2_pen_scan_off[] = { 0x53, 0x02, 0x00, 0x00, 0x04 };
+
+/* io_lock is held. */
+static int apple_z2_pen_scan_write_locked(struct apple_z2 *z2, bool on)
+{
+	u8 mode = on ? 2 : 0;
+	u8 *msg;
+	int error, i;
+
+	if (!z2->booted || z2->recovering || z2->stopping)
+		return -EAGAIN;
+
+	/* A control reply must not be taken for queued input. */
+	for (i = 0; i < APPLE_Z2_PEN_SCAN_DRAIN_READS; i++) {
+		if (apple_z2_read_packet(z2) || z2->runtime_queue_empty)
+			break;
+	}
+
+	msg = kzalloc(APPLE_Z2_FIREFLY_HOST_LEN, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+	if (on)
+		memcpy(msg, apple_z2_pen_scan_on, sizeof(apple_z2_pen_scan_on));
+	else
+		memcpy(msg, apple_z2_pen_scan_off, sizeof(apple_z2_pen_scan_off));
+	error = apple_z2_write_report_long_locked(z2, APPLE_Z2_REPORT_FIREFLY_HOST,
+						  msg, APPLE_Z2_FIREFLY_HOST_LEN,
+						  "pen-host");
+	kfree(msg);
+	if (error)
+		return error;
+	msleep(100);
+	return apple_z2_write_report_locked(z2, APPLE_Z2_REPORT_PEN_SCAN,
+					    &mode, 1, "pen-scan");
+}
+
+static void apple_z2_pen_scan_work(struct work_struct *work)
+{
+	struct apple_z2 *z2 = container_of(to_delayed_work(work),
+					   struct apple_z2, pen_scan_work);
+	bool on;
+	int error;
+
+	mutex_lock(&z2->io_lock);
+	on = z2->pen_scan;
+	error = apple_z2_pen_scan_write_locked(z2, false);
+	mutex_unlock(&z2->io_lock);
+	if (!error && on) {
+		msleep(APPLE_Z2_PEN_SCAN_SETTLE_MS);
+		mutex_lock(&z2->io_lock);
+		if (z2->pen_scan)
+			error = apple_z2_pen_scan_write_locked(z2, true);
+		mutex_unlock(&z2->io_lock);
+	}
+	if (error && error != -EAGAIN)
+		dev_warn(&z2->spidev->dev, "unable to %s the pen scan: %d\n",
+			 on ? "arm" : "disarm", error);
+	else if (!error)
+		dev_dbg(&z2->spidev->dev, "pen scan %s\n", on ? "armed" : "off");
+}
+
+/* A controller restart loses the pen scan: arm it again if wanted. */
+static void apple_z2_pen_scan_restore(struct apple_z2 *z2)
+{
+	if (z2->info->pen_scan && READ_ONCE(z2->pen_scan))
+		schedule_delayed_work(&z2->pen_scan_work, msecs_to_jiffies(100));
+}
+
+static ssize_t pen_scan_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct apple_z2 *z2 = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(z2->pen_scan));
+}
+
+/*
+ * The Pencil talks to the host over Bluetooth; whatever pairs it writes 1
+ * here when it connects and 0 when it goes, as iOS writes the reports.
+ */
+static ssize_t pen_scan_store(struct device *dev,
+			      struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct apple_z2 *z2 = dev_get_drvdata(dev);
+	bool on;
+	int error;
+
+	error = kstrtobool(buf, &on);
+	if (error)
+		return error;
+	WRITE_ONCE(z2->pen_scan, on);
+	/* stop() marks stopping under io_lock before cancelling the work. */
+	mutex_lock(&z2->io_lock);
+	if (!z2->stopping)
+		mod_delayed_work(system_wq, &z2->pen_scan_work, 0);
+	mutex_unlock(&z2->io_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(pen_scan);
+
+static struct attribute *apple_z2_pen_attrs[] = {
+	&dev_attr_pen_scan.attr,
+	NULL
+};
+
+static const struct attribute_group apple_z2_pen_group = {
+	.attrs = apple_z2_pen_attrs,
+};
+
+/*
  * Restart outside the IRQ thread and io_lock: boot waits for boot IRQs and
  * takes io_lock itself. Removal/suspend marks stopping before cancelling us.
  */
@@ -3094,13 +3282,15 @@ static void apple_z2_control_rearm_work(struct work_struct *work)
 				      msecs_to_jiffies(APPLE_Z2_CONTROL_RETRY_MS));
 	mutex_unlock(&z2->io_lock);
 
-	if (error)
+	if (error) {
 		dev_err(&z2->spidev->dev,
 			"touch control-stall restart %u failed: %d\n",
 			z2->rearm_attempts, error);
-	else
+	} else {
 		dev_info(&z2->spidev->dev,
 			 "touch recovered from control-only stall\n");
+		apple_z2_pen_scan_restore(z2);
+	}
 }
 
 /* io_lock is held; queue at most one restart for this stalled run. */
@@ -5671,6 +5861,7 @@ static const struct apple_z2_chip_info apple_z2_j71b_info = {
 	.cs_inactive_us = 1000,
 	.recover_control_stall = true,
 	.upload_hz = 24000000,
+	.pen_scan = true,
 };
 
 /* J72 supplies and the reference clock have independent native providers. */
@@ -6732,6 +6923,7 @@ static int apple_z2_probe(struct spi_device *spi)
 	INIT_DELAYED_WORK(&z2->reset_work, apple_z2_is_k1(z2) ?
 			  apple_z2_k1_reset_work : apple_z2_j72_reset_work);
 	INIT_WORK(&z2->resume_work, apple_z2_resume_work);
+	INIT_DELAYED_WORK(&z2->pen_scan_work, apple_z2_pen_scan_work);
 	INIT_DELAYED_WORK(&z2->stop_work, apple_z2_k1_runtime_error);
 	spi_set_drvdata(spi, z2);
 
@@ -7051,6 +7243,12 @@ static int apple_z2_probe(struct spi_device *spi)
 		else
 			z2->pen_registered = true;
 	}
+	if (info->pen_scan) {
+		error = devm_device_add_group(dev, &apple_z2_pen_group);
+		if (error)
+			dev_warn(dev, "unable to add the pen_scan attribute: %d\n",
+				 error);
+	}
 	return 0;
 }
 
@@ -7100,6 +7298,7 @@ static void apple_z2_stop(struct apple_z2 *z2)
 		z2->stopping = true;
 		mutex_unlock(&z2->io_lock);
 		cancel_delayed_work_sync(&z2->rearm_work);
+		cancel_delayed_work_sync(&z2->pen_scan_work);
 		if (apple_z2_is_j72(z2)) {
 			/* A reset boot in flight sees stopping and powers off. */
 			cancel_delayed_work_sync(&z2->reset_work);
@@ -7201,6 +7400,8 @@ static void apple_z2_resume_work(struct work_struct *work)
 		dev_err(&z2->spidev->dev, "touch did not start after resume: %d\n", error);
 	else if (attempt > 1)
 		dev_info(&z2->spidev->dev, "touch started after resume, attempt %d\n", attempt);
+	if (!error)
+		apple_z2_pen_scan_restore(z2);
 }
 
 /*
