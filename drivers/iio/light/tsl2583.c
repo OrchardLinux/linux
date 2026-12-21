@@ -164,6 +164,7 @@ struct gainadj {
  *			none
  * @cal_ratio_off:	offset of the gain ratio pair of the second gain step
  * @cal_ratio_scale:	fixed-point scale of the recorded gain ratios
+ * @cal_top_gain_alt:	another value a record may give for the top gain step
  * @integration_cycle_us: length of one ADC integration cycle
  * @counts_per_cycle:	ADC counts per integration cycle, zero if only the 16 bit
  *			range limits them
@@ -186,6 +187,7 @@ struct tsl2583_chip_info {
 	unsigned int cal_gain_count_off;
 	unsigned int cal_ratio_off;
 	unsigned int cal_ratio_scale;
+	u8 cal_top_gain_alt;
 	unsigned int integration_cycle_us;
 	unsigned int counts_per_cycle;
 	unsigned int lux_max;
@@ -210,6 +212,12 @@ static const struct gainadj ct819_gainadj[] = {
 	{ 128, 128, 128 },
 };
 
+/*
+ * The LSCI records of the iPhone 6 Plus's CT819 (and so far only those) name
+ * the top gain step by the TSL2581's own 111x instead of 128x: the same step.
+ */
+#define CT819_CAL_TOP_GAIN_ALT		111
+
 static const struct gainadj ct821_gainadj[] = {
 	{ 1, 1, 1 },
 	{ 2, 2, 2 },
@@ -230,6 +238,9 @@ static int apple_als_gain_to_index(const struct tsl2583_chip_info *info, u8 gain
 	for (i = 0; i < info->num_gainadj; i++)
 		if (info->gainadj[i].mean == gain)
 			return i;
+
+	if (info->cal_top_gain_alt && gain == info->cal_top_gain_alt)
+		return info->num_gainadj - 1;
 
 	return -EINVAL;
 }
@@ -1357,6 +1368,7 @@ static const struct tsl2583_chip_info ct819_chip_info = {
 	.cal_gain_count = CT819_CAL_GAIN_COUNT,
 	.cal_ratio_off = CT819_CAL_RATIO_OFF,
 	.cal_ratio_scale = CT819_CAL_RATIO_SCALE,
+	.cal_top_gain_alt = CT819_CAL_TOP_GAIN_ALT,
 	.integration_cycle_us = TSL2583_INTEGRATION_CYCLE_US,
 	.counts_per_cycle = CT819_COUNTS_PER_CYCLE,
 	.lux_max = CT819_LUX_MAX,
