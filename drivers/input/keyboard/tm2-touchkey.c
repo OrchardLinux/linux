@@ -290,8 +290,15 @@ static int tm2_touchkey_probe(struct i2c_client *client)
 		return error;
 	}
 
-	if (touchkey->variant->fixed_regulator)
-		tm2_touchkey_led_brightness_set(&touchkey->led_dev, LED_ON);
+	/*
+	 * The LED is registered as on: send the command, so that the
+	 * controller matches the reported brightness instead of staying in
+	 * whatever state it powered up in.
+	 */
+	error = tm2_touchkey_led_brightness_set(&touchkey->led_dev, LED_ON);
+	if (error)
+		dev_warn(&client->dev, "failed to turn on the LED: %d\n",
+			 error);
 
 	return 0;
 }
@@ -316,10 +323,16 @@ static int tm2_touchkey_resume(struct device *dev)
 	enable_irq(client->irq);
 
 	ret = tm2_touchkey_power_enable(touchkey);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "failed to enable power: %d\n", ret);
+		return ret;
+	}
 
-	return ret;
+	/* The controller lost its LED state while it was powered off. */
+	tm2_touchkey_led_brightness_set(&touchkey->led_dev,
+					touchkey->led_dev.brightness);
+
+	return 0;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(tm2_touchkey_pm_ops,
