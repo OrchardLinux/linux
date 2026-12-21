@@ -79,6 +79,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -1633,6 +1634,14 @@ struct sep_a9 {
 	bool xart_ran;			/* one-shot gate, writer holds cfg_lock + lock */
 	bool xart_no_ios;		/* xart-no-ios override, one-way per boot */
 	/*
+	 * System sleep, under lock: from PM_SUSPEND_PREPARE to PM_POST_SUSPEND a
+	 * request is kept and its worker is not queued, so that nothing reaches
+	 * the store while the disk is stopped.
+	 */
+	bool xart_sleeping;
+	bool xart_deferred;		/* a request came while sleeping */
+	struct notifier_block pm_nb;
+	/*
 	 * The iOS gigalocker.  The mode is set once by
 	 * SEP_A9_XART_SHARED_SELECT under cfg_lock and lock before the opt-in,
 	 * and constant afterwards.
@@ -2434,7 +2443,11 @@ queue:
 	sep->xart_request = msg;
 	sep->xart_pending = true;
 	sep->xart_pending_generation = sep->xart_generation;
-	queue_work(system_unbound_wq, &sep->xart_work);
+	/* Answered after the sleep, when the disk is back: see sep_pm_notify(). */
+	if (sep->xart_sleeping)
+		sep->xart_deferred = true;
+	else
+		queue_work(system_unbound_wq, &sep->xart_work);
 
 out:
 	memzero_explicit(&request, sizeof(request));
@@ -8449,6 +8462,81 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 	debugfs_create_file("notify", 0444, sep->dbg, sep, &sep_dbg_notify_fops);
 }
 
+/* Let the xART worker run again, and start it for a request that was kept. */
+static bool sep_pm_xart_wake(struct sep_a9 *sep)
+{
+	bool deferred;
+
+	mutex_lock(&sep->lock);
+	deferred = sep->xart_deferred;
+	sep->xart_sleeping = false;
+	sep->xart_deferred = false;
+	if (sep->xart_pending)
+		queue_work(system_unbound_wq, &sep->xart_work);
+	mutex_unlock(&sep->lock);
+	return deferred;
+}
+
+/*
+ * sepOS keeps running over s2idle and may ask for its store at any time, and
+ * the worker that serves it is not freezable.  iOS orders the two: the NVMe
+ * driver stops its controller only after the SEP has said that it may sleep,
+ * and takes the SEP's storage traffic again only after the controller is
+ * back.  The same order here, without a message to sepOS, whose power state
+ * does not change: before anything is frozen the worker is stopped and what
+ * it had begun is on the disk; a request that comes during the sleep is kept
+ * and served after every device has resumed.
+ *
+ * The sleep is refused while a request is not answered, because sepOS waits
+ * for it, and after a main record save was refused, because sepOS may then
+ * hold a record that no store has.
+ *
+ * A notifier and not dev_pm_ops: this runs before the freezer, and the
+ * resume half after the last device.  A notifier that refuses gets no
+ * PM_POST_SUSPEND, so the refusal undoes its own half.
+ */
+static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
+			 void *data)
+{
+	struct sep_a9 *sep = container_of(nb, struct sep_a9, pm_nb);
+	bool pending, refused;
+
+	/* Only the store of iOS is on a disk that sleeps. */
+	if (READ_ONCE(sep->gl_mode) == SEP_GL_OFF)
+		return NOTIFY_DONE;
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		mutex_lock(&sep->lock);
+		sep->xart_sleeping = true;
+		mutex_unlock(&sep->lock);
+		flush_work(&sep->xart_work);
+		/* Wait for a store operation that did not come from the worker. */
+		mutex_lock(&sep->gl_io_lock);
+		mutex_unlock(&sep->gl_io_lock);
+		mutex_lock(&sep->lock);
+		pending = sep->xart_pending;
+		refused = sep->gl_save_refused;
+		mutex_unlock(&sep->lock);
+		if (!pending && !refused)
+			return NOTIFY_OK;
+		sep_pm_xart_wake(sep);
+		if (pending)
+			dev_warn(sep->dev,
+				 "sleep refused: xART request pending\n");
+		else
+			dev_warn(sep->dev,
+				 "sleep refused: a main record save was refused in this boot\n");
+		return notifier_from_errno(-EBUSY);
+	case PM_POST_SUSPEND:
+		dev_info(sep->dev, "resumed, xART deferred=%d\n",
+			 sep_pm_xart_wake(sep));
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
 static int sep_probe(struct platform_device *pdev)
 {
 	struct sep_a9 *sep;
@@ -8570,6 +8658,11 @@ static int sep_probe(struct platform_device *pdev)
 	}
 	sep_debugfs_init(sep);
 
+	sep->pm_nb.notifier_call = sep_pm_notify;
+	if (register_pm_notifier(&sep->pm_nb))
+		dev_warn(&pdev->dev,
+			 "no sleep notifier: xART is not ordered against system sleep\n");
+
 	dev_info(&pdev->dev, "SEP mailbox probed (tx +0x%x, rx +0x%x), unarmed\n",
 		 sep->soc->regs->mbox + SEP_MBOX_SND,
 		 sep->soc->regs->mbox + SEP_MBOX_RECV);
@@ -8582,6 +8675,7 @@ static void sep_remove(struct platform_device *pdev)
 	bool dereg_ctrl = false, sep_mmio_ok;
 	unsigned int i;
 
+	unregister_pm_notifier(&sep->pm_nb);
 	debugfs_remove_recursive(sep->dbg);
 	down_write(&sep_ctrl_rwsem);
 	if (sep_ctrl_sep == sep) {
