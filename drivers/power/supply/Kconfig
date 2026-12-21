@@ -447,13 +447,19 @@ config APPLE_TRISTAR_ACCESSORY
 	  policy when it is built in, or as a module with this one.
 
 config APPLE_TRISTAR_IAP2
-	tristate "Lightning USB 3 camera adapter session"
+	tristate "Lightning USB 3 camera adapter and Apple Pencil sessions"
 	depends on APPLE_TRISTAR_ACCESSORY && APPLE_TRISTAR_CHARGER
 	help
 	  The ID-bus session that the Lightning to USB 3 Camera Adapter
 	  needs before it asks for a USB host: bulk data, its authentication
 	  chip and a minimal iAP2 link. The accessory policy loads this
-	  module the first time it identifies the adapter.
+	  module the first time it identifies the adapter or the Pencil.
+
+	  The same module runs the Apple Pencil's (1st generation) session
+	  while it charges in the port: it makes a paired Pencil advertise
+	  over Bluetooth, and carries a new Bluetooth pairing's passkey to
+	  it. The pairing itself is userspace's, through attributes of the
+	  module's auxiliary device.
 
 	  If M is selected the module will be called apple_tristar_iap2.
 
