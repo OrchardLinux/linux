@@ -1,0 +1,22 @@
+What:		/dev/apple-z2-firefly
+Date:		Dec 2026
+Contact:	linux-input@vger.kernel.org
+Description:
+		Firefly reports of an Apple Z2 touchscreen with an Apple
+		Pencil scan (the iPad 6). While the scan is armed (see
+		sysfs-driver-input-apple-z2, pen_scan) the controller sends
+		report 0x53 a few times a second to ask for new Pencil
+		stimulus settings, which the host must pass on to the Pencil
+		over Bluetooth, or the controller loses the Pencil.
+
+		Every read() returns one whole report, starting with its id
+		0x53; a buffer shorter than the report fails with EMSGSIZE.
+		read() blocks unless O_NONBLOCK is set, and poll() reports
+		POLLIN while a report is queued and POLLHUP once the device
+		goes away. Reports are queued only while the device is open,
+		at most 16; the oldest is dropped first. One process at a time
+		may hold it open (EBUSY otherwise).
+
+		Report layout as far as known: 53 02 <len le16> <type>.
+		Type 2 (stimulus setting) carries two 24-bit little-endian
+		frequencies in Hz at byte offsets 18 and 30 of the report.
