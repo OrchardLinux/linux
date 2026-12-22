@@ -1935,6 +1935,7 @@ static bool tristar_check_sag(struct tristar_charger *chg)
 static void tristar_ramp_step(struct tristar_charger *chg, u64 now)
 {
 	struct tristar_pack pack;
+	unsigned int limit_code = chg->target_code;
 	unsigned int next, from_ma;
 	u64 wait;
 
@@ -1950,20 +1951,26 @@ static void tristar_ramp_step(struct tristar_charger *chg, u64 now)
 		return;
 	}
 	if (!tristar_pack_allows_grant(chg, &pack)) {
-		chg->phase = TRISTAR_CHARGING;
-		tristar_withdraw(chg, chg->chip->fallback_code);
-		dev_warn(chg->dev, "battery outside the charging window; holding the fallback\n");
-		return;
+		limit_code = min(chg->target_code, chg->chip->fallback_code);
+		if (chg->code >= limit_code) {
+			chg->phase = TRISTAR_CHARGING;
+			tristar_withdraw(chg, limit_code);
+			dev_warn(chg->dev,
+				 "battery outside the charging window (V=%d uV T=%d I=%d uA); holding %u mA\n",
+				 pack.voltage_uv, pack.temp, pack.current_ua,
+				 tristar_code_ma(chg, limit_code));
+			return;
+		}
 	}
 	if (chg->chip->ramp_step_ms) {
-		next = min(chg->target_code, tristar_ma_code(chg, from_ma + TRISTAR_RAMP_STEP_MA));
+		next = min(limit_code, tristar_ma_code(chg, from_ma + TRISTAR_RAMP_STEP_MA));
 		wait = chg->chip->ramp_step_ms * NSEC_PER_MSEC;
 	} else if (!chg->step_ns && chg->code <= chg->chip->handoff_code) {
 		/* From nothing, iOS writes 100 mA and holds it. */
 		next = chg->chip->handoff_code;
 		wait = TRISTAR_RAMP_HOLD_MS * NSEC_PER_MSEC;
 	} else {
-		next = min(chg->target_code, tristar_ma_code(chg, from_ma + TRISTAR_RAMP_STEP_MA));
+		next = min(limit_code, tristar_ma_code(chg, from_ma + TRISTAR_RAMP_STEP_MA));
 		wait = (u64)(tristar_code_ma(chg, next) - from_ma) * (NSEC_PER_MSEC / 10);
 	}
 	if (tristar_set_code(chg, next)) {
@@ -1974,8 +1981,15 @@ static void tristar_ramp_step(struct tristar_charger *chg, u64 now)
 	}
 	chg->step_ns = now;
 	chg->step_wait_ns = wait;
-	if (next == chg->target_code)
+	if (next == chg->target_code) {
 		chg->phase = TRISTAR_CHARGING;
+	} else if (next == limit_code) {
+		chg->phase = TRISTAR_CHARGING;
+		dev_warn(chg->dev,
+			 "battery outside the charging window (V=%d uV T=%d I=%d uA); holding %u mA\n",
+			 pack.voltage_uv, pack.temp, pack.current_ua,
+			 tristar_code_ma(chg, limit_code));
+	}
 }
 
 /*
