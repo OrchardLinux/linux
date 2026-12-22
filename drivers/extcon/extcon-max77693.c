@@ -14,6 +14,7 @@
 #include <linux/interrupt.h>
 #include <linux/err.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/mfd/max77693.h>
 #include <linux/mfd/max77693-common.h>
 #include <linux/mfd/max77693-private.h>
@@ -1222,9 +1223,18 @@ static int max77693_muic_probe(struct platform_device *pdev)
 		else
 			delay_jiffies = msecs_to_jiffies(DELAY_MS_DEFAULT);
 	} else {
+		u32 delay_ms = DELAY_MS_DEFAULT;
+
 		info->path_usb = MAX77693_CONTROL1_SW_USB;
 		info->path_uart = MAX77693_CONTROL1_SW_UART;
-		delay_jiffies = msecs_to_jiffies(DELAY_MS_DEFAULT);
+		/*
+		 * A board whose USB controller takes VBUS from this extcon
+		 * has no USB until the first detection: it can ask for it
+		 * sooner.
+		 */
+		device_property_read_u32(&pdev->dev, "maxim,detect-delay-ms",
+					 &delay_ms);
+		delay_jiffies = msecs_to_jiffies(delay_ms);
 	}
 
 	/* Set initial path for UART when JIG is connected to get serial logs */
