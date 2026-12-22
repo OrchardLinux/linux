@@ -12,9 +12,11 @@
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/of_address.h>
+#include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
+#include <linux/usb/apple-usbcomplex.h>
 
 /* S5L8960X remap registers */
 #define USBX_REMAP_EN_S5L8960X		BIT(8)
@@ -53,6 +55,11 @@
 #define USBX_EHCI1_REMAP_CTL_T8015	0x38
 #define USBX_USBDEV_REMAP_CTL_T8015	0x48
 
+#define USBX_CTL_HOST_T8020		BIT(2)
+#define USBX_EHCI_CFG_T8020		0x24
+#define USBX_EHCI_INCR_MASK_T8020	GENMASK(16, 13)
+#define USBX_EHCI_INCR_T8020		0x1a000
+
 /* T8020 remap registers, as listed by the ADT's usb_widget_with_mask */
 #define USBX_REMAP0_CTL_T8020		0x28
 #define USBX_REMAP1_CTL_T8020		0x38
@@ -87,6 +94,8 @@ struct apple_usbcomplex {
 	u32 hi_bits;
 	int num_clks;
 	bool initialized;
+	bool host;
+	u32 saved_incr;
 };
 
 static u32 apple_usbcomplex_remap_reg_value_s5l8960x(u32 hi_bits)
@@ -350,6 +359,56 @@ static struct platform_driver apple_usbcomplex_driver = {
 		.pm = pm_ptr(&apple_usbcomplex_pm_ops),
 	},
 };
+
+static int apple_usbcomplex_update(void __iomem *reg, u32 mask, u32 val)
+{
+	writel((readl(reg) & ~mask) | val, reg);
+	return (readl(reg) & mask) == val ? 0 : -EIO;
+}
+
+/*
+ * The sole role-switch child serializes this operation. Neither controller
+ * may be bound while changing the client. Keep the DMA remap words intact.
+ */
+int apple_usbcomplex_set_host(struct device *dev, struct phy *phy, bool enable)
+{
+	struct apple_usbcomplex *complex;
+	void __iomem *ctl, *cfg;
+	int ret, err;
+
+	if (dev->driver != &apple_usbcomplex_driver.driver)
+		return -ENODEV;
+	complex = dev_get_drvdata(dev);
+	if (!complex || complex->hw != &t8020_usbcomplex)
+		return -ENODEV;
+
+	ctl = complex->base + USBX_CTL_T8011;
+	cfg = complex->base + USBX_EHCI_CFG_T8020;
+	if (!enable) {
+		if (!complex->host)
+			return 0;
+		ret = apple_usbcomplex_update(ctl, USBX_CTL_MODE_MASK_T8011, USBX_CTL_EN_T8011);
+		err = apple_usbcomplex_update(cfg, USBX_EHCI_INCR_MASK_T8020, complex->saved_incr);
+		if (!ret && !err)
+			complex->host = false;
+		return ret ?: err;
+	}
+
+	if (complex->host || (readl(ctl) & USBX_CTL_MODE_MASK_T8011) != USBX_CTL_EN_T8011)
+		return -EBUSY;
+
+	complex->saved_incr = readl(cfg) & USBX_EHCI_INCR_MASK_T8020;
+	/* The caller unwinds even a failed select before restoring DWC2. */
+	complex->host = true;
+	ret = apple_usbcomplex_update(ctl, USBX_CTL_MODE_MASK_T8011, USBX_CTL_HOST_T8020);
+	if (ret)
+		return ret;
+	ret = phy_reset(phy);
+	if (ret)
+		return ret;
+	return apple_usbcomplex_update(cfg, USBX_EHCI_INCR_MASK_T8020, USBX_EHCI_INCR_T8020);
+}
+EXPORT_SYMBOL_GPL(apple_usbcomplex_set_host);
 
 module_platform_driver(apple_usbcomplex_driver);
 
