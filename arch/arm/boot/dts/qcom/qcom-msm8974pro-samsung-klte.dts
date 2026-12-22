@@ -39,11 +39,29 @@
 			pinctrl-names = "default";
 			pinctrl-0 = <&muic_irq_pin>;
 
-			muic {
+			muic: muic {
 				compatible = "maxim,max77693-muic";
+				/* USB waits for the first detection (see &usb) */
+				maxim,detect-delay-ms = <100>;
 			};
 		};
 	};
+};
+
+/*
+ * The USB PHY reports VBUS only when software tells it a cable is there
+ * (ULPI MISC_A VBUSVLDEXT, phy-qcom-usb-hs); without an extcon it relies on
+ * what the bootloader left, and a boot that did not use USB in lk2nd never
+ * connects. The MUIC detects the cable: the PHY and the controller take
+ * VBUS and ID from it, as the other MSM8974 boards take them from the
+ * charger.
+ */
+&usb {
+	extcon = <&muic>, <&muic>;
+};
+
+&usb_hs1_phy {
+	extcon = <&muic>;
 };
 
 &tlmm {
