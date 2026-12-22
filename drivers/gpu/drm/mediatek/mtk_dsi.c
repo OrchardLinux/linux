@@ -225,6 +225,7 @@ struct mtk_dsi {
 	int refcount;
 	bool enabled;
 	bool onyx_kd_hsd;
+	bool onyx_tah_tg_boe;
 	bool lanes_ready;
 	u32 irq_data;
 	wait_queue_head_t irq_wait_queue;
@@ -274,6 +275,21 @@ static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
 	/* Clock-lane timing in byte clocks for the 468 Mbps panel mode. */
 	if (dsi->onyx_kd_hsd && dsi->data_rate == 468000000) {
 		timing->clk_hs_prepare = 3;
+		timing->clk_hs_trail = 6;
+		timing->clk_hs_post = 8;
+		timing->clk_hs_exit = 6;
+	}
+
+	/* As the bootloader programs it for the 2 GiB model's panel. */
+	if (dsi->onyx_tah_tg_boe && dsi->data_rate == 468000000) {
+		timing->da_hs_prepare = 4;
+		timing->da_hs_zero = 5;
+		timing->da_hs_trail = 5;
+		timing->ta_go = 8;
+		timing->ta_get = 10;
+		timing->da_hs_exit = 10;
+		timing->clk_hs_prepare = 3;
+		timing->clk_hs_zero = 16;
 		timing->clk_hs_trail = 6;
 		timing->clk_hs_post = 8;
 		timing->clk_hs_exit = 6;
@@ -544,7 +560,8 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
 	 * line. Keep HBP intact and fit both clock transitions in HFP,
 	 * as in the MT8168 sync-event mode used by the bootloader.
 	 */
-	if (dsi->onyx_kd_hsd && dsi->data_rate == 468000000) {
+	if ((dsi->onyx_kd_hsd || dsi->onyx_tah_tg_boe) &&
+	    dsi->data_rate == 468000000) {
 		u32 start = (timing->clk_hs_exit + timing->lpx +
 			     timing->clk_hs_prepare + timing->clk_hs_zero) * dsi->lanes;
 		u32 end = (timing->clk_hs_post + timing->clk_hs_trail) * dsi->lanes;
@@ -1034,14 +1051,19 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 	struct mtk_dsi *dsi = host_to_dsi(host);
 	struct device *dev = host->dev;
 	struct drm_device *drm = dsi->bridge.dev;
+	bool onyx_lp_line;
 	int ret;
 
-	dsi->onyx_kd_hsd = of_device_is_compatible(device->dev.of_node,
-						 "amazon,onyx-ili9881c-kd-hsd") &&
-			   device->lanes == 4 && device->format == MIPI_DSI_FMT_RGB888 &&
-			   (device->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS) &&
-			   !(device->mode_flags & (MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
-						   MIPI_DSI_MODE_VIDEO_BURST));
+	onyx_lp_line = device->lanes == 4 && device->format == MIPI_DSI_FMT_RGB888 &&
+		       (device->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS) &&
+		       !(device->mode_flags & (MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
+					       MIPI_DSI_MODE_VIDEO_BURST));
+	dsi->onyx_kd_hsd = onyx_lp_line &&
+			   of_device_is_compatible(device->dev.of_node,
+						   "amazon,onyx-ili9881c-kd-hsd");
+	dsi->onyx_tah_tg_boe = onyx_lp_line &&
+			       of_device_is_compatible(device->dev.of_node,
+						       "amazon,onyx-jd9365d-tah-tg-boe");
 	dsi->lanes = device->lanes;
 	dsi->format = device->format;
 	dsi->mode_flags = device->mode_flags;
