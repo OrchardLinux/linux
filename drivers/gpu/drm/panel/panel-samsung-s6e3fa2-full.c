@@ -630,6 +630,8 @@ struct s6e3fa2_ctx {
 	struct gpio_desc *reset_gpio;
 	enum s6e3fa2_panel_subtype subtype;
 	const struct s6e3fa2_sequences_data *seq_data;
+	/* The display is off for a blanked backlight, the panel still on */
+	bool blanked;
 };
 
 /* helper to simplify code */
@@ -737,6 +739,26 @@ static int s6e3fa2_set_brightness(struct backlight_device *bldev)
 	struct s6e3fa2_ctx *ctx = bl_get_data(bldev);
 	const int candela = backlight_get_brightness(bldev);
 	int r;
+
+	/*
+	 * An AMOLED panel still lights at its lowest level: a blanked
+	 * backlight turns the display off, and unblanking turns it on again.
+	 */
+	if (backlight_is_blank(bldev)) {
+		if (ctx->blanked)
+			return 0;
+		r = mipi_dsi_dcs_set_display_off(ctx->dsi);
+		if (r < 0)
+			return r;
+		ctx->blanked = true;
+		return 0;
+	}
+	if (ctx->blanked) {
+		r = mipi_dsi_dcs_set_display_on(ctx->dsi);
+		if (r < 0)
+			return r;
+		ctx->blanked = false;
+	}
 
 	r = s6e3fa2_test_key_toggle(ctx, true, TK_LEVEL_1);
 	if (r < 0)
@@ -942,6 +964,7 @@ static int s6e3fa2_enable(struct drm_panel *panel)
 		dev_err(&dsi->dev, "Failed to set display on: %d\n", ret);
 		return ret;
 	}
+	ctx->blanked = false;
 	msleep(50);
 
 	return 0;
