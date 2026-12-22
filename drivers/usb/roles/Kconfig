@@ -41,4 +41,18 @@ config USB_ROLES_APPLE_S8000
 	  To compile the driver as a module, choose M here: the module will
 	  be called apple-s8000-usb-role.
 
+config USB_ROLES_APPLE_T8020
+	tristate "Apple A12 Lightning Camera Adapter role switch"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on OF && I2C && GPIOLIB && POWER_SUPPLY
+	depends on APPLE_TRISTAR_CHARGER && APPLE_USBCOMPLEX
+	depends on USB_GADGET && USB_EHCI_HCD_PLATFORM && USB_OHCI_HCD_PLATFORM
+	depends on PHY_APPLE_AUSB
+	help
+	  Allow an explicit, time-limited host session for a supported
+	  externally powered Lightning Camera Adapter. Device mode remains
+	  the default. The switch requires an idle, unclaimed gadget.
+
+	  To compile as a module, choose M here. The module is apple-t8020.
+
 endif # USB_ROLE_SWITCH
