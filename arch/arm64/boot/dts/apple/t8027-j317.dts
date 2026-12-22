@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iPad Pro 11-inch (1st generation, Wi-Fi), J317 iPad8,1 (A1980)
+ *
+ * Board data from the iPadOS 18.6.2 (22G100) device tree.
+ */
+
+/dts-v1/;
+
+#include "t8027.dtsi"
+#include "t8027-ipad-pro-2018.dtsi"
+
+/ {
+	compatible = "apple,j317", "apple,t8027", "apple,arm-platform";
+	model = "Apple iPad Pro 11-inch (1st generation, Wi-Fi)";
+};
+
+/* ADT "multi-touch,j317", personality K1F19,3 */
+&touchscreen {
+	compatible = "apple,j317-touchscreen";
+	firmware-name = "apple/dfrmtfw-j31x-k1f19-3.bin";
+	touchscreen-size-x = <1668>;
+	touchscreen-size-y = <2388>;
+};
+
+/* ADT module-instance "monstroa" */
+&wifi0 {
+	brcm,board-type = "apple,monstroa";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,monstroa";
+};
+
+/*
+ * The panel's LEDs take the PMIC's 11-bit level at 0x1e00 in the Aria
+ * layout, as on the J417, which has the same PMIC. ADT /backlight
+ * calibratedMaxCurrent = 0xae666 (~10.90 mA) caps it at DAC 1941.
+ */
+&{/soc/spmi@23d180700/pmic@f/backlight@1e00} {
+	max-brightness = <1941>;
+	status = "okay";
+};
