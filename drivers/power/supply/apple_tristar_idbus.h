@@ -28,6 +28,7 @@ struct i2c_client;
  *		   with an ID-bus BREAK
  * @last_ctrl: the control register as last read
  * @last_event: the event register as last read
+ * @cbtl1612: use combined reads and stop on a pin fault
  * @system_id: the host's system ID in GetID; 0 for the usual 0x0002
  *
  * The caller serializes all use of one instance with the other users of the
@@ -37,6 +38,7 @@ struct tristar_idbus {
 	struct i2c_client *client;
 	int io_error;
 	bool break_pending;
+	bool cbtl1612;
 	u8 last_ctrl;
 	u8 last_event;
 	u16 system_id;
