@@ -1,33 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Decoders whose firmware is the VCU daemon (vpud) of the MT8167, MT8168 and
- * MT8365-class Android BSPs (see drivers/media/platform/mediatek/vcu).
+ * MT8365-class SoCs (see drivers/media/platform/mediatek/vcu).
  *
  * The daemon parses the bitstream and drives the decoder for every codec it
  * knows, so one interface serves them all: the codec only selects the IPI
  * channel. The messages and the instance structure the daemon keeps in the
- * VCU's shared memory ("vsi") are its binary interface (the BSP's 4.14
- * kernel, vdec_ipi_msg.h, built for arm64) and are kept here only.
+ * VCU's shared memory ("vsi") are its binary interface (vdec_ipi_msg.h of
+ * MediaTek's out-of-tree driver for the Linux release of the daemon) and are
+ * kept here only.
  *
- * Where the BSP passed kernel pointers through the daemon (to find the
- * instance and the buffers again in its answers), this passes small
- * handles, and the buffers reach the daemon as dma-bufs lent through the
- * VCU (mtk_vcu_buf_lend()).
- *
- * The daemon writes a two-plane frame (MM21) as if the chroma followed the
- * luma in one buffer, at the luma's address plus the luma size it reports
- * (pic.fb_sz[0]), whatever chroma address it is given. V4L2 gives each
- * plane its own buffer, so each frame is mapped for the decoder once more,
- * the luma pages followed by the chroma pages at one contiguous device
- * address (struct vdec_vcu_frame). Where the luma size is not a multiple of
- * the page size, the first bytes of the chroma land past the luma in its
- * last page: they are moved into place before the frame is displayed.
+ * Where that driver passes kernel pointers through the daemon (to find the
+ * instance and the buffers again in its answers), this passes small handles.
+ * The buffers are lent to the daemon through the VCU (mtk_vcu_buf_lend()),
+ * for it to map the bitstream, and the frames where it writes them itself.
  */
 
 #include <linux/dma-buf.h>
-#include <linux/dma-mapping.h>
 #include <linux/idr.h>
-#include <linux/iosys-map.h>
 #include <linux/kref.h>
 #include <linux/slab.h>
 #include <media/v4l2-mem2mem.h>
@@ -42,9 +32,7 @@
 /* ---- The daemon's interface ---- */
 
 #define VCU_DEC_MAX_FB		32	/* VIDEO_MAX_FRAME of the BSP */
-#define VCU_DEC_MAX_BS		32
 #define VCU_DEC_MAX_PLANES	8	/* VIDEO_MAX_PLANES */
-#define VCU_DEC_MAX_CODECS	128
 #define VCU_DEC_NO_FB		0xff
 
 enum vdec_vcu_msg_id {
@@ -54,7 +42,6 @@ enum vdec_vcu_msg_id {
 	AP_IPIMSG_DEC_DEINIT = 0xA003,
 	AP_IPIMSG_DEC_RESET = 0xA004,
 	AP_IPIMSG_DEC_SET_PARAM = 0xA005,
-	AP_IPIMSG_DEC_QUERY_CAP = 0xA006,
 
 	VCU_IPIMSG_DEC_INIT_ACK = 0xB000,
 	VCU_IPIMSG_DEC_START_ACK = 0xB001,
@@ -62,7 +49,6 @@ enum vdec_vcu_msg_id {
 	VCU_IPIMSG_DEC_DEINIT_ACK = 0xB003,
 	VCU_IPIMSG_DEC_RESET_ACK = 0xB004,
 	VCU_IPIMSG_DEC_SET_PARAM_ACK = 0xB005,
-	VCU_IPIMSG_DEC_QUERY_CAP_ACK = 0xB006,
 
 	/* The daemon's own requests. */
 	VCU_IPIMSG_DEC_WAITISR = 0xC000,
@@ -79,41 +65,35 @@ enum vdec_vcu_msg_id {
 #define VCU_DEC_NEED_MORE_OUTPUT_BUF	BIT(4)
 #define VCU_DEC_CROP_CHANGED		BIT(5)
 
-/* The BSP's enum vdec_get_param_type and enum vdec_set_param_type. */
-#define VCU_DEC_CAP_SUPPORTED_FORMATS	8
-#define VCU_DEC_CAP_FRAME_SIZES		9
+/* vdec_vcu_ap_set_param.id */
 #define VCU_DEC_SET_FRAME_SIZE		1
 
 struct vdec_vcu_ap_cmd {
 	u32 msg_id;
-	u32 vcu_inst_addr;
+	u32 reserved;
+	u64 vcu_inst_addr;
 };
 
 struct vdec_vcu_ap_init {
 	u32 msg_id;
-	u32 svp_mode;
+	u32 reserved;
 	u64 ap_inst_addr;
 };
 
 struct vdec_vcu_ap_dec_start {
 	u32 msg_id;
-	u32 vcu_inst_addr;
-	u32 data[3];		/* bytes used, buffer length, v4l2 buffer flags */
+	u32 reserved0;
+	u64 vcu_inst_addr;
+	u32 data[3];		/* bytes used, buffer length */
 	u32 reserved;
 };
 
 struct vdec_vcu_ap_set_param {
 	u32 msg_id;
-	u32 vcu_inst_addr;
+	u32 reserved;
+	u64 vcu_inst_addr;
 	u32 id;
-	u32 data[8];
-};
-
-struct vdec_vcu_ap_query_cap {
-	u32 msg_id;
-	u32 id;
-	u64 ap_inst_addr;
-	u64 ap_data_addr;
+	u32 data[4];
 };
 
 /* Every message from the daemon starts like this. */
@@ -127,29 +107,7 @@ struct vdec_vcu_init_ack {
 	u32 msg_id;
 	s32 status;
 	u64 ap_inst_addr;
-	u32 vcu_inst_addr;
-};
-
-struct vdec_vcu_query_cap_ack {
-	u32 msg_id;
-	s32 status;
-	u64 ap_inst_addr;
-	u32 id;
-	u64 ap_data_addr;
-	u32 vcu_data_addr;
-};
-
-struct vdec_vcu_fmt {
-	u32 fourcc;
-	u32 type;		/* enum mtk_fmt_type */
-	u32 num_planes;
-};
-
-struct vdec_vcu_framesizes {
-	u32 fourcc;
-	u32 profile;
-	u32 level;
-	struct v4l2_frmsize_stepwise stepwise;
+	u64 vcu_inst_addr;
 };
 
 struct vdec_vcu_ring_fb {
@@ -160,37 +118,24 @@ struct vdec_vcu_ring_fb {
 	u32 reserved;
 };
 
-struct vdec_vcu_ring_bs_list {
-	u64 vdec_bs_va_list[VCU_DEC_MAX_BS];
-	s32 read_idx;
-	s32 write_idx;
-	s32 count;
-	s32 reserved;
-};
-
 struct vdec_vcu_ring_fb_list {
 	struct vdec_vcu_ring_fb fb_list[VCU_DEC_MAX_FB];
-	s32 read_idx;
-	s32 write_idx;
-	s32 count;
-	s32 reserved;
+	u32 read_idx;
+	u32 write_idx;
+	u32 count;
+	u32 reserved;
 };
 
 struct vdec_vcu_dec_info {
 	u32 dpb_sz;
 	u32 vdec_changed_info;
 	u64 bs_dma;
-	u64 bs_fd;		/* a VCU buffer cookie */
+	u64 bs_fd;		/* informative: the daemon maps by address */
 	u64 fb_dma[VCU_DEC_MAX_PLANES];
-	u64 fb_fd[VCU_DEC_MAX_PLANES];	/* VCU buffer cookies */
-	u64 vdec_bs_va;		/* our handle */
+	u64 fb_fd[VCU_DEC_MAX_PLANES];
 	u64 vdec_fb_va;		/* our handle */
 	u32 fb_num_planes;
 	u32 index;
-	u32 wait_key_frame;
-	u32 error_map;
-	u32 timestamp;
-	u32 queued_frame_buf_count;
 };
 
 struct vdec_vcu_pic_info {
@@ -200,8 +145,9 @@ struct vdec_vcu_pic_info {
 	u32 buf_h;
 	u32 fb_sz[VCU_DEC_MAX_PLANES];
 	u32 bitdepth;
-	u32 layout_mode;
-	u32 fourcc;
+	u32 ufo_mode;
+	u32 colorspace;
+	u32 reserved;
 };
 
 struct vdec_vcu_color_desc {
@@ -217,24 +163,15 @@ struct vdec_vcu_color_desc {
 	u32 min_display_mastering_luminance;
 	u32 max_content_light_level;
 	u32 max_pic_light_level;
-	u32 is_hdr;
 };
 
 struct vdec_vcu_vsi {
-	struct vdec_vcu_ring_bs_list list_free_bs;
 	struct vdec_vcu_ring_fb_list list_free;
 	struct vdec_vcu_ring_fb_list list_disp;
 	struct vdec_vcu_dec_info dec;
 	struct vdec_vcu_pic_info pic;
 	struct vdec_vcu_color_desc color_desc;
 	struct v4l2_rect crop;
-	struct vdec_vcu_fmt video_formats[VCU_DEC_MAX_CODECS];
-	struct vdec_vcu_framesizes vdec_framesizes[VCU_DEC_MAX_CODECS];
-	u32 aspect_ratio;
-	u32 fix_buffers;
-	u32 fix_buffers_svp;
-	u32 interlacing;
-	u32 codec_type;
 	u8 crc_path[256];
 	u8 golden_path[256];
 };
@@ -246,19 +183,6 @@ static DEFINE_IDR(vdec_vcu_insts);
 static DEFINE_MUTEX(vdec_vcu_lock);
 static bool vdec_vcu_registered;
 
-/* A two-plane frame buffer, mapped contiguously for the decoder. */
-struct vdec_vcu_frame {
-	void *key[2];			/* the vb2 planes' mem_priv */
-	struct dma_buf *dbuf[2];
-	struct dma_buf_attachment *att[2];
-	struct sg_table *plane_sgt[2];
-	struct sg_table sgt;
-	dma_addr_t iova;
-	size_t luma_span;		/* bytes of the luma buffer mapped */
-	size_t luma_size;		/* pic.fb_sz[0] when mapped */
-	bool mapped;
-};
-
 struct vdec_vcu_inst {
 	struct kref ref;
 	u32 id;
@@ -267,18 +191,15 @@ struct vdec_vcu_inst {
 	enum mtk_vcu_ipi_id ipi;
 
 	/* The daemon's instance, after AP_IPIMSG_DEC_INIT. */
-	u32 vcu_inst_addr;
+	u64 vcu_inst_addr;
 	struct vdec_vcu_vsi *vsi;
 
 	/* The request in flight. */
 	bool waiting;
 	s32 status;
-	void *query_out;
-	size_t query_size;
 
 	/* Frame buffers by handle (vb2 index + 1). */
 	struct vdec_fb *fb[VB2_MAX_FRAME];
-	struct vdec_vcu_frame frame[VB2_MAX_FRAME];
 };
 
 static void vdec_vcu_inst_free(struct kref *ref)
@@ -306,7 +227,7 @@ static void vdec_vcu_inst_put(struct vdec_vcu_inst *inst)
 }
 
 /* A daemon address that must hold @size bytes of the shared memory. */
-static void *vdec_vcu_map(struct vdec_vcu_inst *inst, u32 addr, size_t size)
+static void *vdec_vcu_map(struct vdec_vcu_inst *inst, u64 addr, size_t size)
 {
 	void *start = mtk_vcu_mapping_dm_addr(inst->vcu, addr);
 
@@ -346,7 +267,6 @@ static int vdec_vcu_ipi_handler(void *data, unsigned int len, void *priv)
 	case VCU_IPIMSG_DEC_DEINIT_ACK:
 	case VCU_IPIMSG_DEC_RESET_ACK:
 	case VCU_IPIMSG_DEC_SET_PARAM_ACK:
-	case VCU_IPIMSG_DEC_QUERY_CAP_ACK:
 		if (!inst->waiting) {
 			mtk_v4l2_vdec_err(inst->ctx, "late answer %#x", msg->msg_id);
 			break;
@@ -364,16 +284,6 @@ static int vdec_vcu_ipi_handler(void *data, unsigned int len, void *priv)
 			inst->vcu_inst_addr = ack->vcu_inst_addr;
 			if (!inst->vsi)
 				inst->status = -EINVAL;
-		} else if (msg->msg_id == VCU_IPIMSG_DEC_QUERY_CAP_ACK &&
-			   len >= sizeof(struct vdec_vcu_query_cap_ack)) {
-			struct vdec_vcu_query_cap_ack *ack = data;
-			void *src = vdec_vcu_map(inst, ack->vcu_data_addr,
-						 inst->query_size);
-
-			if (src && inst->query_out)
-				memcpy(inst->query_out, src, inst->query_size);
-			else
-				inst->status = -EINVAL;
 		}
 answered:
 		inst->waiting = false;
@@ -390,13 +300,17 @@ answered:
 
 static int vdec_vcu_register_ipis(struct platform_device *vcu)
 {
-	int id, ret = 0;
+	static const enum mtk_vcu_ipi_id ids[] = {
+		MTK_VCU_IPI_VDEC_H264, MTK_VCU_IPI_VDEC_H265,
+		MTK_VCU_IPI_VDEC_VP8, MTK_VCU_IPI_VDEC_VP9,
+		MTK_VCU_IPI_VDEC_MPEG4, MTK_VCU_IPI_VDEC_MPEG12,
+	};
+	int i, ret = 0;
 
 	mutex_lock(&vdec_vcu_lock);
 	if (!vdec_vcu_registered) {
-		for (id = MTK_VCU_IPI_VDEC_COMMON;
-		     id <= MTK_VCU_IPI_VDEC_RV40 && !ret; id++)
-			ret = mtk_vcu_ipi_register(vcu, id, vdec_vcu_ipi_handler,
+		for (i = 0; i < ARRAY_SIZE(ids) && !ret; i++)
+			ret = mtk_vcu_ipi_register(vcu, ids[i], vdec_vcu_ipi_handler,
 						   "vdec", NULL);
 		vdec_vcu_registered = !ret;
 	}
@@ -441,6 +355,10 @@ static void vdec_vcu_inst_del(struct vdec_vcu_inst *inst)
 	vdec_vcu_inst_put(inst);
 }
 
+/*
+ * Returns 0, a negative error, or the daemon's positive status: the bitstream
+ * holds another frame, and the request has to be repeated with a new buffer.
+ */
 static int vdec_vcu_send(struct vdec_vcu_inst *inst, void *msg, unsigned int len)
 {
 	int ret;
@@ -453,12 +371,12 @@ static int vdec_vcu_send(struct vdec_vcu_inst *inst, void *msg, unsigned int len
 		mtk_v4l2_vdec_err(inst->ctx, "message %#x: %d", *(u32 *)msg, ret);
 		return ret == -ETIMEDOUT ? -EIO : ret;
 	}
-	if (inst->status) {
+	if (inst->status < 0) {
 		mtk_v4l2_vdec_dbg(1, inst->ctx, "message %#x: status %d",
 				  *(u32 *)msg, inst->status);
 		return -EINVAL;
 	}
-	return 0;
+	return inst->status;
 }
 
 static int vdec_vcu_send_cmd(struct vdec_vcu_inst *inst, u32 msg_id)
@@ -484,8 +402,6 @@ static int vdec_vcu_set_param(struct vdec_vcu_inst *inst, u32 id,
 	return vdec_vcu_send(inst, &msg, sizeof(msg));
 }
 
-/* ---- Codec capabilities ---- */
-
 static enum mtk_vcu_ipi_id vdec_vcu_ipi_of(u32 fourcc)
 {
 	switch (fourcc) {
@@ -499,141 +415,12 @@ static enum mtk_vcu_ipi_id vdec_vcu_ipi_of(u32 fourcc)
 		return MTK_VCU_IPI_VDEC_VP9;
 	case V4L2_PIX_FMT_MPEG4:
 		return MTK_VCU_IPI_VDEC_MPEG4;
-	case V4L2_PIX_FMT_H263:
-		return MTK_VCU_IPI_VDEC_H263;
-	case V4L2_PIX_FMT_XVID:
-		return MTK_VCU_IPI_VDEC_XVID;
 	case V4L2_PIX_FMT_MPEG1:
 	case V4L2_PIX_FMT_MPEG2:
 		return MTK_VCU_IPI_VDEC_MPEG12;
 	default:
 		return MTK_VCU_IPI_INIT;
 	}
-}
-
-/* The daemon's names for coded formats that V4L2 names otherwise. */
-#define VCU_FOURCC_H265		v4l2_fourcc('H', '2', '6', '5')
-
-static u32 vdec_vcu_v4l2_fourcc(u32 fourcc)
-{
-	return fourcc == VCU_FOURCC_H265 ? V4L2_PIX_FMT_HEVC : fourcc;
-}
-
-/*
- * The frame formats of the daemon that V4L2 defines: MM21, two planes. It
- * lists more of the BSP (M21S, MT21, NV12 and others), but it lays out the
- * frames itself by the number of planes the kernel gives it
- * (vsi.dec.fb_num_planes): two planes are MM21, one is M21S.
- */
-static bool vdec_vcu_v4l2_frame_fmt(const struct vdec_vcu_fmt *f)
-{
-	return f->fourcc == V4L2_PIX_FMT_MM21 && f->num_planes == 2;
-}
-
-static int vdec_vcu_query(struct mtk_vcodec_dec_ctx *ctx, u32 id, void *out,
-			  size_t size)
-{
-	struct vdec_vcu_ap_query_cap msg = {
-		.msg_id = AP_IPIMSG_DEC_QUERY_CAP,
-		.id = id,
-	};
-	struct vdec_vcu_inst *inst;
-	int ret;
-
-	inst = vdec_vcu_inst_new(ctx, MTK_VCU_IPI_VDEC_COMMON);
-	if (IS_ERR(inst))
-		return PTR_ERR(inst);
-	inst->query_out = out;
-	inst->query_size = size;
-	msg.ap_inst_addr = inst->id;
-	ret = vdec_vcu_send(inst, &msg, sizeof(msg));
-	vdec_vcu_inst_del(inst);
-	return ret;
-}
-
-/*
- * Fills @fmts (room for @max) with the coded formats the daemon decodes and
- * the frame formats it writes, the coded ones first: the daemon is the only
- * one to know them.
- */
-int vdec_vcu_query_formats(struct mtk_vcodec_dec_ctx *ctx,
-			   struct mtk_video_fmt *fmts, unsigned int max)
-{
-	struct vdec_vcu_fmt *vfmt;
-	struct vdec_vcu_framesizes *vfs;
-	unsigned int i, j, n = 0, pass;
-	int ret;
-
-	vfmt = kcalloc(VCU_DEC_MAX_CODECS, sizeof(*vfmt), GFP_KERNEL);
-	vfs = kcalloc(VCU_DEC_MAX_CODECS, sizeof(*vfs), GFP_KERNEL);
-	if (!vfmt || !vfs) {
-		ret = -ENOMEM;
-		goto out;
-	}
-	ret = vdec_vcu_query(ctx, VCU_DEC_CAP_SUPPORTED_FORMATS, vfmt,
-			     VCU_DEC_MAX_CODECS * sizeof(*vfmt));
-	if (!ret)
-		ret = vdec_vcu_query(ctx, VCU_DEC_CAP_FRAME_SIZES, vfs,
-				     VCU_DEC_MAX_CODECS * sizeof(*vfs));
-	if (ret)
-		goto out;
-
-	for (i = 0; i < VCU_DEC_MAX_CODECS; i++) {
-		if (vfmt[i].fourcc)
-			mtk_v4l2_vdec_dbg(0, ctx, "daemon format %p4cc type %u planes %u",
-					  &vfmt[i].fourcc, vfmt[i].type,
-					  vfmt[i].num_planes);
-		if (vfs[i].fourcc)
-			mtk_v4l2_vdec_dbg(0, ctx, "daemon size %p4cc %ux%u..%ux%u",
-					  &vfs[i].fourcc,
-					  vfs[i].stepwise.min_width,
-					  vfs[i].stepwise.min_height,
-					  vfs[i].stepwise.max_width,
-					  vfs[i].stepwise.max_height);
-	}
-
-	for (pass = 0; pass < 2; pass++) {
-		for (i = 0; i < VCU_DEC_MAX_CODECS && n < max; i++) {
-			struct mtk_video_fmt *f = &fmts[n];
-
-			if (!vfmt[i].fourcc)
-				continue;
-			if (pass == 0 && (vfmt[i].type != MTK_FMT_DEC ||
-					  vdec_vcu_ipi_of(vdec_vcu_v4l2_fourcc(vfmt[i].fourcc)) ==
-					  MTK_VCU_IPI_INIT))
-				continue;
-			if (pass == 1 && (vfmt[i].type != MTK_FMT_FRAME ||
-					  !vdec_vcu_v4l2_frame_fmt(&vfmt[i])))
-				continue;
-
-			memset(f, 0, sizeof(*f));
-			f->fourcc = pass == 0 ? vdec_vcu_v4l2_fourcc(vfmt[i].fourcc) :
-					   vfmt[i].fourcc;
-			f->type = vfmt[i].type;
-			f->num_planes = pass == 0 ? 1 : vfmt[i].num_planes;
-			if (pass == 1) {
-				n++;
-				continue;
-			}
-			f->flags = V4L2_FMT_FLAG_DYN_RESOLUTION;
-			f->frmsize = (struct v4l2_frmsize_stepwise){
-				MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
-				MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 };
-			for (j = 0; j < VCU_DEC_MAX_CODECS; j++) {
-				if (vfs[j].fourcc != vfmt[i].fourcc ||
-				    !vfs[j].stepwise.max_width)
-					continue;
-				f->frmsize = vfs[j].stepwise;
-				break;
-			}
-			n++;
-		}
-	}
-	ret = n;
-out:
-	kfree(vfs);
-	kfree(vfmt);
-	return ret;
 }
 
 /* ---- Decoding ---- */
@@ -665,7 +452,7 @@ static int vdec_vcu_init(struct mtk_vcodec_dec_ctx *ctx)
 		goto err_deinit;
 
 	ctx->drv_handle = inst;
-	mtk_v4l2_vdec_dbg(0, ctx, "%p4cc decoder instance %u (daemon %#x)",
+	mtk_v4l2_vdec_dbg(0, ctx, "%p4cc decoder instance %u (daemon %#llx)",
 			  &src->fmt->fourcc, inst->id, inst->vcu_inst_addr);
 	return 0;
 
@@ -676,17 +463,11 @@ err:
 	return ret;
 }
 
-static void vdec_vcu_frame_unmap(struct vdec_vcu_inst *inst,
-				 struct vdec_vcu_frame *f);
-
 static void vdec_vcu_deinit(void *h_vdec)
 {
 	struct vdec_vcu_inst *inst = h_vdec;
-	unsigned int i;
 
 	vdec_vcu_send_cmd(inst, AP_IPIMSG_DEC_DEINIT);
-	for (i = 0; i < VB2_MAX_FRAME; i++)
-		vdec_vcu_frame_unmap(inst, &inst->frame[i]);
 	vdec_vcu_inst_del(inst);
 }
 
@@ -711,183 +492,26 @@ static struct dma_buf *vdec_vcu_plane_dmabuf(struct vb2_buffer *vb,
 }
 
 static int vdec_vcu_lend(struct vdec_vcu_inst *inst, struct vb2_buffer *vb,
-			 unsigned int plane, u64 *cookie)
+			 unsigned int plane)
 {
 	struct dma_buf *dbuf = vdec_vcu_plane_dmabuf(vb, plane);
-	u32 c;
 	int ret;
 
 	if (IS_ERR(dbuf))
 		return PTR_ERR(dbuf);
 	ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VDEC, dbuf,
-			       vb2_dma_contig_plane_dma_addr(vb, plane), &c);
+			       vb2_dma_contig_plane_dma_addr(vb, plane));
 	dma_buf_put(dbuf);
-	if (!ret)
-		*cookie = c;
 	return ret;
-}
-
-/* ---- Two-plane frames, contiguous for the daemon ---- */
-
-static struct device *vdec_vcu_dev(struct vdec_vcu_inst *inst)
-{
-	return &inst->ctx->dev->plat_dev->dev;
-}
-
-static void vdec_vcu_frame_unmap(struct vdec_vcu_inst *inst,
-				 struct vdec_vcu_frame *f)
-{
-	unsigned int p;
-
-	if (f->mapped) {
-		dma_unmap_sgtable(vdec_vcu_dev(inst), &f->sgt, DMA_BIDIRECTIONAL,
-				  DMA_ATTR_SKIP_CPU_SYNC);
-		f->mapped = false;
-	}
-	sg_free_table(&f->sgt);
-	for (p = 0; p < 2; p++) {
-		if (f->plane_sgt[p])
-			dma_buf_unmap_attachment_unlocked(f->att[p], f->plane_sgt[p],
-							  DMA_BIDIRECTIONAL);
-		if (f->att[p])
-			dma_buf_detach(f->dbuf[p], f->att[p]);
-		if (f->dbuf[p])
-			dma_buf_put(f->dbuf[p]);
-	}
-	memset(f, 0, sizeof(*f));
-}
-
-/*
- * Maps the planes of vb, luma then chroma, at one device address, unless
- * they are mapped so already.
- */
-static int vdec_vcu_frame_map(struct vdec_vcu_inst *inst, struct vb2_buffer *vb,
-			      size_t luma_size)
-{
-	struct device *dev = vdec_vcu_dev(inst);
-	struct vdec_vcu_frame *f = &inst->frame[vb->index];
-	struct scatterlist *s, *d;
-	unsigned int p, i, n = 0;
-	dma_addr_t next;
-	int ret;
-
-	if (f->mapped && f->key[0] == vb->planes[0].mem_priv &&
-	    f->key[1] == vb->planes[1].mem_priv && f->luma_size == luma_size)
-		return 0;
-	vdec_vcu_frame_unmap(inst, f);
-
-	for (p = 0; p < 2; p++) {
-		f->key[p] = vb->planes[p].mem_priv;
-		f->dbuf[p] = vdec_vcu_plane_dmabuf(vb, p);
-		if (IS_ERR(f->dbuf[p])) {
-			ret = PTR_ERR(f->dbuf[p]);
-			f->dbuf[p] = NULL;
-			goto err;
-		}
-		f->att[p] = dma_buf_attach(f->dbuf[p], dev);
-		if (IS_ERR(f->att[p])) {
-			ret = PTR_ERR(f->att[p]);
-			f->att[p] = NULL;
-			goto err;
-		}
-		f->plane_sgt[p] = dma_buf_map_attachment_unlocked(f->att[p],
-								  DMA_BIDIRECTIONAL);
-		if (IS_ERR(f->plane_sgt[p])) {
-			ret = PTR_ERR(f->plane_sgt[p]);
-			f->plane_sgt[p] = NULL;
-			goto err;
-		}
-		n += f->plane_sgt[p]->orig_nents;
-	}
-
-	ret = sg_alloc_table(&f->sgt, n, GFP_KERNEL);
-	if (ret)
-		goto err;
-	d = f->sgt.sgl;
-	for (p = 0; p < 2; p++) {
-		for_each_sgtable_sg(f->plane_sgt[p], s, i) {
-			/* Whole pages, or the planes would not abut. */
-			if (s->offset || !PAGE_ALIGNED(s->length)) {
-				ret = -EINVAL;
-				goto err;
-			}
-			sg_set_page(d, sg_page(s), s->length, 0);
-			if (!p)
-				f->luma_span += s->length;
-			d = sg_next(d);
-		}
-	}
-	if (f->luma_span < luma_size) {
-		ret = -EINVAL;
-		goto err;
-	}
-
-	ret = dma_map_sgtable(dev, &f->sgt, DMA_BIDIRECTIONAL,
-			      DMA_ATTR_SKIP_CPU_SYNC);
-	if (ret)
-		goto err;
-	f->mapped = true;
-	f->iova = sg_dma_address(f->sgt.sgl);
-	next = f->iova;
-	for_each_sgtable_dma_sg(&f->sgt, s, i) {
-		if (sg_dma_address(s) != next) {
-			ret = -EINVAL;
-			goto err;
-		}
-		next += sg_dma_len(s);
-	}
-	f->luma_size = luma_size;
-	return 0;
-
-err:
-	mtk_v4l2_vdec_err(inst->ctx, "cannot map frame %u contiguously (%d)",
-			  vb->index, ret);
-	vdec_vcu_frame_unmap(inst, f);
-	return ret;
-}
-
-/*
- * The chroma the decoder wrote past the luma, in the luma buffer's last
- * page, goes to the start of the chroma buffer, after the rest.
- */
-static void vdec_vcu_frame_fixup(struct vdec_vcu_inst *inst,
-				 struct vdec_vcu_frame *f, size_t chroma_size)
-{
-	size_t gap = f->luma_span - f->luma_size;
-	struct iosys_map y, c;
-
-	if (!f->mapped || !gap)
-		return;
-	if (dma_buf_vmap_unlocked(f->dbuf[0], &y))
-		goto err;
-	if (dma_buf_vmap_unlocked(f->dbuf[1], &c)) {
-		dma_buf_vunmap_unlocked(f->dbuf[0], &y);
-		goto err;
-	}
-	dma_buf_begin_cpu_access(f->dbuf[0], DMA_FROM_DEVICE);
-	dma_buf_begin_cpu_access(f->dbuf[1], DMA_BIDIRECTIONAL);
-	if (gap < chroma_size) {
-		memmove(c.vaddr + gap, c.vaddr, chroma_size - gap);
-		memcpy(c.vaddr, y.vaddr + f->luma_size, gap);
-	} else {
-		memcpy(c.vaddr, y.vaddr + f->luma_size, chroma_size);
-	}
-	dma_buf_end_cpu_access(f->dbuf[1], DMA_BIDIRECTIONAL);
-	dma_buf_end_cpu_access(f->dbuf[0], DMA_FROM_DEVICE);
-	dma_buf_vunmap_unlocked(f->dbuf[1], &c);
-	dma_buf_vunmap_unlocked(f->dbuf[0], &y);
-	return;
-err:
-	mtk_v4l2_vdec_err(inst->ctx, "cannot move the chroma into place");
 }
 
 static void vdec_vcu_put_fb_to_free(struct vdec_vcu_inst *inst,
 				    struct vdec_fb *fb, u32 handle)
 {
 	struct vdec_vcu_ring_fb_list *list = &inst->vsi->list_free;
-	s32 w = READ_ONCE(list->write_idx);
+	u32 w = READ_ONCE(list->write_idx);
 
-	if (list->count >= VCU_DEC_MAX_FB || w < 0 || w >= VCU_DEC_MAX_FB) {
+	if (list->count >= VCU_DEC_MAX_FB || w >= VCU_DEC_MAX_FB) {
 		mtk_v4l2_vdec_err(inst->ctx, "free frame list full");
 		return;
 	}
@@ -929,8 +553,8 @@ static int vdec_vcu_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	memset(&vsi->dec.fb_dma, 0, sizeof(vsi->dec.fb_dma));
 	memset(&vsi->dec.fb_fd, 0, sizeof(vsi->dec.fb_fd));
 	vsi->dec.bs_dma = bs->dma_addr;
-	vsi->dec.vdec_bs_va = src->vb2_buf.index + 1;
-	ret = vdec_vcu_lend(inst, &src->vb2_buf, 0, &vsi->dec.bs_fd);
+	vsi->dec.bs_fd = 0;
+	ret = vdec_vcu_lend(inst, &src->vb2_buf, 0);
 	if (ret)
 		goto out;
 
@@ -945,29 +569,9 @@ static int vdec_vcu_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		fb_handle = dst->index + 1;
 		inst->fb[dst->index] = fb;
 
-		if (planes == 2) {
-			struct vdec_vcu_frame *f = &inst->frame[dst->index];
-			u32 cookie;
-
-			ret = vdec_vcu_frame_map(inst, dst, vsi->pic.fb_sz[0]);
-			if (ret)
-				goto out;
-			vsi->dec.fb_dma[0] = f->iova;
-			vsi->dec.fb_dma[1] = f->iova + f->luma_size;
-			ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VDEC, f->dbuf[0],
-					       f->iova, &cookie);
-			if (!ret) {
-				vsi->dec.fb_fd[0] = cookie;
-				ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VDEC,
-						       f->dbuf[1],
-						       f->iova + f->luma_span,
-						       &cookie);
-				vsi->dec.fb_fd[1] = cookie;
-			}
-		} else {
-			vsi->dec.fb_dma[0] = fb->base_y.dma_addr;
-			for (i = 0; i < planes && !ret; i++)
-				ret = vdec_vcu_lend(inst, dst, i, &vsi->dec.fb_fd[i]);
+		for (i = 0; i < planes && !ret; i++) {
+			vsi->dec.fb_dma[i] = vb2_dma_contig_plane_dma_addr(dst, i);
+			ret = vdec_vcu_lend(inst, dst, i);
 		}
 		if (ret)
 			goto out;
@@ -977,23 +581,19 @@ static int vdec_vcu_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	msg.data[0] = bs->size;
 	msg.data[1] = vb2_plane_size(&src->vb2_buf, 0);
-	msg.data[2] = src->flags;
 	ret = vdec_vcu_send(inst, &msg, sizeof(msg));
 
 	changed = READ_ONCE(vsi->dec.vdec_changed_info);
-	if (!ret && (changed & (VCU_DEC_HW_NOT_SUPPORT | VCU_DEC_NEED_SEQ_HEADER))) {
+	if (ret >= 0 && (changed & (VCU_DEC_HW_NOT_SUPPORT | VCU_DEC_NEED_SEQ_HEADER))) {
 		mtk_v4l2_vdec_dbg(0, ctx, "cannot decode (%#x)", changed);
 		ret = -EINVAL;
 	}
 	if (!ret)
 		*res_chg = !!(changed & VCU_DEC_RES_CHANGE);
 
-	/* The kernel returns the bitstream itself; the daemon is done with it. */
-	vsi->list_free_bs.read_idx = vsi->list_free_bs.write_idx;
-	vsi->list_free_bs.count = 0;
 out:
 	mtk_vcu_buf_return_all(inst->vcu, MTK_VCU_VDEC);
-	if (ret && fb)
+	if (ret < 0 && fb)
 		vdec_vcu_put_fb_to_free(inst, fb, fb_handle);
 	return ret;
 }
@@ -1002,14 +602,14 @@ static void vdec_vcu_get_fb(struct vdec_vcu_inst *inst,
 			    struct vdec_vcu_ring_fb_list *list, bool disp,
 			    struct vdec_fb **out)
 {
-	s32 r = READ_ONCE(list->read_idx);
+	u32 r = READ_ONCE(list->read_idx);
 	u64 handle;
 
 	*out = NULL;
-	if (READ_ONCE(list->count) <= 0)
+	if (!READ_ONCE(list->count))
 		return;
-	if (r < 0 || r >= VCU_DEC_MAX_FB) {
-		mtk_v4l2_vdec_err(inst->ctx, "bad frame list index %d", r);
+	if (r >= VCU_DEC_MAX_FB) {
+		mtk_v4l2_vdec_err(inst->ctx, "bad frame list index %u", r);
 		return;
 	}
 	handle = READ_ONCE(list->fb_list[r].vdec_fb_va);
@@ -1031,20 +631,9 @@ static int vdec_vcu_get_param(void *h_vdec, enum vdec_get_param_type type,
 	struct vdec_vcu_vsi *vsi = inst->vsi;
 
 	switch (type) {
-	case GET_PARAM_DISP_FRAME_BUFFER: {
-		struct vdec_fb **fb = out;
-
-		vdec_vcu_get_fb(inst, &vsi->list_disp, true, fb);
-		if (*fb) {
-			struct mtk_video_dec_buf *buf =
-				container_of(*fb, struct mtk_video_dec_buf, frame_buffer);
-
-			vdec_vcu_frame_fixup(inst,
-					     &inst->frame[buf->m2m_buf.vb.vb2_buf.index],
-					     vsi->pic.fb_sz[1]);
-		}
+	case GET_PARAM_DISP_FRAME_BUFFER:
+		vdec_vcu_get_fb(inst, &vsi->list_disp, true, out);
 		break;
-	}
 	case GET_PARAM_FREE_FRAME_BUFFER:
 		vdec_vcu_get_fb(inst, &vsi->list_free, false, out);
 		break;
@@ -1057,14 +646,12 @@ static int vdec_vcu_get_param(void *h_vdec, enum vdec_get_param_type type,
 		pic->buf_h = vsi->pic.buf_h;
 		pic->fb_sz[0] = vsi->pic.fb_sz[0];
 		pic->fb_sz[1] = vsi->pic.fb_sz[1];
-		/*
-		 * The daemon reports its own name for the layout (M21S for
-		 * MM21); the frame format stays the one the queue has.
-		 */
+		/* The daemon always writes the layout of MM21. */
 		pic->cap_fourcc = inst->ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc;
-		mtk_v4l2_vdec_dbg(1, inst->ctx, "pic %ux%u buf %ux%u sz %u/%u daemon %p4cc",
+		mtk_v4l2_vdec_dbg(1, inst->ctx, "pic %ux%u buf %ux%u sz %u/%u bits %u ufo %u",
 				  pic->pic_w, pic->pic_h, pic->buf_w, pic->buf_h,
-				  pic->fb_sz[0], pic->fb_sz[1], &vsi->pic.fourcc);
+				  pic->fb_sz[0], pic->fb_sz[1], vsi->pic.bitdepth,
+				  vsi->pic.ufo_mode);
 		break;
 	}
 	case GET_PARAM_CROP_INFO:

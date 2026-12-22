@@ -365,7 +365,7 @@ static void mtk_vdec_worker(struct work_struct *work)
 
 	ret = vdec_if_decode(ctx, &buf, pfb, &res_chg);
 
-	if (ret) {
+	if (ret < 0) {
 		mtk_v4l2_vdec_err(ctx,
 				  "[%d] decode src[%d] sz=0x%zx pts=%llu dst[%d] ret=%d res_chg=%d",
 				  ctx->id, src_buf->vb2_buf.index, buf.size,
@@ -377,10 +377,11 @@ static void mtk_vdec_worker(struct work_struct *work)
 			mutex_unlock(&ctx->lock);
 		}
 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
-	} else if (!res_chg) {
+	} else if (!ret && !res_chg) {
 		/*
 		 * we only return src buffer with VB2_BUF_STATE_DONE
-		 * when decode success without resolution change
+		 * when decode success without resolution change, and when
+		 * it holds no other frame (ret > 0, a VP9 superframe)
 		 */
 		src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
@@ -557,6 +558,14 @@ static int mtk_vcodec_dec_ctrls_setup(struct mtk_vcodec_dec_ctx *ctx)
 	ctrl = v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mtk_vcodec_dec_ctrl_ops,
 				 V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, 0, 32, 1, 1);
 	ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
+	/*
+	 * The decoder keeps the first buffer, the stream header, until the
+	 * capture queue is set up. An application that queued the header and
+	 * the first frame in its only two buffers would wait for one of them
+	 * forever.
+	 */
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mtk_vcodec_dec_ctrl_ops,
+			  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 32, 1, 4);
 	v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mtk_vcodec_dec_ctrl_ops,
 			       V4L2_CID_MPEG_VIDEO_VP9_PROFILE,
 			       V4L2_MPEG_VIDEO_VP9_PROFILE_0, 0,
@@ -622,14 +631,10 @@ const struct mtk_vcodec_dec_pdata mtk_vdec_8173_pdata = {
 };
 
 /*
- * MT8167/MT8168/MT8365: the decoder's firmware is the VCU daemon, and only
- * the daemon knows the formats it decodes and writes (vdec_vcu_if.c). Until
- * the first instance asks it, the table holds the usual defaults: a coded
- * format first, a frame format second (default_out_fmt, default_cap_fmt).
+ * MT8167/MT8168/MT8365: the decoder's firmware is the VCU daemon
+ * (vdec_vcu_if.c), which decodes these formats.
  */
-#define MTK_VCU_MAX_FORMATS	32
-
-static struct mtk_video_fmt mtk_vcu_video_formats[MTK_VCU_MAX_FORMATS] = {
+static const struct mtk_video_fmt mtk_vcu_video_formats[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_H264,
 		.type = MTK_FMT_DEC,
@@ -643,49 +648,60 @@ static struct mtk_video_fmt mtk_vcu_video_formats[MTK_VCU_MAX_FORMATS] = {
 		.type = MTK_FMT_FRAME,
 		.num_planes = 2,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_HEVC,
+		.type = MTK_FMT_DEC,
+		.num_planes = 1,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
+			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_VP8,
+		.type = MTK_FMT_DEC,
+		.num_planes = 1,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
+			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_VP9,
+		.type = MTK_FMT_DEC,
+		.num_planes = 1,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
+			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_MPEG1,
+		.type = MTK_FMT_DEC,
+		.num_planes = 1,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
+			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_MPEG2,
+		.type = MTK_FMT_DEC,
+		.num_planes = 1,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
+			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_MPEG4,
+		.type = MTK_FMT_DEC,
+		.num_planes = 1,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
+			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
+	},
 };
 
-static unsigned int mtk_vcu_num_formats = 2;
-static DEFINE_MUTEX(mtk_vcu_formats_lock);
-static bool mtk_vcu_formats_known;
+static const unsigned int mtk_vcu_num_formats = ARRAY_SIZE(mtk_vcu_video_formats);
 
 static void mtk_init_vdec_vcu_params(struct mtk_vcodec_dec_ctx *ctx)
 {
-	struct mtk_video_fmt *fmts;
-	int n, i, out = -1, cap = -1, k = 2;
-
-	mutex_lock(&mtk_vcu_formats_lock);
-	if (mtk_vcu_formats_known)
-		goto unlock;
-
-	fmts = kcalloc(MTK_VCU_MAX_FORMATS, sizeof(*fmts), GFP_KERNEL);
-	if (!fmts)
-		goto unlock;
-	n = vdec_vcu_query_formats(ctx, fmts, MTK_VCU_MAX_FORMATS);
-	for (i = 0; i < n; i++) {
-		if (fmts[i].type == MTK_FMT_DEC &&
-		    (out < 0 || (fmts[i].fourcc == V4L2_PIX_FMT_H264 &&
-				 fmts[out].fourcc != V4L2_PIX_FMT_H264)))
-			out = i;
-		if (fmts[i].type == MTK_FMT_FRAME && cap < 0)
-			cap = i;
-	}
-	if (out < 0 || cap < 0) {
-		mtk_v4l2_vdec_err(ctx, "no formats from the codec daemon (%d)", n);
-		goto free;
-	}
-
-	mtk_vcu_video_formats[0] = fmts[out];
-	mtk_vcu_video_formats[1] = fmts[cap];
-	for (i = 0; i < n; i++)
-		if (i != out && i != cap)
-			mtk_vcu_video_formats[k++] = fmts[i];
-	mtk_vcu_num_formats = k;
-	mtk_vcu_formats_known = true;
-free:
-	kfree(fmts);
-unlock:
-	mutex_unlock(&mtk_vcu_formats_lock);
 }
 
 const struct mtk_vcodec_dec_pdata mtk_vdec_8365_pdata = {

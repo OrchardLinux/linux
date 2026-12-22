@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Encoders whose firmware is the VCU daemon (vpud) of the MT8167, MT8168 and
- * MT8365-class Android BSPs (see drivers/media/platform/mediatek/vcu).
+ * MT8365-class SoCs (see drivers/media/platform/mediatek/vcu).
  *
  * The daemon writes the headers and drives the encoder for every codec it
  * knows, so one interface serves them all: the codec only selects the IPI
  * channel. The messages and the instance structure the daemon keeps in the
- * VCU's shared memory ("vsi") are its binary interface (the BSP's 4.14
- * kernel, venc_ipi_msg.h, built for arm64) and are kept here only.
+ * VCU's shared memory ("vsi") are its binary interface (venc_ipi_msg.h of
+ * MediaTek's out-of-tree driver for the Linux release of the daemon) and are
+ * kept here only.
  *
- * Where the BSP passed kernel pointers through the daemon (to find the
- * instance and the buffers again), this passes small handles, and the
- * buffers reach the daemon as dma-bufs lent through the VCU
- * (mtk_vcu_buf_lend()). While it encodes, the daemon asks for the encoder's
- * power and clocks and waits for its interrupt through the kernel; it
- * reports the encoded buffers in a ring of the instance structure.
+ * Where that driver passes kernel pointers through the daemon (to find the
+ * instance again), this passes small handles. The buffers are lent to the
+ * daemon through the VCU (mtk_vcu_buf_lend()), which maps them by their
+ * device address. While it encodes, the daemon asks for the encoder's power
+ * and clocks and waits for its interrupt through the kernel.
  */
 
 #include <linux/dma-buf.h>
@@ -35,8 +35,6 @@
 
 /* ---- The daemon's interface ---- */
 
-#define VCU_ENC_MAX_BUFS	32	/* VIDEO_MAX_FRAME of the BSP */
-#define VCU_ENC_MAX_PLANES	8	/* VIDEO_MAX_PLANES */
 #define VCU_ENC_IN_PLANES	3
 
 enum venc_vcu_msg_id {
@@ -49,14 +47,11 @@ enum venc_vcu_msg_id {
 	VCU_IPIMSG_ENC_SET_PARAM_DONE = 0xD001,
 	VCU_IPIMSG_ENC_ENCODE_DONE = 0xD002,
 	VCU_IPIMSG_ENC_DEINIT_DONE = 0xD003,
-	VCU_IPIMSG_ENC_QUERY_CAP_ACK = 0xD004,
-	VCU_IPIMSG_ENC_ENCODE_ACK = 0xD005,
 
 	/* The daemon's own requests. */
-	VCU_IPIMSG_ENC_POWER_ON = 0xE000,
-	VCU_IPIMSG_ENC_POWER_OFF = 0xE001,
-	VCU_IPIMSG_ENC_WAIT_ISR = 0xE002,
-	VCU_IPIMSG_ENC_PUT_BUFFER = 0xE003,
+	VCU_IPIMSG_ENC_POWER_ON = 0xD004,
+	VCU_IPIMSG_ENC_POWER_OFF = 0xD005,
+	VCU_IPIMSG_ENC_WAIT_ISR = 0xD006,
 };
 
 /* venc_vcu_ap_encode.bs_mode */
@@ -73,29 +68,28 @@ struct venc_vcu_ap_init {
 
 struct venc_vcu_ap_set_param {
 	u32 msg_id;
-	u32 vcu_inst_addr;
+	u32 reserved;
+	u64 vcu_inst_addr;
 	u32 param_id;		/* enum venc_set_param_type */
 	u32 data_item;
-	u32 data[8];
+	u32 data[4];
 };
 
 struct venc_vcu_ap_encode {
 	u32 msg_id;
-	u32 vcu_inst_addr;
+	u8 bs_mode;		/* enum venc_vcu_bs_mode */
+	u8 fb_num_planes;
+	u64 vcu_inst_addr;
 	u32 input_addr[VCU_ENC_IN_PLANES];
 	u32 input_size[VCU_ENC_IN_PLANES];
 	u32 bs_addr;
 	u32 bs_size;
-	u32 data_offset[VCU_ENC_IN_PLANES];
-	s16 input_fd[VCU_ENC_IN_PLANES];	/* VCU cookies */
-	s16 bs_fd;
-	u8 fb_num_planes;
-	u8 bs_mode;
 };
 
 struct venc_vcu_ap_deinit {
 	u32 msg_id;
-	u32 vcu_inst_addr;
+	u32 reserved;
+	u64 vcu_inst_addr;
 };
 
 /* Every message from the daemon starts like this. */
@@ -109,8 +103,26 @@ struct venc_vcu_init_ack {
 	u32 msg_id;
 	s32 status;
 	u64 ap_inst_addr;
-	u32 vcu_inst_addr;
+	u64 vcu_inst_addr;
 	u32 reserved;
+};
+
+struct venc_vcu_encode_ack {
+	u32 msg_id;
+	s32 status;
+	u64 ap_inst_addr;
+	u32 state;		/* enum venc_vcu_enc_state */
+	u32 is_key_frm;
+	u32 bs_size;
+	u32 reserved;
+};
+
+/* venc_vcu_encode_ack.state */
+enum venc_vcu_enc_state {
+	VCU_ENC_STATE_FRAME,
+	VCU_ENC_STATE_PART,	/* the bitstream buffer is full */
+	VCU_ENC_STATE_SKIP,
+	VCU_ENC_STATE_ERROR,
 };
 
 struct venc_vcu_wait_isr {
@@ -134,45 +146,12 @@ struct venc_vcu_config {
 	u32 profile;
 	u32 level;
 	u32 wfd;
-	u32 operationrate;
 	u32 scenario;
-	u32 prependheader;
-	u32 bitratemode;
-	u32 roi_rc_qp;
-	u32 roion;
-};
-
-/* The encoded buffers, as the daemon gives them back. */
-struct venc_vcu_ring {
-	u64 bs_va[VCU_ENC_MAX_BUFS];	/* venc_vcu_info.venc_bs_va */
-	u64 fb_va[VCU_ENC_MAX_BUFS];	/* venc_vcu_info.venc_fb_va */
-	u32 bs_size[VCU_ENC_MAX_BUFS];
-	u32 is_key_frm[VCU_ENC_MAX_BUFS];
-	s32 read_idx;
-	s32 write_idx;
-	s32 count;
-	s32 reserved;
-};
-
-struct venc_vcu_info {
-	u64 bs_dma;
-	u64 bs_fd;
-	u64 fb_dma[VCU_ENC_MAX_PLANES];
-	u64 fb_fd[VCU_ENC_MAX_PLANES];
-	u64 venc_bs_va;		/* the bitstream's handle */
-	u64 venc_fb_va;		/* the frame's handle */
-	u32 fb_num_planes;
-	u32 index;
-	u64 timestamp;
-	u32 roimap;
-	u32 reserved;
 };
 
 struct venc_vcu_vsi {
 	struct venc_vcu_config config;
-	u32 sizeimage[VCU_ENC_MAX_PLANES];
-	struct venc_vcu_ring list_free;
-	struct venc_vcu_info venc;
+	u32 sizeimage[VCU_ENC_IN_PLANES];
 };
 
 /* ---- Instances ---- */
@@ -190,12 +169,14 @@ struct venc_vcu_inst {
 	enum mtk_vcu_ipi_id ipi;
 
 	/* The daemon's instance, after AP_IPIMSG_ENC_INIT. */
-	u32 vcu_inst_addr;
+	u64 vcu_inst_addr;
 	struct venc_vcu_vsi *vsi;
 
 	/* The request in flight. */
 	bool waiting;
 	s32 status;
+	u32 bs_size;
+	bool is_key_frm;
 
 	/* The daemon's power requests (it may nest them). */
 	unsigned int hw_users;
@@ -289,13 +270,9 @@ static int venc_vcu_ipi_handler(void *data, unsigned int len, void *priv)
 			w->irq_status = inst->ctx->irq_status;
 		}
 		break;
-	case VCU_IPIMSG_ENC_PUT_BUFFER:
-		/* Its secure and GCE modes only. */
-		break;
 	case VCU_IPIMSG_ENC_INIT_DONE:
 	case VCU_IPIMSG_ENC_SET_PARAM_DONE:
 	case VCU_IPIMSG_ENC_ENCODE_DONE:
-	case VCU_IPIMSG_ENC_ENCODE_ACK:
 	case VCU_IPIMSG_ENC_DEINIT_DONE:
 		if (!inst->waiting) {
 			mtk_v4l2_venc_err(inst->ctx, "late answer %#x", msg->msg_id);
@@ -316,6 +293,16 @@ static int venc_vcu_ipi_handler(void *data, unsigned int len, void *priv)
 			inst->vcu_inst_addr = vsi ? ack->vcu_inst_addr : 0;
 			if (!vsi)
 				inst->status = -EINVAL;
+		} else if (!msg->status && msg->msg_id == VCU_IPIMSG_ENC_ENCODE_DONE) {
+			struct venc_vcu_encode_ack *ack = data;
+
+			if (len >= sizeof(*ack) && ack->state != VCU_ENC_STATE_PART &&
+			    ack->state != VCU_ENC_STATE_ERROR) {
+				inst->bs_size = ack->bs_size;
+				inst->is_key_frm = !!ack->is_key_frm;
+			} else {
+				inst->status = -EINVAL;
+			}
 		}
 		inst->waiting = false;
 		ret = 0;
@@ -331,13 +318,15 @@ static int venc_vcu_ipi_handler(void *data, unsigned int len, void *priv)
 
 static int venc_vcu_register_ipis(struct platform_device *vcu)
 {
-	int id, ret = 0;
+	static const enum mtk_vcu_ipi_id ids[] = {
+		MTK_VCU_IPI_VENC_H264, MTK_VCU_IPI_VENC_VP8, MTK_VCU_IPI_VENC_H265,
+	};
+	int i, ret = 0;
 
 	mutex_lock(&venc_vcu_lock);
 	if (!venc_vcu_registered) {
-		for (id = MTK_VCU_IPI_VENC_COMMON;
-		     id <= MTK_VCU_IPI_VENC_H263 && !ret; id++)
-			ret = mtk_vcu_ipi_register(vcu, id, venc_vcu_ipi_handler,
+		for (i = 0; i < ARRAY_SIZE(ids) && !ret; i++)
+			ret = mtk_vcu_ipi_register(vcu, ids[i], venc_vcu_ipi_handler,
 						   "venc", NULL);
 		venc_vcu_registered = !ret;
 	}
@@ -374,10 +363,6 @@ static enum mtk_vcu_ipi_id venc_vcu_ipi_of(u32 fourcc)
 		return MTK_VCU_IPI_VENC_H265;
 	case V4L2_PIX_FMT_VP8:
 		return MTK_VCU_IPI_VENC_VP8;
-	case V4L2_PIX_FMT_MPEG4:
-		return MTK_VCU_IPI_VENC_MPEG4;
-	case V4L2_PIX_FMT_H263:
-		return MTK_VCU_IPI_VENC_H263;
 	default:
 		return MTK_VCU_IPI_INIT;
 	}
@@ -425,7 +410,7 @@ static int venc_vcu_init(struct mtk_vcodec_enc_ctx *ctx)
 	}
 
 	ctx->drv_handle = inst;
-	mtk_v4l2_venc_dbg(0, ctx, "%p4cc encoder instance %u (daemon %#x)",
+	mtk_v4l2_venc_dbg(0, ctx, "%p4cc encoder instance %u (daemon %#llx)",
 			  &fourcc, inst->id, inst->vcu_inst_addr);
 	return 0;
 }
@@ -448,6 +433,51 @@ static int venc_vcu_deinit(void *handle)
 	mutex_unlock(&venc_vcu_lock);
 	venc_vcu_inst_put(inst);
 	return ret;
+}
+
+static u32 venc_vcu_h264_profile(u32 profile)
+{
+	switch (profile) {
+	case V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE:
+	case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE:
+		return 66;
+	case V4L2_MPEG_VIDEO_H264_PROFILE_MAIN:
+		return 77;
+	default:
+		return 100;
+	}
+}
+
+static u32 venc_vcu_h264_level(u32 level)
+{
+	switch (level) {
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_0:
+		return 10;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_1:
+		return 11;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_2:
+		return 12;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_3:
+		return 13;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_2_0:
+		return 20;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_2_1:
+		return 21;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_2_2:
+		return 22;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_3_0:
+		return 30;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_3_1:
+		return 31;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_3_2:
+		return 32;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_4_0:
+		return 40;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_4_1:
+		return 41;
+	default:
+		return 42;
+	}
 }
 
 static int venc_vcu_set_param(void *handle, enum venc_set_param_type type,
@@ -475,9 +505,8 @@ static int venc_vcu_set_param(void *handle, enum venc_set_param_type type,
 		cfg->intra_period = in->intra_period;
 		cfg->framerate = in->frm_rate;
 		if (inst->ipi == MTK_VCU_IPI_VENC_H264) {
-			/* The daemon takes the V4L2 values. */
-			cfg->profile = in->h264_profile;
-			cfg->level = in->h264_level;
+			cfg->profile = venc_vcu_h264_profile(in->h264_profile);
+			cfg->level = venc_vcu_h264_level(in->h264_level);
 		}
 		break;
 	case VENC_SET_PARAM_ADJUST_BITRATE:
@@ -531,10 +560,9 @@ static struct vb2_buffer *venc_vcu_find_vb(struct vb2_queue *q, dma_addr_t dma)
 
 /* Lends a plane of a vb2 buffer to the daemon for the next message. */
 static int venc_vcu_lend(struct venc_vcu_inst *inst, struct vb2_buffer *vb,
-			 unsigned int plane, s16 *cookie)
+			 unsigned int plane)
 {
 	struct dma_buf *dbuf;
-	u32 c;
 	int ret;
 
 	switch (vb->memory) {
@@ -552,10 +580,8 @@ static int venc_vcu_lend(struct venc_vcu_inst *inst, struct vb2_buffer *vb,
 		return -EINVAL;
 	}
 	ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VENC, dbuf,
-			       vb2_dma_contig_plane_dma_addr(vb, plane), &c);
+			       vb2_dma_contig_plane_dma_addr(vb, plane));
 	dma_buf_put(dbuf);
-	if (!ret)
-		*cookie = c;
 	return ret;
 }
 
@@ -566,15 +592,11 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
 {
 	struct venc_vcu_inst *inst = handle;
 	struct mtk_vcodec_enc_ctx *ctx = inst->ctx;
-	struct venc_vcu_vsi *vsi = inst->vsi;
-	struct venc_vcu_ring *ring = &vsi->list_free;
 	struct venc_vcu_ap_encode msg = {
 		.msg_id = AP_IPIMSG_ENC_ENCODE,
 		.vcu_inst_addr = inst->vcu_inst_addr,
 	};
-	struct vb2_buffer *bs_vb, *fb_vb = NULL;
-	u64 bs_handle;
-	bool found = false;
+	struct vb2_buffer *bs_vb, *fb_vb;
 	unsigned int i;
 	int ret;
 
@@ -582,16 +604,12 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
 	bs_vb = venc_vcu_find_vb(v4l2_m2m_get_dst_vq(ctx->m2m_ctx), bs_buf->dma_addr);
 	if (!bs_vb)
 		return -EINVAL;
-	bs_handle = bs_vb->index + 1;
 
 	msg.bs_addr = bs_buf->dma_addr;
 	msg.bs_size = bs_buf->size;
-	ret = venc_vcu_lend(inst, bs_vb, 0, &msg.bs_fd);
+	ret = venc_vcu_lend(inst, bs_vb, 0);
 	if (ret)
 		goto out;
-	vsi->venc.venc_bs_va = bs_handle;
-	vsi->venc.venc_fb_va = 0;
-	vsi->venc.roimap = 0;
 
 	switch (opt) {
 	case VENC_START_OPT_ENCODE_SEQUENCE_HEADER:
@@ -609,7 +627,7 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
 		/*
 		 * A plane may start inside its dma-buf (data_offset), as when
 		 * both planes of NV12M share one buffer (Android's V4L2 Codec2
-		 * encoder): the daemon takes the plane's address and the offset.
+		 * encoder): the daemon only sees the image's address.
 		 */
 		for (i = 0; i < fb_vb->num_planes && !ret; i++) {
 			u32 offset = fb_vb->planes[i].data_offset;
@@ -620,13 +638,10 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
 			}
 			msg.input_addr[i] = frm_buf->fb_addr[i].dma_addr + offset;
 			msg.input_size[i] = frm_buf->fb_addr[i].size - offset;
-			msg.data_offset[i] = offset;
-			ret = venc_vcu_lend(inst, fb_vb, i, &msg.input_fd[i]);
+			ret = venc_vcu_lend(inst, fb_vb, i);
 		}
 		if (ret)
 			goto out;
-		vsi->venc.venc_fb_va = fb_vb->index + 1;
-		vsi->venc.timestamp = fb_vb->timestamp;
 		break;
 	default:
 		ret = -EINVAL;
@@ -639,28 +654,8 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
 	if (ret)
 		goto out;
 
-	/* The daemon has finished with what it gives back here. */
-	while (READ_ONCE(ring->count) > 0) {
-		s32 r = READ_ONCE(ring->read_idx);
-
-		if (r < 0 || r >= VCU_ENC_MAX_BUFS)
-			break;
-		if (ring->bs_va[r] == bs_handle) {
-			result->bs_size = ring->bs_size[r];
-			result->is_key_frm = !!ring->is_key_frm[r];
-			found = true;
-		} else {
-			mtk_v4l2_venc_err(ctx, "unexpected buffer %llu/%llu back",
-					  ring->bs_va[r], ring->fb_va[r]);
-		}
-		ring->read_idx = (r + 1) % VCU_ENC_MAX_BUFS;
-		ring->count--;
-	}
-	if (!found) {
-		mtk_v4l2_venc_err(ctx, "the daemon kept the bitstream (mode %u)",
-				  msg.bs_mode);
-		ret = -EINVAL;
-	}
+	result->bs_size = inst->bs_size;
+	result->is_key_frm = inst->is_key_frm;
 	mtk_v4l2_venc_dbg(2, ctx, "mode %u: %u bytes%s", msg.bs_mode,
 			  result->bs_size, result->is_key_frm ? ", key frame" : "");
 out:

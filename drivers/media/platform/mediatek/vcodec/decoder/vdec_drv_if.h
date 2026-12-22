@@ -63,9 +63,6 @@ extern const struct vdec_common_if vdec_hevc_slice_multi_if;
 extern const struct vdec_common_if vdec_av1_slice_lat_if;
 extern const struct vdec_common_if vdec_vcu_if;
 
-int vdec_vcu_query_formats(struct mtk_vcodec_dec_ctx *ctx,
-			   struct mtk_video_fmt *fmts, unsigned int max);
-
 /**
  * vdec_if_init() - initialize decode driver
  * @ctx	: [in] v4l2 context

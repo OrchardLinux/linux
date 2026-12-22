@@ -17,7 +17,7 @@
 
 static int mtk_vcodec_vcu_load_firmware(struct mtk_vcodec_fw *fw)
 {
-	/* The daemon "loads" itself: Android starts it. */
+	/* The daemon "loads" itself: the system starts it. */
 	if (!mtk_vcu_running(fw->pdev)) {
 		dev_err(&fw->pdev->dev, "the codec daemon (vpud) is not running\n");
 		return -EAGAIN;

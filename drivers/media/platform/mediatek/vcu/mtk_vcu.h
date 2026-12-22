@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * MediaTek Video Communication Unit (VCU): the in-kernel interface the video
- * codec drivers use to talk to the codec "firmware", which on Android BSPs
- * for MT8167/MT8168/MT8365-class SoCs is a userspace daemon (vpud) instead of
- * a microcontroller. See mtk_vcu.c.
+ * codec drivers use to talk to the codec "firmware", which on
+ * MT8167/MT8168/MT8365-class SoCs is a userspace daemon (vpud) instead of a
+ * microcontroller. See mtk_vcu.c.
  */
 #ifndef MTK_VCU_H
 #define MTK_VCU_H
@@ -19,31 +19,16 @@ struct dma_buf;
  */
 enum mtk_vcu_ipi_id {
 	MTK_VCU_IPI_INIT = 0,
-	MTK_VCU_IPI_VDEC_COMMON,
-	MTK_VCU_IPI_VDEC_H264,
-	MTK_VCU_IPI_VDEC_H265,
-	MTK_VCU_IPI_VDEC_HEIF,
-	MTK_VCU_IPI_VDEC_VP8,
-	MTK_VCU_IPI_VDEC_VP9,
-	MTK_VCU_IPI_VDEC_MPEG4,
-	MTK_VCU_IPI_VDEC_H263,
-	MTK_VCU_IPI_VDEC_S263,
-	MTK_VCU_IPI_VDEC_XVID,
-	MTK_VCU_IPI_VDEC_DIVX3,
-	MTK_VCU_IPI_VDEC_DIVX4,
-	MTK_VCU_IPI_VDEC_DIVX5,
-	MTK_VCU_IPI_VDEC_MPEG12,
-	MTK_VCU_IPI_VDEC_WMV,
-	MTK_VCU_IPI_VDEC_RV30,
-	MTK_VCU_IPI_VDEC_RV40,
-	MTK_VCU_IPI_VENC_COMMON,
-	MTK_VCU_IPI_VENC_H264,
-	MTK_VCU_IPI_VENC_H265,
-	MTK_VCU_IPI_VENC_VP8,
-	MTK_VCU_IPI_VENC_MPEG4,
-	MTK_VCU_IPI_VENC_HYBRID_H264,
-	MTK_VCU_IPI_VENC_INHOUSE_H264,
-	MTK_VCU_IPI_VENC_H263,
+	MTK_VCU_IPI_VDEC_H264 = 1,
+	MTK_VCU_IPI_VDEC_H265 = 2,
+	MTK_VCU_IPI_VDEC_VP8 = 3,
+	MTK_VCU_IPI_VDEC_VP9 = 4,
+	MTK_VCU_IPI_VDEC_MPEG4 = 5,
+	MTK_VCU_IPI_VDEC_MPEG12 = 7,
+	MTK_VCU_IPI_VENC_H264 = 11,
+	MTK_VCU_IPI_VENC_VP8 = 12,
+	MTK_VCU_IPI_VENC_H265 = 21,
+	MTK_VCU_IPI_VENC_HYBRID_H264 = 25,
 	MTK_VCU_IPI_MAX = 50,
 };
 
@@ -69,7 +54,7 @@ int mtk_vcu_ipi_register(struct platform_device *pdev, enum mtk_vcu_ipi_id id,
 			 void *priv);
 int mtk_vcu_ipi_send(struct platform_device *pdev, enum mtk_vcu_ipi_id id,
 		     void *buf, unsigned int len, void *priv);
-void *mtk_vcu_mapping_dm_addr(struct platform_device *pdev, u32 daemon_addr);
+void *mtk_vcu_mapping_dm_addr(struct platform_device *pdev, u64 daemon_addr);
 bool mtk_vcu_running(struct platform_device *pdev);
 unsigned int mtk_vcu_get_vdec_hw_capa(struct platform_device *pdev);
 unsigned int mtk_vcu_get_venc_hw_capa(struct platform_device *pdev);
@@ -84,27 +69,15 @@ void mtk_vcu_set_abort_handler(struct platform_device *pdev,
 			       void (*abort)(void *priv), void *priv);
 
 /*
- * The daemon drives the codec registers through GCE command buffers. The
- * codec driver powers the hardware for them: @prepare runs before the first
- * of a burst of buffers, @unprepare after the last one has finished. Both may
- * sleep.
- */
-void mtk_vcu_set_gce_hooks(struct platform_device *pdev,
-			   enum mtk_vcu_codec codec,
-			   void (*prepare)(void *priv),
-			   void (*unprepare)(void *priv), void *priv);
-
-/*
  * Lends a codec buffer (a bitstream or a frame) to the daemon for the
- * message the codec driver sends next: the returned cookie goes where the
- * daemon expects a buffer's file descriptor, and the daemon turns it into a
- * dma-buf fd of its own (the VCU_GET_BUFFER ioctl, see mtk_vcu.c). @iova is
- * the buffer's address on the codec's IOMMU. The VCU holds a reference to
- * @dbuf until mtk_vcu_buf_return_all(), which the codec driver calls once
- * the daemon has answered.
+ * message the codec driver sends next. The daemon gets the buffer's address
+ * on the codec's IOMMU, @iova, in the message and maps the buffer by it when
+ * it needs to read or write it itself. The VCU holds a reference to @dbuf
+ * until mtk_vcu_buf_return_all(), which the codec driver calls once the
+ * daemon has answered; the daemon's mappings hold their own.
  */
 int mtk_vcu_buf_lend(struct platform_device *pdev, enum mtk_vcu_codec codec,
-		     struct dma_buf *dbuf, dma_addr_t iova, u32 *cookie);
+		     struct dma_buf *dbuf, dma_addr_t iova);
 void mtk_vcu_buf_return_all(struct platform_device *pdev,
 			    enum mtk_vcu_codec codec);
 
