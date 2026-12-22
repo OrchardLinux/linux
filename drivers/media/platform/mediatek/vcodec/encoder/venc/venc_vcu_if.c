@@ -177,6 +177,7 @@ struct venc_vcu_inst {
 	s32 status;
 	u32 bs_size;
 	bool is_key_frm;
+	bool header;		/* the request is for a stream header */
 
 	/* The daemon's power requests (it may nest them). */
 	unsigned int hw_users;
@@ -296,8 +297,10 @@ static int venc_vcu_ipi_handler(void *data, unsigned int len, void *priv)
 		} else if (!msg->status && msg->msg_id == VCU_IPIMSG_ENC_ENCODE_DONE) {
 			struct venc_vcu_encode_ack *ack = data;
 
-			if (len >= sizeof(*ack) && ack->state != VCU_ENC_STATE_PART &&
-			    ack->state != VCU_ENC_STATE_ERROR) {
+			/* The state says nothing about a stream header. */
+			if (len >= sizeof(*ack) &&
+			    (inst->header || ack->state == VCU_ENC_STATE_FRAME ||
+			     ack->state == VCU_ENC_STATE_SKIP)) {
 				inst->bs_size = ack->bs_size;
 				inst->is_key_frm = !!ack->is_key_frm;
 			} else {
@@ -648,6 +651,7 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
 		goto out;
 	}
 
+	inst->header = opt == VENC_START_OPT_ENCODE_SEQUENCE_HEADER;
 	venc_vcu_hw_get(inst);
 	ret = venc_vcu_send(inst, &msg, sizeof(msg));
 	venc_vcu_hw_put(inst);
