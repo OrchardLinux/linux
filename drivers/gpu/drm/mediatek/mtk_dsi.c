@@ -224,6 +224,7 @@ struct mtk_dsi {
 	struct mtk_phy_timing phy_timing;
 	int refcount;
 	bool enabled;
+	bool onyx_kd_hsd;
 	bool lanes_ready;
 	u32 irq_data;
 	wait_queue_head_t irq_wait_queue;
@@ -269,6 +270,14 @@ static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
 	timing->clk_hs_trail = timing->clk_hs_prepare;
 	timing->clk_hs_zero = timing->clk_hs_trail * 4;
 	timing->clk_hs_exit = 2 * timing->clk_hs_trail;
+
+	/* Clock-lane timing in byte clocks for the 468 Mbps panel mode. */
+	if (dsi->onyx_kd_hsd && dsi->data_rate == 468000000) {
+		timing->clk_hs_prepare = 3;
+		timing->clk_hs_trail = 6;
+		timing->clk_hs_post = 8;
+		timing->clk_hs_exit = 6;
+	}
 
 	timcon0 = FIELD_PREP(LPX, timing->lpx) |
 		  FIELD_PREP(HS_PREP, timing->da_hs_prepare) |
@@ -530,6 +539,24 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
 		horizontal_backporch_byte = (vm->hback_porch + vm->hsync_len) *
 					    dsi_tmp_buf_bpp - 10;
 
+	/*
+	 * The onyx KD/HSD panel switches its clock lane to LP on each
+	 * line. Keep HBP intact and fit both clock transitions in HFP,
+	 * as in the MT8168 sync-event mode used by the bootloader.
+	 */
+	if (dsi->onyx_kd_hsd && dsi->data_rate == 468000000) {
+		u32 start = (timing->clk_hs_exit + timing->lpx +
+			     timing->clk_hs_prepare + timing->clk_hs_zero) * dsi->lanes;
+		u32 end = (timing->clk_hs_post + timing->clk_hs_trail) * dsi->lanes;
+
+		horizontal_sync_active_byte = ALIGN(vm->hsync_len * 3 - 4, 4);
+		horizontal_backporch_byte = ALIGN(horizontal_backporch_byte, 4);
+		horizontal_frontporch_byte = start + end + 16;
+		writel(horizontal_backporch_byte + horizontal_frontporch_byte +
+		       vm->hactive * 3 + 26 - start, dsi->regs + DSI_HSTX_CKL_WC);
+		goto write_counts;
+	}
+
 	data_phy_cycles = timing->lpx + timing->da_hs_prepare +
 			  timing->da_hs_zero + timing->da_hs_exit + 3;
 
@@ -564,6 +591,7 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
 			(vm->hactive * dsi_tmp_buf_bpp + 2) % dsi->lanes;
 	}
 
+write_counts:
 	writel(horizontal_sync_active_byte, dsi->regs + DSI_HSA_WC);
 	writel(horizontal_backporch_byte, dsi->regs + DSI_HBP_WC);
 	writel(horizontal_frontporch_byte, dsi->regs + DSI_HFP_WC);
@@ -1008,6 +1036,12 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 	struct drm_device *drm = dsi->bridge.dev;
 	int ret;
 
+	dsi->onyx_kd_hsd = of_device_is_compatible(device->dev.of_node,
+						 "amazon,onyx-ili9881c-kd-hsd") &&
+			   device->lanes == 4 && device->format == MIPI_DSI_FMT_RGB888 &&
+			   (device->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS) &&
+			   !(device->mode_flags & (MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
+						   MIPI_DSI_MODE_VIDEO_BURST));
 	dsi->lanes = device->lanes;
 	dsi->format = device->format;
 	dsi->mode_flags = device->mode_flags;
