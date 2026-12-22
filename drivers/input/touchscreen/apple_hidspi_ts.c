@@ -1931,6 +1931,9 @@ static const struct dev_pm_ops ahts_pm_ops = {
  * The controller of an iPhone X with a replaced screen answers constant 0x00
  * with its bootloader's words and constant 0xff with empty packets, also while
  * touched; it hands out its touch reports when the host sends an empty packet.
+ * An aftermarket InCell screen's bootloader answers mode 3 shifted by one bit
+ * (3e 02 90 f2) and mode 0 cleanly (1f 01 48 79), as the XR's replacement
+ * controller does, so it gets the same fallback.
  */
 static const struct ahts_variant ahts_d221 = {
 	.name = "Apple iPhone X Touchscreen",
@@ -1941,6 +1944,7 @@ static const struct ahts_variant ahts_d221 = {
 	.cs_delay_us = 200,
 	.idle_packet = true,
 	.retained_sleep = true,
+	.replaced_hz = 4000000,
 	.max_x = 1124,
 	.max_y = 2435,
 	.min_sx = -218,
