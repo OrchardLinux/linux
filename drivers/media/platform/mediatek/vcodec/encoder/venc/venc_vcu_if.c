@@ -427,6 +427,7 @@ static int venc_vcu_deinit(void *handle)
 	};
 	int ret;
 
+	mtk_vcu_buf_forget(inst->vcu, inst);
 	ret = venc_vcu_send(inst, &msg, sizeof(msg));
 	while (inst->hw_users)
 		venc_vcu_hw_put(inst);
@@ -583,7 +584,7 @@ static int venc_vcu_lend(struct venc_vcu_inst *inst, struct vb2_buffer *vb,
 		return -EINVAL;
 	}
 	ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VENC, dbuf,
-			       vb2_dma_contig_plane_dma_addr(vb, plane));
+			       vb2_dma_contig_plane_dma_addr(vb, plane), inst);
 	dma_buf_put(dbuf);
 	return ret;
 }

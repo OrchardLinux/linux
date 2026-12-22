@@ -72,13 +72,21 @@ void mtk_vcu_set_abort_handler(struct platform_device *pdev,
  * Lends a codec buffer (a bitstream or a frame) to the daemon for the
  * message the codec driver sends next. The daemon gets the buffer's address
  * on the codec's IOMMU, @iova, in the message and maps the buffer by it when
- * it needs to read or write it itself. The VCU holds a reference to @dbuf
+ * it needs to read or write it itself. @owner stands for the codec instance
+ * (see mtk_vcu_buf_forget()). The VCU holds a reference to @dbuf
  * until mtk_vcu_buf_return_all(), which the codec driver calls once the
  * daemon has answered; the daemon's mappings hold their own.
  */
 int mtk_vcu_buf_lend(struct platform_device *pdev, enum mtk_vcu_codec codec,
-		     struct dma_buf *dbuf, dma_addr_t iova);
+		     struct dma_buf *dbuf, dma_addr_t iova, void *owner);
 void mtk_vcu_buf_return_all(struct platform_device *pdev,
 			    enum mtk_vcu_codec codec);
+
+/*
+ * To be called right before the message that ends the codec instance @owner
+ * (as given to mtk_vcu_buf_lend()): the daemon leaves mappings of the
+ * instance's buffers behind, the VCU takes them down after that message.
+ */
+void mtk_vcu_buf_forget(struct platform_device *pdev, void *owner);
 
 #endif /* MTK_VCU_H */

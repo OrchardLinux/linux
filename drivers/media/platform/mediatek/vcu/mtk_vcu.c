@@ -169,6 +169,8 @@ struct mtk_vcu {
 
 	struct mutex lent_lock;
 	struct list_head lent;		/* struct mtk_vcu_lent */
+	struct list_head maps;		/* struct mtk_vcu_map, in use */
+	struct list_head stale;		/* struct mtk_vcu_map, to unmap */
 };
 
 /* A codec buffer lent to the daemon (mtk_vcu_buf_lend()). */
@@ -177,6 +179,22 @@ struct mtk_vcu_lent {
 	enum mtk_vcu_codec codec;
 	struct dma_buf *dbuf;
 	dma_addr_t iova;
+	void *owner;
+};
+
+/*
+ * The daemon's mapping of a lent buffer. Each codec instance of the daemon
+ * keeps a table of these; in the end a decoder leaves them all behind, and an
+ * encoder all but the first frame.
+ */
+struct mtk_vcu_map {
+	struct list_head list;
+	enum mtk_vcu_codec codec;
+	struct dma_buf *dbuf;
+	void *owner;
+	unsigned long uaddr;
+	unsigned long len;
+	u64 off;
 };
 
 struct mtk_vcu_buf {
@@ -382,7 +400,7 @@ void mtk_vcu_set_abort_handler(struct platform_device *pdev,
 EXPORT_SYMBOL_GPL(mtk_vcu_set_abort_handler);
 
 int mtk_vcu_buf_lend(struct platform_device *pdev, enum mtk_vcu_codec codec,
-		     struct dma_buf *dbuf, dma_addr_t iova)
+		     struct dma_buf *dbuf, dma_addr_t iova, void *owner)
 {
 	struct mtk_vcu *vcu = platform_get_drvdata(pdev);
 	struct mtk_vcu_lent *lent;
@@ -396,6 +414,7 @@ int mtk_vcu_buf_lend(struct platform_device *pdev, enum mtk_vcu_codec codec,
 	lent->dbuf = dbuf;
 	lent->iova = iova;
 	lent->codec = codec;
+	lent->owner = owner;
 
 	mutex_lock(&vcu->lent_lock);
 	list_add_tail(&lent->list, &vcu->lent);
@@ -424,6 +443,73 @@ void mtk_vcu_buf_return_all(struct platform_device *pdev,
 	}
 }
 EXPORT_SYMBOL_GPL(mtk_vcu_buf_return_all);
+
+/*
+ * The next message ends the codec instance @owner in the daemon: when the
+ * daemon has handled that one, drop its mappings of the buffers lent for
+ * @owner.
+ */
+void mtk_vcu_buf_forget(struct platform_device *pdev, void *owner)
+{
+	struct mtk_vcu *vcu = platform_get_drvdata(pdev);
+	struct mtk_vcu_map *map, *tmp;
+
+	mutex_lock(&vcu->lent_lock);
+	list_for_each_entry_safe(map, tmp, &vcu->maps, list)
+		if (map->owner == owner)
+			list_move(&map->list, &vcu->stale);
+	mutex_unlock(&vcu->lent_lock);
+}
+EXPORT_SYMBOL_GPL(mtk_vcu_buf_forget);
+
+static void mtk_vcu_map_free(struct mtk_vcu_map *map)
+{
+	dma_buf_put(map->dbuf);
+	kfree(map);
+}
+
+/* In the daemon's thread for @codec, between two messages. */
+static void mtk_vcu_unmap_stale(struct mtk_vcu *vcu, enum mtk_vcu_codec codec)
+{
+	struct mm_struct *mm = current->mm;
+	struct mtk_vcu_map *map, *tmp;
+	struct vm_area_struct *vma;
+	LIST_HEAD(stale);
+	bool same;
+
+	mutex_lock(&vcu->lent_lock);
+	list_for_each_entry_safe(map, tmp, &vcu->stale, list)
+		if (map->codec == codec)
+			list_move(&map->list, &stale);
+	mutex_unlock(&vcu->lent_lock);
+
+	list_for_each_entry_safe(map, tmp, &stale, list) {
+		mmap_read_lock(mm);
+		vma = find_vma(mm, map->uaddr);
+		same = vma && vma->vm_start == map->uaddr &&
+		       vma->vm_end == map->uaddr + map->len &&
+		       vma->vm_file == map->dbuf->file;
+		mmap_read_unlock(mm);
+		if (same)
+			vm_munmap(map->uaddr, map->len);
+		mtk_vcu_map_free(map);
+	}
+}
+
+/* The daemon has gone, and its mappings with it. */
+static void mtk_vcu_drop_maps(struct mtk_vcu *vcu)
+{
+	struct mtk_vcu_map *map, *tmp;
+	LIST_HEAD(gone);
+
+	mutex_lock(&vcu->lent_lock);
+	list_splice_init(&vcu->maps, &gone);
+	list_splice_init(&vcu->stale, &gone);
+	mutex_unlock(&vcu->lent_lock);
+
+	list_for_each_entry_safe(map, tmp, &gone, list)
+		mtk_vcu_map_free(map);
+}
 
 /* ---- IPI from the daemon ---- */
 
@@ -529,6 +615,8 @@ static int mtk_vcu_get_object(struct mtk_vcu *vcu, void __user *arg)
 	if (obj.id < MTK_VCU_IPI_INIT)
 		return -EINVAL;
 	chan = &vcu->chan[mtk_vcu_ipi_codec(obj.id)];
+
+	mtk_vcu_unmap_stale(vcu, chan->codec);
 
 	WRITE_ONCE(chan->daemon_idle, true);
 	wake_up(&chan->ack_wq);
@@ -673,10 +761,16 @@ static int mtk_vcu_mmap_mva(struct mtk_vcu_file *f, struct vm_area_struct *vma,
 static int mtk_vcu_mmap_lent(struct mtk_vcu *vcu, struct vm_area_struct *vma,
 			     u64 iova, unsigned long len)
 {
+	struct mtk_vcu_map *map, *old, *tmp;
 	struct mtk_vcu_lent *lent;
 	struct dma_buf *dbuf = NULL;
+	LIST_HEAD(gone);
 	u64 off;
 	int ret;
+
+	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	if (!map)
+		return -ENOMEM;
 
 	mutex_lock(&vcu->lent_lock);
 	list_for_each_entry(lent, &vcu->lent, list) {
@@ -685,15 +779,49 @@ static int mtk_vcu_mmap_lent(struct mtk_vcu *vcu, struct vm_area_struct *vma,
 		    len <= PAGE_ALIGN(lent->dbuf->size) - off) {
 			dbuf = lent->dbuf;
 			get_dma_buf(dbuf);
+			map->owner = lent->owner;
+			map->codec = lent->codec;
 			break;
 		}
 	}
 	mutex_unlock(&vcu->lent_lock);
-	if (!dbuf)
+	if (!dbuf) {
+		kfree(map);
 		return -ENOENT;
+	}
+	map->dbuf = dbuf;
+	map->uaddr = vma->vm_start;
+	map->len = len;
+	map->off = off;
 	ret = dma_buf_mmap(dbuf, vma, off >> PAGE_SHIFT);
-	dma_buf_put(dbuf);
-	return ret;
+	if (ret) {
+		mtk_vcu_map_free(map);
+		return ret;
+	}
+
+	mutex_lock(&vcu->lent_lock);
+	list_for_each_entry_safe(old, tmp, &vcu->maps, list) {
+		if (old->uaddr < map->uaddr + len &&
+		    map->uaddr < old->uaddr + old->len) {
+			/* The daemon has unmapped this one itself. */
+			list_move(&old->list, &gone);
+		} else if (map->codec == MTK_VCU_VDEC &&
+			   old->owner == map->owner && old->dbuf == dbuf &&
+			   old->off == off) {
+			/*
+			 * A decoder only maps a buffer again when its table
+			 * (32 entries) had no room for the mapping before:
+			 * nothing uses that one any more.
+			 */
+			list_move(&old->list, &vcu->stale);
+		}
+	}
+	list_add_tail(&map->list, &vcu->maps);
+	mutex_unlock(&vcu->lent_lock);
+
+	list_for_each_entry_safe(old, tmp, &gone, list)
+		mtk_vcu_map_free(old);
+	return 0;
 }
 
 static int mtk_vcu_mmap(struct file *file, struct vm_area_struct *vma)
@@ -790,6 +918,7 @@ static int mtk_vcu_release(struct inode *inode, struct file *file)
 	mutex_lock(&vcu->lock);
 	if (!--vcu->open_cnt) {
 		mtk_vcu_abort(vcu);
+		mtk_vcu_drop_maps(vcu);
 		put_pid(vcu->daemon);
 		vcu->daemon = NULL;
 	}
@@ -867,6 +996,8 @@ static int mtk_vcu_probe(struct platform_device *pdev)
 	init_waitqueue_head(&vcu->log_wq);
 	mutex_init(&vcu->lent_lock);
 	INIT_LIST_HEAD(&vcu->lent);
+	INIT_LIST_HEAD(&vcu->maps);
+	INIT_LIST_HEAD(&vcu->stale);
 
 	for (i = 0; i < VCU_REG_NUM; i++) {
 		vcu->reg[i] = platform_get_resource(pdev, IORESOURCE_MEM, i);

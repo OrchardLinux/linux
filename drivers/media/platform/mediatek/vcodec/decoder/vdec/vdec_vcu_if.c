@@ -457,6 +457,7 @@ static int vdec_vcu_init(struct mtk_vcodec_dec_ctx *ctx)
 	return 0;
 
 err_deinit:
+	mtk_vcu_buf_forget(inst->vcu, inst);
 	vdec_vcu_send_cmd(inst, AP_IPIMSG_DEC_DEINIT);
 err:
 	vdec_vcu_inst_del(inst);
@@ -467,6 +468,7 @@ static void vdec_vcu_deinit(void *h_vdec)
 {
 	struct vdec_vcu_inst *inst = h_vdec;
 
+	mtk_vcu_buf_forget(inst->vcu, inst);
 	vdec_vcu_send_cmd(inst, AP_IPIMSG_DEC_DEINIT);
 	vdec_vcu_inst_del(inst);
 }
@@ -500,7 +502,7 @@ static int vdec_vcu_lend(struct vdec_vcu_inst *inst, struct vb2_buffer *vb,
 	if (IS_ERR(dbuf))
 		return PTR_ERR(dbuf);
 	ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VDEC, dbuf,
-			       vb2_dma_contig_plane_dma_addr(vb, plane));
+			       vb2_dma_contig_plane_dma_addr(vb, plane), inst);
 	dma_buf_put(dbuf);
 	return ret;
 }
