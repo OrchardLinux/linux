@@ -2551,6 +2551,10 @@ static const enum power_supply_property tristar_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 };
 
+static char *tristar_supplied_to[] = {
+	"battery",
+};
+
 static const struct power_supply_desc tristar_desc = {
 	.name = "lightning",
 	.type = POWER_SUPPLY_TYPE_USB,
@@ -2811,6 +2815,8 @@ static int tristar_probe(struct platform_device *pdev)
 
 	config.drv_data = chg;
 	config.fwnode = dev_fwnode(dev);
+	config.supplied_to = tristar_supplied_to;
+	config.num_supplicants = ARRAY_SIZE(tristar_supplied_to);
 	chg->psy = devm_power_supply_register(dev, &tristar_desc, &config);
 	if (IS_ERR(chg->psy))
 		return dev_err_probe(dev, PTR_ERR(chg->psy), "failed to register power supply\n");
