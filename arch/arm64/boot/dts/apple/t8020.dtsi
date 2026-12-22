@@ -577,6 +577,38 @@
 				dr_mode = "peripheral";
 				wakeup-source;
 			};
+
+			usb_role: usb-role-switch {
+				compatible = "apple,t8020-usb-role-switch";
+				#address-cells = <2>;
+				#size-cells = <2>;
+				ranges;
+				nonposted-mmio;
+				phys = <&ausbphy0 PHY_TYPE_USB2>;
+				phy-names = "usb2-phy";
+				apple,usb-device = <&usbdev>;
+				status = "disabled";
+
+				usb@239200000 {
+					compatible = "apple,t8020-ehci", "generic-ehci";
+					reg = <0x2 0x39200000 0x0 0x10000>;
+					interrupt-parent = <&aic>;
+					interrupts = <AIC_IRQ 446 IRQ_TYPE_LEVEL_HIGH>;
+					power-domains = <&ps_usb2host0>;
+					resets = <&ps_usb2host0>;
+					iommus = <&dart_usb 1>;
+				};
+
+				usb@239300000 {
+					compatible = "apple,t8020-ohci", "generic-ohci";
+					reg = <0x2 0x39300000 0x0 0x10000>;
+					interrupt-parent = <&aic>;
+					interrupts = <AIC_IRQ 447 IRQ_TYPE_LEVEL_HIGH>;
+					power-domains = <&ps_usb2host0>;
+					resets = <&ps_usb2host0>;
+					iommus = <&dart_usb 2>;
+				};
+			};
 		};
 
 		aic: interrupt-controller@23b100000 {
@@ -761,6 +793,20 @@
 				apple,smc-doorbell = <0x2 0x3e430000 0x20 0x2d>;
 				apple,aop-doorbell = <0x2 0x4a430000 0x80 0x2f>;
 			};
+		};
+
+		smc_i2c1: i2c@23ed08000 {
+			compatible = "apple,t8020-i2c", "apple,i2c";
+			reg = <0x2 0x3ed08000 0x0 0x1000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 242 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			clock-frequency = <100000>;
+			power-domains = <&ps_smc_i2cm1>;
+			resets = <&ps_smc_i2cm1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
 		};
 
 		/*
