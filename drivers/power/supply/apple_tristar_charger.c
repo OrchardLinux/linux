@@ -65,6 +65,7 @@
 
 /* PMIC connection state: bit 0 is "connected" on every PMIC */
 #define TRISTAR_CHG_CONNECTED_NOW	BIT(0)
+#define TRISTAR_CHG_STATUS_TIMEOUT	BIT(4)	/* D2365/D2207/D2089/D2045 charge timeout */
 #define TRISTAR_CHG_ADC_START		BIT(7)	/* D2207 ADC control */
 #define TRISTAR_CHG_ADC_LATCH		GENMASK(7, 3)	/* D2207 ADC control + 1 */
 #define D2365_CHARGE_CURRENT		0xa08
@@ -453,6 +454,7 @@ struct tristar_charger {
 	bool handoff_fallback;	/* handoff fell back to code 0; retry baseline */
 	/* Force full source identification if an event arrives after retained sleep. */
 	bool reidentify_on_event;
+	bool timeout_logged;	/* PMIC charge timeout already reported for this attach */
 	unsigned int code;	/* last verified input limit */
 	unsigned int target_code;
 	unsigned int source_ma;
@@ -709,6 +711,9 @@ static void tristar_init_charge_current(struct tristar_charger *chg)
 			 ret);
 		return;
 	}
+	if (!chg->boot_charge_code)
+		dev_warn(chg->dev, "boot pack charge-current reg %#x is 0 mA\n",
+			 chg->pmic->charge_current);
 	chg->cc_supported = true;
 	if (chg->pmic != &tristar_d2365)
 		return;
@@ -1644,6 +1649,7 @@ static void tristar_new_attachment(struct tristar_charger *chg, u64 now)
 	tristar_set_usb(chg, false);
 	chg->present = true;
 	chg->reidentify_on_event = false;
+	chg->timeout_logged = false;
 	chg->sag_limit_ma = 0;
 	WRITE_ONCE(chg->event_code, 0);
 	chg->event_grant_ma = 0;
@@ -2197,6 +2203,13 @@ static void tristar_poll(struct work_struct *work)
 		goto again;
 	}
 	chg->online = chg->chip->online_status ? status != 0 : tristar_input_present(chg);
+	if (chg->online && !chg->chip->online_status &&
+	    (status & TRISTAR_CHG_STATUS_TIMEOUT) && !chg->timeout_logged) {
+		chg->timeout_logged = true;
+		dev_warn(chg->dev,
+			 "PMIC charger timeout latched (status %#x, limit %u mA)\n",
+			 status, tristar_code_ma(chg, chg->code));
+	}
 	if (!chg->online) {
 		/* The hold of the next attachment starts when input returns. */
 		chg->hold_ns = now;
@@ -2204,6 +2217,7 @@ static void tristar_poll(struct work_struct *work)
 			tristar_set_usb(chg, false);
 			chg->present = false;
 			chg->reidentify_on_event = false;
+			chg->timeout_logged = false;
 			chg->phase = TRISTAR_EMPTY;
 			chg->source[0] = '\0';
 			chg->source_ma = 0;
