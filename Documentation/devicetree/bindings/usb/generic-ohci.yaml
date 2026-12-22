@@ -35,6 +35,7 @@ properties:
               - apple,t7000-ohci
               - apple,t8010-ohci
               - apple,t8015-ohci
+              - apple,t8020-ohci
               - brcm,bcm3384-ohci
               - brcm,bcm63268-ohci
               - brcm,bcm6328-ohci

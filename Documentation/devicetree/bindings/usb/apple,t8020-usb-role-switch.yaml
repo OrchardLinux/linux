@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/usb/apple,t8020-usb-role-switch.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple T8020 Lightning USB role switch
+
+maintainers:
+  - Pavel <8691256+smbdsbrain@users.noreply.github.com>
+
+description: |
+  The DWC2 and the EHCI/OHCI pair share the USB2 PHY and the client
+  selector in the parent USB complex. The host controllers are children
+  of the switch and exist only while the host owns the PHY. The port
+  controller and accessory supply live on separate I2C buses.
+
+properties:
+  compatible:
+    const: apple,t8020-usb-role-switch
+
+  "#address-cells":
+    const: 2
+
+  "#size-cells":
+    const: 2
+
+  ranges: true
+
+  nonposted-mmio:
+    $ref: /schemas/types.yaml#/definitions/flag
+    description: Use non-posted accesses for host controller registers.
+
+  phys:
+    maxItems: 1
+
+  phy-names:
+    const: usb2-phy
+
+  apple,usb-device:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: DWC2 peripheral controller sharing the PHY.
+
+  apple,tristar:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: CBTL1612 Lightning port controller.
+
+  apple,accessory-power:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: FAN53740 accessory power controller.
+
+  eis-afe-gpios:
+    description: Active high enable for the EIS analog front end.
+    maxItems: 1
+
+  acc-reset-gpios:
+    description: Active low reset for the accessory power controller.
+    maxItems: 1
+
+patternProperties:
+  "^usb@[0-9a-f]+$":
+    type: object
+    description: EHCI or companion OHCI host controller.
+
+required:
+  - compatible
+  - "#address-cells"
+  - "#size-cells"
+  - ranges
+  - phys
+  - phy-names
+  - apple,usb-device
+
+if:
+  properties:
+    status:
+      const: okay
+then:
+  required:
+    - apple,tristar
+    - apple,accessory-power
+    - eis-afe-gpios
+    - acc-reset-gpios
+
+additionalProperties: false
+...

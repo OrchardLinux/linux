@@ -35,6 +35,7 @@ properties:
               - apple,t7000-ehci
               - apple,t8010-ehci
               - apple,t8015-ehci
+              - apple,t8020-ehci
               - aspeed,ast2400-ehci
               - aspeed,ast2500-ehci
               - aspeed,ast2600-ehci
