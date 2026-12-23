@@ -13,6 +13,7 @@
 	/* m1n1 fills the Bluetooth and Wi-Fi addresses in through these. */
 	aliases {
 		bluetooth0 = &bluetooth;
+		sound0 = &audio;
 		wifi0 = &wifi;
 	};
 
