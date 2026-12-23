@@ -3610,7 +3610,7 @@ static void sftl_test_block_fence_keeps_ios(struct kunit *test)
 	apple_sftl_checkpoint_free(f->checkpoint);
 }
 
-static int sftl_test_view_match(struct device *dev, void *data)
+static int sftl_test_view_match(struct device *dev, const void *data)
 {
 	return !!strstr(dev_name(dev), "lwvm");
 }
