@@ -605,6 +605,40 @@ copy_out:
 }
 
 /**
+ * pvr_dev_query_caps_get()
+ * @args: [IN] Device query arguments containing a pointer to a userspace
+ *        struct drm_pvr_dev_query_caps.
+ *
+ * If the query object pointer is NULL, the size field is updated with the
+ * expected size of the query object.
+ *
+ * Returns:
+ *  * 0 on success, or if size is requested using a NULL pointer, or
+ *  * -%E2BIG if the indicated length of the allocation is less than is
+ *    required to contain the copied data, or
+ *  * -%EFAULT if local memory could not be copied to userspace.
+ */
+static int
+pvr_dev_query_caps_get(struct drm_pvr_ioctl_dev_query_args *args)
+{
+	struct drm_pvr_dev_query_caps caps = {};
+	int err;
+
+	if (!args->pointer) {
+		args->size = sizeof(struct drm_pvr_dev_query_caps);
+		return 0;
+	}
+
+	err = PVR_UOBJ_SET(args->pointer, args->size, caps);
+	if (err < 0)
+		return err;
+
+	if (args->size > sizeof(caps))
+		args->size = sizeof(caps);
+	return 0;
+}
+
+/**
  * pvr_ioctl_dev_query() - IOCTL to copy information about a device
  * @drm_dev: [IN] DRM device.
  * @raw_args: [IN/OUT] Arguments passed to this IOCTL. This must be of type
@@ -659,6 +693,10 @@ pvr_ioctl_dev_query(struct drm_device *drm_dev, void *raw_args,
 
 	case DRM_PVR_DEV_QUERY_STATIC_DATA_AREAS_GET:
 		ret = pvr_static_data_areas_get(pvr_dev, args);
+		break;
+
+	case DRM_PVR_DEV_QUERY_CAPS_GET:
+		ret = pvr_dev_query_caps_get(args);
 		break;
 	}
 

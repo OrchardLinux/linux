@@ -435,6 +435,18 @@ struct drm_pvr_dev_query_static_data_areas {
 };
 
 /**
+ * struct drm_pvr_dev_query_caps - Container used to fetch what this driver
+ * supports beyond its first interface.
+ *
+ * When fetching this type &struct drm_pvr_ioctl_dev_query_args.type must be set
+ * to %DRM_PVR_DEV_QUERY_CAPS_GET.
+ */
+struct drm_pvr_dev_query_caps {
+	/** @caps: Combination of ``DRM_PVR_CAP_*`` flags. */
+	__u64 caps;
+};
+
+/**
  * enum drm_pvr_dev_query - For use with &drm_pvr_ioctl_dev_query_args.type to
  * indicate the type of the receiving container.
  *
@@ -476,6 +488,12 @@ enum drm_pvr_dev_query {
 	 * a pointer to &struct drm_pvr_dev_query_static_data_areas.
 	 */
 	DRM_PVR_DEV_QUERY_STATIC_DATA_AREAS_GET,
+
+	/**
+	 * @DRM_PVR_DEV_QUERY_CAPS_GET: The dev query args contain a pointer
+	 * to &struct drm_pvr_dev_query_caps.
+	 */
+	DRM_PVR_DEV_QUERY_CAPS_GET,
 };
 
 /**
