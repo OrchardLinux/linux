@@ -9,6 +9,11 @@ class. It supports one externally powered Camera Adapter with Digital ID
 ``11 f0`` on a port wired to a CBTL1612 and FAN53740. It cannot supply
 VBUS to a bare peripheral. The driver leaves charging policy to the SMC.
 
+The driver is the ``apple-t8020`` module. Load it before the first
+session: it binds the CBTL1612 and FAN53740 I2C clients and then
+registers ``apple-t8020-role-switch``. Until it is loaded the port stays
+in device mode and no role switch exists.
+
 Use an independent console. Save the gadget's UDC name and network
 configuration. Check that the UDC is idle (state ``not attached``)
 and unbind the gadget by writing an empty line to its configfs UDC file.
@@ -34,7 +39,7 @@ controller could not be restored, the switch reads ``none``. Check the
 kernel log for recovery errors before any further use. Leave the adapter
 disconnected if power shutdown failed.
 
-The on-device evidence is for an XS RAM prototype. XS Max wiring is
-described by the same device tree include. A run of the integrated driver
-on each board, unpowered operation, automatic attach policy, charging
-negotiation and suspend in host mode remain separate validation work.
+The on-device evidence is for an XS RAM payload. XS Max wiring is
+described by the same device tree include and has no board run.
+Unpowered operation, automatic attach policy, charging negotiation and
+suspend in host mode remain separate validation work.
