@@ -78,7 +78,7 @@ static void ad7149_stage_conn(u32 c, bool invert, u16 conn[2])
 {
 	u16 mode = invert ? AD7149_CIN_NEG : AD7149_CIN_POS;
 
-	conn[0] = 0x3fff;
+	conn[0] = 0xffff;
 	conn[1] = 0x0fff;
 
 	if (c < 7)
