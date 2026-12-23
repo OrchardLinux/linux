@@ -57,6 +57,7 @@
 
 #include <linux/atomic.h>
 #include <linux/capability.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/errno.h>
@@ -75,6 +76,7 @@
 #include <linux/property.h>
 #include <linux/random.h>
 #include <linux/sched/task_stack.h>
+#include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -952,6 +954,7 @@ struct mesa_a9 {
 	 * on its own ordered queue and takes mesa->lock only after the
 	 * userspace operation has been cancelled and flushed.
 	 */
+	struct dentry *dbg;		/* read-only state dump */
 	spinlock_t rec_lock;
 	spinlock_t cmd_lock;		/* IRQ completion epoch */
 	struct mutex ctl_lock;		/* orders starts and disarms */
@@ -5674,6 +5677,108 @@ static ssize_t disarm_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_WO(disarm);
 
+static ssize_t recovery_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n", READ_ONCE(mesa->rec_auto) ? "auto" : "off");
+}
+
+/*
+ * recovery: "auto" lets a sensor fault queue a recovery pass, "off" leaves
+ * the sensor failed until a restart is written.  A pass that is already
+ * queued or running is not stopped.
+ */
+static ssize_t recovery_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+	bool on;
+	int ret;
+
+	ret = mesa_a9_may_mutate();
+	if (ret)
+		return ret;
+	if (sysfs_streq(buf, "auto"))
+		on = true;
+	else if (sysfs_streq(buf, "off"))
+		on = false;
+	else
+		return -EINVAL;
+	spin_lock(&mesa->rec_lock);
+	WRITE_ONCE(mesa->rec_auto, on);
+	spin_unlock(&mesa->rec_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(recovery);
+
+/*
+ * One word for what the sensor is doing, pollable:
+ *   off          not prepared, or disarmed
+ *   preparing    prepare_sensor is running its flow
+ *   quarantined  a command got no answer by its 500 ms watchdog and its
+ *                1000 ms deadline has not passed: no new command yet
+ *   recovering   a recovery pass is queued or running
+ *   ready        session and patch are up, a match or enrolment may start
+ *   failed       prepared, not ready, and no recovery is on its way
+ */
+static const char *mesa_a9_sensor_state(struct mesa_a9 *mesa)
+{
+	unsigned long flags;
+	bool quarantined;
+
+	if (!READ_ONCE(mesa->armed))
+		return "off";
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	quarantined = mesa->cmd_late_open &&
+		      time_before(jiffies, mesa->cmd_deadline_at);
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+	if (quarantined)
+		return "quarantined";
+	if (mesa_a9_rec_busy(mesa))
+		return "recovering";
+	if (READ_ONCE(mesa->bringup_running))
+		return "preparing";
+	if (mesa_bio_present(mesa) && !READ_ONCE(mesa->bio.needs_recovery))
+		return "ready";
+	return "failed";
+}
+
+static ssize_t sensor_state_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%s\n",
+			  mesa_a9_sensor_state(dev_get_drvdata(dev)));
+}
+static DEVICE_ATTR_RO(sensor_state);
+
+static ssize_t recovery_count_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+	unsigned int n;
+
+	spin_lock(&mesa->rec_lock);
+	n = mesa->rec_attempts;
+	spin_unlock(&mesa->rec_lock);
+	return sysfs_emit(buf, "%u\n", n);
+}
+static DEVICE_ATTR_RO(recovery_count);
+
+static ssize_t recovery_failures_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+	unsigned int n;
+
+	spin_lock(&mesa->rec_lock);
+	n = mesa->rec_failures;
+	spin_unlock(&mesa->rec_lock);
+	return sysfs_emit(buf, "%u\n", n);
+}
+static DEVICE_ATTR_RO(recovery_failures);
+
 static void mesa_a9_state_work(struct work_struct *work)
 {
 	struct mesa_a9 *mesa = container_of(work, struct mesa_a9, state_work);
@@ -5745,6 +5850,10 @@ static const struct attribute_group mesa_a9_group = {
 static struct attribute *mesa_a9_restart_attrs[] = {
 	&dev_attr_restart.attr,
 	&dev_attr_disarm.attr,
+	&dev_attr_recovery.attr,
+	&dev_attr_sensor_state.attr,
+	&dev_attr_recovery_count.attr,
+	&dev_attr_recovery_failures.attr,
 	NULL,
 };
 
@@ -5766,6 +5875,78 @@ static const struct attribute_group *mesa_a9_groups[] = {
 	&mesa_a9_restart_group,
 	NULL,
 };
+
+/*
+ * debugfs mesa-a9/state: a read-only dump of the recovery, command, reset
+ * and patch-load records of a restartable sensor, for diagnosis.  Nothing
+ * here is control and no program should depend on it: sensor_state,
+ * session_ready, recovery_count and recovery_failures are the interface.
+ */
+static int mesa_a9_state_show(struct seq_file *s, void *unused)
+{
+	struct mesa_a9 *mesa = s->private;
+	unsigned long flags;
+
+	if (!mutex_trylock(&mesa->lock))
+		return -EBUSY;
+	seq_printf(s, "sensor_state=%s armed=%u powered=%u session_ready=%u patch_loaded=%u\n",
+		   mesa_a9_sensor_state(mesa), mesa->armed, mesa->powered,
+		   mesa->session_ready, mesa->patch_loaded);
+	seq_printf(s, "calibration_applied=%u calibration_accepted=%u needs_recovery=%u enrol_engine_preserved=%u sep_session_active=%u\n",
+		   mesa->calibration_applied, mesa->calibration_accepted,
+		   mesa->bio.needs_recovery, mesa->bio.enrol_engine_preserved,
+		   mesa->sep_session_active);
+	seq_printf(s, "flow=%s flow_stop_step=%s flow_stop_reason=%s flow_stop_ret=%d flow_stop_cmd=%#x flow_stop_sep_status=%#x\n",
+		   mesa->flow.runtime ? "runtime" : "cold",
+		   mesa_a9_step_name(mesa->flow.stop_step),
+		   mesa_a9_stop_name(mesa->flow.stop_reason),
+		   mesa->flow.stop_ret, mesa->flow.stop_cmd,
+		   mesa->flow.stop_sep_status);
+	seq_printf(s, "session_teardown_attempted=%u session_teardown_complete=%u session_teardown_cmd=%#x session_teardown_sep_status=%#x\n",
+		   mesa->session_teardown_attempted,
+		   mesa->session_teardown_complete, mesa->session_teardown_cmd,
+		   mesa->session_teardown_sep_status);
+	spin_lock(&mesa->rec_lock);
+	seq_printf(s, "recovery_enabled=%u recovery_auto=%u recovery_stopping=%u recovery_pending=%u recovery_in_progress=%u recovery_generation=%llu recovery_done_generation=%llu\n",
+		   mesa->rec_enabled, mesa->rec_auto, mesa->stopping,
+		   mesa->rec_pending, mesa->rec_running,
+		   (unsigned long long)mesa->rec_generation,
+		   (unsigned long long)mesa->rec_done_generation);
+	seq_printf(s, "recovery_reason=%s recovery_last_reason=%s recovery_last_request=%s recovery_last_ret=%d recovery_requests=%u recovery_attempts=%u recovery_successes=%u recovery_failures=%u\n",
+		   mesa_a9_rec_name(mesa->rec_reason),
+		   mesa_a9_rec_name(mesa->rec_last_reason),
+		   mesa_a9_rec_name(mesa->rec_last_request), mesa->rec_last_ret,
+		   mesa->rec_requests, mesa->rec_attempts, mesa->rec_successes,
+		   mesa->rec_failures);
+	spin_unlock(&mesa->rec_lock);
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	seq_printf(s, "command_phase=%s command_seq=%u command_irq_seq=%u command_irq_start=%d command_irq_complete=%d command_waiting=%u command_late_open=%u command_late_irqs=%u\n",
+		   mesa_a9_cmd_name(mesa->cmd_phase), mesa->cmd_seq,
+		   mesa->cmd_irq_seq, mesa->cmd_irq_start,
+		   mesa->cmd_irq_complete, mesa->cmd_waiting,
+		   mesa->cmd_late_open, mesa->cmd_late_irqs);
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+	seq_printf(s, "command_last_ret=%d command_last_state=%#x command_last_status=%#x command_watchdog_ms=%d command_deadline_ms=%d command_watchdog_expired=%u command_deadline_expired=%u command_quarantine_refused=%u\n",
+		   mesa->cmd_last_ret, mesa->cmd_last_state,
+		   mesa->cmd_last_status, MESA_A9_CMD_WATCHDOG_MS,
+		   MESA_A9_CMD_DEADLINE_MS, mesa->cmd_watchdog_expired,
+		   mesa->cmd_deadline_expired, mesa->cmd_quarantine_refused);
+	seq_printf(s, "reset_commands=%u reset_result=%d reset_fail_reason=%s reset_irq_start=%d reset_irq_complete=%d reset_irqs=%u reset_irq_after_3v0_ms=%u reset_status_reads=%u reset_mask=%#x\n",
+		   mesa->reset_commands, mesa->reset_result,
+		   mesa_a9_rec_name(mesa->reset_fail_reason),
+		   mesa->reset_irq_start, mesa->reset_irq_complete,
+		   mesa->reset_irqs, mesa->reset_irq_ms,
+		   mesa->reset_status_reads, mesa->reset_mask);
+	seq_printf(s, "patch_result=%d patch_fail_reason=%s patch_setup_irqs=%u patch_upload_irqs=%u patch_setup_irq_start=%d patch_setup_irq_complete=%d patch_upload_irq_start=%d patch_upload_irq_complete=%d\n",
+		   mesa->patch_result, mesa_a9_rec_name(mesa->patch_fail_reason),
+		   mesa->patch_setup_irqs, mesa->patch_upload_irqs,
+		   mesa->patch_setup_irq_start, mesa->patch_setup_irq_complete,
+		   mesa->patch_upload_irq_start,
+		   mesa->patch_upload_irq_complete);
+	mutex_unlock(&mesa->lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mesa_a9_state);
 
 /* Runs after the devm IRQ is freed: the descriptor's lazy disable again. */
 static void mesa_a9_irq_lazy_restore(void *data)
@@ -5935,6 +6116,11 @@ static int mesa_a9_probe(struct spi_device *spi)
 		destroy_workqueue(mesa->bio.queue);
 		goto err_rec_queue;
 	}
+	if (mesa->variant->restartable) {
+		mesa->dbg = debugfs_create_dir("mesa-a9", NULL);
+		debugfs_create_file("state", 0400, mesa->dbg, mesa,
+				    &mesa_a9_state_fops);
+	}
 
 	dev_info(dev,
 		 "probe: inert (no rail, no transfer); mode=%u supported=%u bus_hz=%u xfer_hz=%u power_off_ms=%u irq=%d\n",
@@ -5966,6 +6152,7 @@ static void mesa_a9_remove(struct spi_device *spi)
 		mesa_a9_quiesce(mesa, true);
 	apple_sep_a9_bio_unregister(mesa);
 	if (mesa->variant->restartable) {
+		debugfs_remove_recursive(mesa->dbg);
 		cancel_delayed_work_sync(&mesa->rec_work);
 		destroy_workqueue(mesa->rec_queue);
 		cancel_work_sync(&mesa->state_work);

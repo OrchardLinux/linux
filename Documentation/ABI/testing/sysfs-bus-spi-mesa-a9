@@ -73,6 +73,50 @@ Description:
 		recovery and powers the sensor off. prepare_sensor may be
 		written again afterwards.
 
+What:		/sys/bus/spi/devices/spiB.C/recovery
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-write, writes restricted to root with CAP_SYS_RAWIO. A9
+		(S8000) sensor only. "auto" (default): a sensor fault (a
+		failed transfer, an invalid status, a command without its
+		interrupt within 500 ms, a sensor self-reset, a reload request
+		of the service) queues a recovery as restart runs it. Passes
+		start at least 1000 ms apart and are repeated without a limit
+		while the failure is one that a power cycle may fix. "off":
+		a fault leaves the sensor failed until restart is written. A
+		recovery that is already queued or running is not stopped.
+
+What:		/sys/bus/spi/devices/spiB.C/sensor_state
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-only, pollable (POLLPRI on change). A9 (S8000) sensor
+		only. One word:
+		"off"          not started in this boot, or disarmed;
+		"preparing"    prepare_sensor is running;
+		"quarantined"  a sensor command got no interrupt within 500 ms
+		               and no new command is sent before 1000 ms;
+		"recovering"   a recovery is queued or running;
+		"ready"        session and patch are up;
+		"failed"       started, not ready and no recovery on its way:
+		               write restart, or prepare_sensor if no
+		               calibration was accepted yet.
+
+What:		/sys/bus/spi/devices/spiB.C/recovery_count
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-only, decimal. A9 (S8000) sensor only. Recovery passes
+		started in this boot, automatic and by restart.
+
+What:		/sys/bus/spi/devices/spiB.C/recovery_failures
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-only, decimal. A9 (S8000) sensor only. Recovery passes
+		that did not end with a ready sensor.
+
 What:		/sys/bus/spi/devices/spiB.C/enroll_fresh_allow
 Date:		December 2026
 Contact:	https://github.com/OrchardLinux/linux
