@@ -62,6 +62,17 @@ config APPLE_AOP_SPUAPP
 
 	  Say 'y' or 'm' here if you have an iPhone 7.
 
+config APPLE_HOMER
+	tristate "Apple Taptic Engine position sensor"
+	depends on SERIAL_DEV_BUS
+	depends on GPIOLIB || COMPILE_TEST
+	help
+	  The iPhone 7 Plus's Taptic Engine has a microcontroller that measures
+	  the position of its moving mass. The FPGA that drives the actuator
+	  needs that position. This driver starts the microcontroller.
+
+	  Say 'y' or 'm' here if you have an iPhone 7 Plus.
+
 config APPLE_AOP_SMC
 	tristate "Apple AOP-SMC link"
 	depends on APPLE_AOP_T8010 && MFD_MACSMC
