@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/apple/apple,d111-homer.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Taptic Engine position sensor ("Homer")
+
+maintainers:
+  - Vincent Vega <vincentv478@gmail.com>
+
+description:
+  An STM32L0 microcontroller that measures the position of the moving mass in
+  the iPhone 7 Plus's Taptic Engine. It streams the position to the Maggie
+  FPGA, which drives the actuator, over a serial link of their own. The host
+  starts its firmware through a UART.
+
+properties:
+  compatible:
+    const: apple,d111-homer
+
+  reset-gpios:
+    maxItems: 1
+
+required:
+  - compatible
+  - reset-gpios
+
+allOf:
+  - $ref: /schemas/serial/serial-peripheral-props.yaml#
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    serial {
+        position-sensor {
+            compatible = "apple,d111-homer";
+            reset-gpios = <&pmu_gpio 19 GPIO_ACTIVE_LOW>;
+        };
+    };
