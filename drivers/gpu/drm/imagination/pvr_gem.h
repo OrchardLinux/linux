@@ -18,6 +18,7 @@
 #include <linux/const.h>
 #include <linux/compiler_attributes.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/refcount.h>
 #include <linux/scatterlist.h>
@@ -127,6 +128,21 @@ struct pvr_gem_range {
 	unsigned long pinned;
 	/** @held: Number of bits set in @held_map (>= @pinned). */
 	unsigned long held;
+};
+
+/**
+ * struct pvr_idle - How long a VM context has gone unused
+ *
+ * Eviction waits for the fences of the owner's reservation and then for a
+ * quiet time after the last of them (pvr_idle_quiet()).
+ */
+struct pvr_idle {
+	/** @last_retired: Latest use seen: a job's submission or its fence's end. */
+	ktime_t last_retired;
+	/** @evicted_at: Latest eviction. */
+	ktime_t evicted_at;
+	/** @quiet_ms: Quiet time earned by an eviction that was undone too soon. */
+	unsigned int quiet_ms;
 };
 
 /**

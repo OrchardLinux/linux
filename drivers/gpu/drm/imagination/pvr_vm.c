@@ -63,12 +63,8 @@ struct pvr_vm_context {
 	/** @lock: Global lock on this VM. */
 	struct mutex lock;
 
-	/* Latest published job retirement, updated under lock when checking idle. */
-	ktime_t last_retired;
-
-	/* Latest eviction, and the quiet time the VM has earned before the next. */
-	ktime_t evicted_at;
-	unsigned int quiet_ms;
+	/* Use by any job. Protected by @lock. */
+	struct pvr_idle idle;
 
 	/* jiffies after which a submit refreshes LRU recency of all VM BOs. */
 	unsigned long lru_next;
@@ -769,7 +765,7 @@ pvr_vm_create_context(struct pvr_device *pvr_dev, bool is_userspace_context)
 		       0, 1ULL << device_addr_bits, 0, 0, &pvr_vm_gpuva_ops);
 
 	mutex_init(&vm_ctx->lock);
-	vm_ctx->last_retired = ktime_get();
+	vm_ctx->idle.last_retired = ktime_get();
 	vm_ctx->lru_next = jiffies;
 	INIT_LIST_HEAD(&vm_ctx->pins);
 	kref_init(&vm_ctx->ref_count);
@@ -1750,28 +1746,38 @@ struct drm_gem_object *pvr_vm_resv_obj(struct pvr_vm_context *vm_ctx)
 	return drm_gpuvm_resv_obj(&vm_ctx->gpuvm_mgr);
 }
 
-static bool pvr_vm_quiet(struct pvr_vm_context *vm, unsigned int idle_ms)
+/* Every fence of @resv is done, and the quiet time has passed since the last use. */
+static bool pvr_idle_quiet(struct pvr_idle *idle, struct dma_resv *resv, unsigned int idle_ms)
 {
 	struct dma_resv_iter cursor;
 	struct dma_fence *fence;
-	bool idle = true;
+	bool done = true;
 
-	lockdep_assert_held(&vm->lock);
-	dma_resv_iter_begin(&cursor, pvr_vm_get_dma_resv(vm), DMA_RESV_USAGE_BOOKKEEP);
+	dma_resv_iter_begin(&cursor, resv, DMA_RESV_USAGE_BOOKKEEP);
 	dma_resv_for_each_fence_unlocked(&cursor, fence) {
 		/* The signalled bit can be set before the timestamp is published.
 		 * Do not spin or touch a job's lifetime from reclaim.
 		 */
 		if (!dma_fence_is_signaled(fence) ||
 		    !test_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT, &fence->flags)) {
-			idle = false;
+			done = false;
 			break;
 		}
-		vm->last_retired = max(vm->last_retired, dma_fence_timestamp(fence));
+		idle->last_retired = max(idle->last_retired, dma_fence_timestamp(fence));
 	}
 	dma_resv_iter_end(&cursor);
-	return idle && ktime_ms_delta(ktime_get(), vm->last_retired) >=
-	       max(idle_ms, vm->quiet_ms);
+	return done && ktime_ms_delta(ktime_get(), idle->last_retired) >=
+	       max(idle_ms, idle->quiet_ms);
+}
+
+/* Wanted back this soon, the eviction was a loss: outwait twice this gap next time. */
+static void pvr_idle_restored(struct pvr_idle *idle, ktime_t now)
+{
+	if (2 * ktime_ms_delta(now, idle->evicted_at) < PVR_VM_QUIET_MAX_MS)
+		idle->quiet_ms = min(2 * ktime_ms_delta(now, idle->last_retired),
+				     PVR_VM_QUIET_MAX_MS);
+	else
+		idle->quiet_ms = 0;
 }
 
 /* BO resv stabilizes its vm_bo list; all VM locks are trylocked before edits. */
@@ -1794,7 +1800,7 @@ bool pvr_vm_evict_bo(struct drm_gem_object *obj, unsigned int idle_ms,
 			*reason = 7;
 			goto unlock;
 		}
-		if (!pvr_vm_quiet(vm, idle_ms)) {
+		if (!pvr_idle_quiet(&vm->idle, pvr_vm_get_dma_resv(vm), idle_ms)) {
 			*reason = 8;
 			goto unlock;
 		}
@@ -1825,7 +1831,7 @@ bool pvr_vm_evict_bo(struct drm_gem_object *obj, unsigned int idle_ms,
 		/* On any partial failure keep pages and validate all cleared VAs. */
 		if (!vm_bo->evicted)
 			drm_gpuvm_bo_evict(vm_bo, true);
-		vm->evicted_at = ktime_get();
+		vm->idle.evicted_at = ktime_get();
 		drm_gpuvm_bo_for_each_va(va, vm_bo) {
 			struct pvr_vm_gpuva *pva = to_pvr_vm_gpuva(va);
 
@@ -1899,7 +1905,7 @@ void pvr_vm_submit_unlock(struct pvr_vm_context *vm)
 	/* Fence reservation may prune completed fences even on a failed submit.
 	 * Keep a conservative quiet-period floor before releasing the VM lock.
 	 */
-	vm->last_retired = max(vm->last_retired, ktime_get());
+	vm->idle.last_retired = max(vm->idle.last_retired, ktime_get());
 	mutex_unlock(&vm->lock);
 }
 
@@ -2101,14 +2107,7 @@ int pvr_vm_validate(struct pvr_vm_context *vm, struct drm_exec *exec)
 
 	lockdep_assert_held(&vm->lock);
 	if (vm->submit_restore) {
-		ktime_t now = ktime_get();
-
-		/* Wanted back this soon, the eviction was a loss: outwait twice this gap next time. */
-		if (2 * ktime_ms_delta(now, vm->evicted_at) < PVR_VM_QUIET_MAX_MS)
-			vm->quiet_ms = min(2 * ktime_ms_delta(now, vm->last_retired),
-					   PVR_VM_QUIET_MAX_MS);
-		else
-			vm->quiet_ms = 0;
+		pvr_idle_restored(&vm->idle, ktime_get());
 		err = drm_gpuvm_validate(&vm->gpuvm_mgr, exec);
 		if (err) {
 			atomic64_inc(&vm->pvr_dev->gem_reclaim.restore_fail);
