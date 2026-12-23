@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Apple S8000/S8003 (A9), T8010 (A10) and T8015 (A11) die sensors.
+ * Apple T7000 (A8), S8000/S8003 (A9), T8010 (A10) and T8015 (A11) die
+ * sensors.
  *
  * The register interface follows iOS's AppleT700XTempSensor ("tempsensor,
  * s8000"): AppleT700XTempSensor_start at 0xfffffff005f1a424 and
@@ -20,6 +21,10 @@
  * registers sit at 0x4000 in each page, and the CPU complex page has 64-bit
  * registers ("reg-64-bit"), which this driver accesses 64 bits wide as iOS
  * does.
+ *
+ * The A8 (T7000, "tempsensor,t7000") matches the same iOS class. It has two
+ * PMGR sensors, in another PMGR page and with the second one 0x44 after the
+ * first, and the A9's three TCC sensors at the A9's offsets.
  */
 
 #include <linux/bits.h>
@@ -84,6 +89,19 @@ static const struct s8003_sensor_desc s8003_sensors[] = {
 };
 
 /*
+ * T7000 (A8), N56 (iPhone 6 Plus) ADT tempsensor0..4: SOC0 and SOC1 in the
+ * PMGR page, TCC0..TCC2 at the A9's offsets. The A8 has no SOC2, so
+ * channel 2 is unused and the channel numbers match the A9's.
+ */
+static const struct s8003_sensor_desc t7000_sensors[] = {
+	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x024, 14 },
+	[1] = { S8003_PAGE_SOC, 0x044, 0x048, 0x05c, 0x068, 14 },
+	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x020, 0x038, 15 },
+	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x060, 0x078, 15 },
+	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x238, 15 },
+};
+
+/*
  * The T8010 offsets are the J171 (iPad 7) and D101 (iPhone 7) device trees'
  * sensor-offset-* properties: CTL0 set and clear and the sample count as on
  * the A9, the result (readBK) at 0x4000 + 0x10 per sensor. iOS registers
@@ -125,6 +143,11 @@ struct s8003_thermal_data {
 	const struct s8003_sensor_desc *sensors;
 	unsigned int num_sensors;
 	bool tcc_64bit;
+};
+
+static const struct s8003_thermal_data t7000_data = {
+	.sensors = t7000_sensors,
+	.num_sensors = ARRAY_SIZE(t7000_sensors),
 };
 
 static const struct s8003_thermal_data s8003_data = {
@@ -381,6 +404,7 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id s8003_thermal_of_match[] = {
+	{ .compatible = "apple,t7000-thermal", .data = &t7000_data },
 	{ .compatible = "apple,s8003-thermal", .data = &s8003_data },
 	{ .compatible = "apple,t8010-thermal", .data = &t8010_data },
 	{ .compatible = "apple,t8015-thermal", .data = &t8015_data },
@@ -397,6 +421,6 @@ static struct platform_driver s8003_thermal_driver = {
 };
 module_platform_driver(s8003_thermal_driver);
 
-MODULE_DESCRIPTION("Apple A9, A10 and A11 on-die temperature sensors");
+MODULE_DESCRIPTION("Apple A8, A9, A10 and A11 on-die temperature sensors");
 MODULE_AUTHOR("Berkay Kösebay <brkosebay@users.noreply.github.com>");
 MODULE_LICENSE("GPL");
