@@ -1011,7 +1011,8 @@ static void sftl_test_reject_other_geometry(struct kunit *test)
 	struct apple_sftl *sftl = NULL;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
-	f->provider.caus = 2;
+	/* Two CAUs of these blocks are the iPhone 5 (N41); nothing has four. */
+	f->provider.caus = 4;
 	KUNIT_EXPECT_LT(test, apple_sftl_load(&f->provider, &sftl), 0);
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 	KUNIT_EXPECT_EQ(test, f->reads, 0U);
