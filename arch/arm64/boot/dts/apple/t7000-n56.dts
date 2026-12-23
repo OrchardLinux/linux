@@ -19,6 +19,23 @@
 };
 
 /*
+ * The D2186 PMU events (ADT i2c0/pmu: interrupt-parent AP GPIO, interrupts
+ * <106 1>), so that the RTC alarm can wake the phone from s2idle.
+ */
+&pmu_gpio {
+	interrupt-controller;
+	#interrupt-cells = <2>;
+	interrupts-extended = <&pinctrl 106 IRQ_TYPE_LEVEL_LOW>;
+};
+
+/* PMU event 88, the alarm; iOS names it "rtc" as a wake reason. */
+&pmu_rtc {
+	interrupt-parent = <&pmu_gpio>;
+	interrupts = <88 IRQ_TYPE_EDGE_RISING>;
+	wakeup-source;
+};
+
+/*
  * The ADT multi-touch node is the same as the N61's: SPI2, GPIO185 chip
  * select, GPIO2 reset, GPIO3 interrupt, the chestnut display-PMU analog
  * supply and the D2186 core supply; its calibration sizes are 0x400
