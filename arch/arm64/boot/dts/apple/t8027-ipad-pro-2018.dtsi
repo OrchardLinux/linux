@@ -397,3 +397,36 @@
 	dma-names = "tx1a";
 	status = "okay";
 };
+
+/*
+ * The USB-C port in the device role on the dwc3 (usb-drd0) alone, with the
+ * AUSB PHY as a plain USB 2 PHY: no role switch and no USB 3 PHY. This is
+ * what brings the gadget up on a J320 and a J317; t8027.dtsi describes the
+ * port for the dwc2 with the dwc3 as the host.
+ *
+ * Without the dwc2 node: m1n1 disables a USB controller the ADT does not
+ * list together with the PHY it uses, and the dwc2 shares its PHY with the
+ * dwc3.
+ */
+/delete-node/ &usbdev;
+
+&usb2phy0 {
+	reg = <0x2 0x5d000060 0x0 0x20>;
+	/delete-property/ reg-names;
+	/delete-property/ usb-role-switch;
+	/delete-property/ apple,drd;
+	status = "okay";
+};
+
+&usb_drd0 {
+	compatible = "apple,t8027-dwc3", "apple,t8103-dwc3";
+	reg = <0x2 0x5d010000 0x0 0xcd00>,
+	      <0x2 0x5d01cd00 0x0 0x3200>;
+	reg-names = "dwc3-core", "dwc3-apple";
+	phys = <&usb2phy0 PHY_TYPE_USB2>;
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	snps,dis-del-phy-power-chg-quirk;
+	/delete-property/ snps,dis_u2_susphy_quirk;
+	status = "okay";
+};
