@@ -67,3 +67,16 @@
 	tele-shutdown-gpios = <&pinctrl_ap 69 GPIO_ACTIVE_HIGH>;
 	apple,platform-id = <0x91>;
 };
+
+/*
+ * On the 7 Plus, as measured on a D111, CIN7 and CIN9 sit near 14.5 pF at
+ * rest, which the driver centres with the AFE offset, and a press lowers
+ * their capacitance. Measured on the negative input, rest and a resting
+ * finger stay within -8..+5 counts while presses rise by 24 to 82.
+ */
+&home_button {
+	adi,invert-polarity;
+	adi,press-threshold = <22>;
+	adi,release-threshold = <12>;
+	adi,hold-release-drop = <18>;
+};
