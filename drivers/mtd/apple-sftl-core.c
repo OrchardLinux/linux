@@ -292,6 +292,10 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.equal_sequences = true,
 	/* 12H321 closes these 4096-slot blocks with 4 to 16 chunks */
 	.footer_chunks = 16,
+	/* 12H321 names the previous save's block in a new save, then erases it
+	 * and fills it with data (sftl_16gb_n41).
+	 */
+	.reused_names = true,
 	.torn_in_place = true,
 	.stale_context_role = true,
 	.type_lba_records = true,
