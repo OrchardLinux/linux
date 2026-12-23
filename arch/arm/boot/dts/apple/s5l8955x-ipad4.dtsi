@@ -213,6 +213,39 @@
 	status = "okay";
 };
 
+&i2s0_ps {
+	status = "okay";
+};
+
+&audio_mic {
+	apple,audio-codec = <&codec>;
+	status = "okay";
+};
+
+/*
+ * Audio codec: ADT /arm-io/spi1/audio-codec, "audio-control,cs42l81", on
+ * SPI1 chip select 0 (function-spi_cs0 = port 0x0d pin 7 = GPIO 111).
+ * The control port runs at 100 kHz; the codec's MCLK is the audio_mic
+ * node's 12 MHz NCO 0 output on switch pin 0.  Capture uses I2S0.
+ */
+&spi1_ps {
+	status = "okay";
+};
+
+&spi1 {
+	cs-gpios = <&gpio 111 0>;
+	status = "okay";
+
+	codec: audio-codec@0 {
+		compatible = "cirrus,cs42l81";
+		reg = <0>;
+		spi-max-frequency = <100000>;
+		clocks = <&audio_mic>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+	};
+};
+
 &i2c1 {
 	status = "okay";
 
