@@ -118,6 +118,8 @@
 /* ADT isp sensor-type */
 &isp {
 	apple,platform-id = <0x1a>;
+	/* the rear flash driver's enable: ADT isp function-torch_enable */
+	strobe-gpios = <&pinctrl 8 GPIO_ACTIVE_HIGH>;
 };
 
 /*
