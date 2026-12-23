@@ -1233,8 +1233,19 @@ static int s5l_audio_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	a->card_pdev = platform_device_register_data(dev, "s5l-audio-card",
-						     PLATFORM_DEVID_AUTO, &a, sizeof(a));
+	{
+		struct platform_device_info pdevinfo = {
+			.parent = dev,
+			.fwnode = dev_fwnode(dev),
+			.of_node_reused = true,
+			.name = "s5l-audio-card",
+			.id = PLATFORM_DEVID_AUTO,
+			.data = &a,
+			.size_data = sizeof(a),
+		};
+
+		a->card_pdev = platform_device_register_full(&pdevinfo);
+	}
 	if (IS_ERR(a->card_pdev))
 		return PTR_ERR(a->card_pdev);
 	return devm_add_action_or_reset(dev, s5l_card_unregister, a->card_pdev);
