@@ -46,6 +46,18 @@
 		       "0", "0", "1";
 };
 
+/*
+ * The display pipe in place of the boot framebuffer. The panel's supply is
+ * the SMC key gP12 (ADT displayport0 function-lcd_ldo), as on the 2020
+ * boards. This board's 4 GiB of DRAM lie in one window of the pipe's
+ * address bits, so its buffers need no pool of their own.
+ */
+&disp0 {
+	panel-supply-gpios = <&smc_gpio 18 GPIO_ACTIVE_HIGH>;
+	backlight = <&{/soc/spmi@23d180700/pmic@f/backlight@1e00}>;
+	status = "okay";
+};
+
 /* ADT module-instance "monstroa" */
 &wifi0 {
 	brcm,board-type = "apple,monstroa";
