@@ -256,6 +256,8 @@ struct sep_bio_a9_identities5 {
  * could make sepOS replace the record of iOS.  Reboot to leave the state.
  */
 #define SEP_A9_ST_XART_SAVE_REFUSED (1U << 16)
+/* The xART responder answers sepOS: capability given and not stopped. */
+#define SEP_A9_ST_XART_SERVING      (1U << 17)
 
 struct sep_a9_status {
 	__u32 version;
@@ -365,6 +367,68 @@ struct sep_a9_xart_shared {
 	char  path[SEP_A9_XART_PATH_LEN];	/* NUL-terminated */
 };
 
+/*
+ * SEP_A9_XART_GET_INFO: the anti-replay store of this boot.  Read-only: it
+ * changes nothing and sends nothing to sepOS.
+ *
+ * @size is the size of the structure the kernel filled; a later kernel may
+ * use the reserved words, never move a field.
+ *
+ * @cap_tag and @cap_ep are valid with SEP_A9_XART_INFO_CAP_QUERY: sepOS has
+ * asked for storage once and the kernel holds that query; @cap_tag is the
+ * tag to give to SEP_A9_XART_START.  The flag goes away when the query was
+ * answered.  SEP_A9_XART_INFO_CAP_AMBIGUOUS: more than one query was seen
+ * and SEP_A9_XART_START will refuse.
+ *
+ * The counters are those of the store of iOS (zero in the other modes).
+ * @writes counts records written to the store, @wipes the old copies erased
+ * after a write, @deletes lockers removed and @deletes_absent removals of a
+ * locker that was not there.  While all four keep their values nothing has
+ * been changed in the store of iOS.
+ */
+enum {
+	SEP_A9_XART_MODE_NONE      = 0,	/* no store: sepOS gets capability 0 */
+	SEP_A9_XART_MODE_LINUX     = 1,	/* SEP_A9_SET_NO_IOS: a store Linux owns */
+	SEP_A9_XART_MODE_SHARED_RO = 2,	/* the store of iOS, not written */
+	SEP_A9_XART_MODE_SHARED_RW = 3,	/* the store of iOS, written */
+};
+
+enum {
+	SEP_A9_XART_STATE_IDLE    = 0,	/* SEP_A9_XART_START has not run */
+	SEP_A9_XART_STATE_SERVING = 1,	/* capability given, requests answered */
+	SEP_A9_XART_STATE_STOPPED = 2,	/* stopped for this boot */
+};
+
+#define SEP_A9_XART_INFO_SAVE_REFUSED  (1U << 0)	/* as SEP_A9_ST_XART_SAVE_REFUSED */
+#define SEP_A9_XART_INFO_DEMOTED       (1U << 1)	/* a write error ended the writing */
+#define SEP_A9_XART_INFO_CAP_QUERY     (1U << 2)	/* cap_tag and cap_ep are valid */
+#define SEP_A9_XART_INFO_CAP_AMBIGUOUS (1U << 3)
+#define SEP_A9_XART_INFO_WRITE_CACHE   (1U << 4)	/* the device has a write cache */
+#define SEP_A9_XART_INFO_FUA           (1U << 5)	/* the device takes FUA writes */
+
+struct sep_a9_xart_info {
+	__u32 size;
+	__u32 mode;		/* SEP_A9_XART_MODE_* */
+	__u32 state;		/* SEP_A9_XART_STATE_* */
+	__u32 flags;		/* SEP_A9_XART_INFO_* */
+	__u32 cap_tag;
+	__u32 cap_ep;
+	__u32 slots;		/* slots of the store of iOS */
+	__u32 used;		/* of them in use */
+	__aligned_u64 max_generation;
+	__u32 gets_served;
+	__u32 refused_saves;
+	__u32 writes;
+	__u32 wipes;
+	__u32 deletes;
+	__u32 deletes_absent;
+	__u32 write_errors;
+	__u32 flush_errors;
+	__u32 verify_errors;
+	__u32 crc_refused;
+	__u32 reserved[10];
+};
+
 #define SEP_A9_GET_STATUS       _IOR(SEP_A9_IOC_MAGIC, 0x01, struct sep_a9_status)
 #define SEP_A9_GET_ENDPOINTS    _IOR(SEP_A9_IOC_MAGIC, 0x02, struct sep_a9_endpoints)
 #define SEP_A9_BOOT             _IOW(SEP_A9_IOC_MAGIC, 0x03, struct sep_a9_boot)
@@ -379,5 +443,6 @@ struct sep_a9_xart_shared {
 #define SEP_A9_XART_STORE_LOAD  _IOW(SEP_A9_IOC_MAGIC, 0x0c, struct sep_a9_blob)
 #define SEP_A9_XART_STORE_SAVE  _IOWR(SEP_A9_IOC_MAGIC, 0x0d, struct sep_a9_blob)
 #define SEP_A9_XART_SHARED_SELECT _IOW(SEP_A9_IOC_MAGIC, 0x0e, struct sep_a9_xart_shared)
+#define SEP_A9_XART_GET_INFO      _IOR(SEP_A9_IOC_MAGIC, 0x0f, struct sep_a9_xart_info)
 
 #endif /* _UAPI_LINUX_APPLE_SEP_H */

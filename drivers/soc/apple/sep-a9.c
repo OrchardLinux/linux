@@ -7043,6 +7043,8 @@ static int sep_ctrl_get_status(struct sep_a9 *sep, struct sep_a9_status *st)
 		flags |= SEP_A9_ST_XART_SHARED_RW;
 	if (sep->gl_save_refused)
 		flags |= SEP_A9_ST_XART_SAVE_REFUSED;
+	if (sep->xart_enabled && !sep->xart_stopped)
+		flags |= SEP_A9_ST_XART_SERVING;
 	if (sep->arts_manifest_ok)
 		flags |= SEP_A9_ST_ARTS_MANIFEST_OK;
 	if (sep->arts_loaded)
@@ -7748,6 +7750,71 @@ out:
 	return ret;
 }
 
+/*
+ * SEP_A9_XART_GET_INFO: what store this boot serves, whether the responder
+ * still answers, and the counters of the store of iOS.  It changes nothing
+ * and sends nothing.  The tag is that of the capability query the kernel
+ * holds for SEP_A9_XART_START; the query itself is not given out.
+ */
+static void sep_ctrl_xart_get_info(struct sep_a9 *sep,
+				   struct sep_a9_xart_info *info)
+{
+	struct sep_xart_word query;
+
+	memset(info, 0, sizeof(*info));
+	info->size = sizeof(*info);
+
+	mutex_lock(&sep->lock);
+	if (sep->gl_mode == SEP_GL_RW && !sep->gl_demoted)
+		info->mode = SEP_A9_XART_MODE_SHARED_RW;
+	else if (sep->gl_mode != SEP_GL_OFF)
+		info->mode = SEP_A9_XART_MODE_SHARED_RO;
+	else if (sep->xart_no_ios)
+		info->mode = SEP_A9_XART_MODE_LINUX;
+	else
+		info->mode = SEP_A9_XART_MODE_NONE;
+
+	if (!sep->xart_ran)
+		info->state = SEP_A9_XART_STATE_IDLE;
+	else if (sep->xart_enabled && !sep->xart_stopped)
+		info->state = SEP_A9_XART_STATE_SERVING;
+	else
+		info->state = SEP_A9_XART_STATE_STOPPED;
+
+	if (sep->gl_save_refused)
+		info->flags |= SEP_A9_XART_INFO_SAVE_REFUSED;
+	if (sep->gl_demoted)
+		info->flags |= SEP_A9_XART_INFO_DEMOTED;
+	if (sep->gl_vwc)
+		info->flags |= SEP_A9_XART_INFO_WRITE_CACHE;
+	if (sep->gl_fua)
+		info->flags |= SEP_A9_XART_INFO_FUA;
+	if (sep->xart_cap_matches == 1) {
+		sep_xart_unpack(sep->xart_cap_query, &query);
+		info->flags |= SEP_A9_XART_INFO_CAP_QUERY;
+		info->cap_tag = query.tag;
+		info->cap_ep = query.ep;
+		memzero_explicit(&query, sizeof(query));
+	} else if (sep->xart_cap_matches > 1) {
+		info->flags |= SEP_A9_XART_INFO_CAP_AMBIGUOUS;
+	}
+
+	info->slots = sep->gl_slots;
+	info->used = sep->gl_used;
+	info->max_generation = sep->gl_max_generation;
+	info->gets_served = sep->gl_gets_served;
+	info->refused_saves = sep->gl_refused_saves;
+	info->writes = sep->gl_writes;
+	info->wipes = sep->gl_wipes;
+	info->deletes = sep->gl_deletes;
+	info->deletes_absent = sep->gl_deletes_absent;
+	info->write_errors = sep->gl_write_errors;
+	info->flush_errors = sep->gl_flush_errors;
+	info->verify_errors = sep->gl_verify_errors;
+	info->crc_refused = sep->gl_crc_refused;
+	mutex_unlock(&sep->lock);
+}
+
 static int sep_ctrl_xart_store_load(struct sep_a9 *sep,
 				    const struct sep_a9_blob *arg)
 {
@@ -8104,6 +8171,13 @@ static long sep_ctrl_ioctl(struct file *file, unsigned int cmd,
 		}
 		ret = sep_ctrl_xart_start(sep, &arg);
 		memzero_explicit(&arg, sizeof(arg));
+		break;
+	}
+	case SEP_A9_XART_GET_INFO: {
+		struct sep_a9_xart_info info;
+
+		sep_ctrl_xart_get_info(sep, &info);
+		ret = copy_to_user(user, &info, sizeof(info)) ? -EFAULT : 0;
 		break;
 	}
 	case SEP_A9_XART_SHARED_SELECT: {

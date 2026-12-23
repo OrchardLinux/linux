@@ -36,6 +36,8 @@ Description:
 		SEP_A9_XART_SHARED_SELECT (the store of the installed iOS,
 		read-only or also written). "shared-rw" becomes "shared-ro"
 		for the rest of the boot when a write to the store fails.
+		Mirrors the mode of SEP_A9_XART_GET_INFO, which also gives
+		the responder's state and the counters of the store.
 
 What:		/sys/class/misc/sep-a9/xart_save_refused
 Date:		December 2026
