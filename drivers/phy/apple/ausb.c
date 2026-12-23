@@ -681,7 +681,12 @@ static int ausb_usbphy_probe(struct platform_device *pdev) {
 	if (IS_ERR(aphy->base))
 		return PTR_ERR(aphy->base);
 
-	if (aphy->hw && aphy->hw->port_ctl) {
+	/*
+	 * A board that runs the port on the dwc3 as a device describes no
+	 * "ctl": the port stays as iBoot left it.
+	 */
+	if (aphy->hw && aphy->hw->port_ctl &&
+	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "ctl")) {
 		aphy->ctl = devm_platform_ioremap_resource_byname(pdev, "ctl");
 		if (IS_ERR(aphy->ctl))
 			return PTR_ERR(aphy->ctl);
