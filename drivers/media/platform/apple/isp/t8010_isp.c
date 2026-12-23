@@ -4416,7 +4416,7 @@ static ssize_t isp_cmd_write(struct file *f, const char __user *ubuf, size_t len
 {
 	struct t8010_isp *isp = file_inode(f)->i_private;
 	char buf[512], *p, *tok;
-	u32 op, size, args[62], reply[64];
+	u32 op, size, args[62], reply[64] = {};
 	unsigned int n = 0;
 	int ret;
 
