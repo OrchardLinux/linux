@@ -5403,6 +5403,13 @@ static const struct isp_soc isp_t7000 = {
 	.meta_pool = 1,
 	.preview_pool = 2,
 	.meta_size = 0x2c40,
+	/*
+	 * The iPhone 6 and 6 Plus have the rear flash: the firmware takes the A9's
+	 * torch commands and levels (22 mA at level 1 by CH_LED_TORCH_CURRENTS_GET
+	 * on an N56, as on the N66). The iPads have no flash and no strobe-gpios.
+	 */
+	.torch_max = ARRAY_SIZE(isp_s8000_torch_levels),
+	.torch_levels = isp_s8000_torch_levels,
 };
 
 /*
