@@ -21,6 +21,29 @@
 	firmware-name = "apple/dfrmtfw-j31x-k1f19-3.bin";
 	touchscreen-size-x = <1668>;
 	touchscreen-size-y = <2388>;
+	/*
+	 * The controller reports portrait positions; the panel is scanned
+	 * out in landscape (2388x1668), a quarter turn from that.
+	 */
+	touchscreen-inverted-x;
+	touchscreen-swapped-x-y;
+};
+
+/*
+ * The panel is scanned out in landscape, a quarter turn from the sensors'
+ * frame: held upright (USB-C port down) the picture needs a 90 degree
+ * turn, which is what "left-up" stands for.
+ */
+&aop_accel {
+	mount-matrix = "0", "-1", "0",
+		       "1", "0", "0",
+		       "0", "0", "1";
+};
+
+&aop_gyro {
+	mount-matrix = "0", "-1", "0",
+		       "1", "0", "0",
+		       "0", "0", "1";
 };
 
 /* ADT module-instance "monstroa" */
