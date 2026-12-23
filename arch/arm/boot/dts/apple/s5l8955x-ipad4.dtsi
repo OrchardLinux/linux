@@ -148,6 +148,18 @@
 			apple,enable-reg = <0xdc>;
 			apple,wled-enables = <0x3f>;
 		};
+
+		/*
+		 * D2018 USB charger: input current limit at 0x42 (iOS 10.2.1's
+		 * AppleD2018PMUPowerSource), VBUS online at 0x0b bit 6, ceiling
+		 * 2400 mA per ADT /charger usb-input-limit-max 0x960.  No data
+		 * monitor: the D2018's ADC channel for it is not known.
+		 */
+		charger@42 {
+			compatible = "apple,pmu-d2018-charger";
+			reg = <0x42>;
+			input-current-limit-microamp = <2400000>;
+		};
 	};
 };
 
