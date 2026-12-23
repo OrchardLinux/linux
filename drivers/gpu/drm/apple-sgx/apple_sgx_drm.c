@@ -207,6 +207,7 @@ struct apple_sgx_file {
 
 struct apple_sgx_job {
 	struct drm_sched_job base;
+	struct kref refcount;
 	struct apple_sgx_drm *sdrm;
 
 	u32 *cmd;			/* the TA command */
@@ -799,8 +800,9 @@ static const struct dma_fence_ops sgx_fence_ops = {
 	.get_timeline_name = sgx_fence_timeline_name,
 };
 
-static void sgx_job_release(struct apple_sgx_job *job)
+static void sgx_job_release(struct kref *kref)
 {
+	struct apple_sgx_job *job = container_of(kref, struct apple_sgx_job, refcount);
 	unsigned int i;
 
 	if (!iosys_map_is_null(&job->details_map))
@@ -817,6 +819,16 @@ static void sgx_job_release(struct apple_sgx_job *job)
 	if (job->hw_fence)
 		dma_fence_put(job->hw_fence);
 	kfree(job);
+}
+
+static void sgx_job_get(struct apple_sgx_job *job)
+{
+	kref_get(&job->refcount);
+}
+
+static void sgx_job_put(struct apple_sgx_job *job)
+{
+	kref_put(&job->refcount, sgx_job_release);
 }
 
 /* Done is the TA's completion value, then the 3D pass's clear of the render
@@ -1103,7 +1115,7 @@ static void sgx_job_free(struct drm_sched_job *sched_job)
 	struct apple_sgx_job *job = to_sgx_job(sched_job);
 
 	drm_sched_job_cleanup(sched_job);
-	sgx_job_release(job);
+	sgx_job_put(job);
 }
 
 static const struct drm_sched_backend_ops sgx_sched_ops = {
@@ -1170,12 +1182,8 @@ static u32 *sgx_details_kept(struct apple_sgx_drm *sdrm, struct apple_sgx_bo *bo
 
 /* Into the scheduler, behind every render that touches one of its buffers;
  * its fence goes on all of them (as a write: the uAPI does not say which
- * are only read) and on SYNC_OUT.
- *
- * Once pushed the job is the scheduler's: it can run, end and be freed
- * before the push returns (a failed dependency ends it at once), so
- * nothing of it is used after the push. */
-static int sgx_job_push(struct apple_sgx_job *job, struct drm_syncobj *sync_out)
+ * are only read). */
+static int sgx_job_push(struct apple_sgx_job *job)
 {
 	struct apple_sgx_drm *sdrm = job->sdrm;
 	struct ww_acquire_ctx ctx;
@@ -1186,33 +1194,31 @@ static int sgx_job_push(struct apple_sgx_job *job, struct drm_syncobj *sync_out)
 	if (ret)
 		return ret;
 
-	mutex_lock(&sdrm->sched_lock);
-	drm_sched_job_arm(&job->base);
-	job->done_fence = dma_fence_get(&job->base.s_fence->finished);
+	/* All fallible steps must complete before drm_sched_job_arm(). */
 	for (i = 0; i < job->bo_count; i++) {
 		ret = dma_resv_reserve_fences(job->bos[i]->resv, 1);
 		if (ret)
-			break;
+			goto unlock;
 		ret = drm_sched_job_add_implicit_dependencies(&job->base, job->bos[i], true);
 		if (ret)
-			break;
-	}
-	if (ret) {
-		mutex_unlock(&sdrm->sched_lock);
-		drm_gem_unlock_reservations(job->bos, job->bo_count, &ctx);
-		return ret;
+			goto unlock;
 	}
 
+	mutex_lock(&sdrm->sched_lock);
+	drm_sched_job_arm(&job->base);
+	job->done_fence = dma_fence_get(&job->base.s_fence->finished);
 	for (i = 0; i < job->bo_count; i++)
 		dma_resv_add_fence(job->bos[i]->resv, job->done_fence, DMA_RESV_USAGE_WRITE);
-	if (sync_out)
-		drm_syncobj_replace_fence(sync_out, job->done_fence);
-	drm_gem_unlock_reservations(job->bos, job->bo_count, &ctx);
-
+	/* Hand one reference to the scheduler; caller keeps its own until
+	 * reservations are unlocked and out_sync has captured done_fence. */
+	sgx_job_get(job);
 	atomic_inc(&sdrm->submitted);
 	drm_sched_entity_push_job(&job->base);
 	mutex_unlock(&sdrm->sched_lock);
-	return 0;
+
+unlock:
+	drm_gem_unlock_reservations(job->bos, job->bo_count, &ctx);
+	return ret;
 }
 
 static int sgx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
@@ -1246,6 +1252,7 @@ static int sgx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 		ret = -ENOMEM;
 		goto out_sync;
 	}
+	kref_init(&job->refcount);
 	job->sdrm = sdrm;
 	job->pb_va = args->pb_va;
 	job->cache_control = args->cache_control;
@@ -1327,15 +1334,18 @@ static int sgx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 		goto out_job;
 	ret = sgx_job_in_syncs(job, file, args);
 	if (!ret)
-		ret = sgx_job_push(job, sync_out);
+		ret = sgx_job_push(job);
 	if (ret) {
 		drm_sched_job_cleanup(&job->base);
 		goto out_job;
 	}
-	goto out_sync;		/* the scheduler owns the job now */
+	if (sync_out)
+		drm_syncobj_replace_fence(sync_out, job->done_fence);
+	sgx_job_put(job);		/* drop ioctl ref; scheduler holds its own */
+	goto out_sync;
 
 out_job:
-	sgx_job_release(job);
+	sgx_job_put(job);
 out_sync:
 	if (sync_out)
 		drm_syncobj_put(sync_out);

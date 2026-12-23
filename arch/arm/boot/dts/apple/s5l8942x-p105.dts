@@ -78,6 +78,12 @@
 &otgphy {
 	hsic-supply = <&wlan_reg_on>;
 	lpo-supply = <&wlan_lpo>;
+	/* The OTG PHY's tuning (+0x40, +0x44) per role: ADT otgphyctrl
+	 * uotgtune1/2-host and -device.  The device pair is what iBoot
+	 * leaves; the host pair goes in when otg_role (sysfs) hands the PHY
+	 * to EHCI port 1. */
+	apple,tune-host = <0x54f 0x6df3>;
+	apple,tune-device = <0x549 0x2ff3>;
 };
 
 &ehci {
@@ -179,6 +185,29 @@
 	};
 };
 
+&isp_ps {
+	status = "okay";
+};
+
+/*
+ * The cameras (drivers/media/platform/apple/apple-h4isp.c): the shared H4
+ * ISP with the iPad mini's sensors: 0x5690 on channel 0 (rear, 5 MP, with a
+ * focus actuator) and 0x9760 on channel 1 (front), the IDs of iOS's
+ * MediaToolbox P105/CameraSetup.plist, sensor type 11.  The sensors'
+ * enables (function-sensor_shutdown and _2, GPIO 0x804 and 0x806): both
+ * active high, unlike the iPad 2's front -- found on the iPad: with the
+ * front's active low the firmware saw no sensor until the driver flipped
+ * it, as iOS does (ISP_InitialSensorDetection).
+ */
+&isp {
+	vdd-supply = <&camera_ldo>;
+	focus-supply = <&focus_ldo>;
+	front-enable-gpios = <&gpio 70 0>;
+	apple,sensor-type = <11>;
+	apple,sensors = <0x5690 0x9760>;
+	status = "okay";
+};
+
 &pmu {
 	/* ADT function-power_ana = LDO 12 (0x22 bit 0x04) + LDO 15 (bit 0x02). */
 	touch_ana: touch_ana@22 {
@@ -209,6 +238,30 @@
 		compatible = "apple,pmu-pwrsw";
 		reg = <0x6c>;
 		mask = <0xc0>;
+		enable = <0x40>;
+	};
+
+	/*
+	 * The cameras' supplies (the ADT's isp function-power_enable and
+	 * function-focus_ldo, pmuL 0x30a and 0x309: LDO 10 and LDO 9).  The
+	 * D1946 driver's LDO table (AppleD1946PMU, 12-byte entries at
+	 * 0x80ed2ec8 in the 12H321 kernelcache): LDO 10 enable 0x21 bit 0x80,
+	 * voltage 0x39 (1700 mV + 50 mV a step; iBoot leaves 2.8 V, and the
+	 * rail on); LDO 9 enable 0x21 bit 0x40, voltage 0x38 (2500 mV + 50 mV
+	 * a step; 2.6 V, the rail off).  The ISP driver switches both with
+	 * the cameras.
+	 */
+	camera_ldo: camera_ldo@21 {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x21>;
+		mask = <0x80>;
+		enable = <0x80>;
+	};
+
+	focus_ldo: focus_ldo@2140 {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x21>;
+		mask = <0x40>;
 		enable = <0x40>;
 	};
 };

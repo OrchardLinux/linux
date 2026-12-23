@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * The iPad 2's cameras (K93): the camera ISP of the Apple A5 (S5L8940X),
- * "H4", as two V4L2 capture devices, the rear camera and the front one.
+ * The cameras of the A5 iPads -- the iPad 2 (K93) and the iPad mini 1 (P105):
+ * the camera ISP of the Apple A5 (S5L8940X, S5L8942X), "H4", as two V4L2
+ * capture devices, the rear camera and the front one.
  *
  * The ISP is a computer of its own -- an ARM core at 205 MHz with the
  * sensors' I2C, a MIPI receiver a camera and the image pipeline -- that runs
@@ -37,21 +38,25 @@
  * sharpness and the mains frequency the exposure keeps to.  Each camera
  * keeps its values and sends them every time it starts.
  *
+ * The ISP and its firmware are the same on both iPads; the sensors are not.
+ * The device tree names the board's two (apple,sensors, the IDs iOS's
+ * CameraSetup.plist gives), and each known sensor has its modes and the MIPI
+ * receiver's configuration iOS writes for it (h4isp_sensor_table[]).
+ *
  * Its firmware is Apple's, so it is not in the kernel: apple/h4isp-firmware.bin
  * (H4ISPServices' H4ISPFIRMWARE section) and, a sensor, its set-file
- * apple/h4isp-setfile-<the sensor's ID in hex>.bin (from the H4ISPSETFILE
- * section) -- ./cascadia k93 firmware takes them out of the IPSW.
+ * apple/h4isp-setfile-<the sensor's ID in hex>[-<its module>].bin (from the
+ * H4ISPSETFILE section) -- ./cascadia k93 firmware and ./cascadia a5 firmware
+ * take them out of the IPSW.
  *
  * The iPhone 5 (N42, Apple A6, S5L8950X) has the same ISP, IOMMU and
  * AppleH4CamIn, and the same firmware, byte for byte.
  * Its differences are the match data's: sensor-type 9; the set-file iOS's
  * H4ISPServices would pick, by the sensor's and its module's IDs, named as
- * iOS names it (apple/h4isp-setfile-<name>.bin); MIPI receiver settings chosen by the
- * sensors' IDs; a sensor's enable polarity flipped once when no sensor
- * answers, as iOS does (each of the two costs one more boot of the ISP);
- * the lens actuator's supply and the flash's power enable; and the modes
- * taken from the firmware instead of a table: the first open of either node
- * boots the ISP once to read them.
+ * iOS names it (apple/h4isp-setfile-<name>.bin); MIPI receiver settings
+ * chosen by the IDs of the sensors found (one more boot of the ISP); the
+ * flash's power enable; and the modes taken from the firmware instead of a
+ * table: the first open of either node boots the ISP once to read them.
  */
 
 #include <linux/clk.h>
@@ -64,6 +69,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
@@ -97,7 +103,7 @@
 
 #define ISP_IRQ_RINGS		0xf0	/* the firmware posted on source 0-3 */
 #define ISP_IRQ_RX		0x08	/* a receiver's error */
-#define ISP_MIPI_CONFIG		0x1201	/* iOS's, for both sensors */
+#define ISP_MIPI_DEFAULT	0x1201	/* iOS's for a sensor it has no other for */
 #define ISP_READY		0x8042006
 
 /* its IOMMU's (AppleS5L8930XDART's names) */
@@ -188,11 +194,16 @@ static bool fw_log;
 module_param(fw_log, bool, 0644);
 MODULE_PARM_DESC(fw_log, "print the ISP firmware's own log (it is sent to the debug log otherwise)");
 
-/* a size a camera offers: a centred cut of one of its sensor's modes */
+/*
+ * A size a camera offers: a centred cut of one of its sensor's modes, or,
+ * "fit", the mode's whole picture at the size's aspect, scaled down to the
+ * size by the firmware's output scaler.
+ */
 struct h4isp_size {
 	u32 width;
 	u32 height;
 	u8 mode;
+	bool fit;
 	u16 fps256;		/* the mode's rate, as the firmware gives it: fps * 256 */
 };
 
@@ -200,55 +211,101 @@ struct h4isp_cam_desc {
 	const char *name;
 	const char *card;
 	u32 orientation;
+};
+
+static const struct h4isp_cam_desc h4isp_cam_descs[H4ISP_CAMS] = {
+	{ "rear", "Rear camera", V4L2_CAMERA_ORIENTATION_BACK },
+	{ "front", "Front camera", V4L2_CAMERA_ORIENTATION_FRONT },
+};
+
+/* a sensor: its modes as the firmware gives them, and what its receiver needs */
+struct h4isp_sensor {
+	u32 id;
+	u32 mipi;		/* the receiver's configuration (ISP_MIPI) */
 	const struct h4isp_size *sizes;
 	unsigned int nsizes;
 };
 
-/* the modes are the firmware's (CH_CAMERA_CONFIG_GET), for the K93's sensors */
-static const struct h4isp_size h4isp_rear_sizes[] = {
-	{ 1280, 720, 0, 0x1df8 },	/* of 1292x728, 29.97 fps */
-	{ 1280, 800, 1, 0x1b8f },	/* of 1292x808, 27.56 fps */
-	{ 640, 360, 2, 0x1df8 },	/* 640x360, 29.97 fps */
+/* the modes are the firmware's (CH_CAMERA_CONFIG_GET) */
+static const struct h4isp_size h4isp_9726_sizes[] = {	/* the iPad 2's rear */
+	{ 1280, 720, 0, false, 0x1df8 },	/* of 1292x728, 29.97 fps */
+	{ 1280, 800, 1, false, 0x1b8f },	/* of 1292x808, 27.56 fps */
+	{ 640, 360, 2, false, 0x1df8 },		/* 640x360, 29.97 fps */
 };
 
 /* iPad 3 (J1/J2/J2A, sensor-type 8): 5 MP rear sensor (OV5651, 0x5651) */
-static const struct h4isp_size h4isp_rear_sizes_5mp[] = {
-	{ 1280, 720, 0, 0x1df8 },	/* of 1296x976, 720p */
-	{ 1280, 960, 0, 0x1df8 },	/* of 1296x976, 4:3 */
-	{ 1920, 1080, 1, 0x1df8 },	/* of 2048x1152, 1080p */
-	{ 2592, 1936, 2, 0x0f00 },	/* of 2604x1952, 5 MP */
+static const struct h4isp_size h4isp_5651_sizes[] = {
+	{ 1280, 720, 0, false, 0x1df8 },	/* of 1296x976, 720p */
+	{ 1280, 960, 0, false, 0x1df8 },	/* of 1296x976, 4:3 */
+	{ 1920, 1080, 1, false, 0x1df8 },	/* of 2048x1152, 1080p */
+	{ 2592, 1936, 2, false, 0x0f00 },	/* of 2604x1952, 5 MP */
 };
 
-static const struct h4isp_size h4isp_front_sizes[] = {
-	{ 640, 480, 0, 0x1df5 },	/* of 656x488, 29.96 fps */
+static const struct h4isp_size h4isp_7739_sizes[] = {	/* the iPad 2's front */
+	{ 640, 480, 0, false, 0x1df5 },		/* of 656x488, 29.96 fps */
 };
 
 /* what a camera whose modes come from the firmware reports until they do */
-static const struct h4isp_size h4isp_unknown_size = { 640, 480, 0, 30 * 256 };
+static const struct h4isp_size h4isp_unknown_size = { 640, 480, 0, false, 30 * 256 };
 
-static const struct h4isp_cam_desc h4isp_cam_descs[H4ISP_CAMS] = {
-	{ "rear", "Rear camera", V4L2_CAMERA_ORIENTATION_BACK,
-	  h4isp_rear_sizes, ARRAY_SIZE(h4isp_rear_sizes) },
-	{ "front", "Front camera", V4L2_CAMERA_ORIENTATION_FRONT,
-	  h4isp_front_sizes, ARRAY_SIZE(h4isp_front_sizes) },
+/*
+ * The iPad mini's rear, 5 MP: modes 2592x1944 at 24 fps (0), 2592x1458 (1),
+ * 1296x972 (2), 640x360 (4, 5) at 29.97, 1296x728 at 59.94 (3), and 1296x972
+ * at 24 (6).
+ */
+static const struct h4isp_size h4isp_5690_sizes[] = {
+	{ 2592, 1944, 0, true, 0x1800 },
+	{ 1920, 1080, 1, true, 0x1df8 },
+	{ 1280, 960, 2, true, 0x1df8 },
+	{ 1280, 720, 3, true, 0x3bf0 },
+	{ 800, 600, 2, true, 0x1df8 },
+	{ 640, 480, 2, true, 0x1df8 },
+	{ 640, 360, 4, true, 0x1df8 },
+	{ 320, 240, 2, true, 0x1df8 },
 };
 
-static const struct h4isp_cam_desc h4isp_rear_5mp_desc = {
-	"rear", "Rear camera", V4L2_CAMERA_ORIENTATION_BACK,
-	h4isp_rear_sizes_5mp, ARRAY_SIZE(h4isp_rear_sizes_5mp),
+/*
+ * The iPad mini's front, 1.2 MP: modes 1280x960 (0), 1472x828 (1), 640x360
+ * (2, 3), 1472x960 (4) and 640x480 (5), all at 29.97 fps.
+ */
+static const struct h4isp_size h4isp_9760_sizes[] = {
+	{ 1280, 960, 0, true, 0x1df8 },
+	{ 1280, 720, 1, true, 0x1df8 },
+	{ 640, 480, 0, true, 0x1df8 },
+	{ 640, 360, 1, true, 0x1df8 },
+	{ 320, 240, 0, true, 0x1df8 },
 };
+
+/*
+ * The MIPI receiver's configuration is iOS's (AppleH4CamIn's power-on, 12H321):
+ * 0xe01 for 0x5690, 0x9760 (but on sensor types 9 and 0x12), 0x9762 and 0x149;
+ * 0x1b01 for 0x145, 0xb01 for 0x5650/0x5651 and for sensor type 8; 0x1201
+ * for the rest, the iPad 2's two among them.
+ */
+static const struct h4isp_sensor h4isp_sensor_table[] = {
+	{ 0x9726, ISP_MIPI_DEFAULT, h4isp_9726_sizes, ARRAY_SIZE(h4isp_9726_sizes) },
+	{ 0x7739, ISP_MIPI_DEFAULT, h4isp_7739_sizes, ARRAY_SIZE(h4isp_7739_sizes) },
+	{ 0x5690, 0xe01, h4isp_5690_sizes, ARRAY_SIZE(h4isp_5690_sizes) },
+	{ 0x9760, 0xe01, h4isp_9760_sizes, ARRAY_SIZE(h4isp_9760_sizes) },
+	{ 0x5651, ISP_MIPI_DEFAULT, h4isp_5651_sizes, ARRAY_SIZE(h4isp_5651_sizes) },
+};
+
+/* the iPad 2's, for a device tree without apple,sensors */
+static const u32 h4isp_default_sensors[H4ISP_CAMS] = { 0x9726, 0x7739 };
 
 struct h4isp;
 
 /* what differs between the SoCs and boards the ISP is in */
 struct h4isp_variant {
-	const char *setfile;	/* a printf format: the sensor's ID */
-	/* or iOS's choice of set-file, by the sensor's and its module's IDs */
+	/*
+	 * iOS's choice of set-file, by the sensor's and its module's IDs;
+	 * none: <the sensor's ID>[-<its module>].bin
+	 */
 	const char *(*setfile_name)(struct h4isp *isp, unsigned int ch);
-	bool retry_polarity;	/* no sensor: its enable's polarity flipped, once */
 	u32 sensor_type;	/* the ADT's, unless the DT says otherwise */
-	bool modes_from_fw;	/* sizes from the firmware's modes, not a table */
-	/* the receivers' setting for a camera (ISP_MIPI); none: ISP_MIPI_CONFIG */
+	/* sizes from the firmware's modes, not from the sensor table */
+	bool modes_from_fw;
+	/* the receivers' setting for a camera (ISP_MIPI); none: its sensor's */
 	u32 (*mipi_config)(struct h4isp *isp, unsigned int ch);
 };
 
@@ -282,7 +339,9 @@ struct h4isp_cam {
 	struct h4isp *isp;
 	unsigned int ch;	/* the firmware's channel */
 	const struct h4isp_cam_desc *desc;
-	/* the sizes it offers: the desc's table, or read from the firmware */
+	/* its sensor in the table, where the device tree names it */
+	const struct h4isp_sensor *sensor;
+	/* the sizes it offers: its sensor's table, or read from the firmware */
 	const struct h4isp_size *sizes;
 	unsigned int nsizes;
 	struct h4isp_size fw_sizes[H4ISP_MAX_MODES];
@@ -318,7 +377,7 @@ struct h4isp {
 	int dart_irq;
 	struct clk *clk;
 	struct regulator *vdd;
-	struct regulator *focus;	/* the lens actuator's, if there is one */
+	struct regulator *focus;	/* the rear camera's focus actuator, if it has one */
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *pins_active;
 	struct pinctrl_state *pins_idle;
@@ -326,6 +385,7 @@ struct h4isp {
 	struct gpio_desc *reset[H4ISP_CAMS];
 	struct gpio_desc *strobe_power;	/* the flash's power enable, if any */
 	u32 sensor_type;
+	u32 dt_sensor[H4ISP_CAMS];	/* the sensors the device tree names */
 	u32 mipi[H4ISP_CAMS];		/* the receivers' settings this boot */
 	bool reboot;			/* the sensors found ask for another boot */
 	bool polarity_flipped[H4ISP_CAMS];
@@ -371,6 +431,7 @@ struct h4isp {
 
 	u32 sensor_id[H4ISP_CAMS];
 	u32 nmodes[H4ISP_CAMS];
+	bool modes_shown[H4ISP_CAMS];
 	u32 module[H4ISP_CAMS][2];	/* CH_INFO_GET's +0x14 and +0x18 */
 
 	struct dentry *debugfs;
@@ -1113,7 +1174,12 @@ static int h4isp_handshake(struct h4isp *isp)
 static void h4isp_power_down(struct h4isp *isp);
 static void h4isp_fill_fmt(const struct h4isp_size *s, struct v4l2_pix_format *f);
 
-/* a sensor's set-file, by its ID; without one the firmware's defaults */
+/*
+ * A sensor's set-file: the one the variant names, else by its ID and its
+ * module (iOS's H4ISPServices picks one per module for the mini's sensors:
+ * <ID>-<module>.bin, the module as its chooser takes it, CH_INFO_GET's
+ * +0x18's low half, else <ID>.bin); without one the firmware's defaults.
+ */
 static void h4isp_setfile(struct h4isp *isp, unsigned int ch)
 {
 	const struct firmware *fw;
@@ -1130,13 +1196,22 @@ static void h4isp_setfile(struct h4isp *isp, unsigned int ch)
 			return;
 		}
 		snprintf(name, sizeof(name), "apple/h4isp-setfile-%s.bin", which);
-	} else {
-		snprintf(name, sizeof(name), isp->variant->setfile, isp->sensor_id[ch]);
+		if (request_firmware(&fw, name, isp->dev)) {
+			dev_warn(isp->dev, "no %s: camera %u keeps the firmware's defaults\n",
+				 name, ch);
+			return;
+		}
+	} else if (snprintf(name, sizeof(name), "apple/h4isp-setfile-%04x-%u.bin",
+			    isp->sensor_id[ch], isp->module[ch][1]),
+		   firmware_request_nowarn(&fw, name, isp->dev)) {
+		snprintf(name, sizeof(name), "apple/h4isp-setfile-%04x.bin", isp->sensor_id[ch]);
+		if (request_firmware(&fw, name, isp->dev)) {
+			dev_warn(isp->dev, "no %s: camera %u keeps the firmware's defaults\n",
+				 name, ch);
+			return;
+		}
 	}
-	if (request_firmware(&fw, name, isp->dev)) {
-		dev_warn(isp->dev, "no %s: camera %u keeps the firmware's defaults\n", name, ch);
-		return;
-	}
+	dev_dbg(isp->dev, "camera %u: %s\n", ch, name);
 	m = h4isp_mem_alloc(isp, fw->size, VA_ANY);
 	if (m) {
 		memcpy(m->cpu, fw->data, fw->size);
@@ -1146,6 +1221,26 @@ static void h4isp_setfile(struct h4isp *isp, unsigned int ch)
 		h4isp_cmd(isp, CMD_CH_SET_FILE_LOAD, p, 0x14, 1000);
 	}
 	release_firmware(fw);
+}
+
+/* a sensor's modes, as the firmware has them: in the log, once */
+static void h4isp_show_modes(struct h4isp *isp, unsigned int ch)
+{
+	u32 p[CMD_WORDS], i;
+
+	if (isp->modes_shown[ch])
+		return;
+	isp->modes_shown[ch] = true;
+	for (i = 0; i < isp->nmodes[ch]; i++) {
+		memset(p, 0, sizeof(p));
+		p[2] = ch;
+		p[3] = i;
+		if (h4isp_cmd(isp, CMD_CH_CAMERA_CONFIG_GET, p, 0x60, 1000))
+			return;
+		dev_info(isp->dev, "%s camera, mode %u: %ux%u at %u.%02u fps\n",
+			 h4isp_cam_descs[ch].name, i, p[4] & 0xffff, p[4] >> 16,
+			 (p[7] & 0xffff) >> 8, (p[7] & 0xff) * 100 / 256);
+	}
 }
 
 static int h4isp_power_up(struct h4isp *isp)
@@ -1172,21 +1267,19 @@ static int h4isp_power_up(struct h4isp *isp)
 	isp->reboot = false;
 	for (ch = 0; ch < H4ISP_CAMS; ch++)
 		isp->mipi[ch] = isp->variant->mipi_config ?
-				isp->variant->mipi_config(isp, ch) : ISP_MIPI_CONFIG;
+				isp->variant->mipi_config(isp, ch) :
+				isp->cams[ch].sensor->mipi;
 
 	ret = regulator_enable(isp->vdd);
 	if (ret)
 		goto err_fw;
 	usleep_range(5000, 6000);
-	if (isp->focus) {
-		ret = regulator_enable(isp->focus);
-		if (ret)
-			goto err_vdd;
-		usleep_range(1000, 2000);
-	}
 	ret = clk_prepare_enable(isp->clk);
 	if (ret)
-		goto err_focus;
+		goto err_vdd;
+	/* the focus actuator's supply, after the clocks, as iOS has it */
+	if (isp->focus && regulator_enable(isp->focus))
+		dev_warn(isp->dev, "the focus actuator's supply does not go on\n");
 	h4isp_reset(isp);
 	h4isp_sensors(isp, true);
 	writel(0, isp->regs + ISP_RUN);
@@ -1244,13 +1337,22 @@ static int h4isp_power_up(struct h4isp *isp)
 		isp->module[ch][1] = p[0x18 / 4] & 0xffff;
 		dev_dbg(isp->dev, "camera %u: sensor %#x, %u modes, modules %u %u\n", ch,
 			isp->sensor_id[ch], isp->nmodes[ch], p[0x14 / 4], p[0x18 / 4]);
-		if (isp->nmodes[ch])
+		if (isp->nmodes[ch]) {
+			if (isp->cams[ch].sensor && isp->sensor_id[ch] != isp->cams[ch].sensor->id)
+				dev_warn(isp->dev, "the %s camera is sensor %#x, the device tree says %#x\n",
+					 h4isp_cam_descs[ch].name, isp->sensor_id[ch],
+					 isp->cams[ch].sensor->id);
+			if (!isp->variant->modes_from_fw)
+				h4isp_show_modes(isp, ch);
 			h4isp_setfile(isp, ch);
-		else if (isp->variant->retry_polarity && isp->enable[ch] &&
-			 !isp->polarity_flipped[ch]) {
-			/* iOS's ISP_InitialSensorDetection (12H321 N42 0x809feee8) */
-			dev_info(isp->dev, "camera %u: no sensor, its enable's polarity flipped\n",
-				 ch);
+		} else if (isp->enable[ch] && !isp->polarity_flipped[ch]) {
+			/*
+			 * iOS (ISP_InitialSensorDetection, 12H321 N42
+			 * 0x809feee8) tries a sensor that does not answer
+			 * once more with its enable's polarity flipped
+			 */
+			dev_info(isp->dev, "no %s camera: its enable the other way round\n",
+				 h4isp_cam_descs[ch].name);
 			gpiod_toggle_active_low(isp->enable[ch]);
 			isp->polarity_flipped[ch] = true;
 			isp->reboot = true;
@@ -1266,9 +1368,6 @@ err:
 		release_firmware(fw);
 	h4isp_power_down(isp);
 	return ret;
-err_focus:
-	if (isp->focus)
-		regulator_disable(isp->focus);
 err_vdd:
 	regulator_disable(isp->vdd);
 err_fw:
@@ -1302,9 +1401,9 @@ static void h4isp_power_down(struct h4isp *isp)
 	if (isp->on) {
 		isp->on = false;
 		spin_unlock_irq(&isp->dart_lock);
-		clk_disable_unprepare(isp->clk);
 		if (isp->focus)
 			regulator_disable(isp->focus);
+		clk_disable_unprepare(isp->clk);
 		regulator_disable(isp->vdd);
 	} else {
 		spin_unlock_irq(&isp->dart_lock);
@@ -1614,7 +1713,7 @@ static int h4isp_ch_config(struct h4isp_cam *cam)
 {
 	struct h4isp *isp = cam->isp;
 	const struct h4isp_size *s = cam->size;
-	u32 p[CMD_WORDS] = { }, sw, sh;
+	u32 p[CMD_WORDS] = { }, sw, sh, cw, ch;
 	int ret;
 
 	if (!isp->nmodes[cam->ch] || s->mode >= isp->nmodes[cam->ch]) {
@@ -1630,7 +1729,18 @@ static int h4isp_ch_config(struct h4isp_cam *cam)
 	sw = p[4] & 0xffff;
 	sh = p[4] >> 16;
 	cam->pool = p[8];
-	if (sw < s->width || sh < s->height) {
+	/* the cut: the size itself, or the most of the mode at its aspect */
+	cw = s->width;
+	ch = s->height;
+	if (s->fit) {
+		cw = sw;
+		ch = sh;
+		if ((u64)sw * s->height > (u64)sh * s->width)
+			cw = (u32)div_u64((u64)sh * s->width, s->height) & ~1u;
+		else
+			ch = (u32)div_u64((u64)sw * s->height, s->width) & ~1u;
+	}
+	if (sw < cw || sh < ch || cw < s->width || ch < s->height) {
 		dev_err(isp->dev, "%s camera's mode %u is %ux%u, not %ux%u\n", cam->desc->name,
 			s->mode, sw, sh, s->width, s->height);
 		return -EINVAL;
@@ -1655,10 +1765,10 @@ static int h4isp_ch_config(struct h4isp_cam *cam)
 		return ret;
 	memset(p, 0, sizeof(p));
 	p[2] = cam->ch;
-	p[3] = (sw - s->width) / 2;
-	p[4] = (sh - s->height) / 2;
-	p[5] = s->width;
-	p[6] = s->height;
+	p[3] = (sw - cw) / 2;
+	p[4] = (sh - ch) / 2;
+	p[5] = cw;
+	p[6] = ch;
 	ret = h4isp_cmd(isp, CMD_CH_CROP_SET, p, 0x1c, 1000);
 	if (ret)
 		return ret;
@@ -2156,15 +2266,22 @@ static int h4isp_cam_register(struct h4isp *isp, unsigned int ch)
 
 	cam->isp = isp;
 	cam->ch = ch;
-	cam->desc = (ch == 0 && isp->sensor_type == 8) ? &h4isp_rear_5mp_desc : &h4isp_cam_descs[ch];
+	cam->desc = &h4isp_cam_descs[ch];
 	if (isp->variant->modes_from_fw) {
 		/* nothing offered until the firmware's modes are read */
 		cam->sizes = cam->fw_sizes;
 		cam->nsizes = 0;
 		cam->size = &h4isp_unknown_size;
 	} else {
-		cam->sizes = cam->desc->sizes;
-		cam->nsizes = cam->desc->nsizes;
+		for (i = 0; i < ARRAY_SIZE(h4isp_sensor_table); i++)
+			if (h4isp_sensor_table[i].id == isp->dt_sensor[ch])
+				cam->sensor = &h4isp_sensor_table[i];
+		if (!cam->sensor)
+			return dev_err_probe(isp->dev, -ENODEV,
+					     "the %s camera's sensor %#x is unknown\n",
+					     cam->desc->name, isp->dt_sensor[ch]);
+		cam->sizes = cam->sensor->sizes;
+		cam->nsizes = cam->sensor->nsizes;
 		cam->size = &cam->sizes[0];
 	}
 	h4isp_fill_fmt(cam->size, &cam->fmt);
@@ -2400,12 +2517,6 @@ static int h4isp_probe(struct platform_device *pdev)
 	isp->vdd = devm_regulator_get(dev, "vdd");
 	if (IS_ERR(isp->vdd))
 		return dev_err_probe(dev, PTR_ERR(isp->vdd), "no sensor supply\n");
-	isp->focus = devm_regulator_get_optional(dev, "focus");
-	if (IS_ERR(isp->focus)) {
-		if (PTR_ERR(isp->focus) != -ENODEV)
-			return dev_err_probe(dev, PTR_ERR(isp->focus), "no lens supply\n");
-		isp->focus = NULL;
-	}
 	isp->pinctrl = devm_pinctrl_get(dev);
 	if (IS_ERR(isp->pinctrl)) {
 		if (PTR_ERR(isp->pinctrl) == -EPROBE_DEFER)
@@ -2423,6 +2534,12 @@ static int h4isp_probe(struct platform_device *pdev)
 	isp->enable[1] = devm_gpiod_get_optional(dev, "front-enable", GPIOD_OUT_LOW);
 	if (IS_ERR(isp->enable[1]))
 		return dev_err_probe(dev, PTR_ERR(isp->enable[1]), "no front enable\n");
+	isp->focus = devm_regulator_get_optional(dev, "focus");
+	if (IS_ERR(isp->focus)) {
+		if (PTR_ERR(isp->focus) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(isp->focus), "no focus supply\n");
+		isp->focus = NULL;
+	}
 	isp->reset[0] = devm_gpiod_get_optional(dev, "rear-reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(isp->reset[0]))
 		return dev_err_probe(dev, PTR_ERR(isp->reset[0]), "no rear reset\n");
@@ -2434,6 +2551,11 @@ static int h4isp_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(isp->strobe_power), "no flash power enable\n");
 	isp->sensor_type = isp->variant->sensor_type;
 	of_property_read_u32(dev->of_node, "apple,sensor-type", &isp->sensor_type);
+	memcpy(isp->dt_sensor, h4isp_default_sensors, sizeof(isp->dt_sensor));
+	/* the iPad 3 (sensor type 8) has the 5 MP rear sensor */
+	if (isp->sensor_type == 8)
+		isp->dt_sensor[0] = 0x5651;
+	of_property_read_u32_array(dev->of_node, "apple,sensors", isp->dt_sensor, H4ISP_CAMS);
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
@@ -2509,16 +2631,14 @@ static void h4isp_remove(struct platform_device *pdev)
 	v4l2_device_unregister(&isp->v4l2);
 }
 
-/* the iPad 2 (K93): the A5 */
+/* the A5 iPads: the sensors the device tree names, the iPad 2's (K93) without */
 static const struct h4isp_variant h4isp_s5l8940x = {
-	.setfile = "apple/h4isp-setfile-%04x.bin",
 	.sensor_type = 6,
 };
 
 /* the iPhone 5 (N42): the A6 */
 static const struct h4isp_variant h4isp_s5l8950x = {
 	.setfile_name = h4isp_setfile_name,
-	.retry_polarity = true,
 	.sensor_type = 9,
 	.modes_from_fw = true,
 	.mipi_config = h4isp_mipi_s5l8950x,
@@ -2564,6 +2684,6 @@ static struct platform_driver h4isp_driver = {
 };
 module_platform_driver(h4isp_driver);
 
-MODULE_DESCRIPTION("Apple A5/A6 H4 camera ISP: the iPad 2's and the iPhone 5's cameras");
+MODULE_DESCRIPTION("Apple A5/A6 H4 camera ISP: the cameras of the iPad 2, the iPad mini and the iPhone 5");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE(H4ISP_FIRMWARE);
