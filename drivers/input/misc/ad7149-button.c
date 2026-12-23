@@ -48,6 +48,7 @@
 #define AD7149_BASELINE_SAMPLES		8
 #define AD7149_HIST_LEN			18	/* ~360 ms at 20 ms poll */
 #define AD7149_HOLD_MIN_POLLS		20	/* ~400 ms hold before edge-drop */
+#define AD7149_LIFT_POLLS		10	/* ~200 ms for the finger to lift off */
 
 struct ad7149_button {
 	struct i2c_client *client;
@@ -61,6 +62,8 @@ struct ad7149_button {
 	unsigned int hist_idx;
 	unsigned int hist_count;
 	unsigned int hold_polls;
+	unsigned int lift_polls;
+	s32 peak;
 	unsigned int settle;
 	u32 press, release, hold_drop;
 	unsigned int code;
@@ -298,11 +301,13 @@ static void ad7149_poll(struct input_dev *input)
 	if (!btn->pressed && force >= (s32)btn->press) {
 		btn->pressed = true;
 		btn->hold_polls = 0;
+		btn->peak = force;
 	} else if (btn->pressed) {
 		s32 max_recent = btn->hist[0];
 		s32 drop;
 
 		btn->hold_polls++;
+		btn->peak = max(btn->peak, force);
 		for (i = 1; i < btn->hist_count; i++)
 			if (btn->hist[i] > max_recent)
 				max_recent = btn->hist[i];
@@ -311,13 +316,29 @@ static void ad7149_poll(struct input_dev *input)
 		if (force <= (s32)btn->release) {
 			btn->pressed = false;
 		} else if (btn->hold_drop &&
-			   btn->hold_polls >= AD7149_HOLD_MIN_POLLS &&
-			   drop >= (s32)btn->hold_drop) {
+			   (force <= btn->peak / 2 ||
+			    (btn->hold_polls >= AD7149_HOLD_MIN_POLLS &&
+			     drop >= (s32)btn->hold_drop))) {
+			/*
+			 * The sensor can settle above its old resting value,
+			 * after a short press too: rest is where it is now.
+			 */
 			btn->pressed = false;
+			btn->lift_polls = AD7149_LIFT_POLLS;
 			for (i = 0; i < btn->nr_stages; i++)
 				btn->baseline_x16[i] = (s32)res[i] * 16;
 			btn->hist_idx = 0;
 			btn->hist_count = 0;
+			force = 0;
+		}
+	}
+
+	/* The finger may still be lifting off: follow it down at once. */
+	if (!btn->pressed && btn->lift_polls) {
+		btn->lift_polls--;
+		if (force < 0) {
+			for (i = 0; i < btn->nr_stages; i++)
+				btn->baseline_x16[i] = (s32)res[i] * 16;
 			force = 0;
 		}
 	}
@@ -350,6 +371,7 @@ static int ad7149_open(struct input_dev *input)
 	btn->hist_idx = 0;
 	btn->hist_count = 0;
 	btn->hold_polls = 0;
+	btn->lift_polls = 0;
 	btn->settle = AD7149_DISCARD_SAMPLES + AD7149_BASELINE_SAMPLES;
 	btn->pressed = false;
 	return 0;
