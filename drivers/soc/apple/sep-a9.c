@@ -7209,11 +7209,13 @@ out:
 
 static int sep_ctrl_arts_init(struct sep_a9 *sep, const struct sep_a9_blob *arg)
 {
+	const bool manifest_only = arg->flags & SEP_A9_ARTS_MANIFEST_ONLY;
 	struct sep_ep *e;
 	u8 *im4m;
 	int arts_ep, artr_ep, ret;
 
-	if (arg->flags || arg->length < SEP_ARTS_DER_MIN ||
+	if ((arg->flags & ~SEP_A9_ARTS_MANIFEST_ONLY) ||
+	    arg->length < SEP_ARTS_DER_MIN ||
 	    arg->length > SEP_A9_IM4M_MAX || !arg->data)
 		return -EINVAL;
 	if (sep_xart_blocks_unrelated_io(sep))
@@ -7236,7 +7238,9 @@ static int sep_ctrl_arts_init(struct sep_a9 *sep, const struct sep_a9_blob *arg)
 		goto out;
 	}
 	if (sep->arts_ran) {
-		if (!sep->arts_manifest_ok || sep->arts_load_ran) {
+		/* The ticket is sent once per boot; there is no load to add. */
+		if (manifest_only || !sep->arts_manifest_ok ||
+		    sep->arts_load_ran) {
 			ret = -EALREADY;
 			goto out;
 		}
@@ -7280,7 +7284,12 @@ static int sep_ctrl_arts_init(struct sep_a9 *sep, const struct sep_a9_blob *arg)
 	mutex_lock(&sep->lock);
 	sep->arts_manifest_ok = !ret;
 	mutex_unlock(&sep->lock);
-	if (ret)
+	/*
+	 * With the store of iOS sepOS loads its record through xART, not from
+	 * an ART of the caller: the ticket alone is the whole request, and
+	 * its verdict the result.
+	 */
+	if (ret || manifest_only)
 		goto out;
 
 	ret = sep_arts_load_start(sep);

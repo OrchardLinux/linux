@@ -292,6 +292,17 @@ struct sep_a9_boot {
 	__aligned_u64 art_data;
 };
 
+/*
+ * struct sep_a9_blob.flags for SEP_A9_ARTS_INIT.  Without a flag the call
+ * sends the ticket and then loads the ART that SEP_A9_BOOT was given, and
+ * fails with ENODATA after an accepted ticket when none was given.  With
+ * SEP_A9_ARTS_MANIFEST_ONLY it sends the ticket alone and returns its
+ * verdict: 0 when sepOS accepted it.  That is the request for a boot
+ * without an ART, where sepOS loads its record through the xART store.  A
+ * second call with the flag returns EALREADY.
+ */
+#define SEP_A9_ARTS_MANIFEST_ONLY (1U << 0)
+
 struct sep_a9_blob {
 	__u32 length;
 	__u32 flags;
