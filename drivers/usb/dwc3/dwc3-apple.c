@@ -9,14 +9,18 @@
  */
 
 #include <linux/of.h>
+#include <linux/phy/phy.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/reset.h>
+#include <linux/suspend.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/otg.h>
 
 #include "glue.h"
+#include "io.h"
 
 /*
  * This platform requires a very specific sequence of operations to bring up dwc3 and its USB3 PHY:
@@ -101,6 +105,8 @@ struct dwc3_apple {
 	struct mutex lock;
 
 	enum dwc3_apple_state state;
+	/* suspend-to-idle left the session with the host as it was */
+	bool session_kept;
 };
 
 #define to_dwc3_apple(d) container_of((d), struct dwc3_apple, dwc)
@@ -536,6 +542,114 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 		dwc3_core_remove(&appledwc->dwc);
 }
 
+/*
+ * System sleep in the device role.
+ *
+ * Over suspend-to-idle the session with the host is kept, as dwc2 keeps it:
+ * the controller and its PHY go on the wakeup path, which keeps their power
+ * domains on, and the core is left alone. The host goes on seeing the device,
+ * so whatever runs over the cable (a root on the computer's disk file, a
+ * shell) is still there after the wake. What the host sent meanwhile is
+ * handled then.
+ *
+ * If the controller lost its state all the same, or for a deeper sleep, the
+ * core is shut down and brought up again; the core's own helpers keep the
+ * gadget driver bound across that. The host role is left as it was: it has
+ * not been tried.
+ */
+static int dwc3_apple_suspend(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_apple *appledwc;
+	int ret;
+
+	if (!dwc)
+		return 0;
+	appledwc = to_dwc3_apple(dwc);
+
+	guard(mutex)(&appledwc->lock);
+
+	if (appledwc->state != DWC3_APPLE_DEVICE)
+		return 0;
+
+	if (pm_suspend_no_platform()) {
+		struct phy *phy = dwc->usb2_generic_phy[0];
+
+		device_set_awake_path(dev);
+		if (phy && phy->dev.parent)
+			device_set_awake_path(phy->dev.parent);
+		appledwc->session_kept = true;
+		dev_info(dev, "keeping the USB session over sleep\n");
+		return 0;
+	}
+
+	ret = dwc3_pm_suspend(dwc);
+	if (ret)
+		return ret;
+
+	ret = reset_control_assert(appledwc->reset);
+	if (ret)
+		dev_warn(dev, "Failed to assert reset, err=%d\n", ret);
+
+	return 0;
+}
+
+static int dwc3_apple_resume(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_apple *appledwc;
+	int ret;
+
+	if (!dwc)
+		return 0;
+	appledwc = to_dwc3_apple(dwc);
+
+	guard(mutex)(&appledwc->lock);
+
+	if (appledwc->state != DWC3_APPLE_DEVICE)
+		return 0;
+
+	if (appledwc->session_kept) {
+		appledwc->session_kept = false;
+		/* Still running: the controller kept its state. */
+		if (dwc3_readl(dwc, DWC3_DCTL) & DWC3_DCTL_RUN_STOP)
+			return 0;
+
+		/*
+		 * It did not: start over, as for a cable that was unplugged
+		 * and plugged in again. The gadget comes back as a new UDC.
+		 */
+		dev_warn(dev, "controller lost its state in sleep, starting it again\n");
+		ret = dwc3_apple_exit(appledwc);
+		if (ret)
+			return ret;
+		return dwc3_apple_init(appledwc, DWC3_APPLE_DEVICE);
+	}
+
+	/* As in dwc3_apple_init(): the USB2 PHY's mode before the core */
+	phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
+
+	ret = reset_control_deassert(appledwc->reset);
+	if (ret) {
+		dev_err(dev, "Failed to deassert reset, err=%d\n", ret);
+		return ret;
+	}
+
+	ret = dwc3_pm_resume(dwc);
+	if (ret) {
+		dev_err(dev, "Failed to resume DWC3 Core, err=%d\n", ret);
+		return ret;
+	}
+
+	if (dwc3_apple_has_usb3(appledwc))
+		dwc3_apple_setup_cio(appledwc);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dwc3_apple_pm_ops, dwc3_apple_suspend,
+				dwc3_apple_resume);
+
 static const struct of_device_id dwc3_apple_of_match[] = {
 	{ .compatible = "apple,t8103-dwc3" },
 	{}
@@ -547,6 +661,7 @@ static struct platform_driver dwc3_apple_driver = {
 	.remove		= dwc3_apple_remove,
 	.driver		= {
 		.name	= "dwc3-apple",
+		.pm	= pm_sleep_ptr(&dwc3_apple_pm_ops),
 		.of_match_table	= dwc3_apple_of_match,
 	},
 };
