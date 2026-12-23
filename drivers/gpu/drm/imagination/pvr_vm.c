@@ -565,6 +565,7 @@ static int
 pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 {
 	struct pvr_vm_bind_op *ctx = op_ctx;
+	struct pvr_vm_gpuva *old_va;
 	u64 va_start = 0, va_range = 0;
 	int err;
 
@@ -574,15 +575,25 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 		if (err)
 			return err;
 	}
-	ctx->prev_va->evicted = to_pvr_vm_gpuva(op->remap.unmap->va)->evicted;
-	ctx->next_va->evicted = ctx->prev_va->evicted;
+	/*
+	 * The parts kept take the old mapping's state. Only those parts have their
+	 * preallocated gpuva: one unmap that cuts the end of one mapping and the
+	 * start of the next remaps twice, and the first remap took prev_va.
+	 */
+	old_va = to_pvr_vm_gpuva(op->remap.unmap->va);
+	if (op->remap.prev) {
+		ctx->prev_va->evicted = old_va->evicted;
+		ctx->prev_va->pinned = old_va->pinned;
+	}
+	if (op->remap.next) {
+		ctx->next_va->evicted = old_va->evicted;
+		ctx->next_va->pinned = old_va->pinned;
+	}
 	/* prev and next keep their part of the pin; only the removed middle is dropped. */
-	ctx->prev_va->pinned = to_pvr_vm_gpuva(op->remap.unmap->va)->pinned;
-	ctx->next_va->pinned = ctx->prev_va->pinned;
-	if (ctx->prev_va->pinned) {
+	if (old_va->pinned) {
 		struct drm_gpuva *old = op->remap.unmap->va;
 
-		if (ctx->prev_va->evicted)
+		if (old_va->evicted)
 			ctx->unpins_need_flush = true;
 		pvr_vm_defer_unpin(ctx, old->gem.obj,
 				   old->gem.offset + (va_start - old->va.addr), va_range);
@@ -593,15 +604,20 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 	 */
 	drm_gpuva_remap(&ctx->prev_va->base, &ctx->next_va->base, &op->remap);
 
+	/*
+	 * The kept parts belong to the split mapping's BO, which is not the op's
+	 * own BO when a map overlaps another BO's mapping (an imported dma-buf
+	 * mapped over, say): link them to that mapping's vm_bo.
+	 */
 	if (op->remap.prev) {
 		pvr_gem_object_get(gem_to_pvr_gem(ctx->prev_va->base.gem.obj));
-		drm_gpuva_link(&ctx->prev_va->base, ctx->gpuvm_bo);
+		drm_gpuva_link(&ctx->prev_va->base, op->remap.unmap->va->vm_bo);
 		ctx->prev_va = NULL;
 	}
 
 	if (op->remap.next) {
 		pvr_gem_object_get(gem_to_pvr_gem(ctx->next_va->base.gem.obj));
-		drm_gpuva_link(&ctx->next_va->base, ctx->gpuvm_bo);
+		drm_gpuva_link(&ctx->next_va->base, op->remap.unmap->va->vm_bo);
 		ctx->next_va = NULL;
 	}
 
@@ -1089,8 +1105,11 @@ pvr_vm_unmap_obj_locked(struct pvr_vm_context *vm_ctx,
 	struct pvr_vm_bind_op bind_op = {0};
 	struct drm_gpuvm_exec vm_exec = {
 		.vm = &vm_ctx->gpuvm_mgr,
-		.flags = DRM_EXEC_INTERRUPTIBLE_WAIT |
-			 DRM_EXEC_IGNORE_DUPLICATES,
+		/*
+		 * Not interruptible: teardown must succeed, and a killed
+		 * task still has its signal pending when it gets here.
+		 */
+		.flags = DRM_EXEC_IGNORE_DUPLICATES,
 		.extra = {
 			.fn = pvr_vm_lock_extra,
 			.priv = &bind_op,
@@ -1934,16 +1953,38 @@ static int pvr_vm_prepare_evicted(struct pvr_vm_context *vm,
 	return err;
 }
 
+static int pvr_vm_prepare_shared(struct pvr_vm_context *vm, struct drm_exec *exec)
+{
+	struct drm_gpuva *va;
+
+	lockdep_assert_held(&vm->lock);
+	drm_gpuvm_for_each_va(va, &vm->gpuvm_mgr) {
+		struct drm_gem_object *obj = va->gem.obj;
+		int err;
+
+		if (!obj || (!obj->dma_buf && !drm_gem_is_imported(obj)))
+			continue;
+		err = drm_exec_lock_obj(exec, obj);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
 int pvr_vm_prepare_objects(struct pvr_vm_context *vm, struct drm_exec *exec)
 {
+	int err = 0;
+
 	lockdep_assert_held(&vm->lock);
 	if (vm->submit_lru_refresh)
 		/* LRU refresh needs every mapped BO locked (no extobjs). */
 		return drm_gpuvm_prepare_range(&vm->gpuvm_mgr, exec, 0,
 					       vm->gpuvm_mgr.mm_range, 0);
 	if (vm->submit_restore)
-		return pvr_vm_prepare_evicted(vm, exec);
-	return 0;
+		err = pvr_vm_prepare_evicted(vm, exec);
+	if (!err && pvr_device_is_apple(vm->pvr_dev))
+		err = pvr_vm_prepare_shared(vm, exec);
+	return err;
 }
 
 /*

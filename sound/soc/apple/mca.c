@@ -135,6 +135,16 @@ struct mca_hw {
 	/* The A12's way of running the clusters (see mca_data.t8020) */
 	bool t8020;
 	/*
+	 * Most periods a stream may have, 0 for no limit. The A12's SmartIO
+	 * keeps one descriptor per period in a table of 64 that all its
+	 * channels (SPI, UART, audio) share; with two streams running, such
+	 * as the speakers and an external display's audio, each must leave
+	 * room for the other.
+	 */
+	unsigned int max_periods;
+	/* Fill the TX FIFO with whole frames of zeros before a stream starts */
+	bool tx_zero_fill;
+	/*
 	 * A11: MCLK generator N passes NCO channel N on (its PMGR word comes
 	 * up as 0x80100000 with source 5 + N); the NCO makes the 12 MHz.
 	 */
@@ -168,6 +178,8 @@ struct mca_cluster {
 	/* A12 consumer: the cluster whose sync generator each direction uses */
 	struct mca_cluster *sync_cl[SNDRV_PCM_STREAM_LAST + 1];
 	struct device_link *sync_link[SNDRV_PCM_STREAM_LAST + 1];
+	/* RX A and TX A use the same adapter configuration register. */
+	u32 adapter_config;
 	/* A12 consumer, receiving: the generator starts once the DMA runs */
 	struct delayed_work rx_sync_work;
 	spinlock_t rx_sync_lock;
@@ -282,7 +294,9 @@ static struct mca_cluster *mca_sync_cluster(struct mca_cluster *cl, int portmask
  */
 #define MCA_RX_SYNC_DELAY_MS	20
 #define REG_DMA_FIFO_STATUS	0x8
+#define DMA_FIFO_TX_LEVEL	GENMASK(6, 0)
 #define DMA_FIFO_RX_LEVEL	GENMASK(20, 16)
+#define REG_DMA_FIFO_DATA	0xc
 
 static void mca_rx_sync_work(struct work_struct *work)
 {
@@ -315,6 +329,49 @@ static struct mca_cluster *mca_rx_gated_sync(struct mca_cluster *cl, bool is_tx)
 	if (is_tx || !sc || sc == cl->sync_cl[SNDRV_PCM_STREAM_PLAYBACK])
 		return NULL;
 	return sc;
+}
+
+static unsigned int mca_tx_fifo_level(void __iomem *adapter)
+{
+	return FIELD_GET(DMA_FIFO_TX_LEVEL,
+			 readl_relaxed(adapter + REG_DMA_FIFO_STATUS));
+}
+
+/*
+ * iOS's fifoZeroFill: before transmit starts, fill the FIFO with zeros, a
+ * whole number of frames. Without it the serializer may run on an empty FIFO
+ * when the DMA starts late, as SmartIO's does, and the stream's first sample
+ * lands in whatever slot comes up: with two channels, left and right swap on
+ * some streams.
+ *
+ * A stopped stream leaves up to a millisecond of its last frames in the
+ * FIFO, and nothing found so far clears it; iOS expects it empty. Whole
+ * frames keep the channels in place, so top those up.
+ */
+static void mca_tx_fifo_zero_fill(struct mca_cluster *cl, unsigned int nchans)
+{
+	void __iomem *adapter = cl->host->switch_base + REG_DMA_ADAPTER_A(cl->no);
+	u32 cfg = readl_relaxed(adapter);
+	unsigned int depth = 0x40 - (1 << FIELD_GET(DMA_ADAPTER_TX_NCHANS, cfg));
+	unsigned int level = mca_tx_fifo_level(adapter);
+	unsigned int i;
+
+	if (!nchans)
+		return;
+	if (level % nchans) {
+		dev_warn(cl->host->dev,
+			 "cluster %d: TX FIFO holds %u words, not whole frames\n",
+			 cl->no, level);
+		return;
+	}
+	for (i = level; i < depth / nchans * nchans; i++) {
+		writel_relaxed(0, adapter + REG_DMA_FIFO_DATA);
+		if (mca_tx_fifo_level(adapter) != i + 1) {
+			dev_warn(cl->host->dev, "cluster %d: zero fill stuck at %u\n",
+				 cl->no, i);
+			return;
+		}
+	}
 }
 
 /* called before PCM trigger */
@@ -352,6 +409,8 @@ static void mca_fe_early_trigger(struct snd_pcm_substream *substream, int cmd,
 		sync = mca_sync_cluster(cl, mca_fe_get_portmask(substream))->no + 1;
 		mca_modify(cl, serdes_conf, SERDES_CONF_SYNC_SEL,
 			   FIELD_PREP(SERDES_CONF_SYNC_SEL, sync));
+		if (is_tx && cl->host->hw->tx_zero_fill)
+			mca_tx_fifo_zero_fill(cl, substream->runtime->channels);
 		/*
 		 * ADMAC gets started right after this. This delay seems
 		 * to be needed for that to be reliable, e.g. ensure the
@@ -538,8 +597,9 @@ static int mca_be_hw_free(struct snd_pcm_substream *substream,
 	struct mca_data *mca = cl->host;
 	struct mca_cluster *fe_cl;
 
+	/* A clock consumer never sets up an output clock driver. */
 	if (cl->port_clk_driver < 0)
-		return -EINVAL;
+		return 0;
 
 	/*
 	 * We are operating on a foreign cluster here, but since we
@@ -573,6 +633,8 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 		struct mca_cluster *sc = mca_sync_cluster(cl, portmask);
 		int stream = substream->stream;
 
+		if (!portmask)
+			return -EINVAL;
 		if (cl->sync_cl[stream])
 			return 0;
 		cl->sync_link[stream] = device_link_add(mca->dev, sc->pd_dev,
@@ -580,8 +642,13 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 							DL_FLAG_RPM_ACTIVE);
 		if (!cl->sync_link[stream])
 			return -EINVAL;
-		mca_modify(sc, REG_SYNCGEN_MCLK_SEL, SYNCGEN_MCLK_SEL, 6 + ffs(portmask));
-		mca_modify(sc, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, SYNCGEN_STATUS_EN);
+		/* Never switch the clock out from under the other direction. */
+		if (sc != cl->sync_cl[!stream]) {
+			mca_modify(sc, REG_SYNCGEN_MCLK_SEL, SYNCGEN_MCLK_SEL,
+				   6 + ffs(portmask));
+			mca_modify(sc, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
+				   SYNCGEN_STATUS_EN);
+		}
 		cl->sync_cl[stream] = sc;
 		return 0;
 	}
@@ -629,8 +696,12 @@ static int mca_fe_hw_free(struct snd_pcm_substream *substream,
 			spin_unlock_irqrestore(&cl->rx_sync_lock, flags);
 			cancel_delayed_work_sync(&cl->rx_sync_work);
 		}
-		mca_modify(cl->sync_cl[stream], REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, 0);
+		/* Both streams may use the same external clock. */
+		if (cl->sync_cl[!stream] != cl->sync_cl[stream])
+			mca_modify(cl->sync_cl[stream], REG_SYNCGEN_STATUS,
+				   SYNCGEN_STATUS_EN, 0);
 		device_link_del(cl->sync_link[stream]);
+		cl->sync_link[stream] = NULL;
 		cl->sync_cl[stream] = NULL;
 		return 0;
 	}
@@ -927,12 +998,6 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 	if (!portmask)
 		return -EINVAL;
 
-	ret = mca_configure_serdes(cl, is_tx ? CLUSTER_TX_OFF : CLUSTER_RX_OFF,
-				   tdm_mask, tdm_slots, params_channels(params),
-				   tdm_slot_width, is_tx, portmask);
-	if (ret)
-		return ret;
-
 	pad = 32 - params_width(params);
 
 	/*
@@ -945,13 +1010,31 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 		 FIELD_PREP(DMA_ADAPTER_TX_LSB_PAD, pad) |
 		 FIELD_PREP(DMA_ADAPTER_RX_MSB_PAD, pad);
 
-	if (is_tx)
+	/*
+	 * A second stream on a full-duplex consumer shares adapter A. The
+	 * serializer is per direction, but the adapter and the clock generator
+	 * must not be reprogrammed while the first stream is using them.
+	 */
+	if (mca->t8020 && cl->sync_cl[!substream->stream] && cl->adapter_config != regval)
+		return -EBUSY;
+
+	ret = mca_configure_serdes(cl, is_tx ? CLUSTER_TX_OFF : CLUSTER_RX_OFF,
+				   tdm_mask, tdm_slots, params_channels(params),
+				   tdm_slot_width, is_tx, portmask);
+	if (ret)
+		return ret;
+
+	if (mca->t8020 && cl->sync_cl[!substream->stream]) {
+		if (cl->sync_cl[!substream->stream] == mca_sync_cluster(cl, portmask))
+			return 0;
+	} else if (is_tx || mca->t8020) {
 		writel_relaxed(regval,
 			       mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
-	else
+		cl->adapter_config = regval;
+	} else {
 		writel_relaxed(regval,
-			       mca->switch_base + (mca->t8020 ? REG_DMA_ADAPTER_A(cl->no) :
-						   REG_DMA_ADAPTER_B(cl->no)));
+			       mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
+	}
 
 	if (!mca_fe_clocks_in_use(cl)) {
 		/*
@@ -1186,6 +1269,7 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 				    struct snd_pcm_substream *substream,
 				    struct dma_chan *chan)
 {
+	struct mca_data *mca = dev_get_drvdata(component->dev);
 	struct device *dma_dev = chan->device->dev;
 	struct snd_dmaengine_dai_dma_data dma_data = {};
 	int ret;
@@ -1197,7 +1281,7 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 	hw.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 		  SNDRV_PCM_INFO_INTERLEAVED;
 	hw.periods_min = 2;
-	hw.periods_max = UINT_MAX;
+	hw.periods_max = mca->hw->max_periods ?: UINT_MAX;
 	hw.period_bytes_min = 256;
 	hw.period_bytes_max = dma_get_max_seg_size(dma_dev);
 	hw.buffer_bytes_max = SIZE_MAX;
@@ -1576,6 +1660,8 @@ static const struct mca_hw mca_generic_hw = {
 static const struct mca_hw mca_t8020_hw = {
 	.stride = T8020_CLUSTER_STRIDE,
 	.t8020 = true,
+	.max_periods = 32,
+	.tx_zero_fill = true,
 };
 
 /*

@@ -15,6 +15,7 @@
 /* Device ID */
 #define INTEL_CP_DEVICE_7560_ID 0x7560
 #define INTEL_CP_DEVICE_7360_ID 0x7360
+#define INTEL_CP_DEVICE_7480_ID 0x7480
 
 /* Define for BAR area usage */
 #define IPC_DOORBELL_BAR0 0
@@ -60,6 +61,8 @@ enum ipc_pcie_sleep_state {
  * @doorbell_capture:		doorbell capture resgister
  * @suspend:			S2IDLE sleep/active
  * @d3l2_support:		Read WWAN RTD3 BIOS setting for D3L2 support
+ * @is_apple_ice18:		True for Apple ICE18 (Intel XMM7560) modems
+ * @is_apple_ice16:		True for Apple ICE16 (Intel XMM7360) modems
  */
 struct iosm_pcie {
 	struct pci_dev *pci;
@@ -75,7 +78,24 @@ struct iosm_pcie {
 	u32 doorbell_capture;
 	unsigned long suspend;
 	enum ipc_pcie_sleep_state d3l2_support;
+	bool is_apple_ice18;
+	bool is_apple_ice16;
 };
+
+static inline bool ipc_pcie_is_xmm7480(const struct iosm_pcie *pcie)
+{
+	return pcie->pci->device == INTEL_CP_DEVICE_7480_ID;
+}
+
+static inline bool ipc_pcie_is_apple_ice16(const struct iosm_pcie *pcie)
+{
+	return pcie->is_apple_ice16;
+}
+
+static inline bool ipc_pcie_uses_xmmboot(const struct iosm_pcie *pcie)
+{
+	return ipc_pcie_is_xmm7480(pcie) || pcie->is_apple_ice16;
+}
 
 /**
  * struct ipc_skb_cb - Struct definition of the socket buffer which is mapped to

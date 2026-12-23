@@ -7,6 +7,10 @@
 
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/clock/mt8127-clk.h>
+#include <dt-bindings/power/mt2701-power.h>
+#include <dt-bindings/reset/mt2701-resets.h>
+#include <dt-bindings/phy/phy.h>
 
 / {
 	#address-cells = <2>;
@@ -14,7 +18,7 @@
 	compatible = "mediatek,mt8127";
 	interrupt-parent = <&sysirq>;
 
-	cpus {
+	cpus: cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
 		enable-method = "mediatek,mt81xx-tz-smp";
@@ -68,14 +72,120 @@
 		rtc_clk: dummy32k {
 			compatible = "fixed-clock";
 			clock-frequency = <32000>;
+			clock-output-names = "clk32k";
 			#clock-cells = <0>;
 		};
 
-		uart_clk: dummy26m {
+		clk26m: dummy26m2 {
 			compatible = "fixed-clock";
 			clock-frequency = <26000000>;
+			/* the MT8127 clock driver's PLLs and dividers name this
+			 * parent "clk26m"; without it they are orphans at 0 Hz */
+			clock-output-names = "clk26m";
 			#clock-cells = <0>;
 		};
+	};
+
+	pericfg: syscon@10003000 {
+		compatible = "mediatek,mt8127-pericfg", "syscon";
+		reg = <0 0x10003000 0 0x1000>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+	};
+
+	topckgen: syscon@10000000 {
+		compatible = "mediatek,mt8127-topckgen", "syscon";
+		reg = <0 0x10000000 0 0x1000>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+	};
+
+	apmixedsys: syscon@10209000 {
+		compatible = "mediatek,mt8127-apmixedsys", "syscon";
+		reg = <0 0x10209000 0 0x1000>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+	};
+
+	infracfg: syscon@10001000 {
+		compatible = "mediatek,mt8127-infracfg", "syscon";
+		reg = <0 0x10001000 0 0x1000>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+	};
+
+	g3dsys: syscon@13000000 {
+		compatible = "mediatek,mt2701-g3dsys", "syscon";
+		reg = <0 0x13000000 0 0x1000>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+	};
+
+	mali: gpu@13040000 {
+		compatible = "arm,mali-450";
+		reg = <0 0x13040000 0 0x30000>;
+		interrupts = <GIC_SPI 170 IRQ_TYPE_LEVEL_LOW>,
+		<GIC_SPI 171 IRQ_TYPE_LEVEL_LOW>,
+		<GIC_SPI 172 IRQ_TYPE_LEVEL_LOW>,
+		<GIC_SPI 173 IRQ_TYPE_LEVEL_LOW>,
+		<GIC_SPI 174 IRQ_TYPE_LEVEL_LOW>,
+		<GIC_SPI 175 IRQ_TYPE_LEVEL_LOW>,
+		<GIC_SPI 176 IRQ_TYPE_LEVEL_LOW>,
+		<GIC_SPI 177 IRQ_TYPE_LEVEL_LOW>,
+		<GIC_SPI 178 IRQ_TYPE_LEVEL_LOW>,
+		<GIC_SPI 179 IRQ_TYPE_LEVEL_LOW>,
+		<GIC_SPI 180 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "gp",
+		"gpmmu",
+		"pp0",
+		"ppmmu0",
+		"pp1",
+		"ppmmu1",
+		"pp2",
+		"ppmmu2",
+		"pp3",
+		"ppmmu3",
+		"pp";
+		clocks = <&topckgen CLK_TOP_MMPLL>, <&g3dsys CLK_G3DSYS_CORE>;
+		clock-names = "bus", "core";
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_MFG>;
+		resets = <&g3dsys MT2701_G3DSYS_CORE_RST>;
+	};
+
+	mmsys: syscon@14000000 {
+		compatible = "mediatek,mt2701-mmsys", "syscon";
+		reg = <0 0x14000000 0 0x1000>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+	};
+
+	scpsys: power-controller@10006000 {
+		compatible = "mediatek,mt8127-scpsys",
+		"mediatek,mt2701-scpsys",
+		"syscon";
+		#power-domain-cells = <1>;
+		reg = <0 0x10006000 0 0x1000>;
+		infracfg = <&infracfg>;
+		clocks = <&topckgen CLK_TOP_MM_SEL>,
+		<&topckgen CLK_TOP_MFG_SEL>,
+		<&topckgen CLK_TOP_ETHIF_SEL>;
+		clock-names = "mm", "mfg", "ethif";
+	};
+
+	imgsys: syscon@15000000 {
+		compatible = "mediatek,mt8127-imgsys",
+		"mediatek,mt2701-imgsys",
+		"syscon";
+		reg = <0 0x15000000 0 0x1000>;
+		#clock-cells = <1>;
+	};
+
+	vdecsys: syscon@16000000 {
+		compatible = "mediatek,mt8127-vdecsys",
+		"mediatek,mt2701-vdecsys",
+		"syscon";
+		reg = <0 0x16000000 0 0x1000>;
+		#clock-cells = <1>;
 	};
 
 	timer {
@@ -128,11 +238,20 @@
 			      <0 0x10216000 0 0x2000>;
 		};
 
+		auxadc: adc@11001000 {
+			compatible = "mediatek,mt2701-auxadc";
+			reg = <0 0x11001000 0 0x1000>;
+			clocks = <&clk26m>;
+			clock-names = "main";
+			#io-channel-cells = <1>;
+		};
+
 		uart0: serial@11002000 {
 			compatible = "mediatek,mt8127-uart","mediatek,mt6577-uart";
 			reg = <0 0x11002000 0 0x400>;
 			interrupts = <GIC_SPI 51 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&uart_clk>;
+			clocks = <&pericfg CLK_PERI_UART0_SEL>, <&pericfg CLK_PERI_UART0>;
+			clock-names = "baud", "bus";
 			status = "disabled";
 		};
 
@@ -140,7 +259,8 @@
 			compatible = "mediatek,mt8127-uart","mediatek,mt6577-uart";
 			reg = <0 0x11003000 0 0x400>;
 			interrupts = <GIC_SPI 52 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&uart_clk>;
+			clocks = <&pericfg CLK_PERI_UART1_SEL>, <&pericfg CLK_PERI_UART1>;
+			clock-names = "baud", "bus";
 			status = "disabled";
 		};
 
@@ -148,7 +268,8 @@
 			compatible = "mediatek,mt8127-uart","mediatek,mt6577-uart";
 			reg = <0 0x11004000 0 0x400>;
 			interrupts = <GIC_SPI 53 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&uart_clk>;
+			clocks = <&pericfg CLK_PERI_UART2_SEL>, <&pericfg CLK_PERI_UART2>;
+			clock-names = "baud", "bus";
 			status = "disabled";
 		};
 
@@ -156,8 +277,81 @@
 			compatible = "mediatek,mt8127-uart","mediatek,mt6577-uart";
 			reg = <0 0x11005000 0 0x400>;
 			interrupts = <GIC_SPI 54 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&uart_clk>;
+			clocks = <&pericfg CLK_PERI_UART3_SEL>, <&pericfg CLK_PERI_UART3>;
+			clock-names = "baud", "bus";
 			status = "disabled";
+		};
+
+		watchdog: watchdog@10007000 {
+			compatible = "mediatek,mt8127-wdt","mediatek,mt6589-wdt";
+			reg = <0 0x10007000 0 0x100>;
+			interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_LOW>;
+		};
+
+		syscfg_pctl_a: syscfg@10005000 {
+			compatible = "mediatek,mt2701-pctl-a-syscfg", "syscon";
+			reg = <0 0x10005000 0 0x1000>;
+		};
+
+		pio: pinctrl@1000b000 {
+			compatible = "mediatek,mt8127-pinctrl";
+			reg = <0 0x1000B000 0 0x1000>;
+			mediatek,pctl-regmap = <&syscfg_pctl_a>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupts = <GIC_SPI 113 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		usb0: usb@11200000 {
+			compatible = "mediatek,mt8127-musb", "mediatek,mtk-musb";
+			reg = <0 0x11200000 0 0x1000>;
+			interrupts = <GIC_SPI 32 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "mc";
+			phys = <&u2port0 PHY_TYPE_USB2>;
+			clocks = <&pericfg CLK_PERI_USB0>,
+				 <&pericfg CLK_PERI_USB0_MCU>,
+				 <&apmixedsys CLK_APMIXED_UNIVPLL>;
+			clock-names = "main", "mcu", "univpll";
+			dr_mode = "otg";
+		};
+
+		/* The second MUSB controller, a host port (Amazon's "USB11"). */
+		usb1: usb@11270000 {
+			compatible = "mediatek,mt8127-musb", "mediatek,mtk-musb";
+			reg = <0 0x11270000 0 0x1000>;
+			interrupts = <GIC_SPI 33 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "mc";
+			phys = <&u2port1 PHY_TYPE_USB2>;
+			clocks = <&pericfg CLK_PERI_USB1>,
+				 <&pericfg CLK_PERI_USB1_MCU>,
+				 <&apmixedsys CLK_APMIXED_UNIVPLL>;
+			clock-names = "main", "mcu", "univpll";
+			dr_mode = "host";
+		};
+
+		u2phy0: t-phy@11210000 {
+			compatible = "mediatek,mt8127-tphy",
+				     "mediatek,generic-tphy-v1";
+			reg = <0 0x11210000 0 0x0800>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+
+			u2port0: usb-phy@11210800 {
+				reg = <0 0x11210800 0 0x0100>;
+				clocks = <&apmixedsys CLK_APMIXED_UNIVPLL>;
+				clock-names = "ref";
+				#phy-cells = <1>;
+			};
+
+			u2port1: usb-phy@11210900 {
+				reg = <0 0x11210900 0 0x0100>;
+				clocks = <&apmixedsys CLK_APMIXED_UNIVPLL>;
+				clock-names = "ref";
+				#phy-cells = <1>;
+			};
 		};
 	};
 };

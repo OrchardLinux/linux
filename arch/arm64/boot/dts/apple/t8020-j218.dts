@@ -9,9 +9,15 @@
 #include "t8020.dtsi"
 #include "t8020-common.dtsi"
 #include "t8020-ipad.dtsi"
+#include "t8020-smart-connector.dtsi"
 
 / {
 	compatible = "apple,j218", "apple,t8020", "apple,arm-platform";
 	model = "Apple iPad Air 3 (Cellular)";
 	chassis-type = "tablet";
+};
+
+/* ADT iop-aop-nub has-baseband */
+&aop {
+	apple,has-baseband;
 };

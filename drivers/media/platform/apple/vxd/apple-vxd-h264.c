@@ -25,6 +25,7 @@
  * parameter buffer (apple_vxd_buffer.aux).
  */
 #include <linux/crc32.h>
+#include <linux/dma-buf.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
 
@@ -39,6 +40,9 @@
 #define APPLE_VXD_H264_CAVLC_BUF	SZ_4K
 #define APPLE_VXD_H264_INTRA_BUF	(2 << 16)
 #define APPLE_VXD_H264_STREAM_STATE_BUF	(2 << 12)
+/* Level 4.2 MaxFS = 8704 MBs: covers 1920x1088 landscape and 1088x1920 portrait. */
+#define APPLE_VXD_H264_MAX_DIM		1920
+#define APPLE_VXD_H264_MAX_MBS		8704
 
 struct apple_vxd_h264_ctx {
 	struct apple_vxd_dev_buf cavlc;
@@ -110,15 +114,21 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 	}
 
 	/*
-	 * DT advertises h264-playback-level = 42: 1920x1088 [E].  Tile
-	 * decode could lift this, but is not explored yet.
+	 * DT advertises h264-playback-level = 42: level 4.2 (MaxFS 8704 MBs),
+	 * covering both 1920x1088 landscape and 1088x1920 portrait [E].
+	 * Tile decode could lift this, but is not explored yet.
 	 */
-	if (sps->pic_width_in_mbs_minus1 > (APPLE_VXD_MAX_PIC_W / 16 - 1) ||
-	    sps->pic_height_in_map_units_minus1 > (APPLE_VXD_MAX_PIC_H / 16 - 1)) {
-		dev_dbg(vxd->dev, "sps: %ux%u exceeds level 4.2\n",
-			(sps->pic_width_in_mbs_minus1 + 1) * 16,
-			(sps->pic_height_in_map_units_minus1 + 1) * 16);
-		return -EINVAL;
+	{
+		u32 w_mbs = sps->pic_width_in_mbs_minus1 + 1;
+		u32 h_mbs = sps->pic_height_in_map_units_minus1 + 1;
+
+		if (w_mbs > APPLE_VXD_H264_MAX_DIM / 16 ||
+		    h_mbs > APPLE_VXD_H264_MAX_DIM / 16 ||
+		    w_mbs * h_mbs > APPLE_VXD_H264_MAX_MBS) {
+			dev_dbg(vxd->dev, "sps: %ux%u (%u MBs) exceeds level 4.2\n",
+				w_mbs * 16, h_mbs * 16, w_mbs * h_mbs);
+			return -EINVAL;
+		}
 	}
 
 	if (sps->max_num_ref_frames > V4L2_H264_NUM_DPB_ENTRIES) {
@@ -332,6 +342,46 @@ static const char *apple_vxd_h264_check_refs(const struct apple_vxd_h264_ctx *h,
 	return NULL;
 }
 
+/* vb2 leaves CPU access to imported bitstreams to the driver. */
+static int apple_vxd_h264_read_slices(struct vb2_buffer *vb,
+				      const struct v4l2_ctrl_h264_sps *sps,
+				      const struct v4l2_ctrl_h264_pps *pps,
+				      struct apple_vxd_h264_slice *slices,
+				      unsigned int *nslices, const char **why)
+{
+	struct dma_buf *dbuf = vb->planes[0].dbuf;
+	u32 offset = vb->planes[0].data_offset;
+	u32 used = vb2_get_plane_payload(vb, 0);
+	const u8 *src;
+	int ret, err;
+
+	if (offset >= used) {
+		*why = "empty H.264 access unit";
+		return -EINVAL;
+	}
+	if (dbuf) {
+		ret = dma_buf_begin_cpu_access(dbuf, DMA_FROM_DEVICE);
+		if (ret)
+			return ret;
+	}
+
+	src = vb2_plane_vaddr(vb, 0);
+	if (src) {
+		ret = apple_vxd_h264_find_slices(src + offset, used - offset, sps, pps,
+						 slices, APPLE_VXD_H264_MAX_SLICES,
+						 nslices, why);
+	} else {
+		*why = "OUTPUT buffer has no kernel mapping";
+		ret = -EINVAL;
+	}
+	if (dbuf) {
+		err = dma_buf_end_cpu_access(dbuf, DMA_FROM_DEVICE);
+		if (!ret)
+			ret = err;
+	}
+	return ret;
+}
+
 static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx,
 			      struct apple_vxd_run *run)
 {
@@ -343,12 +393,12 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx,
 	struct apple_vxd_h264_ctx *h = ctx->priv;
 	struct apple_vxd_dev *vxd = ctx->vxd;
 	struct apple_vxd_h264_frame f = { };
+	struct vb2_buffer *src = &run->src->vb2_buf;
 	struct apple_vxd_cmdbuf *cb = NULL;
 	const char *why = NULL;
 	struct vb2_queue *cap_q;
 	struct apple_vxd_buffer *dst;
 	unsigned int i, nslices;
-	const u8 *src;
 	size_t src_len;
 	u32 stride;
 	int ret;
@@ -389,16 +439,7 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx,
 		goto out_why;
 	}
 
-	src_len = vb2_get_plane_payload(&run->src->vb2_buf, 0);
-	src = vb2_plane_vaddr(&run->src->vb2_buf, 0);
-	if (!src) {
-		why = "OUTPUT buffer has no kernel mapping";
-		ret = -EINVAL;
-		goto out_why;
-	}
-	ret = apple_vxd_h264_find_slices(src, src_len, sps, pps, h->slices,
-					 APPLE_VXD_H264_MAX_SLICES, &nslices,
-					 &why);
+	ret = apple_vxd_h264_read_slices(src, sps, pps, h->slices, &nslices, &why);
 	if (ret)
 		goto out_why;
 	if (nslices > APPLE_VXD_JOB_MAX_PACKETS) {
@@ -420,7 +461,8 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx,
 	f.slices = h->slices;
 	f.nslices = nslices;
 	f.ref_slots = (const u8 (*)[2][V4L2_H264_REF_LIST_LEN])h->ref_slots;
-	f.src_va = apple_vxd_buf_va(run->src);
+	src_len = vb2_get_plane_payload(src, 0) - src->planes[0].data_offset;
+	f.src_va = apple_vxd_buf_va(run->src) + src->planes[0].data_offset;
 	f.dst_luma = apple_vxd_buf_va(run->dst);
 	f.dst_chroma = f.dst_luma + stride * pix->height;
 	f.dst_stride = stride;
@@ -483,7 +525,7 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx,
 
 	dev_dbg(vxd->dev,
 		"decode: src %u va %#x (%zu bytes, %u slices, first %c NAL %#x+%u, header %u bits), dst %u Y %#x UV %#x stride %u, %zu command bytes in buf %u (va %#x), %u packets\n",
-		run->src->vb2_buf.index, f.src_va, src_len, nslices,
+		src->index, f.src_va, src_len, nslices,
 		"PBIps"[h->slices[0].slice_type % 5],
 		h->slices[0].nal_offset, h->slices[0].nal_size,
 		8 + h->slices[0].header_bits_raw, run->dst->vb2_buf.index,
@@ -594,10 +636,10 @@ static const struct apple_vxd_coded_fmt_desc apple_vxd_h264_fmt = {
 	.fourcc = V4L2_PIX_FMT_H264_SLICE,
 	.frmsize = {
 		.min_width = APPLE_VXD_MIN_PIC_W,
-		.max_width = APPLE_VXD_MAX_PIC_W,
+		.max_width = APPLE_VXD_H264_MAX_DIM,
 		.step_width = 16,
 		.min_height = APPLE_VXD_MIN_PIC_H,
-		.max_height = APPLE_VXD_MAX_PIC_H,
+		.max_height = APPLE_VXD_H264_MAX_DIM,
 		.step_height = 16,
 	},
 	.ctrls = &apple_vxd_h264_ctrls,

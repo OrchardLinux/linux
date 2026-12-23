@@ -229,6 +229,7 @@
 		bluetooth0 = &bluetooth;
 		serial1 = &serial1;
 		serial5 = &serial5;
+		sound0 = &sound_speakers;	/* card 0, the default sound card */
 	};
 };
 
@@ -396,7 +397,7 @@
 };
 
 / {
-	sound-speakers {
+	sound_speakers: sound-speakers {
 		compatible = "audio-graph-card2";
 		label = "iPad mini Speakers";
 		links = <&mca1_port>;
@@ -586,7 +587,12 @@
  * after.
  */
 &disp0 {
-	status = "okay";
+	reg = <0x2 0x06200000 0x0 0x100000>,
+	      <0x2 0x06300000 0x0 0x100000>,
+	      <0x2 0x06500000 0x0 0x2000>;
+	reg-names = "adp", "be", "dp";
+	power-domains = <&ps_disp0>, <&ps_dp>;
+	lcd-supply = <&panel_ldo>;
 };
 
 &ps_disp0 {

@@ -284,6 +284,11 @@ static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int v
 		return 0;
 
 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		if (power->has_ch0i) {
+			ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 0);
+			if (ret)
+				return ret;
+		}
 		if (power->has_chte)
 			return apple_smc_write_u32(power->smc, SMC_KEY(CHTE), 1);
 		else if (power->has_ch0c)
@@ -294,6 +299,15 @@ static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int v
 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
 		if (!power->has_ch0i)
 			return -EOPNOTSUPP;
+		if (power->has_chte) {
+			ret = apple_smc_write_u32(power->smc, SMC_KEY(CHTE), 0);
+			if (ret)
+				return ret;
+		} else if (power->has_ch0c) {
+			ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0C), 0);
+			if (ret)
+				return ret;
+		}
 		return apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 1);
 
 	default:
@@ -1047,12 +1061,6 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		else if (apple_smc_read_u16(power->smc, SMC_KEY(CHLS), &vu16) >= 0)
 			power->has_chls = true;
 
-		if (nprops > MACSMC_MAX_BATT_PROPS)
-			return -ENOMEM;
-
-		power->batt_desc.properties = props;
-		power->batt_desc.num_properties = nprops;
-
 		/* Fetch identity strings */
 		if (power->has_bmdn) {
 			apple_smc_read(smc, SMC_KEY(BMDN), power->model_name,
@@ -1080,6 +1088,12 @@ static int macsmc_power_probe(struct platform_device *pdev)
 			apple_smc_read(smc, SMC_KEY(BMSN), power->serial_number,
 				       min(info.size, sizeof(power->serial_number) - 1));
 		}
+
+		if (nprops > MACSMC_MAX_BATT_PROPS)
+			return -ENOMEM;
+
+		power->batt_desc.properties = props;
+		power->batt_desc.num_properties = nprops;
 
 		apple_smc_read_u8(power->smc, SMC_KEY(BNCB), &power->num_cells);
 		power->nominal_voltage_mv = MACSMC_NOMINAL_CELL_VOLTAGE_MV * power->num_cells;
@@ -1136,8 +1150,17 @@ static int macsmc_power_probe(struct platform_device *pdev)
 			if (ret)
 				return ret;
 
-			scoped_guard(mutex, &power->d1_lock)
-				macsmc_ac_set_d1_limit(power, MACSMC_D1_DEFAULT_MA);
+			/*
+			 * Without this write the SMC does not charge from
+			 * Lightning at all. If it fails, the work retries it.
+			 */
+			scoped_guard(mutex, &power->d1_lock) {
+				if (macsmc_ac_set_d1_limit(power, MACSMC_D1_DEFAULT_MA)) {
+					power->d1_withdraw = true;
+					queue_delayed_work(system_dfl_wq, &power->ac_work,
+							   msecs_to_jiffies(MACSMC_D1_POLL_MS));
+				}
+			}
 
 			if (!has_ac_i)
 				props[nprops++] = POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;

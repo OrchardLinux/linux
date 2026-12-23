@@ -169,6 +169,7 @@ enum ipc_hp_identifier {
 	IPC_HP_DL_PROCESS,
 	IPC_HP_NET_CHANNEL_INIT,
 	IPC_HP_CDEV_OPEN,
+	IPC_HP_DL_SYNC,
 };
 
 /**
@@ -297,6 +298,7 @@ enum ipc_phase {
  * @ipc_requested_state:	Expected IPC state on CP.
  * @channels:			Channel list with UL/DL pipe pairs.
  * @ipc_devlink:		IPC Devlink data structure pointer
+ * @rom_port:			Temporary XMM7480 firmware download port
  * @ipc_status:			local ipc_status
  * @nr_of_channels:		number of configured channels
  * @startup_timer:		startup timer for NAND support.
@@ -318,6 +320,7 @@ enum ipc_phase {
  * @pci_device_id:		Device ID
  * @cp_version:			CP version
  * @device_sleep:		Device sleep state
+ * @boot_sleep_queued:		Device sleep was enabled during boot
  * @run_state_worker:		Pointer to worker component for device
  *				setup operations to be called when modem
  *				reaches RUN state
@@ -346,6 +349,7 @@ struct iosm_imem {
 	enum ipc_mem_device_ipc_state ipc_requested_state;
 	struct ipc_mem_channel channels[IPC_MEM_MAX_CHANNELS];
 	struct iosm_devlink *ipc_devlink;
+	struct wwan_port __rcu *rom_port;
 	u32 ipc_status;
 	u32 nr_of_channels;
 	struct hrtimer startup_timer;
@@ -364,10 +368,12 @@ struct iosm_imem {
 	u16 pci_device_id;
 	int cp_version;
 	int device_sleep;
+	bool boot_sleep_queued;
 	struct work_struct run_state_worker;
 	u8 ev_irq_pending[IPC_IRQ_VECTORS];
 	unsigned long flag;
 	u8 td_update_timer_suspended:1,
+	   startup_timer_suspended:1,
 	   ev_mux_net_transmit_pending:1,
 	   reset_det_n:1,
 	   pcie_wake_n:1;
@@ -410,6 +416,19 @@ void ipc_imem_pm_suspend(struct iosm_imem *ipc_imem);
  * @ipc_imem:	Pointer to imem data-struct
  */
 void ipc_imem_pm_resume(struct iosm_imem *ipc_imem);
+
+/**
+ * ipc_imem_pm_quiesce - Quiesce workers, IRQs, tasklet, and timers before sleep
+ * @ipc_imem:	Pointer to imem data-struct
+ */
+void ipc_imem_pm_quiesce(struct iosm_imem *ipc_imem);
+
+/**
+ * ipc_imem_pm_unquiesce - Re-enable tasklet and timers after resume
+ * @ipc_imem:	Pointer to imem data-struct
+ * @present:	True when PCIe device is accessible after resume
+ */
+void ipc_imem_pm_unquiesce(struct iosm_imem *ipc_imem, bool present);
 
 /**
  * ipc_imem_cleanup -	Inform CP and free the shared memory resources.

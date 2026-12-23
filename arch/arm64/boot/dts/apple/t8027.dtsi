@@ -36,6 +36,40 @@
 		clock-output-names = "nco_ref";
 	};
 
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * SmartIO reaches the AOP's audio DMA shim and the mini PMGR
+		 * with its own bus accesses, through its DART, at the low 32
+		 * bits of their addresses (ADT mapper-sio pio-range). Without
+		 * these mappings the DART faults and the SIO firmware dies as
+		 * soon as the microphones' channel starts.
+		 */
+		sio_pio_aaud: sio-pio@24ab00000 {
+			reg = <0x2 0x4ab00000 0x0 0x100000>;
+			iommu-addresses = <&sio 0x0 0x4ab00000 0x0 0x100000>;
+			no-map;
+		};
+
+		sio_pio_mini: sio-pio@23d200000 {
+			reg = <0x2 0x3d200000 0x0 0x100000>;
+			iommu-addresses = <&sio 0x0 0x3d200000 0x0 0x100000>;
+			no-map;
+		};
+
+		/*
+		 * IOVAs the AOP loader maps behind the DMA API: the firmware's
+		 * DRAM segments at 0 and 0x20000 and its register windows at the
+		 * low 32 bits of their addresses.
+		 */
+		aop_iova: aop-iova {
+			iommu-addresses = <&aop 0x0 0x0 0x0 0x40000000>;
+		};
+	};
+
 	cpus {
 		/* PMGR CPU start block (m1n1 smp.c CPU_START_OFF_S8000: 0xd4000) */
 		apple,cpu-start = <0x2 0x3b0d4000>;
@@ -411,6 +445,14 @@
 		nonposted-mmio;
 		ranges;
 
+		mcc: memory-controller@200100000 {
+			compatible = "apple,t8027-mcc", "apple,t8020-mcc";
+			reg = <0x2 0x00100000 0x0 0x4000>,
+			      <0x2 0x00000000 0x0 0x100000>;
+			reg-names = "global", "plane";
+			apple,cache-ways = <16>;
+		};
+
 		/*
 		 * GPU coprocessor (ADT /arm-io/gfx-asc, /arm-io/sgx). Kept
 		 * disabled until m1n1 finds resident firmware (segment-ranges),
@@ -715,8 +757,19 @@
 			power-domains = <&ps_sio_cpu>, <&ps_spi_p>, <&ps_uart_p>,
 					<&ps_audio>;
 			power-domain-names = "cpu", "spi", "uart", "audio";
-			dma-channels = <128>;
+			/* The loader appends the firmware's regions */
+			memory-region = <&sio_pio_aaud>, <&sio_pio_mini>;
+			memory-region-names = "pio-aaud", "pio-mini";
+			/* The AOP microphones' endpoint is 0x8d */
+			dma-channels = <256>;
 			#dma-cells = <1>;
+			/*
+			 * The ADT's dma-channels records of mca1a (the speakers),
+			 * ext-displayport0 and alc0 (the AOP microphones)
+			 */
+			apple,dma-configs = <0x2c 0x21 0x0 0x300 0x180 0x0 0x0 0x0>,
+					    <0x66 0x02 0x0 0x800 0x800 0x0 0x0 0x0>,
+					    <0x8d 0x22 0x0 0x960 0x3c0 0x0 0x0 0x0>;
 			status = "disabled";
 		};
 
@@ -838,6 +891,7 @@
 			mboxes = <&aop_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dart_aop 0>;
+			memory-region = <&aop_iova>;
 			power-domains = <&ps_debug>;
 			status = "disabled";
 
@@ -859,6 +913,29 @@
 
 			aop_als: als {
 				compatible = "apple,t8020-aop-als";
+			};
+
+			/* The second ambient light sensor, where a board has one */
+			aop_als2: als2 {
+				compatible = "apple,t8020-aop-als";
+			};
+
+			/*
+			 * The audio service. Its child is the PDM microphones the
+			 * firmware captures (ADT alc0), whose samples SmartIO
+			 * carries on endpoint 0x8d; their LEAP block's clock and
+			 * power words are in the mini PMGR.
+			 */
+			aop_audio: aop-audio {
+				compatible = "apple,t8027-aop-audio";
+
+				aop_mic: microphones {
+					compatible = "apple,t8027-aop-mic";
+					apple,pmgr = <&pmgr_mini>;
+					dmas = <&sio 0x8d>;
+					dma-names = "rx";
+					status = "disabled";
+				};
 			};
 		};
 
@@ -888,41 +965,69 @@
 		};
 
 		/*
-		 * USB2 DRD port 0: T8027 uses an AUSB-shaped USB2 PHY at
-		 * atc-phy0 reg[1] (0x25d000060), a 3-reg DWC3 without an M1
-		 * pipehandler, and two dart-usb0 instances (SID 3) behind
-		 * C0_USBCTL, matching T8030's fixed high-speed peripheral
-		 * bring-up path. J320 and J420 share identical tunables.
-		 * USB3 PHY and CD3217 Type-C PD control stay omitted so
-		 * USB-C charging/PD state is never mutated during bring-up.
+		 * The USB-C port (ADT atc-phy0, usb3-phy, usb-drd0, dart-usb0):
+		 * the device controller iBoot's DFU mode uses, a dwc2 at
+		 * 0x25d100000 with interrupt 495, which the ADT does not list,
+		 * the dwc3 for host mode, and the AUSB and USB 3 PHYs, which
+		 * switch the port between them. The T8027 has no usb-complex:
+		 * the port control register leads atc-phy0's range, which runs
+		 * on to the remap register at +0x48; the USB 3 PHY's pipe range
+		 * covers its tunables up to +0x240, and "usb3-cfg" is usb3-phy
+		 * reg 2 + 0x10000. The tunables are the values iBSS writes
+		 * (device) and atc-phy0 tunable-host. The dwc3 reaches memory
+		 * through stream 3 of both DARTs, the dwc2 through stream 0 of
+		 * the first.
 		 */
 		usb2phy0: phy@25d000060 {
 			compatible = "apple,t8027-ausb-phy", "apple,ausb-phy";
-			reg = <0x2 0x5d000060 0x0 0x20>;
+			reg = <0x2 0x5d000060 0x0 0x20>,
+			      <0x2 0x5d000000 0x0 0x60>,
+			      <0x2 0x5d880014 0x0 0x8>,
+			      <0x2 0x5d900000 0x0 0x4000>,
+			      <0x2 0x5d990000 0x0 0x1000>,
+			      <0x2 0x5d9b0000 0x0 0x8000>;
+			reg-names = "phy", "ctl", "usb3-ctl", "usb3-pipe",
+				    "usb3-cfg", "usb3-sram";
 			#phy-cells = <1>;
 			power-domains = <&ps_c0_usbctl>;
+			usb-role-switch;
+			apple,drd = <&usb_drd0>;
 			apple,cfg0-device = <0x27373af3>;
 			apple,cfg1-device = <0x00020c44>;
 			apple,cfg0-host = <0x27373a53>;
 			apple,cfg1-host = <0x00020c44>;
+			status = "disabled";
+		};
+
+		usbdev: usb@25d100000 {
+			compatible = "apple,t8027-dwc2", "apple,dwc2";
+			reg = <0x2 0x5d100000 0x0 0x10000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 495 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			clock-names = "otg";
+			phys = <&usb2phy0 PHY_TYPE_USB2>;
+			phy-names = "usb2-phy";
+			iommus = <&usb_dart0 0>;
+			dr_mode = "peripheral";
+			status = "disabled";
 		};
 
 		usb_drd0: usb@25d010000 {
-			compatible = "apple,t8027-dwc3", "apple,t8103-dwc3";
-			reg = <0x2 0x5d010000 0x0 0xcd00>,
-			      <0x2 0x5d01cd00 0x0 0x3200>;
-			reg-names = "dwc3-core", "dwc3-apple";
+			compatible = "snps,dwc3";
+			reg = <0x2 0x5d010000 0x0 0x10000>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 497 IRQ_TYPE_LEVEL_HIGH>;
 			iommus = <&usb_dart0 3>, <&usb_dart1 3>;
 			power-domains = <&ps_c0_usb31drd>;
 			resets = <&ps_c0_usb31drd>;
-			phys = <&usb2phy0 PHY_TYPE_USB2>;
+			phys = <&usb2phy0 PHY_TYPE_USB3>;
 			phy-names = "usb2-phy";
-			dr_mode = "peripheral";
-			maximum-speed = "high-speed";
+			dr_mode = "host";
+			maximum-speed = "super-speed";
 			snps,dis_u3_susphy_quirk;
-			snps,dis-del-phy-power-chg-quirk;
+			snps,dis_u2_susphy_quirk;
+			status = "disabled";
 		};
 
 		usb_dart0: iommu@25d024000 {
@@ -963,12 +1068,6 @@
 			power-domains = <&ps_ans2>;
 		};
 
-		/*
-		 * ANS2 NVMe controller. Keep apple,write-ranges empty so all
-		 * writes, discards, and mutating admin commands are refused
-		 * until read-only probing and DFU recovery are validated on
-		 * T8027 hardware.
-		 */
 		nvme@27acc0000 {
 			compatible = "apple,t8027-nvme-ans2", "apple,t8020-nvme-ans2";
 			reg = <0x2 0x7acc0000 0x0 0x60000>,
@@ -981,7 +1080,6 @@
 			power-domains = <&ps_ans2>, <&ps_apcie_st>;
 			power-domain-names = "ans", "apcie0";
 			resets = <&ps_ans2>;
-			apple,write-ranges;
 		};
 
 		dart_apcie0: iommu@601008000 {
@@ -1035,6 +1133,82 @@
 
 			power-domains = <&ps_apcie_gp>;
 			status = "disabled";
+		};
+
+		/*
+		 * The display pipe (ADT disp0, displayport0 and its eDP link to
+		 * the panel's Parade DP825): its register block read through the
+		 * first view and written through the mirror 0x200000 in, the
+		 * DisplayPort transmitter, and the PMGR power-state words of
+		 * DISP0_FE, DISP0_BE, DP, DISP0_GP0, DISP0_GP1 and DISP0_PPP,
+		 * which the driver clock-gates itself while the panel is off.
+		 * Interrupt 314 (the ADT's third) is the frame interrupt.
+		 */
+		disp0: display-pipe@230000000 {
+			compatible = "apple,t8027-display-pipe";
+			reg = <0x2 0x30000000 0x0 0x200000>,
+			      <0x2 0x30200000 0x0 0xf0000>,
+			      <0x2 0x30500000 0x0 0x4000>,
+			      <0x2 0x3b080348 0x0 0x30>;
+			reg-names = "read", "write", "dptx", "ps";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 314 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		/*
+		 * The external display pipe behind the USB-C port's DisplayPort
+		 * alternate mode (ADT dispext0, dart-dispext0, ext-displayport0
+		 * and ext-dp-phy0), its PMGR power-state words (DISPEXT_FE to
+		 * DISPEXT_DSC), PLL and clock registers. The driver runs the
+		 * DART itself. The SIO channel feeds the transmitter's audio.
+		 */
+		dispext: display-pipe@232000000 {
+			compatible = "apple,t8027-dispext";
+			reg = <0x2 0x32000000 0x0 0x400000>,
+			      <0x2 0x32704000 0x0 0x4000>,
+			      <0x2 0x32500000 0x0 0x4000>,
+			      <0x2 0x32580000 0x0 0x4000>,
+			      <0x2 0x3b080378 0x0 0x38>,
+			      <0x2 0x3b018000 0x0 0x40>,
+			      <0x2 0x3b040000 0x0 0x100>;
+			reg-names = "pipe", "dart", "dptx", "phy", "ps", "pll", "clk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 331 IRQ_TYPE_LEVEL_HIGH>;
+			dmas = <&sio 0x66>;
+			dma-names = "tx";
+			status = "disabled";
+		};
+
+		/*
+		 * The video decoder (ADT avd, avd,t8020, avd-version 2), the
+		 * generation Apple calls Clover: the M1's decode block with its
+		 * Cortex-M3 and mailbox elsewhere. The driver takes its
+		 * interrupt by index 1.
+		 */
+		dart_avd: iommu@269010000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x69010000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 383 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_avd_sys>;
+		};
+
+		avd: video-codec@269070000 {
+			compatible = "apple,t8027-avd";
+			reg = <0x2 0x69070000 0x0 0x4000>,
+			      <0x2 0x690a0000 0x0 0x8000>,
+			      <0x2 0x690a8000 0x0 0x8000>,
+			      <0x2 0x690b0000 0x0 0x4000>,
+			      <0x2 0x69100000 0x0 0x10000>;
+			reg-names = "piodma", "code", "sram", "mbox", "ctrl";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 376 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 377 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&dart_avd 0>;
+			power-domains = <&ps_avd_sys>;
+			resets = <&ps_avd_sys>;
 		};
 	};
 

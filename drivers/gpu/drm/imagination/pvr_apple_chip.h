@@ -121,7 +121,9 @@ struct pvr_apple {
 	 * A geometry job reached the firmware since the last fragment job (or
 	 * its start): only then does the next Start3D find a free list
 	 */
-	bool geom_pending;
+	unsigned int geom_pending;
+	dma_addr_t geom_vm_root;	/* VM root of the pending geometry job */
+	wait_queue_head_t geom_done_wq;	/* woken when geom_pending drops to 0 */
 	spinlock_t event_lock;		/* event ring consumer, frag_events */
 	dma_addr_t vm_root;		/* page-table root GPU context 0 runs on */
 
@@ -154,6 +156,8 @@ struct pvr_apple {
 	struct dma_fence *last_frag;
 	/* The last geometry job pushed: the next fragment job consumes its scene */
 	struct dma_fence *last_geom;
+	/* The last compute job pushed: render jobs serialize against compute */
+	struct dma_fence *last_compute;
 	/*
 	 * Chips with &pvr_apple_chip.scenes of 2: the fragment job before
 	 * @last_frag, and the VM @last_frag runs in.
@@ -253,8 +257,8 @@ struct pvr_apple {
  * @perf_state_max: Fastest Fender power state, used without an OPP table.
  * @fixed_perf_state: Start in @perf_state_max unless explicitly overridden.
  *	The host makes no frequency changes while running (no devfreq cooling).
- * @fixed_perf_state_limit: Highest fixed override with a matching OPP.
- *	Zero leaves overrides bounded by @perf_state_max.
+ * @fixed_perf_state_limit: Highest fixed state, and the default one, if it
+ *	has a matching OPP. Zero leaves the chip in @perf_state_max.
  * @compute_slots: Compute jobs the firmware's memory holds at a time.
  * @render_job_size: Bytes @prepare_geom and @prepare_frag fill.
  * @geom_stream: How a geometry job's command stream from userspace is decoded.
@@ -478,7 +482,10 @@ static inline struct device *apple_dev(struct pvr_apple *apple)
 
 void pvr_apple_report_mmu_fault(struct pvr_apple *apple);
 void pvr_apple_firmware_fault(struct pvr_apple *apple);
+struct pvr_context;
 bool pvr_apple_fence_faulted(struct dma_fence *fence);
+void pvr_apple_mark_guilty(struct pvr_device *pvr_dev, struct dma_fence *fence,
+			  struct pvr_context *ctx);
 void pvr_apple_job_ran(struct pvr_job *job, ktime_t start);
 void pvr_apple_fence_bind(struct pvr_device *pvr_dev, struct dma_fence *fence,
 			  struct drm_gpu_scheduler *sched);

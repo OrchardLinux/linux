@@ -75,6 +75,7 @@
 
 #define APPLE_EP_AGX_INIT		0x20
 #define APPLE_EP_AGX_DOORBELL		0x21
+#define APPLE_MSG_COMPLETION		(0x42ull << 48)
 #define APPLE_MSG_INIT			(0x81ull << 48)
 #define APPLE_MSG_KICK			(0x83ull << 48)
 
@@ -109,6 +110,11 @@ struct pvr_apple_t8015 {
 	size_t win_next;	/* RTKit buffers are carved after the image */
 	dma_addr_t heap_dma;
 	bool rtk_idle;		/* RTKit's mailbox stopped while the GPU is off */
+	u32 fl_epoch;		/* per-VM shared free-list id (1..126) */
+	dma_addr_t fl_root;	/* VM root @fl_epoch belongs to; 0 after FW reset */
+	u32 fl_id_fifo[4];	/* TA -> FRAG fl_id handoff */
+	u8 fl_head;
+	u8 fl_tail;
 };
 
 static int pvr_apple_t8015_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
@@ -138,11 +144,23 @@ static void pvr_apple_t8015_shmem_destroy(void *cookie, struct apple_rtkit_shmem
 	/* Carved from the window, which lives as long as the device */
 }
 
+static bool pvr_apple_t8015_recv_message_early(void *cookie, u8 endpoint, u64 message)
+{
+	struct pvr_apple *apple = cookie;
+
+	if (endpoint == APPLE_EP_AGX_INIT && message == APPLE_MSG_COMPLETION) {
+		pvr_apple_firmware_notify(apple);
+		return true;
+	}
+	return false;
+}
+
 static void pvr_apple_t8015_recv_message(void *cookie, u8 endpoint, u64 message)
 {
 	struct pvr_apple *apple = cookie;
 
 	dev_dbg(apple_dev(apple), "firmware ep %#x: %#016llx\n", endpoint, message);
+	pvr_apple_firmware_event(apple);
 }
 
 static void pvr_apple_t8015_crashed(void *cookie, const void *crashlog, size_t size)
@@ -159,6 +177,7 @@ static void pvr_apple_t8015_crashed(void *cookie, const void *crashlog, size_t s
 static const struct apple_rtkit_ops pvr_apple_t8015_rtkit_ops = {
 	.crashed = pvr_apple_t8015_crashed,
 	.recv_message = pvr_apple_t8015_recv_message,
+	.recv_message_early = pvr_apple_t8015_recv_message_early,
 	.shmem_setup = pvr_apple_t8015_shmem_setup,
 	.shmem_destroy = pvr_apple_t8015_shmem_destroy,
 };
@@ -265,7 +284,10 @@ static int pvr_apple_t8015_reset(struct pvr_apple *apple)
 	err = reset_control_assert(t->reset);
 	if (err)
 		return err;
-	usleep_range(2000, 3000);
+	if (apple->fw_ready)
+		msleep(40);
+	else
+		usleep_range(2000, 3000);
 	return reset_control_deassert(t->reset);
 }
 
@@ -275,18 +297,18 @@ static int pvr_apple_t8015_boot(struct pvr_apple *apple)
 	struct device *dev = apple_dev(apple);
 	int err;
 
+	writel(readl(apple->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
+	err = pvr_apple_t8015_reset(apple);
+	if (err) {
+		dev_err(dev, "GFX reset failed: %d\n", err);
+		return err;
+	}
 	/* The mailbox first: the firmware talks as soon as it runs */
 	if (t->rtk_idle) {
 		err = apple_rtkit_reinit(t->rtk);
 		if (err)
 			return err;
 		t->rtk_idle = false;
-	}
-	writel(readl(apple->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
-	err = pvr_apple_t8015_reset(apple);
-	if (err) {
-		dev_err(dev, "GFX reset failed: %d\n", err);
-		return err;
 	}
 	pvr_apple_t8015_set_window(apple);
 	writel(readl(apple->fender + FENDER_RUN) | FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
@@ -323,6 +345,9 @@ static int pvr_apple_t8015_start(struct pvr_apple *apple)
 	u32 ready;
 	int err;
 
+	t->fl_root = 0;
+	t->fl_head = 0;
+	t->fl_tail = 0;
 	memset(t->win + init, 0, PVR_APPLE_G10P_WINDOW_ALLOC - init);
 	memset(apple->heap, 0, PVR_APPLE_G10P_HEAP_SIZE);
 	pvr_apple_g10p_build(t->win, t->win_dma, apple->heap, t->heap_dma, apple->vm_root);
@@ -349,6 +374,17 @@ static int pvr_apple_t8015_start(struct pvr_apple *apple)
 	return 0;
 }
 
+static void pvr_apple_t8015_idle(struct pvr_apple *apple)
+{
+	struct pvr_apple_t8015 *t = apple->chip_data;
+
+	/* its mailbox would keep the GPU's power domain on */
+	if (READ_ONCE(apple->stopping))
+		t->rtk_idle = true;
+	else
+		t->rtk_idle = !apple_rtkit_mbox_stop(t->rtk);
+}
+
 /*
  * Shut the firmware down and power the GPU off through state 0. A wedged or
  * crashed firmware may not answer: go on regardless; the next boot resets
@@ -365,17 +401,8 @@ static void pvr_apple_t8015_stop(struct pvr_apple *apple, bool recover)
 		apple_rtkit_reinit(t->rtk);
 	writel(readl(apple->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE,
 	       apple->fender + FENDER_RUN);
-}
-
-static void pvr_apple_t8015_idle(struct pvr_apple *apple)
-{
-	struct pvr_apple_t8015 *t = apple->chip_data;
-
-	/* its mailbox would keep the GPU's power domain on */
-	if (READ_ONCE(apple->stopping))
-		t->rtk_idle = true;
-	else
-		t->rtk_idle = !apple_rtkit_mbox_stop(t->rtk);
+	if (recover)
+		pvr_apple_t8015_idle(apple);
 }
 
 static void pvr_apple_t8015_restore_image(struct pvr_apple *apple)
@@ -430,6 +457,24 @@ static void pvr_apple_t8015_write_compute(struct pvr_apple *apple, u32 seq, u64 
 	pvr_apple_g10p_write_compute_job(apple->heap, seq, stream, ctx_state);
 }
 
+/*
+ * Decode G10P tile_mode (RGX 0x10008): width 32=0x2000/16=0x1000, height
+ * 32=0x8000/16=0x4000. Recompute TE/ISP macrotile registers when userspace
+ * selects a tile size other than the 32x32 default precomputed in HWRT.
+ */
+static bool pvr_apple_t8015_tile_regs(const struct pvr_hwrt_dataset *set, u64 tile_mode,
+				      struct pvr_hwrt_tile_regs *out)
+{
+	u32 tw = (tile_mode & 0x2000ull) ? 32 : ((tile_mode & 0x1000ull) ? 16 : 32);
+	u32 th = (tile_mode & 0x8000ull) ? 32 : ((tile_mode & 0x4000ull) ? 16 : 32);
+
+	if (tw == 32 && th == 32)
+		return false;
+
+	return !pvr_hwrt_compute_tile_regs(set->pvr_dev, set->width, set->height,
+					   set->samples, tw, th, out);
+}
+
 /* StartTA's register blocks from the Rogue geometry command, HWRT dataset and G10P extension */
 static void pvr_apple_t8015_prepare_geom(void *hw, struct pvr_job *job)
 {
@@ -441,6 +486,7 @@ static void pvr_apple_t8015_prepare_geom(void *hw, struct pvr_job *job)
 	const struct pvr_hwrt_dataset *set = hwrt->hwrt_dataset;
 	const struct rogue_fwif_hwrtdata_common *common = &set->common;
 	struct pvr_free_list *fl = set->free_lists[0];
+	struct pvr_hwrt_tile_regs tile_regs;
 	u64 offset;
 
 	memset(ta, 0, sizeof(*ta));
@@ -448,10 +494,17 @@ static void pvr_apple_t8015_prepare_geom(void *hw, struct pvr_job *job)
 	ta->regs32[1] = g10p->r_10130;
 	ta->regs32[2] = cmd->cmd.regs.ppp_ctrl;
 	ta->regs32[3] = common->screen_pixel_max;
-	ta->regs32[4] = common->te_screen;
-	ta->regs32[5] = common->te_mtile1;
-	ta->regs32[6] = common->te_mtile2;
-	ta->regs32[7] = common->mtile_stride;
+	if (pvr_apple_t8015_tile_regs(set, g10p->tile_mode, &tile_regs)) {
+		ta->regs32[4] = tile_regs.te_screen;
+		ta->regs32[5] = tile_regs.te_mtile1;
+		ta->regs32[6] = tile_regs.te_mtile2;
+		ta->regs32[7] = tile_regs.mtile_stride;
+	} else {
+		ta->regs32[4] = common->te_screen;
+		ta->regs32[5] = common->te_mtile1;
+		ta->regs32[6] = common->te_mtile2;
+		ta->regs32[7] = common->mtile_stride;
+	}
 
 	ta->regs64[0] = g10p->r64_0;
 	ta->regs64[1] = g10p->wclamp;
@@ -486,12 +539,16 @@ static void pvr_apple_t8015_prepare_frag(void *hw, struct pvr_job *job)
 	const struct rogue_fwif_frag_regs *regs = &cmd->cmd.regs;
 	const struct pvr_apple_g10p_frag_regs *g10p = &cmd->g10p;
 	struct pvr_hwrt_data *hwrt = job->hwrt;
+	const struct pvr_hwrt_dataset *set = hwrt->hwrt_dataset;
+	struct pvr_hwrt_tile_regs tile_regs;
 
 	memset(frag, 0, sizeof(*frag));
 	frag->regs32[0] = g10p->eot[0];
 	frag->regs32[1] = g10p->eot[1];
 	memcpy(&frag->regs32[2], g10p->line, sizeof(g10p->line));
-	frag->regs32[8] = hwrt->hwrt_dataset->common.isp_mtile_size;
+	frag->regs32[8] = pvr_apple_t8015_tile_regs(set, g10p->tile_mode, &tile_regs)
+				  ? tile_regs.isp_mtile_size
+				  : set->common.isp_mtile_size;
 	frag->regs32[9] = g10p->tib;
 	frag->regs32[10] = regs->isp_bgobjdepth;
 	frag->regs32[11] = regs->isp_bgobjvals;
@@ -516,18 +573,90 @@ static void pvr_apple_t8015_prepare_frag(void *hw, struct pvr_job *job)
 	memcpy(frag->units, g10p->units, sizeof(frag->units));
 }
 
+static bool g10p_joint;
+module_param(g10p_joint, bool, 0444);
+MODULE_PARM_DESC(g10p_joint,
+		 "A11: submit a fragment job right after its geometry job, the firmware holds the 3D until the TA is done; set at module load (default 0)");
+
+static bool g10p_scenes;
+module_param(g10p_scenes, bool, 0444);
+MODULE_PARM_DESC(g10p_scenes,
+		 "A11: alternate two TA/PM scene slots sharing a per-VM free list; requires g10p_joint=1 (default 0)");
+
+static bool pvr_apple_t8015_joint(struct pvr_apple *apple)
+{
+	return READ_ONCE(g10p_joint);
+}
+
+static bool pvr_apple_t8015_two_scenes(void)
+{
+	return READ_ONCE(g10p_joint) && READ_ONCE(g10p_scenes);
+}
+
+static unsigned int pvr_apple_t8015_vm_scenes(struct pvr_apple *apple,
+					      struct pvr_vm_context *vm_ctx)
+{
+	return pvr_apple_t8015_two_scenes() ? 2 : 1;
+}
+
 static void pvr_apple_t8015_write_geom(struct pvr_apple *apple, u32 seq, const void *hw)
 {
-	const union pvr_apple_t8015_render_job *render = hw;
+	struct pvr_apple_t8015 *t = apple->chip_data;
+	struct pvr_apple_g10p_ta_job ta = ((const union pvr_apple_t8015_render_job *)hw)->ta;
+	bool two = pvr_apple_t8015_two_scenes();
 
-	pvr_apple_g10p_write_ta_job(apple->heap, seq, &render->ta);
+	ta.joint = READ_ONCE(g10p_joint);
+	ta.scene = two ? ((seq - 1) & 1u) : 0;
+	if (two) {
+		if (!t->fl_root || t->fl_root != apple->vm_root) {
+			t->fl_epoch = (t->fl_epoch % 126u) + 1u;
+			t->fl_root = apple->vm_root;
+		}
+		ta.fl_id = t->fl_epoch;
+		ta.shared_fl = true;
+		t->fl_id_fifo[t->fl_head++ & 3u] = ta.fl_id;
+	}
+	pvr_apple_g10p_write_ta_job(apple->heap, seq, &ta);
 }
 
 static void pvr_apple_t8015_write_frag(struct pvr_apple *apple, u32 seq, const void *hw)
 {
-	const union pvr_apple_t8015_render_job *render = hw;
+	struct pvr_apple_t8015 *t = apple->chip_data;
+	struct pvr_apple_g10p_3d_job frag = ((const union pvr_apple_t8015_render_job *)hw)->frag;
+	bool two = pvr_apple_t8015_two_scenes();
 
-	pvr_apple_g10p_write_3d_job(apple->heap, seq, &render->frag);
+	frag.joint = READ_ONCE(g10p_joint);
+	frag.wait_ta_seq = seq;
+	frag.scene = two ? ((seq - 1) & 1u) : 0;
+	if (two) {
+		frag.fl_id = t->fl_id_fifo[t->fl_tail++ & 3u];
+		frag.shared_fl = true;
+	}
+	pvr_apple_g10p_write_3d_job(apple->heap, seq, &frag);
+}
+
+/*
+ * In joint mode, FinalizeTA/3D stamps carry the monotonic DAG token
+ * ((seq << 8) | (seq & 0xff)), so shift right by 8 to recover the plain
+ * sequence number, and cap fragment completion at its retirement watermark.
+ */
+static u32 pvr_apple_t8015_engine_done(struct pvr_apple *apple, enum pvr_apple_engine engine)
+{
+	u32 raw = heap_read32(apple, apple->layout.stamp[engine]);
+	bool joint = READ_ONCE(g10p_joint);
+	u32 done = (joint && engine != APPLE_ENGINE_COMPUTE) ? (raw >> 8) : raw;
+
+	if (engine == APPLE_ENGINE_FRAG) {
+		u32 seq = READ_ONCE(apple->frag_seq), mark, retired;
+
+		/* Order frag_seq read before firmware's retirement watermark */
+		rmb();
+		mark = heap_read32(apple, apple->layout.frag_retired);
+		retired = seq - (u8)(seq - mark);
+		if ((s32)(retired - done) < 0)
+			done = retired;
+	}
+	return done;
 }
 
 /*
@@ -535,11 +664,23 @@ static void pvr_apple_t8015_write_frag(struct pvr_apple *apple, u32 seq, const v
  * it. A faulting job does not finish; the firmware records the fault in
  * memory (pvr_apple_t8015_fault_recorded()) and posts an event of type 4.
  */
+static bool pvr_apple_t8015_rgx_up(struct pvr_apple *apple);
+
 static void pvr_apple_t8015_report_fault(struct pvr_apple *apple)
 {
-	u64 v = pvr_cr_read64(apple->pvr_dev, G10P_RGX_MMU_FAULT);
-	u32 status = pvr_cr_read32(apple->pvr_dev, G10P_RGX_FAULT_STATUS);
 	u32 rec = pvr_apple_g10p_fault_record();
+	u64 v;
+	u32 status;
+
+	guard(mutex)(&apple->perf_lock);
+	if (!pvr_apple_t8015_rgx_up(apple)) {
+		dev_warn(apple_dev(apple),
+			 "GPU MMU fault skipped: RGX powered down (firmware record %u class %u)\n",
+			 heap_read32(apple, rec), heap_read32(apple, rec + 4));
+		return;
+	}
+	v = pvr_cr_read64(apple->pvr_dev, G10P_RGX_MMU_FAULT);
+	status = pvr_cr_read32(apple->pvr_dev, G10P_RGX_FAULT_STATUS);
 
 	if (!(v & 1)) {
 		dev_warn(apple_dev(apple),
@@ -566,15 +707,21 @@ static bool pvr_apple_t8015_fault_recorded(struct pvr_apple *apple)
 	return heap_read32(apple, pvr_apple_g10p_fault_record()) != 0;
 }
 
-/* Fender in a running perf state, no transition: RGX may be accessed */
+/* Fender in a running perf state, after any DVFS/power transition: RGX may be accessed */
 static bool pvr_apple_t8015_rgx_up(struct pvr_apple *apple)
 {
-	u32 ctrl = readl(apple->fender + FENDER_CTRL);
-	u32 power = readl(apple->fender + FENDER_POWER_STATE);
-	u32 state = power & 0xf;
+	u32 ctrl, power, state;
 
-	return !(ctrl & BIT(29)) && !(power & FENDER_POWER_REQUEST) && state &&
-	       state <= FENDER_PERF_STATE_MAX;
+	if (readl_poll_timeout_atomic(apple->fender + FENDER_POWER_STATE, power,
+				      !(power & FENDER_POWER_REQUEST), 10, 5000))
+		return false;
+
+	ctrl = readl(apple->fender + FENDER_CTRL);
+	if (ctrl & BIT(29))
+		return false;
+
+	state = power & 0xf;
+	return state && state <= apple->perf_state_max;
 }
 
 /*
@@ -590,6 +737,7 @@ static void pvr_apple_t8015_switch_vm(struct pvr_apple *apple, dma_addr_t root)
 
 	pvr_apple_g10p_set_root(apple->heap, root);
 	wmb();
+	guard(mutex)(&apple->perf_lock);
 	if (!pvr_apple_t8015_rgx_up(apple))
 		return;
 	pvr_cr_write32(pvr_dev, G10P_RGX_MMU_CONTEXT, 0);
@@ -624,12 +772,16 @@ static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
 	u64 status;
 	int err;
 
-	if (!pvr_apple_t8015_rgx_up(apple))
+	mutex_lock(&apple->perf_lock);
+	if (!pvr_apple_t8015_rgx_up(apple)) {
+		mutex_unlock(&apple->perf_lock);
 		return -EAGAIN;
+	}
 	pvr_cr_write32(pvr_dev, G10P_RGX_CACHE_CMD, G10P_CACHE_WRITE_OUT);
 	udelay(10);
 	err = read_poll_timeout(pvr_cr_read64, status, status & 1, 10, 10000, false, pvr_dev,
 				G10P_RGX_CACHE_STATUS);
+	mutex_unlock(&apple->perf_lock);
 	delay_us = min(READ_ONCE(apple_writeout_us), 100000u);
 	if (delay_us)
 		fsleep(delay_us);
@@ -639,6 +791,7 @@ static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
 const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.fw_name = "apple/gfx-t8015.bin",
 	.perf_state_max = FENDER_PERF_STATE_MAX,
+	.scenes = 2,
 	.compute_slots = PVR_APPLE_G10P_JOB_SLOTS,
 	.render_job_size = sizeof(union pvr_apple_t8015_render_job),
 	.geom_stream = &pvr_apple_g10p_cmd_geom_stream,
@@ -647,6 +800,9 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.geom_ext_mask = PVR_STREAM_EXTHDR_GEOM_G10P_REGS,
 	.frag_ext_type = PVR_STREAM_EXTHDR_TYPE_FRAG_G10P,
 	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_G10P_REGS,
+	.fw_events = true,
+	.gate_off_ms = 40,
+	.irq_poll_us = 1000,
 	.read_gpu_id = pvr_apple_t8015_read_gpu_id,
 	.init = pvr_apple_t8015_init,
 	.boot = pvr_apple_t8015_boot,
@@ -655,6 +811,9 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.idle = pvr_apple_t8015_idle,
 	.restore_image = pvr_apple_t8015_restore_image,
 	.kick = pvr_apple_t8015_kick,
+	.joint = pvr_apple_t8015_joint,
+	.vm_scenes = pvr_apple_t8015_vm_scenes,
+	.engine_done = pvr_apple_t8015_engine_done,
 	.write_compute = pvr_apple_t8015_write_compute,
 	.prepare_geom = pvr_apple_t8015_prepare_geom,
 	.prepare_frag = pvr_apple_t8015_prepare_frag,
