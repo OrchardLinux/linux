@@ -207,6 +207,19 @@ int apple_spuapp_amp_state(struct apple_spuapp *sp, const char *amp, u8 state)
 }
 EXPORT_SYMBOL_GPL(apple_spuapp_amp_state);
 
+/* The AOP uses the amplifiers' bus for their configuration and state changes. */
+void apple_spuapp_i2c_lock(struct apple_spuapp *sp)
+{
+	mutex_lock(&sp->amp_lock);
+}
+EXPORT_SYMBOL_GPL(apple_spuapp_i2c_lock);
+
+void apple_spuapp_i2c_unlock(struct apple_spuapp *sp)
+{
+	mutex_unlock(&sp->amp_lock);
+}
+EXPORT_SYMBOL_GPL(apple_spuapp_i2c_unlock);
+
 static void spuapp_put(void *data)
 {
 	put_device(data);
