@@ -53,6 +53,20 @@ properties:
       as released. Lower than adi,press-threshold.
     $ref: /schemas/types.yaml#/definitions/uint32
 
+  adi,invert-polarity:
+    description:
+      Set if pressing the button decreases capacitance on the CIN electrodes.
+      Measures each stage on the negative single-ended CDC input (SE=10) so a
+      press still reads as a positive rise.
+    type: boolean
+
+  adi,hold-release-drop:
+    description:
+      Rapid drop in converter counts over ~360 ms that releases a button held
+      for at least 400 ms, allowing clean release when finger thermal drift
+      shifts the resting baseline above adi,release-threshold.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
   linux,code:
     default: 172 # KEY_HOMEPAGE
 
