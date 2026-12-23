@@ -76,9 +76,9 @@ config APPLE_OSCAR
 	help
 	  Say yes here for the accelerometer, gyroscope and compass of the
 	  Apple A7 iPads, the iPad Air 2, the iPad mini 4 and the iPhone 6
-	  and 6 Plus, which sit behind the M7 or M8 motion coprocessor on a
-	  UART. The driver powers the coprocessor, uploads its firmware and
-	  reads the sensors.
+	  and 6 Plus, and the barometer of the last four, which sit behind
+	  the M7 or M8 motion coprocessor on a UART. The driver powers the
+	  coprocessor, uploads its firmware and reads the sensors.
 
 	  To compile this driver as a module, choose M here: the module will be
 	  called apple-oscar.

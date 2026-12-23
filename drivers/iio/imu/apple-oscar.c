@@ -31,13 +31,21 @@
  * with the command's sequence number and a payload of u32 status plus data.
  * 0xba reports a packet the M7 could not read, echoing what it received.
  * Reports: 0xc0 ready, 0xd0 log text, 0xc1 gyroscope, 0xc2 accelerometer,
- * 0xc3 compass. A sensor report holds 32-byte records: u8 kind, u8 length,
- * u64 time (us), u16 sequence, u32 subtype, s32 x, y, z as 16.16 fixed
- * point (g, degrees per second, microtesla), s32 temperature (16.16 degrees
- * Celsius, 0x7fffffff when absent). Units are inferred from the J71's
- * data: 1 g at rest, a 0.07 degree/s step (L3GD20H-class gyroscope at
- * 2000 degrees/s) and a 25-30 C temperature word. Property 0 is the report interval in
- * microseconds (0 stops the sensor), property 0x16 the batch interval.
+ * 0xc3 compass, 0xc7 pressure. A sensor report holds 32-byte records: u8
+ * kind, u8 length, u64 time (us), u16 sequence, u32 subtype, s32 x, y, z as
+ * 16.16 fixed point (g, degrees per second, microtesla), s32 temperature
+ * (16.16 degrees Celsius, 0x7fffffff when absent). Units are inferred from
+ * the J71's data: 1 g at rest, a 0.07 degree/s step (L3GD20H-class gyroscope
+ * at 2000 degrees/s) and a 25-30 C temperature word. Property 0 is the report
+ * interval in microseconds (0 stops the sensor), property 0x16 the batch
+ * interval.
+ *
+ * The M8's barometer is its device 4. Its firmware reads the chip (a BMP280,
+ * or on the iPhone 6 and 6 Plus an "APS225" instead), converts the reading
+ * itself and sends 20-byte records: u8 kind, u8 length, u64 time, u16
+ * sequence, s32 pressure (16.16 kPa), s32 temperature (16.16 degrees
+ * Celsius). iOS also sends it the factory offset (syscfg SPPO), which this
+ * driver does not have: the BMP280 then reports without it.
  *
  * Each sensor is an IIO device with a buffer that the driver fills with
  * every record, as it arrives; a record's timestamp is the arrival time of
@@ -86,18 +94,21 @@
 #define OSCAR_REP_GYRO		0xc1
 #define OSCAR_REP_ACCEL		0xc2
 #define OSCAR_REP_COMPASS	0xc3
+#define OSCAR_REP_PRESSURE	0xc7
 #define OSCAR_REP_LOG		0xd0
 
 #define OSCAR_DEV_GYRO		0
 #define OSCAR_DEV_ACCEL		1
 #define OSCAR_DEV_COMPASS	2
 #define OSCAR_DEV_SYSTEM	3
+#define OSCAR_DEV_PRESSURE	4
 
 #define OSCAR_PROP_INTERVAL	0x00
 #define OSCAR_PROP_BUILD	0x14
 #define OSCAR_PROP_BATCH	0x16
 
 #define OSCAR_REC_LEN		32
+#define OSCAR_PRESSURE_REC_LEN	20
 #define OSCAR_TEMP_NONE		0x7fffffff
 
 #define OSCAR_IDLE_MS		3000
@@ -112,6 +123,7 @@ struct oscar_variant {
 	u8 rom_sync;			/* byte the boot ROM trims its clock on, or 0 */
 	bool batch_is_report;		/* the batch interval is the report interval */
 	bool no_32k;			/* no 32 kHz clock: its firmware needs the patch */
+	bool pressure;			/* has a barometer */
 	u32 fw_base;			/* where its firmware runs */
 	u8 fw_crc_at;			/* where the firmware header keeps the image's CRC */
 };
@@ -127,6 +139,7 @@ enum oscar_kind {
 	OSCAR_ACCEL,
 	OSCAR_GYRO,
 	OSCAR_MAGN,
+	OSCAR_PRESSURE,		/* last: not on every coprocessor */
 	OSCAR_NUM_SENSORS,
 };
 
@@ -143,6 +156,7 @@ struct oscar_sensor {
 	struct mutex lock;		/* streaming state */
 	u8 dev;
 	u8 report;
+	u8 rec_len;
 	u32 interval_us;
 	bool streaming;
 	bool buffered;			/* buffer on: stream until it goes off */
@@ -191,6 +205,7 @@ struct oscar {
 	struct delayed_work idle_work;
 	bool registered;
 
+	unsigned int nsensors;
 	struct oscar_sensor sensor[OSCAR_NUM_SENSORS];
 };
 
@@ -213,12 +228,12 @@ static u16 oscar_checksum(const u8 *buf, size_t len)
  * of a packet is stamped with the time the packet arrived and the older ones
  * that much earlier as the coprocessor's clock says.
  */
-static u64 oscar_newest_time(const u8 *p, size_t len)
+static u64 oscar_newest_time(const u8 *p, size_t len, size_t rec_len)
 {
 	u64 t, newest = 0;
 	size_t off;
 
-	for (off = 0; off + OSCAR_REC_LEN <= len; ) {
+	for (off = 0; off + rec_len <= len; ) {
 		const u8 *r = p + off;
 
 		if (r[0] <= 1) {
@@ -236,19 +251,24 @@ static u64 oscar_newest_time(const u8 *p, size_t len)
 static void oscar_sensor_report(struct oscar *o, struct oscar_sensor *s, const u8 *p, size_t len)
 {
 	s64 now = iio_get_time_ns(s->indio_dev);
-	u64 newest = oscar_newest_time(p, len), t;
+	u64 newest = oscar_newest_time(p, len, s->rec_len), t;
 	size_t off;
 
-	for (off = 0; off + OSCAR_REC_LEN <= len; ) {
+	for (off = 0; off + s->rec_len <= len; ) {
 		const u8 *r = p + off;
 		u8 rec_len = r[1];
 
 		if (r[0] <= 1) {
 			t = get_unaligned_le64(r + 2);
-			s->xyz[0] = get_unaligned_le32(r + 0x10);
-			s->xyz[1] = get_unaligned_le32(r + 0x14);
-			s->xyz[2] = get_unaligned_le32(r + 0x18);
-			s->temp = get_unaligned_le32(r + 0x1c);
+			if (s->rec_len == OSCAR_PRESSURE_REC_LEN) {
+				s->xyz[0] = get_unaligned_le32(r + 0x0c);
+				s->temp = get_unaligned_le32(r + 0x10);
+			} else {
+				s->xyz[0] = get_unaligned_le32(r + 0x10);
+				s->xyz[1] = get_unaligned_le32(r + 0x14);
+				s->xyz[2] = get_unaligned_le32(r + 0x18);
+				s->temp = get_unaligned_le32(r + 0x1c);
+			}
 			s->ts = now - (s64)min(newest - t, (u64)NSEC_PER_SEC) * NSEC_PER_USEC;
 			s->fresh = true;
 			if (s->buffered && s->npending < OSCAR_PENDING) {
@@ -288,7 +308,7 @@ static void oscar_packet(struct oscar *o, const u8 *pkt, size_t len)
 		return;
 	}
 
-	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
+	for (i = 0; i < o->nsensors; i++) {
 		if (type == o->sensor[i].report) {
 			oscar_sensor_report(o, &o->sensor[i], payload, plen);
 			wake_up(&o->sample_wq);
@@ -353,7 +373,7 @@ static void oscar_push_pending(struct oscar *o)
 	unsigned long flags;
 	unsigned int i, j, n;
 
-	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
+	for (i = 0; i < o->nsensors; i++) {
 		struct oscar_sensor *s = &o->sensor[i];
 
 		spin_lock_irqsave(&o->lock, flags);
@@ -570,7 +590,7 @@ static void oscar_idle_work(struct work_struct *work)
 	bool active = false;
 	int i;
 
-	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
+	for (i = 0; i < o->nsensors; i++) {
 		struct oscar_sensor *s = &o->sensor[i];
 
 		mutex_lock(&s->lock);
@@ -682,6 +702,25 @@ static const struct iio_chan_spec oscar_magn_channels[] = {
 	IIO_CHAN_SOFT_TIMESTAMP(3),
 };
 
+static const struct iio_chan_spec oscar_pressure_channels[] = {
+	{
+		.type = IIO_PRESSURE,
+		.address = 0,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_SCALE),
+		.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),
+		.scan_index = 0,
+		.scan_type = {
+			.sign = 's',
+			.realbits = 32,
+			.storagebits = 32,
+			.endianness = IIO_CPU,
+		},
+	},
+	OSCAR_TEMP,
+	IIO_CHAN_SOFT_TIMESTAMP(1),
+};
+
 static int oscar_read_raw(struct iio_dev *indio_dev, struct iio_chan_spec const *chan,
 			  int *val, int *val2, long mask)
 {
@@ -707,6 +746,10 @@ static int oscar_read_raw(struct iio_dev *indio_dev, struct iio_chan_spec const 
 		case IIO_MAGN:		/* 1/65536 uT in gauss */
 			*val = 1;
 			*val2 = 6553600;
+			return IIO_VAL_FRACTIONAL;
+		case IIO_PRESSURE:	/* 1/65536 kPa in kPa */
+			*val = 1;
+			*val2 = 65536;
 			return IIO_VAL_FRACTIONAL;
 		case IIO_TEMP:		/* 1/65536 degree C in millidegrees */
 			*val = 1000;
@@ -804,10 +847,12 @@ static int oscar_register(struct oscar *o)
 				 ARRAY_SIZE(oscar_gyro_channels) },
 		[OSCAR_MAGN] = { "apple-oscar-magn", oscar_magn_channels,
 				 ARRAY_SIZE(oscar_magn_channels) },
+		[OSCAR_PRESSURE] = { "apple-oscar-pressure", oscar_pressure_channels,
+				     ARRAY_SIZE(oscar_pressure_channels) },
 	};
 	int i, ret;
 
-	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
+	for (i = 0; i < o->nsensors; i++) {
 		struct oscar_sensor *s = &o->sensor[i];
 		struct iio_dev *indio_dev = s->indio_dev;
 
@@ -1254,7 +1299,7 @@ static int oscar_boot(struct oscar *o, const u8 *image, size_t size)
 		dev_info(o->dev, "%s firmware %s\n", o->variant->chip, build);
 	}
 
-	for (i = 0; i < OSCAR_NUM_SENSORS; i++)
+	for (i = 0; i < o->nsensors; i++)
 		o->sensor[i].streaming = false;
 	return 0;
 
@@ -1331,12 +1376,14 @@ static void oscar_cancel_idle(void *data)
 static int oscar_probe(struct serdev_device *serdev)
 {
 	static const struct {
-		u8 dev, report;
+		u8 dev, report, rec_len;
 		u32 interval_us;
 	} sensors[OSCAR_NUM_SENSORS] = {
-		[OSCAR_ACCEL] = { OSCAR_DEV_ACCEL, OSCAR_REP_ACCEL, 20000 },
-		[OSCAR_GYRO] = { OSCAR_DEV_GYRO, OSCAR_REP_GYRO, 20000 },
-		[OSCAR_MAGN] = { OSCAR_DEV_COMPASS, OSCAR_REP_COMPASS, 50000 },
+		[OSCAR_ACCEL] = { OSCAR_DEV_ACCEL, OSCAR_REP_ACCEL, OSCAR_REC_LEN, 20000 },
+		[OSCAR_GYRO] = { OSCAR_DEV_GYRO, OSCAR_REP_GYRO, OSCAR_REC_LEN, 20000 },
+		[OSCAR_MAGN] = { OSCAR_DEV_COMPASS, OSCAR_REP_COMPASS, OSCAR_REC_LEN, 50000 },
+		[OSCAR_PRESSURE] = { OSCAR_DEV_PRESSURE, OSCAR_REP_PRESSURE,
+				     OSCAR_PRESSURE_REC_LEN, 100000 },
 	};
 	struct device *dev = &serdev->dev;
 	struct oscar *o;
@@ -1370,6 +1417,7 @@ static int oscar_probe(struct serdev_device *serdev)
 	device_property_read_string(dev, "firmware-name", &o->fw_name);
 	if (!o->fw_name)
 		return dev_err_probe(dev, -EINVAL, "no firmware-name\n");
+	o->nsensors = o->variant->pressure ? OSCAR_NUM_SENSORS : OSCAR_PRESSURE;
 
 	o->core = devm_regulator_get(dev, "core");
 	if (IS_ERR(o->core))
@@ -1390,7 +1438,7 @@ static int oscar_probe(struct serdev_device *serdev)
 	if (IS_ERR(o->reset))
 		return dev_err_probe(dev, PTR_ERR(o->reset), "reset GPIO\n");
 
-	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
+	for (i = 0; i < o->nsensors; i++) {
 		struct oscar_sensor *s = &o->sensor[i];
 		struct iio_dev *indio_dev;
 
@@ -1403,6 +1451,7 @@ static int oscar_probe(struct serdev_device *serdev)
 		s->indio_dev = indio_dev;
 		s->dev = sensors[i].dev;
 		s->report = sensors[i].report;
+		s->rec_len = sensors[i].rec_len;
 		s->interval_us = sensors[i].interval_us;
 		s->temp = OSCAR_TEMP_NONE;
 	}
@@ -1449,7 +1498,7 @@ static int oscar_suspend(struct device *dev)
 	cancel_delayed_work_sync(&o->idle_work);
 	if (o->state != OSCAR_RUN)
 		return 0;
-	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
+	for (i = 0; i < o->nsensors; i++) {
 		mutex_lock(&o->sensor[i].lock);
 		oscar_stream(&o->sensor[i], false);
 		mutex_unlock(&o->sensor[i].lock);
@@ -1465,7 +1514,7 @@ static int oscar_resume(struct device *dev)
 
 	if (o->state != OSCAR_RUN)
 		return 0;
-	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
+	for (i = 0; i < o->nsensors; i++) {
 		struct oscar_sensor *s = &o->sensor[i];
 
 		mutex_lock(&s->lock);
@@ -1495,6 +1544,7 @@ static const struct oscar_variant oscar_m8 = {
 	.rom_ready_ms = 10000,
 	.batch_is_report = true,
 	.no_32k = true,
+	.pressure = true,
 	.fw_base = 0x1ffb0000,
 	.fw_crc_at = 8,
 };
@@ -1518,7 +1568,7 @@ static struct serdev_device_driver oscar_driver = {
 };
 module_serdev_device_driver(oscar_driver);
 
-MODULE_DESCRIPTION("Apple M7/M8 motion coprocessor (accelerometer, gyroscope, compass)");
+MODULE_DESCRIPTION("Apple M7/M8 motion coprocessor (accelerometer, gyroscope, compass, barometer)");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_FIRMWARE("apple/s5l8960x-oscar.bin");
 MODULE_FIRMWARE("apple/t7001-oscar.bin");
