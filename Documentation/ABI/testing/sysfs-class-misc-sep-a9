@@ -25,3 +25,24 @@ Contact:	https://github.com/OrchardLinux/linux
 Description:
 		Read-only. Total count of legacy T7000 ART SAVE capture or
 		reply faults since boot.
+
+What:		/sys/class/misc/sep-a9/xart_mode
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-only. The anti-replay store that this boot serves to
+		sepOS: "off" for none, "no-ios" after SEP_A9_SET_NO_IOS (a
+		store that Linux owns), "shared-ro" or "shared-rw" after
+		SEP_A9_XART_SHARED_SELECT (the store of the installed iOS,
+		read-only or also written). "shared-rw" becomes "shared-ro"
+		for the rest of the boot when a write to the store fails.
+
+What:		/sys/class/misc/sep-a9/xart_save_refused
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-only. Prints "1" once sepOS was told that a record was
+		not saved in the store of iOS, "0" otherwise. From then on
+		every request to a service of sepOS fails with EPERM until
+		the next boot. Mirrors SEP_A9_ST_XART_SAVE_REFUSED in
+		SEP_A9_GET_STATUS.

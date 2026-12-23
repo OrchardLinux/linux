@@ -8190,6 +8190,47 @@ static ssize_t xart_no_ios_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(xart_no_ios);
 
+static ssize_t xart_mode_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	const char *mode = "off";
+	struct sep_a9 *sep;
+
+	down_read(&sep_ctrl_rwsem);
+	sep = sep_ctrl_sep;
+	if (sep) {
+		mutex_lock(&sep->lock);
+		if (sep->gl_mode == SEP_GL_RW && !sep->gl_demoted)
+			mode = "shared-rw";
+		else if (sep->gl_mode != SEP_GL_OFF)
+			mode = "shared-ro";
+		else if (sep->xart_no_ios)
+			mode = "no-ios";
+		mutex_unlock(&sep->lock);
+	}
+	up_read(&sep_ctrl_rwsem);
+	return sysfs_emit(buf, "%s\n", mode);
+}
+static DEVICE_ATTR_RO(xart_mode);
+
+static ssize_t xart_save_refused_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct sep_a9 *sep;
+	unsigned int val = 0;
+
+	down_read(&sep_ctrl_rwsem);
+	sep = sep_ctrl_sep;
+	if (sep) {
+		mutex_lock(&sep->lock);
+		val = sep->gl_save_refused ? 1U : 0U;
+		mutex_unlock(&sep->lock);
+	}
+	up_read(&sep_ctrl_rwsem);
+	return sysfs_emit(buf, "%u\n", val);
+}
+static DEVICE_ATTR_RO(xart_save_refused);
+
 static ssize_t save_count_show(struct device *dev,
 			       struct device_attribute *attr, char *buf)
 {
@@ -8229,6 +8270,8 @@ static DEVICE_ATTR_RO(save_faults);
 static struct attribute *sep_ctrl_attrs[] = {
 	&dev_attr_running.attr,
 	&dev_attr_xart_no_ios.attr,
+	&dev_attr_xart_mode.attr,
+	&dev_attr_xart_save_refused.attr,
 	&dev_attr_save_count.attr,
 	&dev_attr_save_faults.attr,
 	NULL,
