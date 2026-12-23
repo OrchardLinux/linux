@@ -621,7 +621,7 @@ copy_out:
 static int
 pvr_dev_query_caps_get(struct drm_pvr_ioctl_dev_query_args *args)
 {
-	struct drm_pvr_dev_query_caps caps = {};
+	struct drm_pvr_dev_query_caps caps = { .caps = DRM_PVR_CAP_JOB_BOS };
 	int err;
 
 	if (!args->pointer) {
@@ -1039,7 +1039,8 @@ pvr_ioctl_destroy_vm_context(struct drm_device *drm_dev, void *raw_args,
  *
  * Return:
  *  * 0 on success,
- *  * -%EINVAL if &drm_pvr_ioctl_vm_op_map_args.flags is not zero,
+ *  * -%EINVAL if &drm_pvr_ioctl_vm_op_map_args.flags has a flag outside
+ *    %DRM_PVR_VM_MAP_FLAGS_MASK,
  *  * -%EINVAL if the bounds specified by &drm_pvr_ioctl_vm_op_map_args.offset
  *    and &drm_pvr_ioctl_vm_op_map_args.size are not valid or do not fall
  *    within the buffer object specified by
@@ -1076,7 +1077,7 @@ pvr_ioctl_vm_map(struct drm_device *drm_dev, void *raw_args,
 		goto err_drm_dev_exit;
 	}
 
-	if (args->flags != 0 ||
+	if ((args->flags & ~DRM_PVR_VM_MAP_FLAGS_MASK) ||
 	    check_add_overflow(args->offset, args->size, &offset_plus_size) ||
 	    !pvr_find_heap_containing(pvr_dev, args->device_addr, args->size)) {
 		err = -EINVAL;
@@ -1107,8 +1108,12 @@ pvr_ioctl_vm_map(struct drm_device *drm_dev, void *raw_args,
 		goto err_put_pvr_object;
 	}
 
-	err = pvr_vm_map(vm_ctx, pvr_obj, args->offset,
-			 args->device_addr, args->size);
+	if (args->flags & DRM_PVR_VM_MAP_LISTED)
+		err = pvr_vm_map_listed(vm_ctx, pvr_obj, args->offset,
+					args->device_addr, args->size);
+	else
+		err = pvr_vm_map(vm_ctx, pvr_obj, args->offset,
+				 args->device_addr, args->size);
 	if (err)
 		goto err_put_pvr_object;
 

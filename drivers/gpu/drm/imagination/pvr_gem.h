@@ -131,7 +131,7 @@ struct pvr_gem_range {
 };
 
 /**
- * struct pvr_idle - How long a VM context has gone unused
+ * struct pvr_idle - How long a VM context or a buffer object has gone unused
  *
  * Eviction waits for the fences of the owner's reservation and then for a
  * quiet time after the last of them (pvr_idle_quiet()).
@@ -185,6 +185,12 @@ struct pvr_gem_object {
 
 	/** @evicted_bytes: Bytes added to &pvr_device.gem_reclaim.evicted_bytes at eviction. */
 	u64 evicted_bytes;
+
+	/**
+	 * @idle: Use by the jobs that named this object (&drm_pvr_job.bos).
+	 * Protected by the reservation.
+	 */
+	struct pvr_idle idle;
 };
 
 static_assert(offsetof(struct pvr_gem_object, base) == 0,

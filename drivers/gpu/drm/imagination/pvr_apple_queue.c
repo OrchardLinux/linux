@@ -17,6 +17,7 @@
 #include "pvr_power.h"
 #include "pvr_queue.h"
 #include "pvr_rogue_fwif_client.h"
+#include "pvr_vm.h"
 
 #include <drm/drm_print.h>
 #include <drm/gpu_scheduler.h>
@@ -61,8 +62,10 @@ static struct dma_fence *pvr_apple_run_job(struct drm_sched_job *sched_job)
 		pvr_power_put(job->pvr_dev);
 	else
 		pvr_apple_fence_bind(job->pvr_dev, fence, sched_job->sched);
-	if (!IS_ERR(fence))
+	if (!IS_ERR(fence)) {
 		pvr_apple_job_ran(job, start);
+		pvr_vm_job_ran(job->ctx->vm_ctx, job->type, job->submitted);
+	}
 	return fence;
 }
 

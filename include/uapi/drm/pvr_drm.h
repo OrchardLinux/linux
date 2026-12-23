@@ -435,6 +435,19 @@ struct drm_pvr_dev_query_static_data_areas {
 };
 
 /**
+ * DOC: Flags for &struct drm_pvr_dev_query_caps.caps
+ *
+ * .. c:macro:: DRM_PVR_CAP_JOB_BOS
+ *
+ *    A job can name the buffer objects it uses (&struct drm_pvr_job.bos), and
+ *    a mapping can be left to the jobs that name its buffer object
+ *    (%DRM_PVR_VM_MAP_LISTED).
+ *
+ * Bits 0 and 1 are reserved.
+ */
+#define DRM_PVR_CAP_JOB_BOS _BITULL(2)
+
+/**
  * struct drm_pvr_dev_query_caps - Container used to fetch what this driver
  * supports beyond its first interface.
  *
@@ -658,6 +671,20 @@ struct drm_pvr_ioctl_destroy_vm_context_args {
  */
 
 /**
+ * DOC: Flags for VM_MAP ioctl.
+ *
+ * .. c:macro:: DRM_PVR_VM_MAP_LISTED
+ *
+ *    Every job that uses the mapping names its buffer object in
+ *    &struct drm_pvr_job.bos. The kernel may take the buffer object's pages
+ *    away while no such job is pending, and brings them back when one is
+ *    submitted. Without this flag a mapping is in place for every job of its
+ *    VM context. Needs %DRM_PVR_CAP_JOB_BOS.
+ */
+#define DRM_PVR_VM_MAP_LISTED _BITUL(0)
+#define DRM_PVR_VM_MAP_FLAGS_MASK DRM_PVR_VM_MAP_LISTED
+
+/**
  * struct drm_pvr_ioctl_vm_map_args - Arguments for %DRM_IOCTL_PVR_VM_MAP.
  */
 struct drm_pvr_ioctl_vm_map_args {
@@ -667,7 +694,7 @@ struct drm_pvr_ioctl_vm_map_args {
 	 */
 	__u32 vm_context_handle;
 
-	/** @flags: [IN] Flags which affect this mapping. Currently always 0. */
+	/** @flags: [IN] Flags which affect this mapping. See ``DRM_PVR_VM_MAP_*``. */
 	__u32 flags;
 
 	/**
@@ -1241,6 +1268,9 @@ struct drm_pvr_hwrt_data_ref {
 	__u32 data_index;
 };
 
+/* The most buffer objects a job can name (&struct drm_pvr_job.bos). */
+#define DRM_PVR_JOB_MAX_BOS 65536
+
 /**
  * struct drm_pvr_job - Job arguments passed to the %DRM_IOCTL_PVR_SUBMIT_JOBS ioctl
  */
@@ -1292,6 +1322,14 @@ struct drm_pvr_job {
 	 * Must be zero for non-render jobs.
 	 */
 	struct drm_pvr_hwrt_data_ref hwrt;
+
+	/**
+	 * @bos: [IN] Handles of the buffer objects whose %DRM_PVR_VM_MAP_LISTED
+	 * mappings the job uses, as an array of __u32: the stride must be 4,
+	 * the count at most %DRM_PVR_JOB_MAX_BOS. A buffer object the job's VM
+	 * context does not map is ignored.
+	 */
+	struct drm_pvr_obj_array bos;
 };
 
 /**
