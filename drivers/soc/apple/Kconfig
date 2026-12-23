@@ -177,6 +177,17 @@ config APPLE_SEP_A9
 	  passed on the kernel command line so dual-boot iOS systems never
 	  touch the SEP unless opted in.
 
+	  On A9 and A10 the driver can serve sepOS the Secure Enclave storage
+	  of the installed iOS (SEP_A9_XART_SHARED_SELECT), so that Touch ID
+	  works with the passcode and the fingers of iOS. This is
+	  experimental. It was tested on one model, the iPad 5 (j71t) with
+	  iPadOS 16.7 installed, booted tethered. In the read-write mode the
+	  driver writes the records of sepOS into that storage, and a caller
+	  that also writes the two fingerprint files of iOS may delete a
+	  finger or enrol one beside those of iOS. A fault in that path can
+	  leave iOS unable to boot until an erase restore. That is why
+	  nothing of it happens until root has named the store in that ioctl.
+
 config APPLE_MESA_A9
 	# Built in only, like the SEP driver it depends on; module builds of
 	# the pair are not supported yet.
