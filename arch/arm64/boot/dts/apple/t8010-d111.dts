@@ -12,6 +12,10 @@
 / {
 	compatible = "apple,d111", "apple,t8010", "apple,arm-platform";
 	model = "Apple iPhone 7 Plus (Intel)";
+
+	aliases {
+		serial7 = &serial7;
+	};
 };
 
 &fuel_gauge {
@@ -50,8 +54,30 @@
 };
 
 &pinctrl_ap {
+	homer_uart7_pins: homer-uart7-pins {
+		pinmux = <APPLE_PINMUX(152, 1)>,
+			 <APPLE_PINMUX(153, 1)>;
+	};
+
 	wifi_clkreq: wifi-clkreq-pins {
 		pinmux = <APPLE_PINMUX(18, 1)>;
+	};
+};
+
+/* As in t8010-xmm7360.dtsi, without line 19: the position sensor's reset */
+&pmu_gpio {
+	gpio-reserved-ranges = <0 1>, <3 5>, <9 1>, <12 2>, <15 4>, <20 1>;
+};
+
+/* ADT uart7/homer: the Taptic Engine's position sensor */
+&serial7 {
+	pinctrl-0 = <&homer_uart7_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	position-sensor {
+		compatible = "apple,d111-homer";
+		reset-gpios = <&pmu_gpio 19 GPIO_ACTIVE_LOW>;
 	};
 };
 
