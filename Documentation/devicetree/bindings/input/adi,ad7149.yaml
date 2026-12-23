@@ -64,7 +64,9 @@ properties:
     description:
       Rapid drop in converter counts over ~360 ms that releases a button held
       for at least 400 ms, allowing clean release when finger thermal drift
-      shifts the resting baseline above adi,release-threshold.
+      shifts the resting baseline above adi,release-threshold. With this
+      property a press of any length also ends when the sum falls to half of
+      its peak, for a sensor that settles above its old resting value.
     $ref: /schemas/types.yaml#/definitions/uint32
 
   linux,code:
