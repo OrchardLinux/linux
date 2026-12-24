@@ -51,6 +51,15 @@ static void ave_remove(struct platform_device *pdev)
 	ave_hw_remove(ave);
 }
 
+static void ave_shutdown(struct platform_device *pdev)
+{
+	struct ave_dev *ave = platform_get_drvdata(pdev);
+
+	v4l2_m2m_suspend(ave->m2m);
+	cancel_delayed_work_sync(&ave->watchdog);
+	ave_hw_suspend(ave);
+}
+
 static int ave_suspend(struct device *dev)
 {
 	struct ave_dev *ave = dev_get_drvdata(dev);
@@ -87,6 +96,7 @@ static struct platform_driver ave_driver = {
 	},
 	.probe = ave_probe,
 	.remove = ave_remove,
+	.shutdown = ave_shutdown,
 };
 module_platform_driver(ave_driver);
 
