@@ -330,6 +330,94 @@
 			status = "disabled";
 		};
 
+		/*
+		 * ADT scaler0 ("scaler,t7001", "scaler,s5l8960x",
+		 * hardware-version 2): the M2 scaler and colour space
+		 * converter, through dart-scaler, stream 0.
+		 */
+		msr: scaler@207900000 {
+			compatible = "apple,t7001-scaler";
+			reg = <0x2 0x07900000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 143 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_msr>;
+			iommus = <&dart_msr 0>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT dart-scaler ("dart,t7001", "dart,s5l8960x"): the DART
+		 * and its SMMU, on the scaler's power state. Of its interrupts
+		 * (0x91, 0x90, 0x92), the first two are the DART's and the
+		 * SMMU's, as on the A8 and A9.
+		 */
+		dart_msr: iommu@207908000 {
+			compatible = "apple,t7000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07908000 0x0 0x4000>,
+			      <0x2 0x07904000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 145 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 144 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_msr>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT jpeg ("jpeg,t7001", "jpeg,s5l8920x", hw-type "a0102"):
+		 * single AppleAJPEGHal core (R_HWREV = 1, no RST-log SRAM so
+		 * 0x2000 MMIO window), through dart-jpeg stream 0.
+		 */
+		jpeg: jpeg@207b00000 {
+			compatible = "apple,t7001-jpeg";
+			reg = <0x2 0x07b00000 0x0 0x2000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 139 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			iommus = <&dart_jpeg 0>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT dart-jpeg ("dart,t7001", "dart,s5l8960x"): single 0x2000
+		 * DART register window with no SMMU front end, on the JPEG
+		 * core's power state. ADT lists IRQs 0x8c and 0x8d; the first
+		 * is the DART fault interrupt.
+		 */
+		dart_jpeg: iommu@207b02000 {
+			compatible = "apple,t7000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07b02000 0x0 0x2000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 140 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "okay";
+		};
+
+		/*
+		 * Imagination MSVDX ("VXD393") H.264 decoder, ADT vxd@7F00000
+		 * (vxd-version 6), with its VDEC0_Integration block at
+		 * 0x207e30000. It has its own two-level GART, so no DART.
+		 */
+		vxd: video-codec@207f00000 {
+			compatible = "apple,t7001-vxd";
+			reg = <0x2 0x07f00000 0x0 0x100000>,
+			      <0x2 0x07e30000 0x0 0x1000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 120 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_vdec>;
+		};
+
 		ans: block@208040000 {
 			compatible = "apple,t7001-ans", "apple,s5l8960x-ans";
 			reg = <0x2 0x08040000 0x0 0x1000>;
