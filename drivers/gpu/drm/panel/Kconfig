@@ -29,12 +29,12 @@ config DRM_PANEL_ANBERNIC_TD4310
 	  Vita Pro.
 
 config DRM_PANEL_APPLE_T8010_LCD
-	tristate "Apple A10 iPhone LCD (sleep control)"
+	tristate "Apple A10 and A11 iPhone LCD (sleep control)"
 	depends on OF
 	depends on ARCH_APPLE || COMPILE_TEST
 	help
-	  Puts the LCD of the A10 iPhones to sleep and wakes it up with DCS
-	  commands, on the DSI link that iBoot set up, so that the panel and
+	  Puts the LCD of the A10 and A11 iPhones to sleep and wakes it up with
+	  DCS commands, on the DSI link that iBoot set up, so that the panel and
 	  its backlight are off while the display is blanked. It also powers
 	  the DSI link and the panel down, and on wake it rebuilds the link
 	  from iBoot's settings and starts the panel again.

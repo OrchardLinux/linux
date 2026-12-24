@@ -31,8 +31,8 @@
 #define  DSI_GEN_CMD_EMPTY	BIT(0)
 #define DSI_LPCLK_CTRL		0x94
 #define DSI_PHY_RSTZ		0xa0
+#define DSI_PHY_IF_CFG		0xa4
 #define DSI_PHY_STATUS		0xb0
-#define  DSI_LANES_STOPPED	0x94
 #define DSI_PHY_TST_CTRL0	0xb4
 #define DSI_INT_MSK0		0xc4
 #define DSI_INT_MSK1		0xc8
@@ -41,28 +41,56 @@
 #define  TOP_PLL_LOCK		BIT(4)
 #define TOP_PLL_CTRL		0x34
 #define TOP_PLL_WORD		0x38
+#define TOP_PHY_TIMING		0x54
 
 /* Only these registers belong to the iBoot snapshot. */
 static const u16 core_regs[] = {
 	0x08, 0x0c, 0x10, 0x14, 0x18, 0x2c, 0x38, 0x3c, 0x48, 0x4c,
 	0x50, 0x54, 0x58, 0x5c, 0x60, 0x68, 0x80, 0x8c, 0x90, 0x98,
-	0x9c, 0xa4, 0x108, DSI_INT_MSK0, DSI_INT_MSK1,
+	0x9c, 0xa4, 0xf4, 0x108, DSI_INT_MSK0, DSI_INT_MSK1,
 };
-static const u16 top_regs[] = { 0x08, 0x0c, 0x10, TOP_PLL_CTRL, TOP_PLL_WORD };
+static const u16 top_regs[] = {
+	0x08, 0x0c, 0x10, TOP_PLL_CTRL, TOP_PLL_WORD, TOP_PHY_TIMING,
+};
+
+struct apple_lcd_cfg {
+	bool mipi_v5;
+};
+
+static const struct apple_lcd_cfg t8010_lcd_cfg = {
+	.mipi_v5 = false,
+};
+
+static const struct apple_lcd_cfg t8015_lcd_cfg = {
+	.mipi_v5 = true,
+};
 
 struct t8010_lcd {
 	struct drm_panel panel;
 	struct device *dev;
+	const struct apple_lcd_cfg *cfg;
 	void __iomem *dsi, *top;
 	struct gpio_desc *reset;
 	struct regulator *power;
 	bool power_on;
-	u32 core_cfg[0x108 / 4 + 1], top_cfg[TOP_PLL_WORD / 4 + 1];
+	u32 core_cfg[0x108 / 4 + 1], top_cfg[TOP_PHY_TIMING / 4 + 1];
 	bool snapshot_valid;
 	bool asleep, lost;
 	bool stopped;
 	ktime_t display_on_at;
 };
+
+static u32 t8010_lanes_stopped_mask(struct t8010_lcd *lcd)
+{
+	u32 nlanes = lcd->core_cfg[DSI_PHY_IF_CFG / 4] & 0x3;
+	u32 mask = nlanes ? 0x94 : 0x14;
+
+	if (nlanes > 1)
+		mask |= BIT(9);
+	if (nlanes == 3)
+		mask |= BIT(11);
+	return mask;
+}
 
 static void t8010_lcd_snapshot(struct t8010_lcd *lcd)
 {
@@ -77,10 +105,16 @@ static void t8010_lcd_snapshot(struct t8010_lcd *lcd)
 		return;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(core_regs); i++)
+	for (i = 0; i < ARRAY_SIZE(core_regs); i++) {
+		if (core_regs[i] == 0xf4 && !lcd->cfg->mipi_v5)
+			continue;
 		lcd->core_cfg[core_regs[i] / 4] = readl(lcd->dsi + core_regs[i]);
-	for (i = 0; i < ARRAY_SIZE(top_regs); i++)
+	}
+	for (i = 0; i < ARRAY_SIZE(top_regs); i++) {
+		if (top_regs[i] == TOP_PHY_TIMING && !lcd->cfg->mipi_v5)
+			continue;
 		lcd->top_cfg[top_regs[i] / 4] = readl(lcd->top + top_regs[i]);
+	}
 	lcd->snapshot_valid = true;
 }
 
@@ -125,9 +159,14 @@ static void t8010_stop_host(struct t8010_lcd *lcd)
 	writel(0, dsi + DSI_INT_MSK0);
 	writel(0, dsi + DSI_INT_MSK1);
 	writel(1, dsi + DSI_MODE_CFG);
-	writel(1, dsi + DSI_PHY_TST_CTRL0);
+	/*
+	 * On A11 (mipi-version 5), iBoot programs D-PHY calibration registers
+	 * (apply-testcode = 1); asserting PHY_TESTCLR resets them.
+	 */
+	if (!lcd->cfg->mipi_v5)
+		writel(1, dsi + DSI_PHY_TST_CTRL0);
 	writel(readl(dsi + DSI_PHY_RSTZ) & ~0xd, dsi + DSI_PHY_RSTZ);
-	udelay(1);
+	udelay(lcd->cfg->mipi_v5 ? 5 : 1);
 	writel(readl(dsi + DSI_PHY_RSTZ) & ~BIT(1), dsi + DSI_PHY_RSTZ);
 	writel(0, dsi + DSI_PWR_UP);
 }
@@ -171,9 +210,10 @@ static int t8010_start_host(struct t8010_lcd *lcd)
 		0xa4, 0x2c, 0x0c, 0x10, 0x14, 0x38, 0x3c, 0x48,
 		0x4c, 0x50, 0x54, 0x58, 0x60, 0x5c,
 	};
-	static const u16 cmd_regs[] = { 0x18, 0x90, 0x108, 0x9c, 0x98, 0x68 };
+	static const u16 cmd_regs[] = { 0x18, 0x90, 0x108, 0x9c, 0x98, 0xf4, 0x68 };
 	void __iomem *dsi = lcd->dsi, *top = lcd->top;
 	u32 f = 0x80000000 | (lcd->top_cfg[TOP_PLL_CTRL / 4] & 0x3f0);
+	u32 stop_mask = t8010_lanes_stopped_mask(lcd);
 	unsigned int i;
 	u32 val;
 	int ret;
@@ -184,15 +224,20 @@ static int t8010_start_host(struct t8010_lcd *lcd)
 	for (i = 0; i < ARRAY_SIZE(video_regs); i++)
 		t8010_restore_core(lcd, video_regs[i]);
 	writel(0, dsi + DSI_LPCLK_CTRL);
-	for (i = 0; i < ARRAY_SIZE(cmd_regs); i++)
+	for (i = 0; i < ARRAY_SIZE(cmd_regs); i++) {
+		if (cmd_regs[i] == 0xf4 && !lcd->cfg->mipi_v5)
+			continue;
 		t8010_restore_core(lcd, cmd_regs[i]);
+	}
 	writel(lcd->top_cfg[0x08 / 4], top + 0x08);
 	writel(lcd->top_cfg[0x0c / 4], top + 0x0c);
 	writel(lcd->top_cfg[0x10 / 4], top + 0x10);
 
-	writel(0, dsi + DSI_PHY_TST_CTRL0);
-	writel(0, dsi + DSI_PHY_TST_CTRL0);
-	writel(1, dsi + DSI_PHY_TST_CTRL0);
+	if (!lcd->cfg->mipi_v5) {
+		writel(0, dsi + DSI_PHY_TST_CTRL0);
+		writel(0, dsi + DSI_PHY_TST_CTRL0);
+		writel(1, dsi + DSI_PHY_TST_CTRL0);
+	}
 	writel(0x90000000, top + TOP_PLL_CTRL);
 	writel(1, dsi + DSI_PWR_UP);
 	writel(4, dsi + DSI_PHY_RSTZ);
@@ -202,6 +247,8 @@ static int t8010_start_host(struct t8010_lcd *lcd)
 	if (ret)
 		return t8010_lcd_lost(lcd, "PLL control handshake", ret);
 	writel(lcd->top_cfg[TOP_PLL_WORD / 4], top + TOP_PLL_WORD);
+	if (lcd->cfg->mipi_v5)
+		writel(lcd->top_cfg[TOP_PHY_TIMING / 4], top + TOP_PHY_TIMING);
 	udelay(2);
 	writel(f | 0x1a000000, top + TOP_PLL_CTRL);
 	udelay(1);
@@ -210,13 +257,15 @@ static int t8010_start_host(struct t8010_lcd *lcd)
 	writel(0xd, dsi + DSI_PHY_RSTZ);
 	udelay(5);
 	writel(0xf, dsi + DSI_PHY_RSTZ);
+	if (lcd->cfg->mipi_v5)
+		udelay(780);
 	ret = readl_poll_timeout(top + TOP_STATUS, val, val & TOP_PLL_LOCK, 5, 100000);
 	if (ret)
 		return t8010_lcd_lost(lcd, "PLL lock", ret);
 	t8010_restore_core(lcd, 0x80);
 	t8010_restore_core(lcd, 0x8c);
 	ret = readl_poll_timeout(dsi + DSI_PHY_STATUS, val,
-				 (val & DSI_LANES_STOPPED) == DSI_LANES_STOPPED, 5, 100000);
+				 (val & stop_mask) == stop_mask, 5, 100000);
 	if (ret)
 		return t8010_lcd_lost(lcd, "PHY lane stop state", ret);
 	t8010_restore_core(lcd, DSI_INT_MSK0);
@@ -260,6 +309,11 @@ static int t8010_lcd_prepare(struct drm_panel *panel)
 	ret = t8010_lcd_dcs(lcd, MIPI_DCS_EXIT_SLEEP_MODE);
 	if (ret)
 		return t8010_lcd_lost(lcd, "exit sleep", ret);
+	if (lcd->cfg->mipi_v5) {
+		msleep(12);
+		writel(readl(lcd->dsi + DSI_LPCLK_CTRL) | BIT(0),
+		       lcd->dsi + DSI_LPCLK_CTRL);
+	}
 	lcd->display_on_at = ktime_add_ms(ktime_get(), 100);
 	return 0;
 }
@@ -278,11 +332,15 @@ static int t8010_lcd_enable(struct drm_panel *panel)
 		msleep(100);
 		t8010_lcd_dcs(lcd, MIPI_DCS_SET_DISPLAY_ON);
 	} else {
-		writel(readl(lcd->dsi + DSI_LPCLK_CTRL) | BIT(0), lcd->dsi + DSI_LPCLK_CTRL);
+		if (!lcd->cfg->mipi_v5)
+			writel(readl(lcd->dsi + DSI_LPCLK_CTRL) | BIT(0),
+			       lcd->dsi + DSI_LPCLK_CTRL);
 		t8010_wait_until(lcd->display_on_at);
 		ret = t8010_lcd_dcs(lcd, MIPI_DCS_SET_DISPLAY_ON);
 		if (ret)
 			return t8010_lcd_lost(lcd, "display on", ret);
+		if (lcd->cfg->mipi_v5)
+			msleep(2);
 		writel(0, lcd->dsi + DSI_MODE_CFG);
 		lcd->stopped = false;
 	}
@@ -318,6 +376,9 @@ static int t8010_lcd_probe(struct platform_device *pdev)
 	if (IS_ERR(lcd))
 		return PTR_ERR(lcd);
 	lcd->dev = dev;
+	lcd->cfg = of_device_get_match_data(dev);
+	if (!lcd->cfg)
+		return -EINVAL;
 	platform_set_drvdata(pdev, lcd);
 
 	/* The DSI host is iBoot's, and shared: map it without claiming it. */
@@ -388,7 +449,8 @@ static void t8010_lcd_shutdown(struct platform_device *pdev)
 }
 
 static const struct of_device_id t8010_lcd_of_match[] = {
-	{ .compatible = "apple,t8010-lcd" },
+	{ .compatible = "apple,t8010-lcd", .data = &t8010_lcd_cfg },
+	{ .compatible = "apple,t8015-lcd", .data = &t8015_lcd_cfg },
 	{}
 };
 MODULE_DEVICE_TABLE(of, t8010_lcd_of_match);
