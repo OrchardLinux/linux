@@ -296,6 +296,14 @@ static const struct msr_variant msr_t7000 = {
 	.dma_cfg_rot = MSR_DMA_CFG_T7000_ROT,
 };
 
+static const struct msr_variant msr_t7001 = {
+	.init_c00 = MSR_INIT_C00_T7000,
+	.scale_h = MSR_SCALE_H_T7000,
+	.split_filters = true,
+	.dma_cfg = 0,
+	.dma_cfg_rot = 0,
+};
+
 static const struct msr_variant msr_s8000 = {
 	.init_c00 = MSR_INIT_C00_S8000,
 	.scale_h = MSR_SCALE_H_S8000,
@@ -2687,6 +2695,7 @@ static void msr_remove(struct platform_device *pdev)
 
 static const struct of_device_id msr_of_match[] = {
 	{ .compatible = "apple,t7000-scaler", .data = &msr_t7000 },
+	{ .compatible = "apple,t7001-scaler", .data = &msr_t7001 },
 	{ .compatible = "apple,s8000-scaler", .data = &msr_s8000 },
 	{}
 };
