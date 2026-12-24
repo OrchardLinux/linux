@@ -11,6 +11,7 @@
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/usb.h>
 #include <linux/usb/apple-usbcomplex.h>
 #include <linux/usb/gadget.h>
@@ -90,7 +91,11 @@ static bool t8020_hub_ready(struct device *dev)
 		return false;
 
 	usb_lock_device(hub);
-	usb_disable_autosuspend(hub);
+	/*
+	 * hub_probe() allows autosuspend again, so forbidding it here does not
+	 * last. This reference does, and goes away with the root hub.
+	 */
+	pm_runtime_get_sync(&hub->dev);
 	usb_unlock_device(hub);
 	usb_put_dev(hub);
 	return true;
