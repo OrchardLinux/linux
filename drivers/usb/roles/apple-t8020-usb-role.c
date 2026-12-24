@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Apple A12 Lightning port. DWC2 and the EHCI/OHCI pair share one PHY.
- * Keep device mode until userspace has released the idle gadget and
- * explicitly requested a session with a Camera Adapter.
+ * Device mode is the default. Enter host mode while a known USB accessory
+ * is attached, or when userspace asks for it.
  */
 
 #include <linux/delay.h>
@@ -22,6 +22,10 @@
 #include "apple-t8020.h"
 
 #define CAMERA_POLL_MS		65
+#define PORT_WATCH_MS		1000
+#define PORT_DEBOUNCE_MS	300
+#define PORT_ID_TRIES		5
+#define TRI_PRESENT		BIT(7)
 
 struct t8020_role {
 	struct device *dev;
@@ -32,6 +36,10 @@ struct t8020_role {
 	struct platform_device *ohci;
 	struct usb_role_switch *sw;
 	struct delayed_work poll;
+	struct delayed_work watch;
+	int plug;
+	int id_tries;
+	bool plug_done;
 	/* Serializes the switch callbacks, poll work and teardown. */
 	struct mutex lock;
 	bool detached;
@@ -184,11 +192,12 @@ static void t8020_poll(struct work_struct *work)
 	schedule_delayed_work(&port->poll, msecs_to_jiffies(CAMERA_POLL_MS));
 }
 
-static int t8020_start(struct t8020_role *port)
+static int t8020_start(struct t8020_role *port, bool automatic)
 {
 	int ret;
 
-	if (!t8020_idle(port))
+	/* A known accessory is not a computer: any gadget session is stale. */
+	if (!automatic && !t8020_idle(port))
 		return -EBUSY;
 	ret = apple_camera_route(port->cam);
 	if (ret)
@@ -243,6 +252,56 @@ fail:
 	return ret;
 }
 
+/* One attempt per plug: a session that ended needs a new plug to restart. */
+static void t8020_watch(struct work_struct *work)
+{
+	struct t8020_role *port = container_of(to_delayed_work(work), struct t8020_role, watch);
+	unsigned int next = PORT_WATCH_MS;
+	int status, ret;
+
+	guard(mutex)(&port->lock);
+	if (port->blocked || port->failed)
+		return;
+	if (port->active)
+		goto out;
+
+	status = apple_camera_status(port->cam);
+	if (status < 0)
+		goto out;
+	if (!(status & TRI_PRESENT)) {
+		port->plug = 0;
+		port->id_tries = 0;
+		port->plug_done = false;
+		goto out;
+	}
+	if (port->plug_done)
+		goto out;
+	next = PORT_DEBOUNCE_MS;
+	if (status != port->plug) {
+		port->plug = status;
+		goto out;
+	}
+
+	ret = apple_camera_detect(port->cam, status);
+	if (ret && ret != -ENODEV && ++port->id_tries < PORT_ID_TRIES)
+		goto out;
+	port->plug_done = true;
+	next = PORT_WATCH_MS;
+	if (ret) {
+		dev_info(port->dev, "plug %02x is not a known USB accessory (%d)\n", status, ret);
+		goto out;
+	}
+	ret = t8020_start(port, true);
+	dev_info(port->dev, "%s, plug %02x: host %s (%d)\n",
+		 apple_camera_name(port->cam), status,
+		 ret ? "failed" : "on", ret);
+	if (port->failed)
+		return;
+out:
+	queue_delayed_work(system_freezable_power_efficient_wq, &port->watch,
+			   msecs_to_jiffies(next));
+}
+
 static int t8020_set(struct usb_role_switch *sw, enum usb_role role)
 {
 	struct t8020_role *port = usb_role_switch_get_drvdata(sw);
@@ -254,7 +313,8 @@ static int t8020_set(struct usb_role_switch *sw, enum usb_role role)
 		return port->active || port->failed ? t8020_restore(port) : 0;
 	if (port->failed)
 		return -EIO;
-	return port->active ? 0 : t8020_start(port);
+	port->plug_done = true;
+	return port->active ? 0 : t8020_start(port, false);
 }
 
 static enum usb_role t8020_get(struct usb_role_switch *sw)
@@ -298,6 +358,7 @@ static int t8020_probe(struct platform_device *pdev)
 		return ret;
 	port->dev = dev;
 	INIT_DELAYED_WORK(&port->poll, t8020_poll);
+	INIT_DELAYED_WORK(&port->watch, t8020_watch);
 	port->phy = devm_phy_get(dev, "usb2-phy");
 	if (IS_ERR(port->phy))
 		return dev_err_probe(dev, PTR_ERR(port->phy), "USB2 PHY\n");
@@ -314,7 +375,10 @@ static int t8020_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, port);
 	desc.driver_data = port;
 	port->sw = usb_role_switch_register(dev, &desc);
-	return PTR_ERR_OR_ZERO(port->sw);
+	if (IS_ERR(port->sw))
+		return PTR_ERR(port->sw);
+	queue_delayed_work(system_freezable_power_efficient_wq, &port->watch, 0);
+	return 0;
 }
 
 static void t8020_shutdown(struct platform_device *pdev)
@@ -327,6 +391,7 @@ static void t8020_shutdown(struct platform_device *pdev)
 			t8020_restore(port);
 	}
 	cancel_delayed_work_sync(&port->poll);
+	cancel_delayed_work_sync(&port->watch);
 }
 
 static void t8020_remove(struct platform_device *pdev)
@@ -354,6 +419,9 @@ static void t8020_complete(struct device *dev)
 
 	guard(mutex)(&port->lock);
 	port->blocked = false;
+	if (!port->failed)
+		mod_delayed_work(system_freezable_power_efficient_wq, &port->watch,
+				 msecs_to_jiffies(PORT_WATCH_MS));
 }
 
 static const struct dev_pm_ops t8020_pm_ops = {

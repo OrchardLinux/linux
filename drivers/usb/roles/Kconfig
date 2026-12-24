@@ -49,9 +49,9 @@ config USB_ROLES_APPLE_T8020
 	depends on USB_GADGET && USB_EHCI_HCD_PLATFORM && USB_OHCI_HCD_PLATFORM
 	depends on PHY_APPLE_AUSB
 	help
-	  Allow an explicit, time-limited host session for a supported
-	  externally powered Lightning Camera Adapter. Device mode remains
-	  the default. The switch requires an idle, unclaimed gadget.
+	  Role switch for the Lightning port of the Apple A12 iPhones. It
+	  enters host mode while a supported Lightning accessory, such as
+	  the Camera Adapter, is attached. Device mode is the default.
 
 	  To compile as a module, choose M here. The module is apple-t8020.
 

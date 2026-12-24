@@ -287,6 +287,39 @@ static void camera_cutoff(struct timer_list *timer)
 	gpiod_set_value(cam->reset, 1);
 }
 
+int apple_camera_status(struct apple_camera *cam)
+{
+	return camera_read(cam->tri, TRI_STATUS);
+}
+
+/*
+ * Is a known accessory plugged in? 0 if so, -ENODEV for anything else. With
+ * VBUS (a charger, a computer) only the ID the CBTL1612 has cached is read,
+ * so an ordinary cable never sees an extra request. The LDO-only lead is
+ * refused with VBUS.
+ */
+int apple_camera_detect(struct apple_camera *cam, int status)
+{
+	int i;
+
+	if (!(status & TRI_STATUS_VBUS))
+		return PTR_ERR_OR_ZERO(camera_ask(cam));
+	for (i = 0; i < 3; i++) {
+		int val = camera_read(cam->tri, 0x20 + i);
+
+		if (val < 0)
+			return val;
+		if (val != camera_types[0].id[i])
+			return -ENODEV;
+	}
+	return 0;
+}
+
+const char *apple_camera_name(struct apple_camera *cam)
+{
+	return cam->type ? cam->type->name : "accessory";
+}
+
 int apple_camera_route(struct apple_camera *cam)
 {
 	const struct camera_type *type;
