@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Powered Lightning Camera Adapter on the T8020 Lightning port.
+ * Lightning Camera Adapter on the T8020 Lightning port.
  * The CBTL1612 routes the pins. The FAN53740 on a separate AP bus
  * supplies the accessory. Charging and VBUS policy stay with the SMC.
  */
 
+#include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
@@ -22,6 +23,7 @@
 #define TRI_DIG_ID		0x06
 #define TRI_FAULT		0x0a
 #define TRI_STATUS		0x0c
+#define TRI_STATUS_VBUS		GENMASK(1, 0)
 #define TRI_REVISION		0x0f
 
 #define FAN_MODE		0x20
@@ -43,6 +45,8 @@ struct camera_pins {
 
 /* The complete status byte includes both VBUS and orientation. */
 static const struct camera_pins camera_pins[] = {
+	{ 0xa0, 0x81, 0xa1, 0x30 },	/* no VBUS from the adapter */
+	{ 0xe0, 0x18, 0x1a, 0x03 },
 	{ 0xa3, 0x81, 0xa1, 0x30 },
 	{ 0xe3, 0x18, 0x1a, 0x03 },
 };
@@ -129,20 +133,28 @@ static int camera_write(struct i2c_client *client, u8 reg, u8 value)
 	return ret == value ? 0 : -EIO;
 }
 
-/* The lab window only covered external input and a cool, healthy battery. */
-static bool camera_supply_ok(void)
+static bool camera_powered(const struct apple_camera *cam)
+{
+	return cam->pins->status & TRI_STATUS_VBUS;
+}
+
+/* Wants a cool, healthy battery, and external input if the adapter has VBUS. */
+static bool camera_supply_ok(const struct apple_camera *cam)
 {
 	union power_supply_propval val;
 	struct power_supply *psy;
 	bool ok;
 
-	psy = power_supply_get_by_name("macsmc-ac");
-	if (!psy)
-		return false;
-	ok = !power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val) && val.intval == 1;
-	power_supply_put(psy);
-	if (!ok)
-		return false;
+	if (camera_powered(cam)) {
+		psy = power_supply_get_by_name("macsmc-ac");
+		if (!psy)
+			return false;
+		ok = !power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val) &&
+		     val.intval == 1;
+		power_supply_put(psy);
+		if (!ok)
+			return false;
+	}
 
 	psy = power_supply_get_by_name("macsmc-battery");
 	if (!psy)
@@ -205,13 +217,16 @@ static int camera_interface(struct apple_camera *cam)
 static int camera_state(struct apple_camera *cam, bool on)
 {
 	static const u8 cmd = 0x72;
-	const u8 expected[] = { 0x73, on ? 0xc0 : 0x80, 0, 0xc0, 0 };
+	u8 expected[] = { 0x73, on ? 0xc0 : 0x80, 0, 0xc0, 0 };
 	u8 state[sizeof(expected) + 1];
 	int ret;
 
 	ret = apple_cbtl1612_command(cam->tri, &cmd, 1, state, sizeof(state));
 	if (ret)
 		return ret;
+	/* Without VBUS the adapter ACKs the request but its state stays 80. */
+	if (on && !camera_powered(cam) && state[1] == 0x80)
+		expected[1] = 0x80;
 	return memcmp(state, expected, sizeof(expected)) ? -EPROTO : 0;
 }
 
@@ -242,7 +257,7 @@ int apple_camera_route(struct apple_camera *cam)
 {
 	int status, ret, i, afe, reset;
 
-	if (!camera_supply_ok() || camera_read(cam->tri, TRI_REVISION) != 0x89 ||
+	if (camera_read(cam->tri, TRI_REVISION) != 0x89 ||
 	    camera_read(cam->tri, TRI_DX) != 0 || camera_read(cam->tri, TRI_ACC) != 0 ||
 	    camera_read(cam->tri, 0x04) != 0 || camera_read(cam->tri, 0x07) != 0 ||
 	    gpiod_get_direction(cam->afe) || gpiod_get_direction(cam->reset))
@@ -255,6 +270,8 @@ int apple_camera_route(struct apple_camera *cam)
 	if (i == ARRAY_SIZE(camera_pins))
 		return -ENODEV;
 	cam->pins = &camera_pins[i];
+	if (!camera_supply_ok(cam))
+		return -EBUSY;
 	if (camera_read(cam->tri, TRI_FAULT) != 0 || camera_read(cam->tri, TRI_CTRL) != 0)
 		return -EBUSY;
 	ret = camera_identify(cam);
@@ -301,14 +318,14 @@ bool apple_camera_valid(struct apple_camera *cam)
 	return camera_route_ok(cam, cam->pins->acc) &&
 	       camera_read(cam->fan, FAN_MODE) == FAN_BYPASS &&
 	       camera_read(cam->fan, FAN_LDO_VOLTAGE) == FAN_LDO_3300 &&
-	       camera_supply_ok();
+	       camera_supply_ok(cam);
 }
 
 int apple_camera_start(struct apple_camera *cam)
 {
 	int ret, val;
 
-	if (!camera_supply_ok() || !camera_route_ok(cam, 0) || !camera_fan_idle(cam))
+	if (!camera_supply_ok(cam) || !camera_route_ok(cam, 0) || !camera_fan_idle(cam))
 		return -EBUSY;
 	ret = camera_identify(cam);
 	if (ret || !camera_route_ok(cam, 0))
