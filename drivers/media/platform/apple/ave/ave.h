@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
- * Apple T8010 video encoder (AVE2): a V4L2 stateful encoder, H.264 and HEVC
- * from NV12.
+ * Apple video encoder (AVE H7 / AVE2): a V4L2 stateful encoder, H.264 (and
+ * HEVC on AVE2) from NV12.
  */
 #ifndef AVE_H
 #define AVE_H
@@ -133,6 +133,9 @@ static inline struct ave_ctx *ave_fh_to_ctx(struct v4l2_fh *fh)
 int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev);
 void ave_hw_remove(struct ave_dev *ave);
 void ave_hw_suspend(struct ave_dev *ave);
+bool ave_hw_is_h7(const struct ave_dev *ave);
+bool ave_hw_has_hevc(const struct ave_dev *ave);
+const char *ave_hw_card_name(const struct ave_dev *ave);
 int ave_hw_session_start(struct ave_ctx *ctx);
 void ave_hw_session_stop(struct ave_ctx *ctx);
 int ave_hw_headers(struct ave_ctx *ctx, struct vb2_v4l2_buffer *dst, u32 *bytes);

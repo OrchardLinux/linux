@@ -29,8 +29,10 @@
 
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
+#include <linux/build_bug.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
@@ -50,23 +52,38 @@
 #define CPU_WINDOW		0x28
 #define CPU_RUN			0x44
 #define  CPU_RUN_GO		0x10
+#define KF_ENABLE		0x808
 #define CPU_STATUS		0x81c	/* 0 before the CPU may start */
+/* H7 (A8/A8X) packed 32-bit KF CPU control offsets */
+#define H7_CPU_BASE_HI		0x0c
+#define H7_REMAP_SRC_LO		0x10
+#define H7_REMAP_SRC_HI		0x14
+#define H7_CPU_WINDOW		0x18
+#define H7_CPU_WINDOW_HI	0x1c
+#define H7_REMAP_ENABLE		0x20
+#define H7_CPU_RUN		0x28
 /* the AP's side of the mailbox: in the CPU control block */
 #define MBOX_OFFSET		0x40000	/* 0x2_07cc_0000: the page the CPU also sees */
 #define MB_DOORBELL		0x0c	/* 1 << a channel's src */
 #define MB_STATUS		0x10	/* bit n: src n has news; written back to clear */
-#define MB_SCRATCH(n)		(0x18 + 4 * (n))
+#define MB_SCRATCH_BASE		0x18
 #define MB_IDLE			0x38	/* iOS: 1 while powered down, 0 before commands */
+/* H7 SVE mailbox: every register shifted +4 bytes */
+#define H7_MB_DOORBELL		0x10
+#define H7_MB_STATUS		0x14
+#define H7_MB_SCRATCH_BASE	0x1c
+#define H7_MB_IDLE		0x3c
 
 #define MAGIC_HOST		0x08042006
 
 /* the DMA window */
 #define FW_SIZE			0x200000
+#define H7_FW_SIZE		0x1c0000
 #define SHARED_SIZE		0x400000	/* the IPC, boot args, commands, shared mallocs */
 /* the firmware's extra heap, at most (rhea: 12 MB) */
 #define HEAP_SIZE		0x1000000
-#define WIN_FIXED		(FW_SIZE + SHARED_SIZE + HEAP_SIZE)
 #define WIN_CPU_MAX		0x70800000	/* what the CPU reaches of DRAM */
+#define H7_WIN_CPU_MAX		0x30000000
 #define SLOT_SIZE		0x40
 #define MAX_CHANS		32
 #define MAX_SMALLOC		32
@@ -310,6 +327,152 @@ enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
 #define CDH_SLICE_DROP		0x20c	/* u8 */
 #define CDH_SLICE_HDR_ADDR	0x210	/* HEVC: where the firmware wrote the slice header */
 #define CDH_SLICE_HDR_SIZE	0x214	/* HEVC: its bytes, start code included */
+
+/* Offsets within SPS / PPS / SliceHeader, shared between AVE2 and H7 */
+#define SPS_OFF(x)		((x) - SPS)
+#define PPS_OFF(x)		((x) - PPS)
+#define SH_OFF(x)		((x) - SH)
+
+/*
+ * H7 (A8/A8X, "Hermes") compact IPC protocol: 20-byte header (no codec field),
+ * distinct command/answer IDs, compact VideoParams / RateControllerSettings
+ * (with a -0x14 shift from RC_LAMBDA onward), and 8-byte CDH slice records.
+ */
+#define H7_CMD_CONFIG		0x0000
+#define H7_CMD_START		0x0e01
+#define H7_CMD_AVC_INIT		0x0e03
+#define H7_CMD_AVC_ENCODE	0x0e04
+#define H7_CMD_STOP		0x0e06
+#define H7_ANS_ENCODE		0x0e09
+#define H7_ANS_CONFIG		0x0e0a
+#define H7_ANS_START		0x0e0b
+#define H7_ANS_INIT		0x0e0c
+#define H7_ANS_FLUSH		0x0e0d
+#define H7_ANS_STOP		0x0e0e
+#define H7_ANS_COMPLETE		0x0e0f
+#define H7_PLANE_STOP		6
+#define H7_HDR_SIZE		0x14
+
+#define H7_CONFIG_SIZE		0x24
+#define H7_CONFIG_CADENCE0	0x418937
+#define H7_AVC_INIT_SIZE	0x109c
+#define H7_AVC_ENCODE_SIZE	0xeb8
+
+/* H7 AVC_INIT: VideoParams at +0x14 (0x340 B) */
+#define H7_VP			0x14
+#define H7_VP_SIZE		0x340
+#define H7_VP_WIDTH		(H7_VP + 0x000)
+#define H7_VP_HEIGHT		(H7_VP + 0x004)
+#define H7_VP_MAX_MVS_PER_2MB	(H7_VP + 0x014)
+#define H7_VP_BFRAMES		(H7_VP + 0x01c)
+#define H7_VP_RECON(i)		(H7_VP + 0x024 + 8 * (i))	/* {Y base, 0} */
+#define H7_VP_RECON_SIZE(i)	(H7_VP + 0x0ac + 8 * (i))
+#define H7_VP_CODED(i)		(H7_VP + 0x134 + 4 * (i))
+#define H7_VP_CODED_SIZE(i)	(H7_VP + 0x148 + 4 * (i))
+#define H7_VP_CODED_HDR(i)	(H7_VP + 0x15c + 4 * (i))
+#define H7_VP_CODED_HDR_SIZE(i)	(H7_VP + 0x170 + 4 * (i))
+#define H7_VP_COLOCATED(i)	(H7_VP + 0x184 + 4 * (i))
+#define H7_VP_COLOCATED_SIZE(i)	(H7_VP + 0x1c8 + 4 * (i))
+#define H7_VP_SRC_NBR_INFO	(H7_VP + 0x214)			/* {iova, size} */
+#define H7_VP_SRC_NBR_PIXELS	(H7_VP + 0x21c)
+#define H7_VP_SRC_NBR_DATA	(H7_VP + 0x224)
+#define H7_VP_ENTROPY(i)	(H7_VP + 0x22c + 4 * (i))	/* [4][2] */
+#define H7_VP_ENTROPY_SIZE(i)	(H7_VP + 0x24c + 4 * (i))
+#define H7_VP_PARAM_SETS	(H7_VP + 0x26c)
+#define H7_VP_PARAM_SETS_SIZE	(H7_VP + 0x270)
+#define H7_VP_VERBOSE		(H7_VP + 0x274)
+#define H7_VP_SEARCH_RANGE	(H7_VP + 0x280)
+#define H7_VP_OVERRIDE_MD	(H7_VP + 0x28b)			/* u8: 0 -> FW ROM defaults */
+#define H7_VP_OVERRIDE_INTRA	(H7_VP + 0x290)			/* u8: 0 -> FW defaults */
+#define H7_VP_OVERRIDE_RECON_L	(H7_VP + 0x2a4)			/* u8: 0 -> FW defaults */
+#define H7_VP_OVERRIDE_RECON_C	(H7_VP + 0x2ac)			/* u8: 0 -> FW defaults */
+#define H7_VP_TRANSFORM_8X8	(H7_VP + 0x2b4)
+#define H7_VP_SKIP_MODE		(H7_VP + 0x2b8)
+#define H7_VP_DCT_CANCEL	(H7_VP + 0x2bc)
+#define H7_VP_RECON_SKIP	(H7_VP + 0x2c0)
+#define H7_VP_DUAL_ME		(H7_VP + 0x318)			/* u8 */
+#define H7_VP_PPS_ID(i)		(H7_VP + 0x31c + 4 * (i))	/* [9] */
+
+/* H7 RateControllerSettings at +0x354 (0x614 B; -0x14 shift from RC+0x34 onward vs AVE2) */
+#define H7_RC			(H7_VP + H7_VP_SIZE)		/* 0x354 */
+#define H7_RC_SIZE		0x614
+#define H7_RC_BITRATE		(H7_RC + 0x00)
+#define H7_RC_IDR_PERIOD	(H7_RC + 0x04)
+#define H7_RC_GOP		(H7_RC + 0x08)
+#define H7_RC_REORDER		(H7_RC + 0x0c)			/* u8 */
+#define H7_RC_AVG_FPS		(H7_RC + 0x14)
+#define H7_RC_EXPECTED_FPS	(H7_RC + 0x18)
+#define H7_RC_FLAG		(H7_RC + 0x1c)
+#define H7_RC_QPMOD		(H7_RC + 0x20)			/* u8 */
+#define H7_RC_QPMOD_THRESH	(H7_RC + 0x23)			/* u8 */
+#define H7_RC_FLAT_LOW_QP	(H7_RC + 0x26)			/* u8: must be 0 when RC off */
+#define H7_RC_STATIC_LOW_QP	(H7_RC + 0x28)
+#define H7_RC_REALTIME		(H7_RC + 0x2c)
+#define H7_RC_SOFT_MIN_QP	(H7_RC + 0x30)
+#define H7_RC_LAMBDA(i)		(H7_RC + 0x34 + 4 * (i))	/* [6] */
+#define H7_RC_USAGE_MODE	(H7_RC + 0x4c)
+#define H7_RC_INIT_QP_I		(H7_RC + 0x50)
+#define H7_RC_INIT_QP_P		(H7_RC + 0x54)
+#define H7_RC_INIT_QP_B		(H7_RC + 0x58)
+#define H7_RC_TABLES		(H7_RC + 0x5c)			/* 0x5b4 B */
+#define H7_RC_TABLES_SIZE	0x5b4
+#define H7_RC_REPEAT_FLAG	(H7_RC + 0x610)
+
+#define H7_SPS			(H7_RC + H7_RC_SIZE)		/* 0x968 */
+#define H7_SPS_SIZE		0x5ac
+#define H7_SPS_BYTES_MAX	0x100
+#define H7_PPS			(H7_SPS + H7_SPS_SIZE)		/* 0xf14 */
+#define H7_PPS_SIZE		0x184
+#define H7_INIT_KEY		(H7_PPS + H7_PPS_SIZE)		/* 0x1098 */
+
+/*
+ * H7 AVC_ENCODE: SliceHeader (+0x14, 0x680 B), 4 B pad, PicMgmtParams (+0x698,
+ * 0x810 B), ContextSwitchParams (+0xea8, 0x0c B), 4 B trailing pad.
+ */
+#define H7_SH			0x14
+#define H7_SH_SIZE		0x680
+#define H7_SH_BYTES_MAX		0x100
+#define H7_PM			0x698
+#define H7_PM_SIZE		0x810
+#define H7_PM_SIZE_WORD		(H7_PM + 0x000)
+#define H7_PM_AVG_VARIANCE	(H7_PM + 0x0a0)
+#define H7_PM_UPDATE_LAMBDA	(H7_PM + 0x0a4)			/* u8 */
+#define H7_PM_LAMBDA_TABLE	(H7_PM + 0x0a8)			/* 0x5b4 B */
+#define H7_PM_REF_L0A_Y		(H7_PM + 0x76c)
+#define H7_PM_REF_L0A_UV	(H7_PM + 0x770)
+#define H7_PM_REF_L0A_COL	(H7_PM + 0x774)
+#define H7_PM_REF_L0B_Y		(H7_PM + 0x778)
+#define H7_PM_REF_L0B_UV	(H7_PM + 0x77c)
+#define H7_PM_REF_L0B_COL	(H7_PM + 0x780)
+#define H7_PM_REF_L1_Y		(H7_PM + 0x784)
+#define H7_PM_REF_L1_UV		(H7_PM + 0x788)
+#define H7_PM_REF_L1_COL	(H7_PM + 0x78c)
+#define H7_PM_RECON_Y		(H7_PM + 0x790)
+#define H7_PM_RECON_UV		(H7_PM + 0x794)
+#define H7_PM_RECON_COL		(H7_PM + 0x798)
+#define H7_PM_INPUT_Y		(H7_PM + 0x79c)
+#define H7_PM_INPUT_Y_STRIDE	(H7_PM + 0x7a0)
+#define H7_PM_INPUT_UV		(H7_PM + 0x7a4)
+#define H7_PM_INPUT_UV_STRIDE	(H7_PM + 0x7a8)
+#define H7_PM_SRC_NBR_INFO	(H7_PM + 0x7b4)
+#define H7_PM_SRC_NBR_PIXELS	(H7_PM + 0x7b8)
+#define H7_PM_SRC_NBR_DATA	(H7_PM + 0x7bc)
+#define H7_PM_ENTROPY(i, j)	(H7_PM + 0x7c0 + 8 * (i) + 4 * (j))
+#define H7_PM_OUT_SLOT		(H7_PM + 0x7e0)
+#define H7_PM_OUT_ADDR		(H7_PM + 0x7e4)
+#define H7_PM_OUT_CDH		(H7_PM + 0x7e8)
+#define H7_PM_FRAME_NUM		(H7_PM + 0x7f0)
+#define H7_PM_FRAME_TYPE	(H7_PM + 0x7f4)
+#define H7_CTX_SWITCH		0xea8
+#define H7_CTX_SWITCH_SIZE	0x0c
+
+/* H7 coded-data header (8-byte slice records) and fixed CAVLC buffer size */
+#define H7_CDH_SIZE		0x1000
+#define H7_CDH_CLEAR		0x8ec
+#define H7_CDH_SLICE(n)		(0xb8 + 8 * (n))
+#define H7_CDH_SLICE_DROP	4
+#define H7_CDH_DROP_MAX		64
+#define H7_ENTROPY_SIZE		0x180000
 
 /*
  * HEVC_INIT: the header, VideoParams and RateControllerSettings as in
@@ -619,29 +782,97 @@ struct ave_session {
 	u32 target;			/* bits per picture */
 };
 
+/* Power domain indices per generation */
+#define PD_SYS			0
+#define PD_PIPE4		1
+#define PD_PIPE5		2
+#define PD_ME0			3
+#define PD_ME1			4
+#define H7_PD_SYS		0
+#define H7_PD_PIPE4		1
+#define H7_PD_ME0		2
+#define H7_PD_ME1		3
+
 /*
- * What differs between the chips beside the firmware: two registers of the
- * CPU's start (iOS's AVE_StartCPUWithDartAddr_rhea and _cronus are the same
- * otherwise), and on the A11 the DART driver has the translation unit.
+ * What differs between the chips beside the firmware: H7 (A8/A8X) is H.264
+ * only with packed KF registers, +4 shifted SVE mailbox registers, compact IPC
+ * structs, and 4 power domains (no pipe5); A10/A11 (AVE2) differ in two CPU
+ * start registers and whether the DART driver owns the SMMU.
  */
 struct ave_hw_info {
-	u16 start[2];
+	bool h7;		/* A8/A8X H7 ("Hermes"): compact IPC, packed KF, +4 SVE */
+	bool hevc;		/* HEVC codec support */
 	bool smmu;
 	bool stitch;		/* HEVC: the firmware joins two transcoders' output */
 	bool serial;		/* one picture at the firmware at a time */
+	u16 start[2];
+	u16 cpu_run;
+	u16 mb_doorbell;
+	u16 mb_status;
+	u16 mb_scratch;
+	u16 mb_idle;
+	u32 fw_size;
+	u32 win_cpu_max;
+	u8 pd_count;
+	u8 pd_on[5];
+	u8 pd_off[5];
+	const char *card;
 	const char *fw_name;
 };
 
+static const struct ave_hw_info ave_h7_info = {
+	.h7 = true,
+	.hevc = false,
+	.smmu = false,
+	.start = { 0x1000, 0x1020 },
+	.cpu_run = H7_CPU_RUN,
+	.mb_doorbell = H7_MB_DOORBELL,
+	.mb_status = H7_MB_STATUS,
+	.mb_scratch = H7_MB_SCRATCH_BASE,
+	.mb_idle = H7_MB_IDLE,
+	.fw_size = H7_FW_SIZE,
+	.win_cpu_max = H7_WIN_CPU_MAX,
+	.pd_count = 4,
+	.pd_on = { H7_PD_SYS, H7_PD_PIPE4, H7_PD_ME0, H7_PD_ME1 },
+	.pd_off = { H7_PD_ME1, H7_PD_ME0, H7_PD_PIPE4, H7_PD_SYS },
+	.card = "Apple H7 video encoder",
+	.fw_name = "apple/ave-t7001.bin",
+};
+
 static const struct ave_hw_info ave_t8010_info = {
+	.hevc = true,
 	.start = { 0xb80, 0xba0 },
+	.cpu_run = CPU_RUN,
+	.mb_doorbell = MB_DOORBELL,
+	.mb_status = MB_STATUS,
+	.mb_scratch = MB_SCRATCH_BASE,
+	.mb_idle = MB_IDLE,
+	.fw_size = FW_SIZE,
+	.win_cpu_max = WIN_CPU_MAX,
+	.pd_count = 5,
+	.pd_on = { PD_SYS, PD_PIPE4, PD_PIPE5, PD_ME0, PD_ME1 },
+	.pd_off = { PD_ME1, PD_ME0, PD_PIPE4, PD_PIPE5, PD_SYS },
 	.smmu = true,
+	.card = "Apple T8010 video encoder",
 	.fw_name = "apple/ave-t8010.bin",
 };
 
 static const struct ave_hw_info ave_t8015_info = {
+	.hevc = true,
 	.stitch = true,
 	.serial = true,
 	.start = { 0x4100, 0x410c },
+	.cpu_run = CPU_RUN,
+	.mb_doorbell = MB_DOORBELL,
+	.mb_status = MB_STATUS,
+	.mb_scratch = MB_SCRATCH_BASE,
+	.mb_idle = MB_IDLE,
+	.fw_size = FW_SIZE,
+	.win_cpu_max = WIN_CPU_MAX,
+	.pd_count = 5,
+	.pd_on = { PD_SYS, PD_PIPE4, PD_PIPE5, PD_ME0, PD_ME1 },
+	.pd_off = { PD_ME1, PD_ME0, PD_PIPE4, PD_PIPE5, PD_SYS },
+	.card = "Apple T8010 video encoder",
 	.fw_name = "apple/ave-t8015.bin",
 };
 
@@ -650,6 +881,7 @@ struct ave_hw {
 	struct device *dev;
 	void __iomem *cpu, *mbox, *smmu;
 	phys_addr_t pmgr_phys;
+	size_t pmgr_size;
 	struct dev_pm_domain_list *pds;
 	int irq;
 	const char *fw_name;
@@ -708,6 +940,89 @@ unsigned int ave_hw_max_inflight(const struct ave_ctx *ctx)
 	return AVE_MAX_INFLIGHT;
 }
 
+bool ave_hw_is_h7(const struct ave_dev *ave)
+{
+	return ave->hw->info->h7;
+}
+
+bool ave_hw_has_hevc(const struct ave_dev *ave)
+{
+	return ave->hw->info->hevc;
+}
+
+const char *ave_hw_card_name(const struct ave_dev *ave)
+{
+	return ave->hw->info->card;
+}
+
+/* Compile-time verification of H7 IPC wire sizes and critical field offsets */
+static void ave_h7_check_layout(void)
+{
+	struct ave_h7_hdr_wire {
+		__le32 reserved;
+		__le16 id;
+		__le16 ack;
+		__le32 client;
+		__le32 plane;
+		__le32 key;
+	};
+	struct ave_h7_cfg_wire {
+		struct ave_h7_hdr_wire hdr;
+		u8 for_fast_sim;
+		u8 use_mcpus;
+		u8 transcode_overlap;
+		u8 pad;
+		__le32 pmgr_addr;
+		__le32 cadence[2];
+	};
+	struct ave_h7_cdh_slice_wire {
+		__le32 bytes_written;
+		u8 drop_bytes;
+		u8 pad[3];
+	};
+
+	BUILD_BUG_ON(sizeof(struct ave_h7_hdr_wire) != H7_HDR_SIZE);
+	BUILD_BUG_ON(H7_HDR_SIZE != 0x14);
+	BUILD_BUG_ON(sizeof(struct ave_h7_cfg_wire) != H7_CONFIG_SIZE);
+	BUILD_BUG_ON(H7_CONFIG_SIZE != 0x24);
+	BUILD_BUG_ON(offsetof(struct ave_h7_cfg_wire, pmgr_addr) != 0x18);
+	BUILD_BUG_ON(sizeof(struct ave_h7_cdh_slice_wire) != 8);
+	BUILD_BUG_ON(offsetof(struct ave_h7_cdh_slice_wire, drop_bytes) != H7_CDH_SLICE_DROP);
+
+	BUILD_BUG_ON(H7_VP != 0x14 || H7_VP_SIZE != 0x340);
+	BUILD_BUG_ON(H7_VP_MAX_MVS_PER_2MB - H7_VP != 0x014);
+	BUILD_BUG_ON(H7_VP_PPS_ID(8) + 4 != H7_VP + H7_VP_SIZE);
+	BUILD_BUG_ON(H7_RC != 0x354 || H7_RC_SIZE != 0x614);
+	BUILD_BUG_ON(H7_RC_LAMBDA(0) - H7_RC != 0x34);
+	BUILD_BUG_ON(H7_RC_INIT_QP_I - H7_RC != 0x50);
+	BUILD_BUG_ON(H7_RC_INIT_QP_P - H7_RC != 0x54);
+	BUILD_BUG_ON(H7_RC_INIT_QP_B - H7_RC != 0x58);
+	BUILD_BUG_ON(H7_RC_TABLES - H7_RC != 0x5c);
+	BUILD_BUG_ON(H7_RC_TABLES + H7_RC_TABLES_SIZE != H7_RC_REPEAT_FLAG);
+	BUILD_BUG_ON(H7_RC_REPEAT_FLAG + 4 != H7_RC + H7_RC_SIZE);
+	BUILD_BUG_ON(H7_SPS != 0x968 || H7_SPS_SIZE != 0x5ac);
+	BUILD_BUG_ON(SPS_OFF(SPS_BYTES) + H7_SPS_BYTES_MAX != H7_SPS_SIZE);
+	BUILD_BUG_ON(H7_PPS != 0xf14 || H7_PPS_SIZE != 0x184);
+	BUILD_BUG_ON(PPS_OFF(PPS_BYTES) + 0x100 != H7_PPS_SIZE);
+	BUILD_BUG_ON(H7_INIT_KEY != 0x1098 || H7_INIT_KEY + 4 != H7_AVC_INIT_SIZE);
+
+	BUILD_BUG_ON(H7_SH != 0x14 || H7_SH_SIZE != 0x680);
+	BUILD_BUG_ON(SH_OFF(SH_BYTES) + H7_SH_BYTES_MAX != H7_SH_SIZE);
+	BUILD_BUG_ON(H7_PM != 0x698 || H7_PM_SIZE != 0x810);
+	BUILD_BUG_ON(H7_PM + H7_PM_SIZE != H7_CTX_SWITCH);
+	BUILD_BUG_ON(H7_CTX_SWITCH + H7_CTX_SWITCH_SIZE + 4 != H7_AVC_ENCODE_SIZE);
+	BUILD_BUG_ON(H7_PM_LAMBDA_TABLE - H7_PM != 0x0a8);
+	BUILD_BUG_ON(H7_PM_OUT_SLOT - H7_PM != 0x7e0);
+	BUILD_BUG_ON(H7_PM_OUT_ADDR - H7_PM != 0x7e4);
+	BUILD_BUG_ON(H7_PM_OUT_CDH - H7_PM != 0x7e8);
+	BUILD_BUG_ON(H7_PM_FRAME_NUM - H7_PM != 0x7f0);
+	BUILD_BUG_ON(H7_PM_FRAME_TYPE - H7_PM != 0x7f4);
+
+	BUILD_BUG_ON(H7_CDH_SIZE != 0x1000);
+	BUILD_BUG_ON(H7_CDH_SLICE(1) - H7_CDH_SLICE(0) != 8);
+	BUILD_BUG_ON(H7_CDH_SLICE(MAX_SLICES) > H7_CDH_CLEAR);
+}
+
 static void cpu_wr(struct ave_hw *hw, u32 off, u32 val)
 {
 	writel(val, hw->cpu + off);
@@ -721,6 +1036,11 @@ static u32 mb_rd(struct ave_hw *hw, u32 off)
 static void mb_wr(struct ave_hw *hw, u32 off, u32 val)
 {
 	writel(val, hw->mbox + off);
+}
+
+static u32 mb_scratch(const struct ave_hw *hw, unsigned int n)
+{
+	return hw->info->mb_scratch + 4 * n;
 }
 
 /* memory in the window */
@@ -786,7 +1106,7 @@ static void ring_doorbell(struct ave_hw *hw, struct ave_chan *c)
 {
 	/* pairs with the firmware's read of the slot after the doorbell */
 	wmb();
-	mb_wr(hw, MB_DOORBELL, BIT(c->src));
+	mb_wr(hw, hw->info->mb_doorbell, BIT(c->src));
 }
 
 /* a slot the firmware posted to us: owner bit clear */
@@ -915,14 +1235,22 @@ static unsigned int service_answers(struct ave_hw *hw, struct ave_answer *a, uns
 
 	while (c && n++ < c->num && got < max && ring_pending(c, &s)) {
 		u32 w0 = s[0], w1 = s[1], w2 = s[2];
-		const u8 *rec = ave_ptr(hw, w0 & ~3, 0x1c);
+		const u8 *rec = ave_ptr(hw, w0 & ~3, hw->info->h7 ? 0x1c : 0x24);
 
 		if (rec) {
 			a[got].id = get_unaligned_le16(rec + 4);
 			a[got].client = get_unaligned_le32(rec + 8);
-			a[got].plane = get_unaligned_le32(rec + 0x10);
-			a[got].status = get_unaligned_le32(rec + (a[got].id == ANS_COMPLETE ?
-								  0x20 : 0x18));
+			if (hw->info->h7) {
+				u32 off = a[got].id == H7_ANS_COMPLETE ? 0x18 : 0x14;
+
+				a[got].plane = get_unaligned_le32(rec + 0x0c);
+				a[got].status = get_unaligned_le32(rec + off);
+			} else {
+				u32 off = a[got].id == ANS_COMPLETE ? 0x20 : 0x18;
+
+				a[got].plane = get_unaligned_le32(rec + 0x10);
+				a[got].status = get_unaligned_le32(rec + off);
+			}
 			dev_dbg(hw->dev, "answer %#x plane %u status %#x\n", a[got].id,
 				a[got].plane, a[got].status);
 			got++;
@@ -957,7 +1285,9 @@ static void ave_service(struct ave_hw *hw)
 		mutex_unlock(&hw->ipc_lock);
 
 		for (i = 0; i < n; i++) {
-			if (a[i].id == ANS_ENCODE) {
+			u16 ans_encode = hw->info->h7 ? H7_ANS_ENCODE : ANS_ENCODE;
+
+			if (a[i].id == ans_encode) {
 				spin_lock(&hw->ans_lock);
 				if (hw->ans_count < ARRAY_SIZE(hw->ans)) {
 					unsigned int k = (hw->ans_head + hw->ans_count++) %
@@ -973,7 +1303,7 @@ static void ave_service(struct ave_hw *hw)
 				}
 				spin_unlock(&hw->ans_lock);
 				queue_work(system_highpri_wq, &hw->enc_work);
-			} else if (a[i].id == ANS_SLICE) {
+			} else if (!hw->info->h7 && a[i].id == ANS_SLICE) {
 				continue;
 			} else if (a[i].id == ANS_TIMEOUT) {
 				dev_err(hw->dev, "firmware: frame-done timeout\n");
@@ -996,9 +1326,9 @@ static irqreturn_t ave_irq_thread(int irq, void *data)
 
 	if (!READ_ONCE(hw->irq_on))
 		return IRQ_NONE;
-	st = mb_rd(hw, MB_STATUS);
+	st = mb_rd(hw, hw->info->mb_status);
 	if (st)
-		mb_wr(hw, MB_STATUS, st);
+		mb_wr(hw, hw->info->mb_status, st);
 	ave_service(hw);
 	return IRQ_HANDLED;
 }
@@ -1041,8 +1371,8 @@ static int ave_post(struct ave_hw *hw, const void *cmd, u32 len)
 	memcpy(p, cmd, len);
 	c->posted[c->cursor] = rel;
 	c->posted_len[c->cursor] = len;
-	if (mb_rd(hw, MB_IDLE))
-		mb_wr(hw, MB_IDLE, 0);
+	if (mb_rd(hw, hw->info->mb_idle))
+		mb_wr(hw, hw->info->mb_idle, 0);
 	WRITE_ONCE(s[1], len);
 	WRITE_ONCE(s[2], len);
 	dma_wmb();
@@ -1059,11 +1389,17 @@ static u32 ave_codec(const struct ave_session *s)
 	return s->hevc ? CODEC_HEVC : CODEC_AVC;
 }
 
-static void ave_cmd_header(u8 *cmd, u16 id, u32 client, u32 codec, u32 plane, u32 key)
+static void ave_cmd_header(const struct ave_hw *hw, u8 *cmd, u16 id, u32 client, u32 codec,
+			   u32 plane, u32 key)
 {
 	put_unaligned_le16(id, cmd + 4);
 	put_unaligned_le32(client, cmd + 8);
-	put_unaligned_le32(codec, cmd + 0xc);
+	if (hw->info->h7) {
+		put_unaligned_le32(plane, cmd + 0x0c);
+		put_unaligned_le32(key, cmd + 0x10);
+		return;
+	}
+	put_unaligned_le32(codec, cmd + 0x0c);
 	put_unaligned_le32(plane, cmd + 0x10);
 	put_unaligned_le32(key, cmd + 0x14);
 }
@@ -1101,22 +1437,16 @@ static int ave_cmd_sync(struct ave_hw *hw, const void *cmd, u32 len, u16 answer,
 
 /* power */
 
-#define PD_SYS		0
-#define PD_PIPE4	1
-#define PD_PIPE5	2
-#define PD_ME0		3
-#define PD_ME1		4
-
 static void ave_power_off(struct ave_hw *hw);
 
 static int ave_power_on(struct ave_hw *hw)
 {
 	/*
-	 * VENC_SYS first, then the pipes and both motion estimators. H.264
-	 * needs PIPE5 too: the firmware reads registers there (encoder core
-	 * +0x1a1000) after the CABAC transcode, an external abort without it.
+	 * VENC_SYS first, then the pipes and both motion estimators. On AVE2,
+	 * H.264 needs PIPE5 too: the firmware reads registers there (encoder
+	 * core +0x1a1000) after the CABAC transcode, an external abort without
+	 * it. H7 has 4 domains (sys, pipe4, me0, me1).
 	 */
-	static const unsigned int order[] = { PD_SYS, PD_PIPE4, PD_PIPE5, PD_ME0, PD_ME1 };
 	unsigned int i;
 	int ret;
 
@@ -1126,8 +1456,8 @@ static int ave_power_on(struct ave_hw *hw)
 	if (ret < 0)
 		return ret;
 	hw->pipes = 0;
-	for (i = 0; i < ARRAY_SIZE(order); i++) {
-		unsigned int d = order[i];
+	for (i = 0; i < hw->info->pd_count; i++) {
+		unsigned int d = hw->info->pd_on[i];
 
 		if (d >= hw->pds->num_pds)
 			continue;
@@ -1147,8 +1477,7 @@ static int ave_power_on(struct ave_hw *hw)
 
 static void ave_power_off(struct ave_hw *hw)
 {
-	/* iOS: ME1, ME0, the pipes, then VENC_SYS */
-	static const unsigned int order[] = { PD_ME1, PD_ME0, PD_PIPE4, PD_PIPE5, PD_SYS };
+	/* iOS: ME1, ME0, the pipe(s), then VENC_SYS */
 	unsigned int i;
 
 	if (!hw->powered)
@@ -1158,13 +1487,16 @@ static void ave_power_off(struct ave_hw *hw)
 		hw->irq_on = false;
 	}
 	if (hw->mbox_ok) {
-		mb_wr(hw, MB_IDLE, 1);
+		mb_wr(hw, hw->info->mb_idle, 1);
 		WRITE_ONCE(hw->mbox_ok, false);
 	}
 	WRITE_ONCE(hw->powered, false);
-	for (i = 0; i < ARRAY_SIZE(order); i++)
-		if (hw->pipes & BIT(order[i]))
-			pm_runtime_put_sync(hw->pds->pd_devs[order[i]]);
+	for (i = 0; i < hw->info->pd_count; i++) {
+		unsigned int d = hw->info->pd_off[i];
+
+		if (hw->pipes & BIT(d))
+			pm_runtime_put_sync(hw->pds->pd_devs[d]);
+	}
 	hw->pipes = 0;
 	pm_runtime_put_sync(hw->dev);
 	/* iOS drops its votes last but one, before VENC_SYS */
@@ -1176,26 +1508,28 @@ static void ave_unboot(struct ave_hw *hw)
 {
 	u32 v;
 
-	if (hw->booted && hw->powered) {
+	if (hw->booted && hw->powered && !hw->info->h7) {
 		u8 cmd[HDR_SIZE] = {};
 
-		ave_cmd_header(cmd, CMD_POWERDOWN, CLIENT_POWERDOWN, CODEC_AVC, PLANE_POWERDOWN,
-			       0x7fffffff);
-		mb_wr(hw, MB_SCRATCH(0), 0);
+		ave_cmd_header(hw, cmd, CMD_POWERDOWN, CLIENT_POWERDOWN, CODEC_AVC,
+			       PLANE_POWERDOWN, 0x7fffffff);
+		mb_wr(hw, mb_scratch(hw, 0), 0);
 		if (!ave_post(hw, cmd, sizeof(cmd)) &&
-		    readl_poll_timeout(hw->mbox + MB_SCRATCH(0), v, v == MAGIC_HOST, 1000, 220000))
+		    readl_poll_timeout(hw->mbox + mb_scratch(hw, 0), v, v == MAGIC_HOST,
+				       1000, 220000))
 			dev_warn(hw->dev, "no answer to POWERDOWN\n");
 	}
 	/*
 	 * Stop the encoder's CPU itself. POWERDOWN is only a request to the
-	 * firmware, and powering the domains off does not stop it: after
-	 * ~100 back-to-back streams, dart-ave faulted on reads inside the
-	 * firmware image of a window freed two streams before (an old
-	 * firmware still running), and the phone hung. The window goes only
-	 * after this and the power-off (ave_release()).
+	 * firmware (and H7 has no POWERDOWN command at all), and powering the
+	 * domains off does not stop it: after ~100 back-to-back streams,
+	 * dart-ave faulted on reads inside the firmware image of a window freed
+	 * two streams before (an old firmware still running), and the phone
+	 * hung. The window goes only after this and the power-off
+	 * (ave_release()).
 	 */
 	if (hw->powered) {
-		cpu_wr(hw, CPU_RUN, 0);
+		cpu_wr(hw, hw->info->cpu_run, 0);
 		usleep_range(1000, 2000);
 	}
 	WRITE_ONCE(hw->booted, false);
@@ -1223,7 +1557,7 @@ static void ave_release(struct ave_hw *hw)
 	heap_destroy(&hw->shared);
 	heap_destroy(&hw->area);
 	if (hw->pmgr_iova)
-		dma_unmap_resource(hw->dev, hw->pmgr_iova, SZ_16K, DMA_BIDIRECTIONAL, 0);
+		dma_unmap_resource(hw->dev, hw->pmgr_iova, hw->pmgr_size, DMA_BIDIRECTIONAL, 0);
 	hw->pmgr_iova = 0;
 	if (hw->win)
 		dma_free_coherent(hw->dev, hw->win_size, hw->win, hw->win_iova);
@@ -1245,20 +1579,22 @@ static int ave_wait_status(struct ave_hw *hw, const char *what)
 {
 	u32 v;
 
-	if (readl_poll_timeout(hw->mbox + MB_STATUS, v, v & 1, 1000, 5000000)) {
+	if (readl_poll_timeout(hw->mbox + hw->info->mb_status, v, v & 1, 1000, 5000000)) {
 		dev_err(hw->dev, "%s: no answer (status %#x, scratch %#x %#x %#x %#x)\n", what, v,
-			mb_rd(hw, MB_SCRATCH(0)), mb_rd(hw, MB_SCRATCH(1)),
-			mb_rd(hw, MB_SCRATCH(2)), mb_rd(hw, MB_SCRATCH(3)));
+			mb_rd(hw, mb_scratch(hw, 0)), mb_rd(hw, mb_scratch(hw, 1)),
+			mb_rd(hw, mb_scratch(hw, 2)), mb_rd(hw, mb_scratch(hw, 3)));
 		return -ETIMEDOUT;
 	}
-	mb_wr(hw, MB_STATUS, 1);
+	mb_wr(hw, hw->info->mb_status, 1);
 	return 0;
 }
 
 /* power on and boot the firmware with a window of @area bytes for a stream's buffers */
 static int ave_boot(struct ave_hw *hw, size_t area)
 {
+	const struct ave_hw_info *info = hw->info;
 	const struct firmware *fw;
+	size_t win_fixed = info->fw_size + SHARED_SIZE + HEAP_SIZE;
 	u32 n_chan, ipc_size, heap_size, ipc_rel, args_rel, table_rel, heap_rel = 0, v, *args;
 	unsigned int i;
 	int ret;
@@ -1266,7 +1602,7 @@ static int ave_boot(struct ave_hw *hw, size_t area)
 	ret = request_firmware(&fw, hw->fw_name, hw->dev);
 	if (ret)
 		return ret;
-	if (fw->size > FW_SIZE) {
+	if (fw->size > info->fw_size) {
 		release_firmware(fw);
 		return -EFBIG;
 	}
@@ -1276,7 +1612,7 @@ static int ave_boot(struct ave_hw *hw, size_t area)
 		return ret;
 	}
 
-	hw->win_size = WIN_FIXED + ALIGN(area, SZ_1M);
+	hw->win_size = win_fixed + ALIGN(area, SZ_1M);
 	hw->win = dma_alloc_coherent(hw->dev, hw->win_size, &hw->win_iova, GFP_KERNEL);
 	if (!hw->win) {
 		release_firmware(fw);
@@ -1285,57 +1621,70 @@ static int ave_boot(struct ave_hw *hw, size_t area)
 	}
 	memcpy(hw->win, fw->data, fw->size);
 	release_firmware(fw);
-	if (upper_32_bits(hw->win_iova + hw->win_size - 1) || hw->win_size > WIN_CPU_MAX) {
+	if (upper_32_bits(hw->win_iova + hw->win_size - 1) || hw->win_size > info->win_cpu_max) {
 		dev_err(hw->dev, "window at %pad beyond 32 bits\n", &hw->win_iova);
 		ret = -ERANGE;
 		goto fail;
 	}
-	ret = heap_init(&hw->shared, FW_SIZE, SHARED_SIZE, SHARED_ORDER);
+	ret = heap_init(&hw->shared, info->fw_size, SHARED_SIZE, SHARED_ORDER);
 	if (!ret)
-		ret = heap_init(&hw->area, WIN_FIXED, hw->win_size - WIN_FIXED, PAGE_SHIFT);
+		ret = heap_init(&hw->area, win_fixed, hw->win_size - win_fixed, PAGE_SHIFT);
 	if (ret)
 		goto fail;
 
 	/* the firmware drives the pipes' power states through this page */
-	hw->pmgr_iova = dma_map_resource(hw->dev, hw->pmgr_phys, SZ_16K, DMA_BIDIRECTIONAL, 0);
+	hw->pmgr_iova = dma_map_resource(hw->dev, hw->pmgr_phys, hw->pmgr_size,
+					 DMA_BIDIRECTIONAL, 0);
 	if (dma_mapping_error(hw->dev, hw->pmgr_iova)) {
 		hw->pmgr_iova = 0;
 		ret = -ENOMEM;
 		goto fail;
 	}
 
-	/* the encoder's accesses go through dart-ave (the A11's DART has the unit itself) */
+	/* the encoder's accesses go through dart-ave (H7 and A11 DARTs own the SMMU) */
 	if (hw->smmu)
 		writel(readl(hw->smmu + 0xc) | 0x80808080, hw->smmu + 0xc);
 
-	cpu_wr(hw, 0x18, 0);
-	cpu_wr(hw, 0x20, 0);
-	cpu_wr(hw, CPU_WINDOW, WIN_CPU_MAX);
-	cpu_wr(hw, 0x30, 0);
-	cpu_wr(hw, CPU_BASE, lower_32_bits(hw->win_iova));
-	cpu_wr(hw, 0x10, 0);
-	cpu_wr(hw, 0x38, 1);
-	cpu_wr(hw, 0x808, 1);
-	cpu_wr(hw, hw->info->start[0], 0);
-	cpu_wr(hw, hw->info->start[1], 1);
+	if (info->h7) {
+		cpu_wr(hw, H7_REMAP_SRC_LO, 0);
+		cpu_wr(hw, H7_REMAP_SRC_HI, 0);
+		cpu_wr(hw, H7_CPU_WINDOW, info->win_cpu_max);
+		cpu_wr(hw, H7_CPU_WINDOW_HI, 0);
+		cpu_wr(hw, CPU_BASE, lower_32_bits(hw->win_iova));
+		cpu_wr(hw, H7_CPU_BASE_HI, 0);
+		cpu_wr(hw, H7_REMAP_ENABLE, 1);
+	} else {
+		cpu_wr(hw, 0x18, 0);
+		cpu_wr(hw, 0x20, 0);
+		cpu_wr(hw, CPU_WINDOW, info->win_cpu_max);
+		cpu_wr(hw, 0x30, 0);
+		cpu_wr(hw, CPU_BASE, lower_32_bits(hw->win_iova));
+		cpu_wr(hw, 0x10, 0);
+		cpu_wr(hw, 0x38, 1);
+	}
+	cpu_wr(hw, KF_ENABLE, 1);
+	cpu_wr(hw, info->start[0], 0);
+	cpu_wr(hw, info->start[1], 1);
 	if (readl_poll_timeout(hw->cpu + CPU_STATUS, v, !v, 1000, 500000)) {
 		dev_err(hw->dev, "CPU status %#x\n", v);
 		ret = -ETIMEDOUT;
 		goto fail;
 	}
 	/* the mailbox takes writes now; reads only once the CPU runs (iOS's order) */
-	mb_wr(hw, MB_SCRATCH(0), MAGIC_HOST);
-	cpu_wr(hw, CPU_RUN, 0);
-	cpu_wr(hw, CPU_RUN, CPU_RUN_GO);
+	if (info->h7)
+		mb_wr(hw, info->mb_idle, 0);
+	mb_wr(hw, mb_scratch(hw, 0), MAGIC_HOST);
+	cpu_wr(hw, info->cpu_run, 0);
+	cpu_wr(hw, info->cpu_run, CPU_RUN_GO);
 	usleep_range(1000, 2000);
 	WRITE_ONCE(hw->mbox_ok, true);
 
 	ret = ave_wait_status(hw, "start");
 	if (ret)
 		goto fail;
-	n_chan = mb_rd(hw, MB_SCRATCH(0));
-	ipc_size = mb_rd(hw, MB_SCRATCH(1));
-	heap_size = mb_rd(hw, MB_SCRATCH(3));
+	n_chan = mb_rd(hw, mb_scratch(hw, 0));
+	ipc_size = mb_rd(hw, mb_scratch(hw, 1));
+	heap_size = mb_rd(hw, mb_scratch(hw, 3));
 	dev_dbg(hw->dev, "awake: %u channels, IPC %#x, heap %#x\n", n_chan, ipc_size, heap_size);
 	if (!n_chan || n_chan > MAX_CHANS || !ipc_size || ipc_size > SHARED_SIZE / 2) {
 		dev_err(hw->dev, "bad handshake: %u channels, IPC %#x\n", n_chan, ipc_size);
@@ -1356,24 +1705,24 @@ static int ave_boot(struct ave_hw *hw, size_t area)
 			ret = -ENOSPC;
 			goto fail;
 		}
-		heap_rel = FW_SIZE + SHARED_SIZE;
+		heap_rel = info->fw_size + SHARED_SIZE;
 	}
 	args[0] = lower_32_bits(hw->win_iova);
 	args[1] = ipc_rel;
-	args[2] = FW_SIZE;
+	args[2] = info->fw_size;
 	args[3] = SHARED_SIZE;
 	args[4] = heap_size ? ave_iova(hw, heap_rel) : 0;
 	args[5] = heap_size;
 	args[6] = 1;
 	/* pairs with the firmware's read of the arguments after the doorbell */
 	wmb();
-	mb_wr(hw, MB_SCRATCH(0), args_rel);
-	mb_wr(hw, MB_DOORBELL, 1);
+	mb_wr(hw, mb_scratch(hw, 0), args_rel);
+	mb_wr(hw, info->mb_doorbell, 1);
 
 	ret = ave_wait_status(hw, "channel table");
 	if (ret)
 		goto fail;
-	table_rel = mb_rd(hw, MB_SCRATCH(0));
+	table_rel = mb_rd(hw, mb_scratch(hw, 0));
 	mutex_lock(&hw->ipc_lock);
 	for (i = 0; i < n_chan; i++) {
 		const u8 *e = ave_ptr(hw, table_rel + 0x100 * i, 0x100);
@@ -1424,14 +1773,14 @@ static int ave_boot(struct ave_hw *hw, size_t area)
 		goto fail;
 	/* pairs with the firmware's read of the rings after MAGIC_HOST */
 	wmb();
-	mb_wr(hw, MB_SCRATCH(3), MAGIC_HOST);
-	if (readl_poll_timeout(hw->mbox + MB_SCRATCH(3), v, !v, 1000, 2002000)) {
+	mb_wr(hw, mb_scratch(hw, 3), MAGIC_HOST);
+	if (readl_poll_timeout(hw->mbox + mb_scratch(hw, 3), v, !v, 1000, 2002000)) {
 		dev_err(hw->dev, "channel table not taken (scratch3 %#x)\n", v);
 		ret = -ETIMEDOUT;
 		goto fail;
 	}
 	/* from here the interrupt takes the status bits */
-	mb_wr(hw, MB_STATUS, mb_rd(hw, MB_STATUS));
+	mb_wr(hw, info->mb_status, mb_rd(hw, info->mb_status));
 	hw->irq_on = true;
 	enable_irq(hw->irq);
 	WRITE_ONCE(hw->booted, true);
@@ -1623,7 +1972,8 @@ static void avc_colour(const struct ave_params *p, u8 *prim, u8 *xfer, u8 *matri
 }
 
 /* fill the SPS and PPS structs of AVC_INIT and write their bits there and in s->headers */
-static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *init)
+static int avc_headers(struct ave_session *s, const struct ave_params *p,
+		       u8 *sps, u8 *pps, unsigned int sps_max)
 {
 	unsigned int i;
 	u8 rbsp[256] = {}, prim, xfer, matrix;
@@ -1636,6 +1986,7 @@ static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *in
 	int n1, n2;
 
 	profile_idc = high ? 100 : baseline ? 66 : 77;
+	s->level_idc = level_idc;
 	s->cabac = p->cabac && !baseline;
 	s->transform_8x8 = high;
 	s->deblock_ctrl = true;
@@ -1644,47 +1995,47 @@ static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *in
 	crop_b = (s->hmb * 16 - p->crop.height - p->crop.top) / 2;
 	avc_colour(p, &prim, &xfer, &matrix, &full);
 
-	put_unaligned_le32(profile_idc, init + SPS_PROFILE);
-	put_unaligned_le32(baseline, init + SPS_CONSTRAINT(0));
-	put_unaligned_le32(baseline || !high, init + SPS_CONSTRAINT(1));
-	put_unaligned_le32(level_idc, init + SPS_LEVEL);
-	put_unaligned_le32(1, init + SPS_CHROMA_FORMAT);
-	put_unaligned_le32(s->log2_max_frame_num - 4, init + SPS_LOG2_MAX_FRAME_NUM);
+	put_unaligned_le32(profile_idc, sps + SPS_OFF(SPS_PROFILE));
+	put_unaligned_le32(baseline, sps + SPS_OFF(SPS_CONSTRAINT(0)));
+	put_unaligned_le32(baseline || !high, sps + SPS_OFF(SPS_CONSTRAINT(1)));
+	put_unaligned_le32(level_idc, sps + SPS_OFF(SPS_LEVEL));
+	put_unaligned_le32(1, sps + SPS_OFF(SPS_CHROMA_FORMAT));
+	put_unaligned_le32(s->log2_max_frame_num - 4, sps + SPS_OFF(SPS_LOG2_MAX_FRAME_NUM));
 	/*
 	 * Without B pictures POC type 2 (output order = decoding order); with
 	 * them type 0, the POC (display number from the IDR) in each slice
 	 * header, and the two anchors as references.
 	 */
-	put_unaligned_le32(s->bframes ? 0 : 2, init + SPS_POC_TYPE);
-	put_unaligned_le32(AVC_LOG2_MAX_POC - 4, init + SPS_LOG2_MAX_POC);
-	put_unaligned_le32(s->bframes ? 2 : 1, init + SPS_MAX_NUM_REF);
-	put_unaligned_le32(s->wmb - 1, init + SPS_WIDTH_MBS);
-	put_unaligned_le32(s->hmb - 1, init + SPS_HEIGHT_MBS);
-	put_unaligned_le32(1, init + SPS_FRAME_MBS_ONLY);
-	put_unaligned_le32(1, init + SPS_DIRECT_8X8);
+	put_unaligned_le32(s->bframes ? 0 : 2, sps + SPS_OFF(SPS_POC_TYPE));
+	put_unaligned_le32(AVC_LOG2_MAX_POC - 4, sps + SPS_OFF(SPS_LOG2_MAX_POC));
+	put_unaligned_le32(s->bframes ? 2 : 1, sps + SPS_OFF(SPS_MAX_NUM_REF));
+	put_unaligned_le32(s->wmb - 1, sps + SPS_OFF(SPS_WIDTH_MBS));
+	put_unaligned_le32(s->hmb - 1, sps + SPS_OFF(SPS_HEIGHT_MBS));
+	put_unaligned_le32(1, sps + SPS_OFF(SPS_FRAME_MBS_ONLY));
+	put_unaligned_le32(1, sps + SPS_OFF(SPS_DIRECT_8X8));
 	/*
 	 * The quantiser's weights: the firmware programs 0x10000 / w and w from
 	 * these lists whether or not the stream signals a matrix (0 quantises
 	 * everything away). Flat 16, H.264's default without matrices.
 	 */
 	for (i = 0; i < SPS_N_SCALING; i++)
-		put_unaligned_le16(16, init + SPS_SCALING_LISTS + 2 * i);
-	init[SPS_VUI] = 1;
-	init[SPS_VIDEO_SIGNAL] = 1;
-	put_unaligned_le32(5, init + SPS_VIDEO_FORMAT);
-	put_unaligned_le32(full, init + SPS_FULL_RANGE);
-	init[SPS_COLOUR_DESC] = 1;
-	put_unaligned_le32(prim, init + SPS_PRIMARIES);
-	put_unaligned_le32(xfer, init + SPS_TRANSFER);
-	put_unaligned_le32(matrix, init + SPS_MATRIX);
-	init[SPS_TIMING] = 1;
-	init[SPS_RESTRICTION] = 1;
+		put_unaligned_le16(16, sps + SPS_OFF(SPS_SCALING_LISTS) + 2 * i);
+	sps[SPS_OFF(SPS_VUI)] = 1;
+	sps[SPS_OFF(SPS_VIDEO_SIGNAL)] = 1;
+	put_unaligned_le32(5, sps + SPS_OFF(SPS_VIDEO_FORMAT));
+	put_unaligned_le32(full, sps + SPS_OFF(SPS_FULL_RANGE));
+	sps[SPS_OFF(SPS_COLOUR_DESC)] = 1;
+	put_unaligned_le32(prim, sps + SPS_OFF(SPS_PRIMARIES));
+	put_unaligned_le32(xfer, sps + SPS_OFF(SPS_TRANSFER));
+	put_unaligned_le32(matrix, sps + SPS_OFF(SPS_MATRIX));
+	sps[SPS_OFF(SPS_TIMING)] = 1;
+	sps[SPS_OFF(SPS_RESTRICTION)] = 1;
 	if (crop_r || crop_b || p->crop.left || p->crop.top) {
-		init[SPS_CROP] = 1;
-		put_unaligned_le32(p->crop.left / 2, init + SPS_CROP + 4);
-		put_unaligned_le32(crop_r, init + SPS_CROP + 8);
-		put_unaligned_le32(p->crop.top / 2, init + SPS_CROP + 12);
-		put_unaligned_le32(crop_b, init + SPS_CROP + 16);
+		sps[SPS_OFF(SPS_CROP)] = 1;
+		put_unaligned_le32(p->crop.left / 2, sps + SPS_OFF(SPS_CROP) + 4);
+		put_unaligned_le32(crop_r, sps + SPS_OFF(SPS_CROP) + 8);
+		put_unaligned_le32(p->crop.top / 2, sps + SPS_OFF(SPS_CROP) + 12);
+		put_unaligned_le32(crop_b, sps + SPS_OFF(SPS_CROP) + 16);
 	}
 
 	/* seq_parameter_set_rbsp() */
@@ -1716,8 +2067,8 @@ static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *in
 	bw_ue(&b, s->hmb - 1);
 	bw_put(&b, 1, 1);			/* frame_mbs_only_flag */
 	bw_put(&b, 1, 1);			/* direct_8x8_inference_flag */
-	bw_put(&b, init[SPS_CROP], 1);
-	if (init[SPS_CROP]) {
+	bw_put(&b, sps[SPS_OFF(SPS_CROP)], 1);
+	if (sps[SPS_OFF(SPS_CROP)]) {
 		bw_ue(&b, p->crop.left / 2);
 		bw_ue(&b, crop_r);
 		bw_ue(&b, p->crop.top / 2);
@@ -1755,16 +2106,16 @@ static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *in
 	bw_trailing(&b);
 	if (b.overflow)
 		return -ENOSPC;
-	n1 = nal_wrap(init + SPS_BYTES, 0x200, 0x67, rbsp, b.bits / 8);
+	n1 = nal_wrap(sps + SPS_OFF(SPS_BYTES), sps_max, 0x67, rbsp, b.bits / 8);
 	if (n1 < 0)
 		return n1;
-	put_unaligned_le32(n1 * 8, init + SPS_BITS);
+	put_unaligned_le32(n1 * 8, sps + SPS_OFF(SPS_BITS));
 
 	memset(rbsp, 0, sizeof(rbsp));
 	b = (struct bitw){ rbsp, sizeof(rbsp) };
-	put_unaligned_le32(s->cabac, init + PPS_CABAC);
-	init[PPS_DEBLOCKING_CTRL] = s->deblock_ctrl;
-	init[PPS_TRANSFORM_8X8] = s->transform_8x8;
+	put_unaligned_le32(s->cabac, pps + PPS_OFF(PPS_CABAC));
+	pps[PPS_OFF(PPS_DEBLOCKING_CTRL)] = s->deblock_ctrl;
+	pps[PPS_OFF(PPS_TRANSFORM_8X8)] = s->transform_8x8;
 	/* pic_parameter_set_rbsp() */
 	bw_ue(&b, 0);				/* pic_parameter_set_id */
 	bw_ue(&b, 0);				/* seq_parameter_set_id */
@@ -1789,58 +2140,58 @@ static int avc_headers(struct ave_session *s, const struct ave_params *p, u8 *in
 	bw_trailing(&b);
 	if (b.overflow)
 		return -ENOSPC;
-	n2 = nal_wrap(init + PPS_BYTES, 0x100, 0x68, rbsp, b.bits / 8);
+	n2 = nal_wrap(pps + PPS_OFF(PPS_BYTES), 0x100, 0x68, rbsp, b.bits / 8);
 	if (n2 < 0)
 		return n2;
-	put_unaligned_le32(n2 * 8, init + PPS_BITS);
+	put_unaligned_le32(n2 * 8, pps + PPS_OFF(PPS_BITS));
 
 	if (n1 + n2 > sizeof(s->headers))
 		return -ENOSPC;
-	memcpy(s->headers, init + SPS_BYTES, n1);
-	memcpy(s->headers + n1, init + PPS_BYTES, n2);
+	memcpy(s->headers, sps + SPS_OFF(SPS_BYTES), n1);
+	memcpy(s->headers + n1, pps + PPS_OFF(PPS_BYTES), n2);
 	s->headers_len = n1 + n2;
 	return 0;
 }
 
 /* the slice header from slice_type on, for AVC_ENCODE */
-static int avc_slice_header(struct ave_session *s, u8 *cmd, enum ave_pic_type type, int qp,
-			    u32 poc)
+static int avc_slice_header(struct ave_session *s, u8 *sh, unsigned int sh_max,
+			    enum ave_pic_type type, int qp, u32 poc)
 {
-	u8 *bits = cmd + SH_BYTES;
-	struct bitw b = { bits, 0x400 };
+	u8 *bits = sh + SH_OFF(SH_BYTES);
+	struct bitw b = { bits, sh_max };
 	bool idr = type == AVE_PIC_IDR, bpic = type == AVE_PIC_B;
 	u32 slice_type = idr ? 2 : bpic ? 1 : 0;	/* I, B, P */
 	u32 lsb = poc & (BIT(AVC_LOG2_MAX_POC) - 1);
 
-	put_unaligned_le32(bpic ? 0 : 3, cmd + SH_NAL_REF_IDC);
-	put_unaligned_le32(idr ? 5 : 1, cmd + SH_NAL_TYPE);
-	put_unaligned_le32(slice_type, cmd + SH_SLICE_TYPE);
-	put_unaligned_le32(s->frame_num, cmd + SH_FRAME_NUM);
-	cmd[SH_IDR] = idr;
-	put_unaligned_le32(s->idr_pic_id, cmd + SH_IDR_PIC_ID);
+	put_unaligned_le32(bpic ? 0 : 3, sh + SH_OFF(SH_NAL_REF_IDC));
+	put_unaligned_le32(idr ? 5 : 1, sh + SH_OFF(SH_NAL_TYPE));
+	put_unaligned_le32(slice_type, sh + SH_OFF(SH_SLICE_TYPE));
+	put_unaligned_le32(s->frame_num, sh + SH_OFF(SH_FRAME_NUM));
+	sh[SH_OFF(SH_IDR)] = idr;
+	put_unaligned_le32(s->idr_pic_id, sh + SH_OFF(SH_IDR_PIC_ID));
 	if (s->bframes)
-		put_unaligned_le32(lsb, cmd + SH_POC_LSB);
+		put_unaligned_le32(lsb, sh + SH_OFF(SH_POC_LSB));
 	if (bpic) {
 		/* spatial direct; the colocated picture (L1[0]) is short-term */
-		cmd[SH_DIRECT_SPATIAL] = 1;
-		put_unaligned_le16(0x100, cmd + SH_DIRECT_COLZERO);
+		sh[SH_OFF(SH_DIRECT_SPATIAL)] = 1;
+		put_unaligned_le16(0x100, sh + SH_OFF(SH_DIRECT_COLZERO));
 	}
-	put_unaligned_le32(qp - 26, cmd + SH_QP_DELTA);
+	put_unaligned_le32(qp - 26, sh + SH_OFF(SH_QP_DELTA));
 	/*
 	 * Slices: a map of macroblock rows, as iOS (the firmware starts each
 	 * slice with its first_mb_in_slice and these bits). One slice: a
 	 * count of macroblocks per slice instead, as before.
 	 */
 	if (s->n_slices > 1)
-		memcpy(cmd + SH_SLICE_MAP, s->slice_map, sizeof(s->slice_map));
+		memcpy(sh + SH_OFF(SH_SLICE_MAP), s->slice_map, sizeof(s->slice_map));
 	else
-		put_unaligned_le32(s->wmb * s->hmb, cmd + SH_MBS_PER_SLICE);
+		put_unaligned_le32(s->wmb * s->hmb, sh + SH_OFF(SH_MBS_PER_SLICE));
 	/*
 	 * The firmware sets up motion search from these: none for I, one L0
 	 * reference for P, one in each list for B (the PPS's defaults).
 	 */
-	put_unaligned_le32(idr ? -1 : 0, cmd + SH_NUM_REF_L0);
-	put_unaligned_le32(bpic ? 0 : -1, cmd + SH_NUM_REF_L1);
+	put_unaligned_le32(idr ? -1 : 0, sh + SH_OFF(SH_NUM_REF_L0));
+	put_unaligned_le32(bpic ? 0 : -1, sh + SH_OFF(SH_NUM_REF_L1));
 
 	bw_ue(&b, slice_type);
 	bw_ue(&b, 0);				/* pic_parameter_set_id */
@@ -1874,7 +2225,7 @@ static int avc_slice_header(struct ave_session *s, u8 *cmd, enum ave_pic_type ty
 	}
 	if (b.overflow)
 		return -ENOSPC;
-	put_unaligned_le32(b.bits, cmd + SH_BITS);
+	put_unaligned_le32(b.bits, sh + SH_OFF(SH_BITS));
 	return 0;
 }
 
@@ -1883,7 +2234,7 @@ static int avc_slice_header(struct ave_session *s, u8 *cmd, enum ave_pic_type ty
  * HEVC works in 32 x 32 CTBs: its sizes count
  * CTBs (cw x ch) or MBs rounded up to whole CTBs.
  */
-static void ave_buffer_sizes(bool hevc, bool ten, u32 w, u32 h, struct ave_sizes *z)
+static void ave_buffer_sizes(bool h7, bool hevc, bool ten, u32 w, u32 h, struct ave_sizes *z)
 {
 	u32 wmb = DIV_ROUND_UP(w, 16), hmb = DIV_ROUND_UP(h, 16);
 	u32 cw = DIV_ROUND_UP(w, 32), ch = DIV_ROUND_UP(h, 32);
@@ -1891,17 +2242,20 @@ static void ave_buffer_sizes(bool hevc, bool ten, u32 w, u32 h, struct ave_sizes
 	z->lsb_y = 0;
 	z->lsb = 0;
 	z->coded = max_t(size_t, (size_t)w * h * 3 / 2, 0x70800);
+	if (h7)
+		z->coded = PAGE_ALIGN(z->coded);
 	if (!hevc) {
 		z->recon_luma = ALIGN(wmb * hmb * 0x100, 0x200);
 		z->recon = z->recon_luma + wmb * hmb * 0x80;
 		z->colocated = wmb * hmb * 0x80;
-		z->lowres = (size_t)DIV_ROUND_UP(wmb, 4) * ((h + 63) / 16) * 0x180;
-		z->result = (size_t)ALIGN(wmb * 0x18, 64) * DIV_ROUND_UP(hmb, 4);
-		z->entropy = (size_t)DIV_ROUND_UP(hmb, 4) * wmb * 0x180;
+		z->lowres = h7 ? 0 : (size_t)DIV_ROUND_UP(wmb, 4) * ((h + 63) / 16) * 0x180;
+		z->result = h7 ? 0 : (size_t)ALIGN(wmb * 0x18, 64) * DIV_ROUND_UP(hmb, 4);
+		/* H7 firmware hardcodes 0x180000 for apsCavlc DMA size regs */
+		z->entropy = h7 ? H7_ENTROPY_SIZE : (size_t)DIV_ROUND_UP(hmb, 4) * wmb * 0x180;
 		z->nbr_info = max(0x4000U, (w * 0x10 + 0xf0) & ~0xffU);
 		z->nbr_pixels = max(0x4000U, (w * 0x40 + 0x3c0) & ~0x3ffU);
 		z->nbr_data = max(0x4000U, wmb * 0x38);
-		z->slice_hdr = SLICE_HDR_SIZE;
+		z->slice_hdr = h7 ? 0 : SLICE_HDR_SIZE;
 		return;
 	}
 	/* 4:2:0; 10-bit adds the 2-bit planes in front (as iOS lays them out) */
@@ -1933,8 +2287,10 @@ static void ave_buffer_sizes(bool hevc, bool ten, u32 w, u32 h, struct ave_sizes
  * size does not depend on the stream, and a larger stream than the last
  * needs no new firmware boot.
  */
-static size_t session_cpu_size(void)
+static size_t session_cpu_size(const struct ave_hw *hw)
 {
+	if (hw->info->h7)
+		return N_SLOTS * PAGE_ALIGN(H7_CDH_SIZE) + PAGE_ALIGN(PARAM_SETS_SIZE);
 	return N_SLOTS * (PAGE_ALIGN(CDH_SIZE) + PAGE_ALIGN(HEVC_SLICE_HDR_SIZE)) +
 	       PAGE_ALIGN(PARAM_SETS_SIZE);
 }
@@ -1944,16 +2300,16 @@ static size_t stitch_area_size(void)
 {
 	struct ave_sizes z;
 
-	ave_buffer_sizes(true, false, AVE_MAX_W, AVE_MAX_H, &z);
+	ave_buffer_sizes(false, true, false, AVE_MAX_W, AVE_MAX_H, &z);
 	return (N_SLOTS + 2) * PAGE_ALIGN(z.coded);
 }
 
-static size_t session_hw_size(bool hevc, bool ten, u32 w, u32 h, u32 n_recon, bool stitch)
+static size_t session_hw_size(bool h7, bool hevc, bool ten, u32 w, u32 h, u32 n_recon, bool stitch)
 {
 	struct ave_sizes z;
 	size_t total = 0;
 
-	ave_buffer_sizes(hevc, ten, w, h, &z);
+	ave_buffer_sizes(h7, hevc, ten, w, h, &z);
 	total += n_recon * (PAGE_ALIGN(z.recon) + PAGE_ALIGN(z.colocated) + PAGE_ALIGN(z.lowres));
 	total += N_LOWRES_RESULT * PAGE_ALIGN(z.result);
 	total += (hevc ? N_ENTROPY_HEVC : N_ENTROPY) * PAGE_ALIGN(z.entropy);
@@ -1990,8 +2346,8 @@ static int session_hw_buffers(struct ave_hw *hw, struct ave_session *s)
 	const struct ave_sizes *z = &s->sz;
 	int i;
 
-	s->hwbuf_size = session_hw_size(s->hevc, s->ten, s->width, s->height, s->n_recon,
-					s->stitch);
+	s->hwbuf_size = session_hw_size(hw->info->h7, s->hevc, s->ten, s->width, s->height,
+					s->n_recon, s->stitch);
 	s->hwbuf = dma_alloc_coherent(hw->dev, s->hwbuf_size, &s->hwbuf_iova, GFP_KERNEL);
 	if (!s->hwbuf)
 		return -ENOMEM;
@@ -1999,10 +2355,12 @@ static int session_hw_buffers(struct ave_hw *hw, struct ave_session *s)
 	for (i = 0; i < s->n_recon; i++) {
 		session_hwmem(s, &s->recon[i], z->recon);
 		session_hwmem(s, &s->colocated[i], z->colocated);
-		session_hwmem(s, &s->lowres[i], z->lowres);
+		if (z->lowres)
+			session_hwmem(s, &s->lowres[i], z->lowres);
 	}
-	for (i = 0; i < N_LOWRES_RESULT; i++)
-		session_hwmem(s, &s->lowres_result[i], z->result);
+	if (z->result)
+		for (i = 0; i < N_LOWRES_RESULT; i++)
+			session_hwmem(s, &s->lowres_result[i], z->result);
 	for (i = 0; i < (s->hevc ? N_ENTROPY_HEVC : N_ENTROPY); i++)
 		session_hwmem(s, &s->entropy[i], z->entropy);
 	session_hwmem(s, &s->nbr_info, z->nbr_info);
@@ -2023,11 +2381,13 @@ static void session_hw_free(struct ave_hw *hw, struct ave_session *s)
 /* the window's part, after every firmware boot */
 static int session_cpu_buffers(struct ave_hw *hw, struct ave_session *s)
 {
+	size_t cdh_size = hw->info->h7 ? H7_CDH_SIZE : CDH_SIZE;
 	int i, ret = 0;
 
 	for (i = 0; i < N_SLOTS && !ret; i++) {
-		ret = session_mem(hw, &s->coded_hdr[i], CDH_SIZE);
-		ret = ret ?: session_mem(hw, &s->slice_hdr[i], s->sz.slice_hdr);
+		ret = session_mem(hw, &s->coded_hdr[i], cdh_size);
+		if (s->sz.slice_hdr)
+			ret = ret ?: session_mem(hw, &s->slice_hdr[i], s->sz.slice_hdr);
 		if (s->stitch)
 			ret = ret ?: session_mem(hw, &s->coded[i], s->sz.coded);
 	}
@@ -2189,23 +2549,115 @@ static void ave_video_params(struct ave_session *s, const struct ave_params *p, 
 	avc_qp_tables(cmd + RC_TABLES);
 }
 
+/* H7 VideoParams (+0x14, 0x340 B) and RateControllerSettings (+0x354, 0x614 B) */
+static void ave_video_params_h7(struct ave_session *s, const struct ave_params *p, u8 *cmd)
+{
+	u32 fps = DIV_ROUND_CLOSEST(p->fps_num, p->fps_den);
+	unsigned int i;
+
+	put_unaligned_le32(s->wmb * 16, cmd + H7_VP_WIDTH);
+	put_unaligned_le32(s->hmb * 16, cmd + H7_VP_HEIGHT);
+	/* H.264 Table A-1: Level >= 3.1 caps MaxMvsPer2Mb at 16 */
+	if (s->level_idc >= 31)
+		put_unaligned_le32(16, cmd + H7_VP_MAX_MVS_PER_2MB);
+	put_unaligned_le32(s->bframes, cmd + H7_VP_BFRAMES);
+	for (i = 0; i < s->n_recon; i++) {
+		/*
+		 * H7 firmware validates per-frame reference Y IOVAs against
+		 * VP_RECON(i)[0], so Y (the recon base) goes in word 0.
+		 */
+		put_unaligned_le32(s->recon[i].iova, cmd + H7_VP_RECON(i));
+		put_unaligned_le32(s->recon[i].size, cmd + H7_VP_RECON_SIZE(i));
+		put_unaligned_le32(s->colocated[i].iova, cmd + H7_VP_COLOCATED(i));
+		put_unaligned_le32(s->colocated[i].size, cmd + H7_VP_COLOCATED_SIZE(i));
+	}
+	for (i = 0; i < N_SLOTS; i++) {
+		put_unaligned_le32(s->coded[i].iova, cmd + H7_VP_CODED(i));
+		put_unaligned_le32(s->coded[i].size, cmd + H7_VP_CODED_SIZE(i));
+		put_unaligned_le32(s->coded_hdr[i].iova, cmd + H7_VP_CODED_HDR(i));
+		put_unaligned_le32(H7_CDH_SIZE, cmd + H7_VP_CODED_HDR_SIZE(i));
+	}
+	put_unaligned_le32(s->nbr_info.iova, cmd + H7_VP_SRC_NBR_INFO);
+	put_unaligned_le32(s->nbr_info.size, cmd + H7_VP_SRC_NBR_INFO + 4);
+	put_unaligned_le32(s->nbr_pixels.iova, cmd + H7_VP_SRC_NBR_PIXELS);
+	put_unaligned_le32(s->nbr_pixels.size, cmd + H7_VP_SRC_NBR_PIXELS + 4);
+	put_unaligned_le32(s->nbr_data.iova, cmd + H7_VP_SRC_NBR_DATA);
+	put_unaligned_le32(s->nbr_data.size, cmd + H7_VP_SRC_NBR_DATA + 4);
+	for (i = 0; i < N_ENTROPY; i++) {
+		put_unaligned_le32(s->entropy[i].iova, cmd + H7_VP_ENTROPY(i));
+		put_unaligned_le32(s->entropy[i].size, cmd + H7_VP_ENTROPY_SIZE(i));
+	}
+	put_unaligned_le32(s->param_sets.iova, cmd + H7_VP_PARAM_SETS);
+	put_unaligned_le32(PARAM_SETS_SIZE, cmd + H7_VP_PARAM_SETS_SIZE);
+	put_unaligned_le32(0, cmd + H7_VP_VERBOSE);
+	put_unaligned_le32(0, cmd + H7_VP_SEARCH_RANGE);
+	/* Keep all 4 OffsetScale* override flags 0 so firmware loads its ROM defaults */
+	cmd[H7_VP_OVERRIDE_MD] = 0;
+	cmd[H7_VP_OVERRIDE_INTRA] = 0;
+	cmd[H7_VP_OVERRIDE_RECON_L] = 0;
+	cmd[H7_VP_OVERRIDE_RECON_C] = 0;
+	put_unaligned_le32(s->transform_8x8 ? 2 : 0, cmd + H7_VP_TRANSFORM_8X8);
+	put_unaligned_le32(3, cmd + H7_VP_SKIP_MODE);
+	put_unaligned_le32(0, cmd + H7_VP_DCT_CANCEL);
+	put_unaligned_le32(0, cmd + H7_VP_RECON_SKIP);
+	cmd[H7_VP_DUAL_ME] = !!s->bframes;
+	put_unaligned_le32(0, cmd + H7_VP_PPS_ID(0));
+
+	/* RateControllerSettings (0x614 B, -0x14 shift from RC_LAMBDA onward) */
+	put_unaligned_le32(p->bitrate, cmd + H7_RC_BITRATE);
+	put_unaligned_le32(p->gop, cmd + H7_RC_IDR_PERIOD);
+	put_unaligned_le32(p->gop, cmd + H7_RC_GOP);
+	cmd[H7_RC_REORDER] = !!s->bframes;
+	put_unaligned_le32(fps, cmd + H7_RC_AVG_FPS);
+	put_unaligned_le32(fps, cmd + H7_RC_EXPECTED_FPS);
+	put_unaligned_le32(0, cmd + H7_RC_FLAG);		/* host RC via slice_qp_delta */
+	cmd[H7_RC_QPMOD] = p->aq;
+	cmd[H7_RC_QPMOD_THRESH] = p->aq;
+	cmd[H7_RC_FLAT_LOW_QP] = 0;			/* required 0 when RC_FLAG == 0 */
+	put_unaligned_le32(0, cmd + H7_RC_STATIC_LOW_QP);
+	put_unaligned_le32(1, cmd + H7_RC_REALTIME);
+	put_unaligned_le32(p->qp_min, cmd + H7_RC_SOFT_MIN_QP);
+	for (i = 0; i < ARRAY_SIZE(lambda_scales); i++)
+		put_unaligned_le32(lambda_scales[i], cmd + H7_RC_LAMBDA(i));
+	put_unaligned_le32(0, cmd + H7_RC_USAGE_MODE);
+	put_unaligned_le32(p->qp_i, cmd + H7_RC_INIT_QP_I);
+	put_unaligned_le32(p->qp_p, cmd + H7_RC_INIT_QP_P);
+	put_unaligned_le32(p->qp_b, cmd + H7_RC_INIT_QP_B);
+	avc_qp_tables(cmd + H7_RC_TABLES);
+	put_unaligned_le32(0, cmd + H7_RC_REPEAT_FLAG);
+}
+
 /* the AVC_INIT command */
 static int avc_init(struct ave_hw *hw, struct ave_session *s, const struct ave_params *p)
 {
-	u8 *cmd = kzalloc(AVC_INIT_SIZE, GFP_KERNEL);
+	u32 len = hw->info->h7 ? H7_AVC_INIT_SIZE : AVC_INIT_SIZE;
+	u8 *cmd = kzalloc(len, GFP_KERNEL);
 	int ret;
 
 	if (!cmd)
 		return -ENOMEM;
-	ave_cmd_header(cmd, CMD_AVC_INIT, s->client, CODEC_AVC, PLANE_CONFIG, 0);
-	/* the SPS and PPS first: they decide CABAC and the 8x8 transform */
-	ret = avc_headers(s, p, cmd);
-	if (ret) {
-		kfree(cmd);
-		return ret;
+	if (hw->info->h7) {
+		ave_cmd_header(hw, cmd, H7_CMD_AVC_INIT, s->client, CODEC_AVC, 0, 0);
+		/* the SPS and PPS first: they decide CABAC and the 8x8 transform */
+		ret = avc_headers(s, p, cmd + H7_SPS, cmd + H7_PPS, H7_SPS_BYTES_MAX);
+		if (ret) {
+			kfree(cmd);
+			return ret;
+		}
+		ave_video_params_h7(s, p, cmd);
+		put_unaligned_le32(0, cmd + H7_INIT_KEY);
+		ret = ave_cmd_sync(hw, cmd, len, H7_ANS_INIT, 2000);
+	} else {
+		ave_cmd_header(hw, cmd, CMD_AVC_INIT, s->client, CODEC_AVC, PLANE_CONFIG, 0);
+		/* the SPS and PPS first: they decide CABAC and the 8x8 transform */
+		ret = avc_headers(s, p, cmd + SPS, cmd + PPS, 0x200);
+		if (ret) {
+			kfree(cmd);
+			return ret;
+		}
+		ave_video_params(s, p, cmd);
+		ret = ave_cmd_sync(hw, cmd, len, ANS_INIT, 2000);
 	}
-	ave_video_params(s, p, cmd);
-	ret = ave_cmd_sync(hw, cmd, AVC_INIT_SIZE, ANS_INIT, 2000);
 	kfree(cmd);
 	return ret;
 }
@@ -2790,7 +3242,7 @@ static int hevc_init(struct ave_hw *hw, struct ave_session *s, const struct ave_
 
 	if (!cmd)
 		return -ENOMEM;
-	ave_cmd_header(cmd, CMD_HEVC_INIT, s->client, CODEC_HEVC, PLANE_CONFIG, 0);
+	ave_cmd_header(hw, cmd, CMD_HEVC_INIT, s->client, CODEC_HEVC, PLANE_CONFIG, 0);
 	ret = hevc_headers(s, p, cmd);
 	if (ret)
 		goto out;
@@ -2980,7 +3432,7 @@ static int ave_session_setup(struct ave_hw *hw, struct ave_session *s)
 
 	cancel_delayed_work(&hw->off_work);
 	if (!hw->booted) {	/* with room for every stream's buffers */
-		ret = ave_boot(hw, MAX_STREAMS * session_cpu_size() +
+		ret = ave_boot(hw, MAX_STREAMS * session_cpu_size(hw) +
 			       (hw->info->stitch ? stitch_area_size() : 0));
 		if (ret)
 			return ret;
@@ -3000,31 +3452,53 @@ static int ave_session_setup(struct ave_hw *hw, struct ave_session *s)
 	dev_dbg(hw->dev, "stream: %s, client %u\n", hw->configured ? "START" : "CONFIG",
 		s->client);
 	if (!hw->configured) {
-		u8 cmd[CONFIG_SIZE] = {};
+		if (hw->info->h7) {
+			u8 cmd[H7_CONFIG_SIZE] = {};
 
-		ave_cmd_header(cmd, CMD_CONFIG, s->client, ave_codec(s), PLANE_CONFIG, 0);
-		cmd[0x19] = 1;		/* the pipeline controllers on */
-		/*
-		 * iOS: 1 (AppleAVE2 +0x770). The firmware then starts a
-		 * picture's motion search and pipe while the one before is
-		 * still in the transcoder (fw ProcessQueue 0x4298), which
-		 * needs a second picture posted. With two in flight the AP's
-		 * turnaround between pictures is hidden: 2 % faster at
-		 * 3840 x 2160, 8 % at 1920 x 1080 (HEVC), 12 % at 1280 x 720
-		 * (H.264).
-		 */
-		cmd[0x1a] = 1;
-		cmd[0x1b] = 1;
-		put_unaligned_le32(lower_32_bits(hw->pmgr_iova), cmd + 0x1c);
-		ret = ave_cmd_sync(hw, cmd, sizeof(cmd), ANS_CONFIG, 2000);
+			ave_cmd_header(hw, cmd, H7_CMD_CONFIG, s->client, CODEC_AVC, 0, 0);
+			cmd[0x14] = 0;		/* forFastSim */
+			cmd[0x15] = 1;		/* useMCPUs */
+			cmd[0x16] = 1;		/* bTranscodeOverlapEnable */
+			put_unaligned_le32(lower_32_bits(hw->pmgr_iova), cmd + 0x18);
+			put_unaligned_le32(H7_CONFIG_CADENCE0, cmd + 0x1c);
+			put_unaligned_le32(0, cmd + 0x20);
+			ret = ave_cmd_sync(hw, cmd, sizeof(cmd), H7_ANS_CONFIG, 2000);
+		} else {
+			u8 cmd[CONFIG_SIZE] = {};
+
+			ave_cmd_header(hw, cmd, CMD_CONFIG, s->client, ave_codec(s),
+				       PLANE_CONFIG, 0);
+			cmd[0x19] = 1;		/* the pipeline controllers on */
+			/*
+			 * iOS: 1 (AppleAVE2 +0x770). The firmware then starts a
+			 * picture's motion search and pipe while the one before is
+			 * still in the transcoder (fw ProcessQueue 0x4298), which
+			 * needs a second picture posted. With two in flight the AP's
+			 * turnaround between pictures is hidden: 2 % faster at
+			 * 3840 x 2160, 8 % at 1920 x 1080 (HEVC), 12 % at 1280 x 720
+			 * (H.264).
+			 */
+			cmd[0x1a] = 1;
+			cmd[0x1b] = 1;
+			put_unaligned_le32(lower_32_bits(hw->pmgr_iova), cmd + 0x1c);
+			ret = ave_cmd_sync(hw, cmd, sizeof(cmd), ANS_CONFIG, 2000);
+		}
 		if (ret)
 			goto err;
 		hw->configured = true;
 	} else {
-		u8 cmd[HDR_SIZE] = {};
+		if (hw->info->h7) {
+			u8 cmd[H7_HDR_SIZE] = {};
 
-		ave_cmd_header(cmd, CMD_START, s->client, ave_codec(s), PLANE_START, 0);
-		ret = ave_cmd_sync(hw, cmd, sizeof(cmd), ANS_START, 2000);
+			ave_cmd_header(hw, cmd, H7_CMD_START, s->client, CODEC_AVC, 0, 0);
+			ret = ave_cmd_sync(hw, cmd, sizeof(cmd), H7_ANS_START, 2000);
+		} else {
+			u8 cmd[HDR_SIZE] = {};
+
+			ave_cmd_header(hw, cmd, CMD_START, s->client, ave_codec(s),
+				       PLANE_START, 0);
+			ret = ave_cmd_sync(hw, cmd, sizeof(cmd), ANS_START, 2000);
+		}
 		if (ret)
 			goto err;
 	}
@@ -3054,7 +3528,8 @@ int ave_hw_session_start(struct ave_ctx *ctx)
 	struct ave_session *s;
 	int ret;
 
-	if (p->codec != V4L2_PIX_FMT_H264 && p->codec != V4L2_PIX_FMT_HEVC)
+	if (p->codec != V4L2_PIX_FMT_H264 &&
+	    (!hw->info->hevc || p->codec != V4L2_PIX_FMT_HEVC))
 		return -EOPNOTSUPP;
 	if (p->codec == V4L2_PIX_FMT_H264 && (p->width < AVE_MIN_W || p->height < AVE_MIN_H))
 		return -EINVAL;
@@ -3082,7 +3557,7 @@ int ave_hw_session_start(struct ave_ctx *ctx)
 	s->n_recon = s->bframes ? 3 : 2;
 	s->ref_new = 0;			/* the first anchor writes set 1 */
 	s->ref_old = -1;
-	ave_buffer_sizes(s->hevc, s->ten, s->width, s->height, &s->sz);
+	ave_buffer_sizes(hw->info->h7, s->hevc, s->ten, s->width, s->height, &s->sz);
 	s->stitch = hw->info->stitch && s->hevc;
 
 	mutex_lock(&hw->lock);
@@ -3149,11 +3624,21 @@ void ave_hw_session_stop(struct ave_ctx *ctx)
 		return;
 	mutex_lock(&hw->lock);
 	if (hw->booted && s->gen == hw->gen) {
-		u8 cmd[HDR_SIZE] = {};
+		if (hw->info->h7) {
+			u8 cmd[H7_HDR_SIZE] = {};
 
-		ave_cmd_header(cmd, CMD_STOP, s->client, ave_codec(s), PLANE_STOP, 0x7fffffff);
-		if (ave_cmd_sync(hw, cmd, sizeof(cmd), ANS_STOP, 1000))
-			ave_reset(hw);	/* the other streams set up again */
+			ave_cmd_header(hw, cmd, H7_CMD_STOP, s->client, CODEC_AVC,
+				       H7_PLANE_STOP, 0x7fffffff);
+			if (ave_cmd_sync(hw, cmd, sizeof(cmd), H7_ANS_STOP, 1000))
+				ave_reset(hw);	/* the other streams set up again */
+		} else {
+			u8 cmd[HDR_SIZE] = {};
+
+			ave_cmd_header(hw, cmd, CMD_STOP, s->client, ave_codec(s),
+				       PLANE_STOP, 0x7fffffff);
+			if (ave_cmd_sync(hw, cmd, sizeof(cmd), ANS_STOP, 1000))
+				ave_reset(hw);	/* the other streams set up again */
+		}
 	}
 	session_cpu_free(hw, s);
 	session_hw_free(hw, s);
@@ -3171,11 +3656,21 @@ void ave_hw_session_stop(struct ave_ctx *ctx)
 int ave_hw_headers(struct ave_ctx *ctx, struct vb2_v4l2_buffer *dst, u32 *bytes)
 {
 	struct ave_session *s = ctx->session;
-	void *va = vb2_plane_vaddr(&dst->vb2_buf, 0);
+	struct vb2_buffer *vb = &dst->vb2_buf;
+	struct dma_buf *dbuf = vb->planes[0].dbuf;
+	void *va = vb2_plane_vaddr(vb, 0);
+	int ret;
 
-	if (!s || !va || vb2_plane_size(&dst->vb2_buf, 0) < s->headers_len)
+	if (!s || !va || vb2_plane_size(vb, 0) < s->headers_len)
 		return -EINVAL;
+	if (dbuf) {
+		ret = dma_buf_begin_cpu_access(dbuf, DMA_TO_DEVICE);
+		if (ret)
+			return ret;
+	}
 	memcpy(va, s->headers, s->headers_len);
+	if (dbuf)
+		dma_buf_end_cpu_access(dbuf, DMA_TO_DEVICE);
 	*bytes = s->headers_len;
 	return 0;
 }
@@ -3270,6 +3765,56 @@ static void ave_pic_mgmt(struct ave_session *s, u8 *c, u32 in, u32 out, u32 out_
 	put_unaligned_le32(out_size, c + PM_OUT_SIZE);
 }
 
+/* H7 PicMgmtParams (+0x698, 0x810 B) for CMD_AVC_ENCODE */
+static void ave_pic_mgmt_h7(struct ave_session *s, u8 *c, u32 in, u32 out,
+			    const struct ave_refs *r)
+{
+	static const u8 fw_type[] = { [AVE_PIC_IDR] = 3, [AVE_PIC_P] = 1, [AVE_PIC_B] = 2 };
+	const struct ave_params *p = s->params;
+	bool bpic = r->type == AVE_PIC_B;
+	u32 luma = s->sz.recon_luma;
+	unsigned int i, j;
+
+	put_unaligned_le32(H7_PM_SIZE, c + H7_PM_SIZE_WORD);
+	put_unaligned_le32(0xffffffff, c + H7_PM_AVG_VARIANCE);
+	c[H7_PM_UPDATE_LAMBDA] = 0;
+	avc_qp_tables(c + H7_PM_LAMBDA_TABLE);
+	if (r->type != AVE_PIC_IDR) {
+		int l1 = bpic ? r->l1 : r->l0;
+
+		put_unaligned_le32(s->recon[r->l0].iova, c + H7_PM_REF_L0A_Y);
+		put_unaligned_le32(s->recon[r->l0].iova + luma, c + H7_PM_REF_L0A_UV);
+		put_unaligned_le32(s->colocated[r->l0].iova, c + H7_PM_REF_L0A_COL);
+		put_unaligned_le32(s->recon[r->l0].iova, c + H7_PM_REF_L0B_Y);
+		put_unaligned_le32(s->recon[r->l0].iova + luma, c + H7_PM_REF_L0B_UV);
+		put_unaligned_le32(s->colocated[r->l0].iova, c + H7_PM_REF_L0B_COL);
+		put_unaligned_le32(s->recon[l1].iova, c + H7_PM_REF_L1_Y);
+		put_unaligned_le32(s->recon[l1].iova + luma, c + H7_PM_REF_L1_UV);
+		if (bpic)
+			put_unaligned_le32(s->colocated[l1].iova, c + H7_PM_REF_L1_COL);
+	}
+	put_unaligned_le32(s->recon[r->cur].iova, c + H7_PM_RECON_Y);
+	put_unaligned_le32(s->recon[r->cur].iova + luma, c + H7_PM_RECON_UV);
+	put_unaligned_le32(s->colocated[r->cur].iova, c + H7_PM_RECON_COL);
+	put_unaligned_le32(in, c + H7_PM_INPUT_Y);
+	put_unaligned_le32(p->stride, c + H7_PM_INPUT_Y_STRIDE);
+	put_unaligned_le32(in + p->stride * p->height, c + H7_PM_INPUT_UV);
+	put_unaligned_le32(p->stride, c + H7_PM_INPUT_UV_STRIDE);
+	put_unaligned_le32(s->nbr_info.iova, c + H7_PM_SRC_NBR_INFO);
+	put_unaligned_le32(s->nbr_pixels.iova, c + H7_PM_SRC_NBR_PIXELS);
+	put_unaligned_le32(s->nbr_data.iova, c + H7_PM_SRC_NBR_DATA);
+	for (i = 0; i < N_ENTROPY / 2; i++)
+		for (j = 0; j < 2; j++)
+			put_unaligned_le32(s->entropy[2 * i + j].iova, c + H7_PM_ENTROPY(i, j));
+	/* H7 has no OUT_SIZE_OVERRIDE: firmware uses apsCodedSize[slot] from AVC_INIT */
+	put_unaligned_le32(s->slot, c + H7_PM_OUT_SLOT);
+	put_unaligned_le32(out, c + H7_PM_OUT_ADDR);
+	put_unaligned_le32(s->coded_hdr[s->slot].iova, c + H7_PM_OUT_CDH);
+	/* H7 firmware reads frame number and frame type unconditionally for every picture */
+	put_unaligned_le32(r->poc, c + H7_PM_FRAME_NUM);
+	put_unaligned_le32(fw_type[r->type], c + H7_PM_FRAME_TYPE);
+}
+
 int ave_hw_encode(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 		  struct vb2_v4l2_buffer *dst, enum ave_pic_type type, u32 disp)
 {
@@ -3288,7 +3833,8 @@ int ave_hw_encode(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 
 	if (!s)
 		return -EINVAL;
-	len = s->hevc ? HEVC_ENCODE_SIZE : AVC_ENCODE_SIZE;
+	len = s->hevc ? HEVC_ENCODE_SIZE :
+	      hw->info->h7 ? H7_AVC_ENCODE_SIZE : AVC_ENCODE_SIZE;
 	cmd = kzalloc(len, GFP_KERNEL);
 	if (!cmd)
 		return -ENOMEM;
@@ -3312,23 +3858,33 @@ int ave_hw_encode(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 	}
 	pic = &s->pic[s->slot];
 	headers = idr && !p->headers_separate && (p->headers_every_idr || !ctx->headers_sent);
-	if (headers || s->hevc)
+	if (headers || s->hevc || hw->info->h7)
 		va = vb2_plane_vaddr(&dst->vb2_buf, 0);
-	/* HEVC: the slice header goes in front of the slice data here, afterwards */
-	if (s->hevc && !va) {
+	/* HEVC / H7: the CPU places slice headers or copies staged coded slices afterwards */
+	if ((s->hevc || hw->info->h7) && !va) {
 		ret = -EINVAL;
 		goto out;
 	}
 	/* the parameter sets go first, then the slices */
 	pic->out_off = 0;
 	if (headers) {
-		pic->out_off = s->hevc ? s->headers_len : ALIGN(s->headers_len, OUT_ALIGN);
+		struct dma_buf *dbuf = dst->vb2_buf.planes[0].dbuf;
+
+		pic->out_off = (s->hevc || hw->info->h7) ? s->headers_len :
+			       ALIGN(s->headers_len, OUT_ALIGN);
 		if (!va || out_size < pic->out_off + SZ_64K) {
 			ret = -ENOSPC;
 			goto out;
 		}
+		if (dbuf) {
+			ret = dma_buf_begin_cpu_access(dbuf, DMA_TO_DEVICE);
+			if (ret)
+				goto out;
+		}
 		memcpy(va, s->headers, s->headers_len);
 		memset(va + s->headers_len, 0, pic->out_off - s->headers_len);
+		if (dbuf)
+			dma_buf_end_cpu_access(dbuf, DMA_TO_DEVICE);
 		ctx->headers_sent = true;
 	}
 	if (idr) {
@@ -3357,17 +3913,23 @@ int ave_hw_encode(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 	r.poc_old = s->poc_old;		/* and its reference, unless it is the IDR */
 	r.col_has_ref = s->ref_old >= 0;
 	r.res = !s->res;
-	memset(s->coded_hdr[s->slot].va, 0, CDH_CLEAR);
+	memset(s->coded_hdr[s->slot].va, 0, hw->info->h7 ? H7_CDH_CLEAR : CDH_CLEAR);
 	qp = rc_qp(s, p, type);
 
-	if (!s->hevc) {
-		ave_cmd_header(cmd, CMD_AVC_ENCODE, s->client, CODEC_AVC, s->slot, 0);
-		ret = avc_slice_header(s, cmd, type, qp, r.poc);
+	if (!s->hevc && hw->info->h7) {
+		ave_cmd_header(hw, cmd, H7_CMD_AVC_ENCODE, s->client, CODEC_AVC, s->slot, 0);
+		ret = avc_slice_header(s, cmd + H7_SH, H7_SH_BYTES_MAX, type, qp, r.poc);
+		if (ret)
+			goto out;
+		ave_pic_mgmt_h7(s, cmd, in, s->coded[s->slot].iova, &r);
+	} else if (!s->hevc) {
+		ave_cmd_header(hw, cmd, CMD_AVC_ENCODE, s->client, CODEC_AVC, s->slot, 0);
+		ret = avc_slice_header(s, cmd + SH, 0x400, type, qp, r.poc);
 		if (ret)
 			goto out;
 		ave_pic_mgmt(s, cmd, in, out + pic->out_off, out_size - pic->out_off, &r);
 	} else {
-		ave_cmd_header(cmd, CMD_HEVC_ENCODE, s->client, CODEC_HEVC, s->slot, 0);
+		ave_cmd_header(hw, cmd, CMD_HEVC_ENCODE, s->client, CODEC_HEVC, s->slot, 0);
 		ret = hevc_slice(s, pic, cmd, &r, qp, out_size);
 		if (ret)
 			goto out;
@@ -3450,6 +4012,34 @@ static u32 ave_place_slices(struct ave_hw *hw, struct ave_session *s, u32 slot, 
 		len[i] = size[i] - drop[i];
 		dtot += len[i];
 		dropped |= drop[i] != 0;
+	}
+	if (hw->info->h7) {
+		struct vb2_buffer *vb = &pic->dst->vb2_buf;
+		struct dma_buf *dbuf = vb->planes[0].dbuf;
+		u32 raw_tot = 0;
+
+		va = vb2_plane_vaddr(vb, 0);
+		if (!va || data_off > out_size)
+			return 0;
+		for (i = 0, dtot = 0; i < n; i++) {
+			if (size[i] > s->coded[slot].size - raw_tot ||
+			    len[i] > out_size - data_off - dtot)
+				return 0;
+			raw_tot += size[i];
+			dtot += len[i];
+		}
+		if (dbuf && dma_buf_begin_cpu_access(dbuf, DMA_TO_DEVICE))
+			return 0;
+		if (!dropped) {
+			memcpy(va + data_off, s->coded[slot].va, dtot);
+		} else {
+			for (i = 0, src = 0, dst = data_off; i < n;
+			     src += size[i], dst += len[i], i++)
+				memcpy(va + dst, s->coded[slot].va + src, len[i]);
+		}
+		if (dbuf)
+			dma_buf_end_cpu_access(dbuf, DMA_TO_DEVICE);
+		return data_off + dtot;
 	}
 	if (!s->hevc && !dropped)
 		return data_off + dtot;
@@ -3558,16 +4148,27 @@ static void ave_enc_done(struct ave_hw *hw, u32 client, u32 plane, u32 status, u
 	ok = status == STATUS_OK && !s->fail_next;
 	cdh = s->coded_hdr[slot].va;
 	for (n = 0; ok && n < MAX_SLICES; n++) {
-		size[n] = get_unaligned_le32(cdh + CDH_SLICE(n));
+		u32 off = hw->info->h7 ? H7_CDH_SLICE(n) : CDH_SLICE(n);
+		u32 drop_off = hw->info->h7 ? H7_CDH_SLICE_DROP : CDH_SLICE_DROP;
+		u8 raw_drop;
+
+		size[n] = get_unaligned_le32(cdh + off);
 		if (!size[n])
 			break;
-		drop[n] = min_t(u32, size[n], cdh[CDH_SLICE(n) + CDH_SLICE_DROP]);
+		raw_drop = cdh[off + drop_off];
+		if (hw->info->h7 && raw_drop >= H7_CDH_DROP_MAX) {
+			dev_err(hw->dev, "H7 slice %u: invalid drop count %u\n", n, raw_drop);
+			ok = false;
+			break;
+		}
+		drop[n] = min_t(u32, size[n], raw_drop);
 		bytes += size[n] - drop[n];
 	}
 	if (ok && n != s->n_slices)
 		dev_warn_ratelimited(hw->dev, "picture with %u slices, not %u\n", n, s->n_slices);
 	if (ok && !bytes) {
-		dev_err(hw->dev, "picture without slices: %*ph\n", 32, cdh + CDH_SLICE(0));
+		dev_err(hw->dev, "picture without slices: %*ph\n", 32,
+			cdh + (hw->info->h7 ? H7_CDH_SLICE(0) : CDH_SLICE(0)));
 		ok = false;
 	}
 	if (ok) {
@@ -3621,8 +4222,9 @@ void ave_hw_timeout(struct ave_dev *ave)
 	mutex_lock(&hw->lock);
 	if (hw->mbox_ok)
 		dev_err(hw->dev, "encode timed out (scratch %#x %#x %#x %#x, status %#x)\n",
-			mb_rd(hw, MB_SCRATCH(0)), mb_rd(hw, MB_SCRATCH(1)),
-			mb_rd(hw, MB_SCRATCH(2)), mb_rd(hw, MB_SCRATCH(3)), mb_rd(hw, MB_STATUS));
+			mb_rd(hw, mb_scratch(hw, 0)), mb_rd(hw, mb_scratch(hw, 1)),
+			mb_rd(hw, mb_scratch(hw, 2)), mb_rd(hw, mb_scratch(hw, 3)),
+			mb_rd(hw, hw->info->mb_status));
 	if (hw->booted) {
 		struct ave_chan *c = hw->io;
 		u32 *sl = c ? ring_slot(c, (c->cursor + c->num - 1) % c->num) : NULL;
@@ -3673,13 +4275,20 @@ int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 	INIT_DELAYED_WORK(&hw->poll, ave_poll_work);
 	INIT_DELAYED_WORK(&hw->off_work, ave_off_work);
 
+	ave_h7_check_layout();
+
 	/* mapped, never touched unpowered */
 	hw->cpu = devm_platform_ioremap_resource_byname(pdev, "cpu");
 	if (IS_ERR(hw->cpu))
 		return PTR_ERR(hw->cpu);
 	hw->mbox = hw->cpu + MBOX_OFFSET;
-	hw->info = of_device_is_compatible(dev->of_node, "apple,t8015-ave") ?
-		   &ave_t8015_info : &ave_t8010_info;
+	if (of_device_is_compatible(dev->of_node, "apple,t7001-ave") ||
+	    of_device_is_compatible(dev->of_node, "apple,t7000-ave"))
+		hw->info = &ave_h7_info;
+	else if (of_device_is_compatible(dev->of_node, "apple,t8015-ave"))
+		hw->info = &ave_t8015_info;
+	else
+		hw->info = &ave_t8010_info;
 	if (hw->info->smmu) {
 		hw->smmu = devm_platform_ioremap_resource_byname(pdev, "smmu");
 		if (IS_ERR(hw->smmu))
@@ -3690,6 +4299,7 @@ int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 	if (!res)
 		return -EINVAL;
 	hw->pmgr_phys = res->start;
+	hw->pmgr_size = resource_size(res);
 	if (of_property_read_string(dev->of_node, "firmware-name", &hw->fw_name))
 		hw->fw_name = hw->info->fw_name;
 
@@ -3700,7 +4310,9 @@ int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "power domains\n");
 	if (!hw->pds || hw->pds->num_pds < 4)
-		return dev_err_probe(dev, -EINVAL, "power domains: sys, pipe4, pipe5, me0, me1\n");
+		return dev_err_probe(dev, -EINVAL, hw->info->h7 ?
+				     "power domains: sys, pipe4, me0, me1\n" :
+				     "power domains: sys, pipe4, pipe5, me0, me1\n");
 
 	hw->irq = platform_get_irq(pdev, 0);
 	if (hw->irq < 0)

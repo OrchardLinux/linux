@@ -30,11 +30,11 @@ static inline struct ave_ctx *file_to_ctx(struct file *file)
 
 static const u32 ave_coded_fmts[] = { V4L2_PIX_FMT_H264, V4L2_PIX_FMT_HEVC };
 
-static bool ave_is_coded(u32 fourcc)
+static bool ave_is_coded(const struct ave_dev *ave, u32 fourcc)
 {
-	unsigned int i;
+	unsigned int i, n = ave_hw_has_hevc(ave) ? ARRAY_SIZE(ave_coded_fmts) : 1;
 
-	for (i = 0; i < ARRAY_SIZE(ave_coded_fmts); i++)
+	for (i = 0; i < n; i++)
 		if (fourcc == ave_coded_fmts[i])
 			return true;
 	return false;
@@ -55,12 +55,13 @@ static u32 ave_min_h(u32 codec)
  * The source: NV12 in one plane, chroma right after height lines of luma;
  * for HEVC also P010, the same with 16-bit samples (10 bits in the top).
  */
-static void ave_fill_raw(struct v4l2_pix_format_mplane *f, u32 codec)
+static void ave_fill_raw(const struct ave_dev *ave, struct v4l2_pix_format_mplane *f, u32 codec)
 {
 	u32 w = ALIGN(clamp(f->width, ave_min_w(codec), AVE_MAX_W), 2);
 	u32 h = ALIGN(clamp(f->height, ave_min_h(codec), AVE_MAX_H), 2);
 	bool ten = f->pixelformat == V4L2_PIX_FMT_P010 && codec == V4L2_PIX_FMT_HEVC;
 	u32 bpl = f->plane_fmt[0].bytesperline, row = ten ? 2 * w : w;
+	u32 ch = ave_hw_is_h7(ave) ? ALIGN(h, 16) / 2 : h / 2;
 
 	if (bpl < row || bpl > AVE_MAX_STRIDE || bpl % AVE_STRIDE_ALIGN)
 		bpl = ALIGN(row, AVE_STRIDE_ALIGN);
@@ -71,7 +72,11 @@ static void ave_fill_raw(struct v4l2_pix_format_mplane *f, u32 codec)
 	f->num_planes = 1;
 	f->flags = 0;
 	f->plane_fmt[0].bytesperline = bpl;
-	f->plane_fmt[0].sizeimage = bpl * h * 3 / 2;
+	/*
+	 * H7 lacks VP_VISIBLE source DMA clipping and reads full macroblock
+	 * rows (ALIGN(height, 16) / 2 chroma lines starting at bpl * height).
+	 */
+	f->plane_fmt[0].sizeimage = bpl * (h + ch);
 	if (f->colorspace == V4L2_COLORSPACE_DEFAULT)
 		f->colorspace = V4L2_COLORSPACE_REC709;
 	memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
@@ -84,7 +89,7 @@ static void ave_fill_coded(const struct ave_ctx *ctx, struct v4l2_pix_format_mpl
 	const struct v4l2_pix_format_mplane *src = &ctx->src_fmt;
 	u32 min = max_t(u32, src->width * src->height * 3 / 4, SZ_512K);
 
-	if (!ave_is_coded(f->pixelformat))
+	if (!ave_is_coded(ctx->ave, f->pixelformat))
 		f->pixelformat = V4L2_PIX_FMT_H264;
 	f->width = src->width;
 	f->height = src->height;
@@ -103,15 +108,19 @@ static void ave_fill_coded(const struct ave_ctx *ctx, struct v4l2_pix_format_mpl
 
 static int ave_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
 {
+	struct ave_dev *ave = file_to_ctx(file)->ave;
+
 	strscpy(cap->driver, "apple-ave", sizeof(cap->driver));
-	strscpy(cap->card, "Apple T8010 video encoder", sizeof(cap->card));
+	strscpy(cap->card, ave_hw_card_name(ave), sizeof(cap->card));
 	strscpy(cap->bus_info, "platform:apple-ave", sizeof(cap->bus_info));
 	return 0;
 }
 
 static int ave_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	if (f->index >= ARRAY_SIZE(ave_coded_fmts))
+	unsigned int n = ave_hw_has_hevc(file_to_ctx(file)->ave) ? ARRAY_SIZE(ave_coded_fmts) : 1;
+
+	if (f->index >= n)
 		return -EINVAL;
 	f->pixelformat = ave_coded_fmts[f->index];
 	f->flags = V4L2_FMT_FLAG_COMPRESSED;
@@ -130,13 +139,15 @@ static int ave_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *
 
 static int ave_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
 {
+	struct ave_ctx *ctx = file_to_ctx(file);
+	bool has_hevc = ave_hw_has_hevc(ctx->ave);
+	bool coded = ave_is_coded(ctx->ave, fs->pixel_format);
 	/* the source's: those of the coded format set */
-	u32 codec = ave_is_coded(fs->pixel_format) ? fs->pixel_format :
-		    file_to_ctx(file)->dst_fmt.pixelformat;
+	u32 codec = coded ? fs->pixel_format : ctx->dst_fmt.pixelformat;
 
 	if (fs->index ||
-	    (!ave_is_coded(fs->pixel_format) && fs->pixel_format != V4L2_PIX_FMT_NV12 &&
-	     fs->pixel_format != V4L2_PIX_FMT_P010))
+	    (!coded && fs->pixel_format != V4L2_PIX_FMT_NV12 &&
+	     (!has_hevc || fs->pixel_format != V4L2_PIX_FMT_P010)))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise.min_width = ave_min_w(codec);
@@ -162,7 +173,9 @@ static int ave_g_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 
 static int ave_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
-	ave_fill_raw(&f->fmt.pix_mp, file_to_ctx(file)->dst_fmt.pixelformat);
+	struct ave_ctx *ctx = file_to_ctx(file);
+
+	ave_fill_raw(ctx->ave, &f->fmt.pix_mp, ctx->dst_fmt.pixelformat);
 	return 0;
 }
 
@@ -179,7 +192,7 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	/* a running stream keeps its size: stop the CAPTURE queue first */
 	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)) || ctx->session)
 		return -EBUSY;
-	ave_fill_raw(&f->fmt.pix_mp, ctx->dst_fmt.pixelformat);
+	ave_fill_raw(ctx->ave, &f->fmt.pix_mp, ctx->dst_fmt.pixelformat);
 	ctx->src_fmt = f->fmt.pix_mp;
 	ctx->crop = (struct v4l2_rect){ 0, 0, ctx->src_fmt.width, ctx->src_fmt.height };
 	/* the coded size follows (while the CAPTURE queue has no buffers) */
@@ -200,7 +213,7 @@ static int ave_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	if (!vb2_is_busy(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) &&
 	    (ctx->src_fmt.width < ave_min_w(ctx->dst_fmt.pixelformat) ||
 	     ctx->src_fmt.height < ave_min_h(ctx->dst_fmt.pixelformat))) {
-		ave_fill_raw(&ctx->src_fmt, ctx->dst_fmt.pixelformat);
+		ave_fill_raw(ctx->ave, &ctx->src_fmt, ctx->dst_fmt.pixelformat);
 		ctx->crop = (struct v4l2_rect){ 0, 0, ctx->src_fmt.width, ctx->src_fmt.height };
 		ave_fill_coded(ctx, &ctx->dst_fmt);
 		f->fmt.pix_mp = ctx->dst_fmt;
@@ -439,20 +452,24 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 	v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 0, 51, 1, 51);
 
 	/* HEVC */
-	v4l2_ctrl_new_std_menu(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
-			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
-			       ~(BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN) |
-				 BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)),
-			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
-	v4l2_ctrl_new_std_menu(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
-			       V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2, 0, V4L2_MPEG_VIDEO_HEVC_LEVEL_4);
-	v4l2_ctrl_new_std_menu(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_TIER,
-			       V4L2_MPEG_VIDEO_HEVC_TIER_HIGH, 0, V4L2_MPEG_VIDEO_HEVC_TIER_MAIN);
-	v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, 0, 51, 1, 28);
-	v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP, 0, 51, 1, 30);
-	v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_QP, 0, 51, 1, 32);
-	v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, 0, 51, 1, 10);
-	v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, 0, 51, 1, 51);
+	if (ave_hw_has_hevc(ctx->ave)) {
+		v4l2_ctrl_new_std_menu(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
+				       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
+				       ~(BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN) |
+					 BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)),
+				       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+		v4l2_ctrl_new_std_menu(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
+				       V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2, 0,
+				       V4L2_MPEG_VIDEO_HEVC_LEVEL_4);
+		v4l2_ctrl_new_std_menu(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_TIER,
+				       V4L2_MPEG_VIDEO_HEVC_TIER_HIGH, 0,
+				       V4L2_MPEG_VIDEO_HEVC_TIER_MAIN);
+		v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, 0, 51, 1, 28);
+		v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP, 0, 51, 1, 30);
+		v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_QP, 0, 51, 1, 32);
+		v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, 0, 51, 1, 10);
+		v4l2_ctrl_new_std(h, ops, V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, 0, 51, 1, 51);
+	}
 
 	c = v4l2_ctrl_new_std(h, ops, V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 1 + AVE_MAX_B, 1, 1);
 	if (c)
@@ -568,9 +585,13 @@ static int ave_buf_prepare(struct vb2_buffer *vb)
 	if (vb2_plane_size(vb, 0) < f->plane_fmt[0].sizeimage)
 		return -EINVAL;
 	if (V4L2_TYPE_IS_OUTPUT(vb->type)) {
+		u32 payload = f->plane_fmt[0].bytesperline * f->height * 3 / 2;
+
+		if (vb->planes[0].data_offset)
+			return -EINVAL;
 		if (!vb2_get_plane_payload(vb, 0))
-			vb2_set_plane_payload(vb, 0, f->plane_fmt[0].sizeimage);
-		if (vb2_get_plane_payload(vb, 0) < f->plane_fmt[0].sizeimage)
+			vb2_set_plane_payload(vb, 0, payload);
+		if (vb2_get_plane_payload(vb, 0) < payload)
 			return -EINVAL;
 	}
 	return 0;
@@ -1111,7 +1132,7 @@ static int ave_open(struct file *file)
 	ctx->ave = ave;
 	ctx->src_fmt.width = 1920;
 	ctx->src_fmt.height = 1080;
-	ave_fill_raw(&ctx->src_fmt, V4L2_PIX_FMT_H264);
+	ave_fill_raw(ave, &ctx->src_fmt, V4L2_PIX_FMT_H264);
 	ctx->crop = (struct v4l2_rect){ 0, 0, ctx->src_fmt.width, ctx->src_fmt.height };
 	ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_H264;
 	ave_fill_coded(ctx, &ctx->dst_fmt);
@@ -1195,7 +1216,8 @@ int ave_v4l2_register(struct ave_dev *ave)
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, 3);
 	if (ret)
 		goto err_m2m;
-	dev_info(ave->dev, "H.264/HEVC encoder at /dev/video%d\n", vdev->num);
+	dev_info(ave->dev, "%s encoder at /dev/video%d\n",
+		 ave_hw_has_hevc(ave) ? "H.264/HEVC" : "H.264", vdev->num);
 	return 0;
 
 err_m2m:
