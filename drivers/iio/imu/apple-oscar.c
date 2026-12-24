@@ -1509,6 +1509,7 @@ MODULE_DEVICE_TABLE(of, oscar_of_match);
 static struct serdev_device_driver oscar_driver = {
 	.probe = oscar_probe,
 	.remove = oscar_remove,
+	.shutdown = oscar_remove,
 	.driver = {
 		.name = "apple-oscar",
 		.of_match_table = oscar_of_match,
