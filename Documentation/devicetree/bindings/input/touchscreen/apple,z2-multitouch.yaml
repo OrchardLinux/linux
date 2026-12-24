@@ -34,6 +34,8 @@ properties:
           - apple,j417-touchscreen
           - apple,j207-touchscreen
           - apple,j208-touchscreen
+          - apple,j317-touchscreen
+          - apple,j320-touchscreen
           - apple,d11-touchscreen
           - apple,d111-touchscreen
           - apple,d20-touchscreen
@@ -271,6 +273,8 @@ allOf:
         compatible:
           enum:
             - apple,j171a-touchscreen
+            - apple,j317-touchscreen
+            - apple,j320-touchscreen
             - apple,j417-touchscreen
     then:
       properties:

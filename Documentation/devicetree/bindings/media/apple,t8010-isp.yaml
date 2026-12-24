@@ -27,6 +27,7 @@ properties:
       - apple,t8011-isp
       - apple,t8015-isp
       - apple,t8020-isp
+      - apple,t8027-isp
 
   reg:
     items:
@@ -73,10 +74,15 @@ properties:
   cam-avdd-supply: true
   cam-avdd2-supply: true
   cam-avdd3-supply: true
+  cam-avdd4-supply: true
   cam0-supply: true
   cam1-supply: true
+  cam2-supply: true
   focus-supply: true
   sphere-svdd-supply: true
+  rcam-enable-supply:
+    description: the rear camera's enable, where the SMC switches it (the
+      2018 iPad Pros)
 
   rear-shutdown-gpios:
     maxItems: 1
@@ -109,7 +115,8 @@ properties:
     description: the board's camera platform, which selects the firmware's
       sensor setup (0x30 on the iPad mini 2, 0x1a on the iPhone 6 Plus, 0x2a on the iPhone 6, 0x38/0x39 on the iPad mini 4, 0x3b on the iPad Air 2, 0x88 on the iPhone 6s, 0x8d on the iPad Pro 9.7-inch Cellular, 0x90 on
       the iPhone 7, 0x91 on the iPhone 7 Plus, 0xa1 on the iPhone 8 Plus, 0x95/0x96/0x9c/0x9d on the A10X
-      iPad Pro 2 models, 0xc4 on the iPhone XR)
+      iPad Pro 2 models, 0xc4 on the iPhone XR, 0xa7 on the iPad Pro 11-inch
+      of 2018)
 
   firmware-name:
     maxItems: 1
@@ -261,14 +268,45 @@ allOf:
         cam-avdd-supply: false
         cam-avdd2-supply: false
         cam-avdd3-supply: false
+        cam-avdd4-supply: false
         cam0-supply: false
         cam1-supply: false
+        cam2-supply: false
+        rcam-enable-supply: false
         focus-supply: false
         sphere-svdd-supply: false
         rear-shutdown-gpios: false
         tele-shutdown-gpios: false
         front-shutdown-gpios: false
         strobe-gpios: false
+  - if:
+      properties:
+        compatible:
+          const: apple,t8027-isp
+    then:
+      properties:
+        interrupts:
+          maxItems: 1
+        power-domains:
+          description: |
+            The ISP core, three sensors and ISP_SYS, the bus shared by
+            the ISP CPU and its three DARTs, as on the A12.
+          minItems: 5
+          maxItems: 5
+        power-domain-names:
+          items:
+            - const: sys
+            - const: sens0
+            - const: sens1
+            - const: sens2
+            - const: bus
+        iommus:
+          description: stream 0 of each of the ISP's three DARTs
+          maxItems: 3
+        focus-supply: false
+        sphere-svdd-supply: false
+        tele-shutdown-gpios: false
+        pmu-reset-gpios: false
   - if:
       properties:
         compatible:

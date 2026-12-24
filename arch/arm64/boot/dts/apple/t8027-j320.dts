@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iPad Pro 3 (12.9-inch, Wi-Fi), J320 iPad8,5 (A1876)
+ *
+ * Initial compile-only scaffold from public iPadOS 18.6.2 (22G100) device-tree
+ * evidence. This is not a hardware support or boot claim.
+ */
+
+/dts-v1/;
+
+#include "t8027.dtsi"
+#include "t8027-ipad-pro-2018.dtsi"
+
+/ {
+	compatible = "apple,j320", "apple,t8027", "apple,arm-platform";
+	model = "Apple iPad Pro 3 (12.9-inch, Wi-Fi)";
+};
+
+/* ADT "multi-touch,j320", personality K1F18,4 */
+&touchscreen {
+	compatible = "apple,j320-touchscreen";
+	firmware-name = "apple/dfrmtfw-j320-k1f18-4.bin";
+	touchscreen-size-x = <2048>;
+	touchscreen-size-y = <2732>;
+};
+
+/* ADT module-instance "pinocchioa" */
+&wifi0 {
+	brcm,board-type = "apple,pinocchioa";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,pinocchioa";
+};
