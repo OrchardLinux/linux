@@ -5654,6 +5654,11 @@ static const struct isp_cam isp_t8027_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
 	  .upright = true,
 	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes) },
+	/* the XR's front sensor (IMX414), provisioned in the same way */
+	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
+	  .upright = true,
+	  .boot_file = "apple/isp-t8027-yonkers.dat",
+	  .modes = isp_t8020_front_modes, .n_modes = ARRAY_SIZE(isp_t8020_front_modes) },
 };
 
 static const struct isp_soc isp_t8027 = {
