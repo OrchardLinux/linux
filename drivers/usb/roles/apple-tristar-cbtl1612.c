@@ -55,6 +55,22 @@ static const struct camera_pins camera_pins[] = {
 	{ 0xe3, 0x18, 0x1a, 0x03 },
 };
 
+/* Accessories that are a USB device or lead to one. Never a cable to a computer. */
+struct camera_type {
+	const char *name;
+	u8 id[8];
+	/* Fourth byte of the 0x73 state reply. */
+	u8 state;
+	/* Runs from the 3.3 V LDO, and only without VBUS. */
+	bool ldo_only;
+};
+
+static const struct camera_type camera_types[] = {
+	{ "camera adapter", { 0x75, 0x11, 0xf0, 0, 0, 0, 0, 0xd6 }, 0xc0, false },
+	/* RODE Lightning to USB-C lead */
+	{ "accessory lead", { 0x75, 0x08, 0xf1, 0, 0, 0, 0, 0xd6 }, 0xf0, true },
+};
+
 struct apple_camera {
 	struct device *dev;
 	struct i2c_client *tri;
@@ -62,6 +78,7 @@ struct apple_camera {
 	struct gpio_desc *afe;
 	struct gpio_desc *reset;
 	const struct camera_pins *pins;
+	const struct camera_type *type;
 	struct timer_list cutoff;
 	bool expired;
 	bool afe_idle;
@@ -177,7 +194,7 @@ static bool camera_present(struct apple_camera *cam)
 	       camera_read(cam->tri, TRI_STATUS) == cam->pins->status &&
 	       camera_read(cam->tri, TRI_FAULT) == 0 &&
 	       camera_read(cam->tri, TRI_CTRL) == 0 &&
-	       camera_read(cam->tri, TRI_DIG_ID) == 0x11;
+	       camera_read(cam->tri, TRI_DIG_ID) == cam->type->id[1];
 }
 
 static bool camera_route_ok(struct apple_camera *cam, u8 acc)
@@ -197,17 +214,30 @@ static bool camera_fan_idle(struct apple_camera *cam)
 	       camera_read(cam->fan, FAN_BUCK_CURRENT) == 0x0d;
 }
 
-static int camera_identify(struct apple_camera *cam)
+/* Which known accessory answers? Changes nothing in the session state. */
+static const struct camera_type *camera_ask(struct apple_camera *cam)
 {
 	static const u8 cmd[] = { 0x74, 0x00, 0x02 };
-	static const u8 camera_id[] = { 0x75, 0x11, 0xf0, 0, 0, 0, 0, 0xd6 };
-	u8 id[sizeof(camera_id)];
-	int ret;
+	u8 id[sizeof(camera_types[0].id)];
+	int ret, i;
 
 	ret = apple_cbtl1612_command(cam->tri, cmd, sizeof(cmd), id, sizeof(id));
 	if (ret)
-		return ret;
-	return memcmp(id, camera_id, sizeof(id)) ? -ENODEV : 0;
+		return ERR_PTR(ret);
+	for (i = 0; i < ARRAY_SIZE(camera_types); i++)
+		if (!memcmp(id, camera_types[i].id, sizeof(id)))
+			return &camera_types[i];
+	return ERR_PTR(-ENODEV);
+}
+
+/* It must stay the accessory the session was routed for. */
+static int camera_identify(struct apple_camera *cam)
+{
+	const struct camera_type *type = camera_ask(cam);
+
+	if (IS_ERR(type))
+		return PTR_ERR(type);
+	return type == cam->type ? 0 : -ENODEV;
 }
 
 static int camera_interface(struct apple_camera *cam)
@@ -221,15 +251,15 @@ static int camera_interface(struct apple_camera *cam)
 static int camera_state(struct apple_camera *cam, bool on)
 {
 	static const u8 cmd = 0x72;
-	u8 expected[] = { 0x73, on ? 0xc0 : 0x80, 0, 0xc0, 0 };
+	u8 expected[] = { 0x73, on ? 0xc0 : 0x80, 0, cam->type->state, 0 };
 	u8 state[sizeof(expected) + 1];
 	int ret;
 
 	ret = apple_cbtl1612_command(cam->tri, &cmd, 1, state, sizeof(state));
 	if (ret)
 		return ret;
-	/* Without VBUS the adapter ACKs the request but its state stays 80. */
-	if (on && !camera_powered(cam) && state[1] == 0x80)
+	/* Without VBUS a camera adapter ACKs the request but its state stays 80. */
+	if (on && !cam->type->ldo_only && !camera_powered(cam) && state[1] == 0x80)
 		expected[1] = 0x80;
 	return memcmp(state, expected, sizeof(expected)) ? -EPROTO : 0;
 }
@@ -259,6 +289,7 @@ static void camera_cutoff(struct timer_list *timer)
 
 int apple_camera_route(struct apple_camera *cam)
 {
+	const struct camera_type *type;
 	int status, ret, i, afe, reset;
 
 	if (camera_read(cam->tri, TRI_REVISION) != 0x89 ||
@@ -278,9 +309,12 @@ int apple_camera_route(struct apple_camera *cam)
 		return -EBUSY;
 	if (camera_read(cam->tri, TRI_FAULT) != 0 || camera_read(cam->tri, TRI_CTRL) != 0)
 		return -EBUSY;
-	ret = camera_identify(cam);
-	if (ret)
-		return ret;
+	type = camera_ask(cam);
+	if (IS_ERR(type))
+		return PTR_ERR(type);
+	if (type->ldo_only && camera_powered(cam))
+		return -ENODEV;
+	cam->type = type;
 	if (!camera_present(cam))
 		return -ENODEV;
 	ret = camera_interface(cam);
@@ -320,7 +354,7 @@ int apple_camera_route(struct apple_camera *cam)
 bool apple_camera_valid(struct apple_camera *cam)
 {
 	return camera_route_ok(cam, cam->pins->acc) &&
-	       camera_read(cam->fan, FAN_MODE) == FAN_BYPASS &&
+	       camera_read(cam->fan, FAN_MODE) == (cam->type->ldo_only ? FAN_LDO : FAN_BYPASS) &&
 	       camera_read(cam->fan, FAN_LDO_VOLTAGE) == FAN_LDO_3300 &&
 	       camera_supply_ok(cam);
 }
@@ -366,9 +400,11 @@ int apple_camera_start(struct apple_camera *cam)
 	if (ret || camera_read(cam->fan, FAN_LDO_VOLTAGE) != FAN_LDO_3300 ||
 	    !camera_route_ok(cam, cam->pins->acc))
 		return ret ?: -EIO;
-	ret = camera_write(cam->fan, FAN_MODE, FAN_BYPASS);
-	if (ret)
-		return ret;
+	if (!cam->type->ldo_only) {
+		ret = camera_write(cam->fan, FAN_MODE, FAN_BYPASS);
+		if (ret)
+			return ret;
+	}
 	msleep(135);
 	if (!apple_camera_valid(cam))
 		return -ENODEV;
