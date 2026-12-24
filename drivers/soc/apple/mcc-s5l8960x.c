@@ -127,7 +127,7 @@ static const struct mcc_op t7000_on[] = {
 };
 
 static const struct mcc_op t7000_off[] = {
-	OP_UPDATE(0x794, MCC_WAYS, 0),
+	OP_UPDATE(0x794, MCC_WAYS, BIT(8)),
 	OP_WAIT_WAYS(0x798, 0),
 	OP_UPDATE(0x780, MCC_CTRL_ENABLE, 0),
 };
