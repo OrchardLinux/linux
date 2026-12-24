@@ -484,7 +484,7 @@ struct t8010_isp {
 	struct device *dev;
 	const struct isp_soc *soc;
 	void __iomem *lo, *hi, *refclk;
-	struct regulator_bulk_data rails[6];
+	struct regulator_bulk_data rails[8];
 	struct gpio_desc *shutdown[3];		/* rear, tele, front */
 	struct gpio_desc *strobe;
 	struct gpio_desc *pmu_reset;		/* the camera PMU's reset line (A11) */
@@ -5613,8 +5613,87 @@ static const struct isp_soc isp_t8020 = {
 	.n_cams = ARRAY_SIZE(isp_t8020_cams),
 };
 
+/*
+ * The A12X (2018 iPad Pros): the A12's ISP at the A12's addresses, with the
+ * same firmware generation, so everything below the cameras is isp_t8020's;
+ * see there for what the values are. No camera PMU: the SMC switches the
+ * sensors' supplies (ADT isp function-cam_avdd_ldo to _ldo4, cam0_ldo to
+ * cam2_ldo and rcam_enable) and the AP holds their shutdown lines, as on the
+ * iPads before it.
+ *
+ * The J317 (platform 0xa7) with the rear camera only, on the XR's rear modes
+ * until its own presets are read; the firmware also finds the front camera
+ * (IMX414) and the infrared sensor, which are not described.
+ */
+static const char * const isp_t8027_rails[] = {
+	"cam-avdd", "cam-avdd2", "cam-avdd3", "cam-avdd4", "cam0", "cam1", "cam2",
+	"rcam-enable",
+};
+
+static const struct isp_cam isp_t8027_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
+	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes) },
+};
+
+static const struct isp_soc isp_t8027 = {
+	.name = "t8027-isp",
+	.fw_name = "apple/isp-t8020.bin",
+	.fw_size = 0x1100000,
+	.ipc_size = 0x20000,
+	.lo_end = 0x1a88000,
+	.hi_start = 0x1a9c000,
+	.pmu_gates = isp_t8020_fabric,
+	.n_pmu_gates = ARRAY_SIZE(isp_t8020_fabric),
+	.pmu_stop = 0xff00ff,
+	.doorbell = 0xa00,
+	.clocks_on = 0x1a80080,
+	.irq = 0x1aa0100,
+	.misc = 0x1aa4000,
+	.version_reg = 0x1800000,
+	.version = 9,
+	.cpu = &isp_cpu_a12,
+	.cpu_reset = 0x1010310,
+	.clock = 0x18000d0,
+	.clock_id = 0x1800000,
+	.clock_version = 9,
+	.args_version = 0x14,
+	.boot_cfg = isp_t8020_boot_cfg,
+	.n_boot_cfg = ARRAY_SIZE(isp_t8020_boot_cfg),
+	.power_on = isp_t8020_power_on,
+	.n_power_on = ARRAY_SIZE(isp_t8020_power_on),
+	.n_refclk = 3,
+	.dma_bits = 31,
+	.base0 = true,
+	.meta_magic = 0xd41,
+	.meta_known = true,
+	.stop_drain = 0x140081c,
+	.chan_pools = 30,
+	.meta_pool = 0,
+	.preview_pool = 1,
+	.meta_size = 0x43c0,
+	.pool_records = 30,
+	.buf_entry = BUF_ENTRY_MAX,
+	.win_pad_mb = 256,
+	.needs_power_cycle = true,
+	.start_gpio7 = true,
+	.fw_mem_off = 0x4014,
+	.rate_cmds = true,
+	/*
+	 * The J317's rear sensor (IMX405) talks LPDP, as the XR's front one:
+	 * on the crystal (0x83000001) its link training fails and no frame
+	 * comes; on PLL1 / 5, divider 30, it streams.
+	 */
+	.refclk_cfg = 0x8200001e,
+	.model = "T8027",
+	.rails = isp_t8027_rails,
+	.n_rails = ARRAY_SIZE(isp_t8027_rails),
+	.cams = isp_t8027_cams,
+	.n_cams = ARRAY_SIZE(isp_t8027_cams),
+};
+
 static const struct of_device_id isp_of_match[] = {
 	{ .compatible = "apple,t8020-isp", .data = &isp_t8020 },
+	{ .compatible = "apple,t8027-isp", .data = &isp_t8027 },
 	{ .compatible = "apple,t8015-isp", .data = &isp_t8015 },
 	{ .compatible = "apple,t8010-isp", .data = &isp_t8010 },
 	{ .compatible = "apple,t8011-isp", .data = &isp_t8011 },
