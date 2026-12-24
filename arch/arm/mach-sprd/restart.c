@@ -12,10 +12,13 @@
  *     (sboot ignores it)
  *   - start the PMIC watchdog with 50 ms and wait for it
  *
- * The vendor header puts the magic at 0x50003000, which holds code on
- * this board. Disassembling SBOOT (loaded at 0x9f600000) shows sboot
- * reading the magic at 0xf80 and INFORM3 at 0xf90 in IRAM0 instead.
- * The IRAM is only touched when restarting, never at boot.
+ * The vendor header puts the magic at 0x50003000, but disassembling SBOOT
+ * (loaded at 0x9f600000) shows sboot reading these words in IRAM0, at a
+ * place that depends on the board: 0xf80 on the SM-T560, 0x1a00 on the
+ * SM-T280. The board names it in a "samsung,sc7730-inform" node; without
+ * one no IRAM is written, because it may hold code there. sboot stores the
+ * boot mode in PARAM and keeps starting recovery until a restart asks for
+ * another mode. The IRAM is only touched when restarting, never at boot.
  *
  * Power off: without a handler the ARM core code falls back to
  * machine_halt() (CPUs spin with IRQs off, the SoC stays powered, the
@@ -28,14 +31,14 @@
 #include <linux/io.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/printk.h>
 #include <linux/reboot.h>
 #include <linux/string.h>
 
 #include "adi.h"
 
-#define SEC_DEBUG_PHYS		0x00000f80	/* IRAM0, see above */
-#define SEC_UPLOAD_MAGIC	0x00
+#define SEC_UPLOAD_MAGIC	0x00		/* offsets in the INFORM area */
 #define SEC_INFORM2		0x0c
 #define SEC_INFORM3		0x10
 #define SEC_NO_LPM		0x12345678
@@ -155,9 +158,14 @@ static struct notifier_block sprd_restart_nb = {
 
 static int __init sprd_restart_init(void)
 {
+	struct device_node *np;
+
 	if (!of_machine_is_compatible("sprd,sc7730"))
 		return 0;
-	sec_debug = ioremap(SEC_DEBUG_PHYS, 0x20);
+	np = of_find_compatible_node(NULL, NULL, "samsung,sc7730-inform");
+	if (np)
+		sec_debug = of_iomap(np, 0);
+	of_node_put(np);
 	register_platform_power_off(sprd_power_off);
 	return register_restart_handler(&sprd_restart_nb);
 }
