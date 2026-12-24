@@ -225,7 +225,10 @@ properties:
           device tree's alc0), whose samples SmartIO carries.
         properties:
           compatible:
-            const: apple,t8027-aop-mic
+            enum:
+              - apple,t8027-aop-mic
+              # the 2018 iPad Pro (11-inch), whose firmware has no low-power input
+              - apple,j317-aop-mic
           apple,pmgr:
             $ref: /schemas/types.yaml#/definitions/phandle
             description: The mini PMGR with the LEAP block's clock and power words.
