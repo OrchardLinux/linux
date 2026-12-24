@@ -227,6 +227,7 @@ struct isp_cam {
 	bool optional;
 	bool front;			/* faces the user */
 	bool af;			/* autofocus */
+	bool upright;			/* reads out as the panel scans: no rotation */
 	bool torch;			/* the flash and the high frame rates */
 	const struct isp_mode *modes;
 	unsigned int n_modes;
@@ -4112,9 +4113,13 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 	 * Every camera of every SoC here reads out landscape, as iOS's capture
 	 * buffers are landscape-right on every iPhone and iPad, front and back:
 	 * upright after 270 degrees (front unmirrored). Not only where the 3A
-	 * controls are known: userspace needs it to turn the picture.
+	 * controls are known: userspace needs it to turn the picture. The
+	 * 2018 iPad Pros' panel scans landscape itself, so there the picture
+	 * needs no turn.
 	 */
-	v4l2_ctrl_new_std(&v->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION, 270, 270, 1, 270);
+	v4l2_ctrl_new_std(&v->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION,
+			  cam->upright ? 0 : 270, cam->upright ? 0 : 270, 1,
+			  cam->upright ? 0 : 270);
 	if (isp->soc->controls) {
 		ret = isp_video_ctrls(v);
 	} else {
@@ -5647,6 +5652,7 @@ static const char * const isp_t8027_rails[] = {
 
 static const struct isp_cam isp_t8027_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
+	  .upright = true,
 	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes) },
 };
 
