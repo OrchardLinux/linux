@@ -18,10 +18,12 @@
 
 #include <linux/bits.h>
 #include <linux/io.h>
+#include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/jiffies.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/thermal.h>
 
@@ -48,6 +50,7 @@ enum s8003_page {
  * @bk: result register
  * @count: accumulated sample count
  * @sign_bit: sign bit of the Q6 value (14 for sensor-accuracy 2, else 15)
+ * @wide: true for 64-bit registers (reg-64-bit), false for 32-bit
  */
 struct s8003_sensor_desc {
 	enum s8003_page page;
@@ -56,6 +59,12 @@ struct s8003_sensor_desc {
 	u16 bk;
 	u16 count;
 	u8 sign_bit;
+	bool wide;
+};
+
+struct s8003_soc_data {
+	const struct s8003_sensor_desc *sensors;
+	unsigned int num_sensors;
 };
 
 /*
@@ -64,9 +73,32 @@ struct s8003_sensor_desc {
  * J71t; the other three are not exposed until their mapping is.
  */
 static const struct s8003_sensor_desc s8003_sensors[] = {
-	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x024, 14 },
-	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x124, 14 },
-	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x238, 15 },
+	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x024, 14, false },
+	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x124, 14, false },
+	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x238, 15, false },
+};
+
+static const struct s8003_soc_data s8003_data = {
+	.sensors = s8003_sensors,
+	.num_sensors = ARRAY_SIZE(s8003_sensors),
+};
+
+/*
+ * T8010 (A10) has PMGR SOC sensors (32-bit) and ACC TCC sensors (64-bit,
+ * reg-64-bit = 1), from the d111ap ADT. SOC2 returns no valid samples on
+ * live hardware, so only SOC0, SOC1 and TCC0..TCC2 are exposed.
+ */
+static const struct s8003_sensor_desc t8010_sensors[] = {
+	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x4000, 0x01c, 14, false },
+	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x4010, 0x11c, 14, false },
+	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x4000, 0x038, 15, true },
+	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x4010, 0x078, 15, true },
+	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x4020, 0x238, 15, true },
+};
+
+static const struct s8003_soc_data t8010_data = {
+	.sensors = t8010_sensors,
+	.num_sensors = ARRAY_SIZE(t8010_sensors),
 };
 
 struct s8003_thermal;
@@ -82,8 +114,21 @@ struct s8003_sensor {
 
 struct s8003_thermal {
 	void __iomem *page[S8003_PAGES];
-	struct s8003_sensor sensor[ARRAY_SIZE(s8003_sensors)];
+	struct s8003_sensor *sensor;
 };
+
+static u32 s8003_read(void __iomem *addr, bool wide)
+{
+	return wide ? (u32)readq(addr) : readl(addr);
+}
+
+static void s8003_write(u32 val, void __iomem *addr, bool wide)
+{
+	if (wide)
+		writeq(val, addr);
+	else
+		writel(val, addr);
+}
 
 static int s8003_sample(struct s8003_sensor *s)
 {
@@ -92,11 +137,11 @@ static int s8003_sample(struct s8003_sensor *s)
 	u32 ctl, bk, count;
 	int temp;
 
-	writel(S8003_CTL0_ACCUMULATE, base + d->ctl_clear);
-	ctl = readl(base + d->ctl_set);
-	bk = readl(base + d->bk);
-	count = readl(base + d->count);
-	writel(S8003_CTL0_ACCUMULATE, base + d->ctl_set);
+	s8003_write(S8003_CTL0_ACCUMULATE, base + d->ctl_clear, d->wide);
+	ctl = s8003_read(base + d->ctl_set, d->wide);
+	bk = s8003_read(base + d->bk, d->wide);
+	count = s8003_read(base + d->count, d->wide);
+	s8003_write(S8003_CTL0_ACCUMULATE, base + d->ctl_set, d->wide);
 
 	if (!(ctl & S8003_CTL0_ENABLE) || !(bk & S8003_BK_VALID) ||
 	    !count || (count & S8003_COUNT_OVERFLOW))
@@ -142,12 +187,22 @@ static const struct thermal_zone_device_ops s8003_thermal_ops = {
 static int s8003_thermal_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct s8003_soc_data *soc;
 	struct s8003_thermal *priv;
 	unsigned int i;
 	int ret;
 
+	soc = of_device_get_match_data(dev);
+	if (!soc)
+		return -ENODEV;
+
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
+		return -ENOMEM;
+
+	priv->sensor = devm_kcalloc(dev, soc->num_sensors,
+				    sizeof(*priv->sensor), GFP_KERNEL);
+	if (!priv->sensor)
 		return -ENOMEM;
 
 	priv->page[S8003_PAGE_SOC] = devm_platform_ioremap_resource_byname(pdev, "soc");
@@ -157,8 +212,8 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 	if (IS_ERR(priv->page[S8003_PAGE_TCC]))
 		return PTR_ERR(priv->page[S8003_PAGE_TCC]);
 
-	for (i = 0; i < ARRAY_SIZE(s8003_sensors); i++) {
-		const struct s8003_sensor_desc *d = &s8003_sensors[i];
+	for (i = 0; i < soc->num_sensors; i++) {
+		const struct s8003_sensor_desc *d = &soc->sensors[i];
 		struct s8003_sensor *s = &priv->sensor[i];
 		struct thermal_zone_device *tz;
 
@@ -172,8 +227,8 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 			return ret;
 
 		/* Enable conversion and start accumulating, as iOS does. */
-		writel(S8003_CTL0_ENABLE | S8003_CTL0_ACCUMULATE,
-		       priv->page[d->page] + d->ctl_set);
+		s8003_write(S8003_CTL0_ENABLE | S8003_CTL0_ACCUMULATE,
+			    priv->page[d->page] + d->ctl_set, d->wide);
 
 		tz = devm_thermal_of_zone_register(dev, i, s, &s8003_thermal_ops);
 		if (IS_ERR(tz)) {
@@ -193,7 +248,8 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id s8003_thermal_of_match[] = {
-	{ .compatible = "apple,s8003-thermal" },
+	{ .compatible = "apple,s8003-thermal", .data = &s8003_data },
+	{ .compatible = "apple,t8010-thermal", .data = &t8010_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, s8003_thermal_of_match);

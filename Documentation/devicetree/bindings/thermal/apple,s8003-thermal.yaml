@@ -4,16 +4,16 @@
 $id: http://devicetree.org/schemas/thermal/apple,s8003-thermal.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple S8003 on-die temperature sensors
+title: Apple S8003/T8010 on-die temperature sensors
 
 maintainers:
   - Berkay Kösebay <brkosebay@users.noreply.github.com>
 
 description: |
-  The Apple A9 (S8003) has three temperature sensors in the power manager
-  (SOC0 to SOC2) and three in the CPU complex (TCC0 to TCC2), called
-  "tempsensor,s8000" in the Apple device tree. The hardware converts with
-  the calibration the boot chain programs.
+  The Apple A9 (S8003) and A10 (T8010) have three temperature sensors in
+  the power manager (SOC0 to SOC2) and three in the CPU complex (TCC0 to
+  TCC2), called "tempsensor,s8000" / "tempsensor,t8010" in the Apple device
+  tree. The hardware converts with the calibration the boot chain programs.
 
   The sensor specifier is the channel: 0 to 2 select SOC0 to SOC2, 3 to 5
   select TCC0 to TCC2.
@@ -23,7 +23,9 @@ allOf:
 
 properties:
   compatible:
-    const: apple,s8003-thermal
+    enum:
+      - apple,s8003-thermal
+      - apple,t8010-thermal
 
   reg:
     items:
