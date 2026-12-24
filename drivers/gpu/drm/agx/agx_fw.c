@@ -496,34 +496,44 @@ static void agx_power_hold(struct agx_device *agx)
 	if (agx->idle_on) {
 		int ret = agx_devctrl(agx, 0x10, 0);
 
-		agx->idle_on = false;
-		idle_cycles++;
-		if (ret < 0)
-			dev_err_ratelimited(agx->dev, "GPU power-up message not taken\n");
-		else if (ret > 400)
-			idle_slow++;
+		if (ret < 0) {
+			dev_warn_ratelimited(agx->dev,
+					     "GPU power-up message not taken (%d)\n",
+					     ret);
+		} else {
+			agx->idle_on = false;
+			idle_cycles++;
+			if (ret > 400)
+				idle_slow++;
+		}
 	}
 	if (READ_ONCE(idle_off) && !agx->idle_susp)
 		mod_delayed_work(system_dfl_wq, &agx->idle_off_dwork,
 				 msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
 }
 
-/* q_lock held: let the firmware power the GPU down; false while something is in flight */
-static bool agx_idle_off(struct agx_device *agx)
+/* q_lock held: let the firmware power the GPU down; -EBUSY while something is in flight */
+static int agx_idle_off(struct agx_device *agx)
 {
 	u32 i;
 
 	for (i = 0; i < AGX_FLIGHTS; i++)
 		if (READ_ONCE(agx->fl[i].fence))
-			return false;
+			return -EBUSY;
 	if (get32(agx, agx->fwst + 0x20) || get32(agx, agx->fault_info))
-		return false;
+		return -EBUSY;
 	if (!agx->idle_on) {
-		if (agx_devctrl(agx, 0x10, 1) < 0)
-			dev_err_ratelimited(agx->dev, "GPU idle message not taken\n");
+		int ret = agx_devctrl(agx, 0x10, 1);
+
+		if (ret < 0) {
+			dev_warn_ratelimited(agx->dev,
+					     "GPU idle message not taken (%d)\n",
+					     ret);
+			return ret;
+		}
 		agx->idle_on = true;
 	}
-	return true;
+	return 0;
 }
 
 static void agx_idle_off_work(struct work_struct *work)
@@ -534,7 +544,8 @@ static void agx_idle_off_work(struct work_struct *work)
 	if (!READ_ONCE(idle_off) || !READ_ONCE(agx->ready) || agx->wedged)
 		return;
 	mutex_lock(&agx->q_lock);
-	if (READ_ONCE(agx->ready) && !agx->idle_susp && !agx_idle_off(agx))
+	if (READ_ONCE(agx->ready) && !agx->idle_susp &&
+	    agx_idle_off(agx) == -EBUSY)
 		mod_delayed_work(system_dfl_wq, &agx->idle_off_dwork,
 				 msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
 	mutex_unlock(&agx->q_lock);
@@ -2057,8 +2068,8 @@ struct agx_device *agx_fw_get_device(struct device *dev)
  */
 void agx_fw_suspend(struct agx_device *agx)
 {
-	bool want, done = false;
-	int i;
+	bool want;
+	int i, ret = -EBUSY;
 
 	if (agx->ipad_memory)
 		return;
@@ -2068,16 +2079,16 @@ void agx_fw_suspend(struct agx_device *agx)
 		mutex_lock(&agx->q_lock);
 		agx->idle_susp = true;
 		if (want && !agx->wedged)
-			done = agx_idle_off(agx);
+			ret = agx_idle_off(agx);
 		mutex_unlock(&agx->q_lock);
-		if (!want || done || agx->wedged || i == 20)
+		if (!want || !ret || ret != -EBUSY || agx->wedged || i == 20)
 			break;
 		msleep(5);
 	}
-	if (want && done)
+	if (want && !ret && !agx->wedged)
 		dev_dbg(agx->dev, "suspend: GPU may power down (%d waits)\n", i);
 	else if (want)
-		dev_info(agx->dev, "suspend: GPU busy or wedged, it stays on in the sleep\n");
+		dev_info(agx->dev, "suspend: GPU busy, wedged, or idle request failed, it stays on in the sleep\n");
 	/* armed by a kick between the cancel and idle_susp */
 	cancel_delayed_work_sync(&agx->idle_off_dwork);
 }
