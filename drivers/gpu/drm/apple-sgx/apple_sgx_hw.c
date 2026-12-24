@@ -2056,12 +2056,15 @@ static int __sgx_blt_submit(struct apple_sgx *sgx, const struct sgx_surf *src, u
 	if (!dst->w || !dst->h || dst->w > 2048 || dst->h > 2048)
 		return -EINVAL;
 
-	/* the pixel back end: linear BGRA, stride, size */
+	/* the pixel back end: linear BGRA, stride, size.  On the SGX554 the
+	 * linear word 0 moves bit 16 (0x00010000) to bit 15 (0x00008000), as
+	 * Mesa does for render targets (sgx_frame.c, sgx554): without it the
+	 * 2D engine completes the copy but writes nothing usable. */
 	emit[0] = USSE_PHAS;
 	emit[1] = 0x488b0281a00c0000ull;
 	emit[2] = 0xe9a30084a0000000ull;
 	emit[3] = 0xf920000000000000ull;
-	emit[4] = usse_limm(0, 0, 0x00110000, false);
+	emit[4] = usse_limm(0, 0, sgx->var->core_id == SGX_ID_554 ? 0x00108000 : 0x00110000, false);
 	emit[5] = usse_limm(0, 1, dst->va, false);
 	emit[6] = usse_limm(0, 2, dst->stride / 2 - 1, false);
 	emit[7] = usse_limm(0, 3, 0, false);
