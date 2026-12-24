@@ -13,6 +13,7 @@
 	chassis-type = "handset";
 
 	aliases {
+		als0 = &als;	/* the loader copies the ADT's alsCalibration here */
 		bluetooth0 = &bluetooth;
 	};
 
@@ -445,7 +446,7 @@
 		sound-name-prefix = "Top";
 	};
 
-	light-sensor@29 {
+	als: light-sensor@29 {
 		compatible = "apple,ct821", "amstaos,tsl2581";
 		reg = <0x29>;
 		interrupts-extended = <&pinctrl_ap 141 IRQ_TYPE_LEVEL_LOW>;
