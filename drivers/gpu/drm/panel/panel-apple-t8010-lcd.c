@@ -20,7 +20,6 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
-#include <linux/suspend.h>
 
 #include <drm/drm_connector.h>
 #include <drm/drm_panel.h>
@@ -139,8 +138,15 @@ static int t8010_lcd_unprepare(struct drm_panel *panel)
 	struct t8010_lcd *lcd = container_of(panel, struct t8010_lcd, panel);
 	int ret;
 
-	if (pm_suspend_target_state == PM_SUSPEND_ON || !lcd->snapshot_valid ||
-	    lcd->stopped)
+	/*
+	 * The DCS-only wake from this state (display off / sleep mode, host
+	 * left running) does not bring the panel back on t8010: after a DPMS
+	 * off/on cycle the panel stays black until the next system sleep,
+	 * with no error from the DCS path.  Take the full host stop and
+	 * restart here too, the same sequence that system sleep and resume
+	 * use and that is verified to wake the panel.
+	 */
+	if (!lcd->snapshot_valid || lcd->stopped)
 		return 0;
 	if (!lcd->reset || !lcd->power) {
 		dev_warn_once(lcd->dev, "using DCS-only sleep: missing reset or panel supply\n");
