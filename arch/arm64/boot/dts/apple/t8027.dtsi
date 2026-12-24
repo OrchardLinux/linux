@@ -1179,6 +1179,63 @@
 			dma-names = "tx";
 			status = "disabled";
 		};
+		dart_isp0: iommu@22ba88000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2ba88000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 178 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		dart_isp1: iommu@22ba90000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2ba90000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 178 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		dart_isp2: iommu@22ba98000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2ba98000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 178 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		/*
+		 * The camera ISP (ADT isp, isp,t8020): the A12's, at the A12's
+		 * addresses, with its three DARTs. A board gives its camera
+		 * platform (ADT isp sensor-type), the sensors' supplies and
+		 * shutdown lines, the reference clock pads and its firmware
+		 * (iOS's adc-petra-<board>), and enables it.
+		 */
+		isp: isp@22a000000 {
+			compatible = "apple,t8027-isp";
+			reg = <0x2 0x2a000000 0x0 0x1a88000>,
+			      <0x2 0x2ba9c000 0x0 0x3f1000>,
+			      <0x2 0x3b040210 0x0 0xc>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 173 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp_c8>, <&ps_ispsens0>, <&ps_ispsens1>,
+					<&ps_ispsens2>, <&ps_isp_sys>;
+			power-domain-names = "sys", "sens0", "sens1", "sens2", "bus";
+			iommus = <&dart_isp0 0>, <&dart_isp1 0>, <&dart_isp2 0>;
+			status = "disabled";
+		};
 
 		/*
 		 * The video decoder (ADT avd, avd,t8020, avd-version 2), the

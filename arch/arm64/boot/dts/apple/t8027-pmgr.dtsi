@@ -751,6 +751,107 @@
 		#reset-cells = <0>;
 		label = "isp_sys";
 		power-domains = <&ps_rmx>;
+		/*
+		 * As on the A12: the ISP's DARTs read their registers first
+		 * thing in their probe.
+		 */
+		apple,bus-enable;
+	};
+
+	/*
+	 * The ISP's own power states behind ISP_SYS, which the ADT does not
+	 * list: taken from the A12 (t8020-pmgr.dtsi), whose ISP this is.
+	 * Chained, so they go on in this order and off in reverse; nothing
+	 * powers them on before a board enables its ISP.
+	 */
+	ps_isp_c0: power-controller@84000 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x84000 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_c0";
+		power-domains = <&ps_isp_sys>;
+	};
+
+	ps_isp_c1: power-controller@84008 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x84008 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_c1";
+		power-domains = <&ps_isp_c0>;
+	};
+
+	ps_isp_c2: power-controller@84010 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x84010 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_c2";
+		power-domains = <&ps_isp_c1>;
+	};
+
+	ps_isp_c3: power-controller@84018 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x84018 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_c3";
+		power-domains = <&ps_isp_c2>;
+	};
+
+	ps_isp_c4: power-controller@84020 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x84020 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_c4";
+		power-domains = <&ps_isp_c3>;
+	};
+
+	ps_isp_c5: power-controller@84028 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x84028 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_c5";
+		power-domains = <&ps_isp_c4>;
+	};
+
+	ps_isp_c6: power-controller@84030 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x84030 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_c6";
+		power-domains = <&ps_isp_c5>;
+	};
+
+	ps_isp_c7: power-controller@84038 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x84038 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_c7";
+		power-domains = <&ps_isp_c6>;
+	};
+
+	ps_isp_c8: power-controller@84040 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x84040 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_c8";
+		power-domains = <&ps_isp_c7>;
 	};
 
 	/* The video decoder, under MMX */
@@ -834,4 +935,5 @@
 		label = "nub_sram";
 		apple,always-on;
 	};
+
 };
