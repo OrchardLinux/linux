@@ -674,7 +674,8 @@ static int ajpeg_run_decode(struct ajpeg_ctx *ctx, struct vb2_v4l2_buffer *src,
 	ajpeg_w(j, R_118, 0);
 	ajpeg_w(j, R_11C, 1);
 	ajpeg_w(j, R_MODE, (f->hw == F_8888 || f->hw == F_565) ? 0x177 : 0x157);
-	ajpeg_w(j, R_1028, 0x400);
+	if (j->hwrev > 1)
+		ajpeg_w(j, R_1028, 0x400);
 	ajpeg_w(j, R_IO_FLAGS, 0x3f);
 	ajpeg_kick(j);
 	return 0;
@@ -1602,6 +1603,7 @@ static void ajpeg_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id ajpeg_of_match[] = {
+	{ .compatible = "apple,t7001-jpeg" },
 	{ .compatible = "apple,t8010-jpeg" },
 	{}
 };
