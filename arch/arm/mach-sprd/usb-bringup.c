@@ -12,7 +12,9 @@
  *   2. USB PHY out of power-down: AON_APB PWR_CTRL bit 0
  *   3. USB AHB clock on: AP_AHB EB bit 4
  *   4. pulse USB, UTMI and PHY soft resets: AP_AHB RST bits 5..7
- *   5. AP_APB USB_PHY_CTRL bit 9 and the board's PHY tune value
+ *   5. AP_APB USB_PHY_CTRL bit 9 and the board's PHY tune value, "tune_value"
+ *      in the vendor's device trees and "sprd,phy-tune" here; without it the
+ *      bootloader's value stays
  *
  * The vendor driver forces the B-session valid in GOTGCTL; with dwc2 the
  * "usb-role-switch" + "role-switch-default-mode" properties do the same.
@@ -50,9 +52,6 @@
 #define USB_PHYS		0x20200000
 #define DWC2_GSNPSID		0x40
 
-/* "tune_value" of the vendor usb@f5116000 node for gtelwifi */
-#define GTELWIFI_PHY_TUNE	0x44076e33
-
 static void __init rmw(void __iomem *reg, u32 clr, u32 set)
 {
 	writel((readl(reg) & ~clr) | set, reg);
@@ -62,7 +61,8 @@ static int __init sprd_usb_bringup(void)
 {
 	void __iomem *aon, *ahb, *apb, *usb;
 	struct device_node *np;
-	u32 pd = 0, pd_new = 0, vusb = 0;
+	u32 pd = 0, pd_new = 0, vusb = 0, tune;
+	bool has_tune;
 	int ret;
 
 	if (!of_machine_is_compatible("sprd,sc7730"))
@@ -71,6 +71,7 @@ static int __init sprd_usb_bringup(void)
 	if (!np)
 		return 0;
 	ret = of_device_is_available(np);
+	has_tune = !of_property_read_u32(np, "sprd,phy-tune", &tune);
 	of_node_put(np);
 	if (!ret)
 		return 0;
@@ -110,7 +111,8 @@ static int __init sprd_usb_bringup(void)
 
 	/* 5. PHY control and tune */
 	rmw(apb + 8, 0, AP_APB_PHY_CTRL_BIT9);
-	writel(GTELWIFI_PHY_TUNE, apb);
+	if (has_tune)
+		writel(tune, apb);
 
 	pr_info("sprd-usb: after: PWR_CTRL %08x AHB_EB %08x PHY_CTRL %08x TUNE %08x GSNPSID %08x\n",
 		readl(aon + AON_APB_PWR_CTRL), readl(ahb + AP_AHB_EB),
