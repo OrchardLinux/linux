@@ -2,14 +2,13 @@
 /*
  * The A10 iPhone LCD and its Synopsys DesignWare MIPI DSI host.
  *
- * iBoot leaves the host streaming video. Ordinary blanking sends DCS
- * commands in low power during video blanking and leaves the link running.
- * After suspend to idle the panel no longer answers those commands, so for
- * system sleep the host and the panel are powered down as iOS does it. On
- * wake the panel supply comes back, the host is rebuilt in command mode from
+ * iBoot leaves the host streaming video. After DCS sleep alone the panel does
+ * not always answer the wake commands, so whenever the display goes off, the
+ * host and the panel are powered down as iOS does it for system sleep. On wake
+ * the panel supply comes back, the host is rebuilt in command mode from
  * iBoot's settings, saved at probe, and the panel leaves reset. Without the
- * reset line, the panel supply or a usable snapshot of iBoot's settings,
- * system sleep falls back to the DCS commands only.
+ * reset line, the panel supply or a usable snapshot of iBoot's settings, it
+ * falls back to the DCS commands only.
  */
 
 #include <linux/delay.h>
@@ -20,7 +19,6 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
-#include <linux/suspend.h>
 
 #include <drm/drm_connector.h>
 #include <drm/drm_panel.h>
@@ -139,8 +137,11 @@ static int t8010_lcd_unprepare(struct drm_panel *panel)
 	struct t8010_lcd *lcd = container_of(panel, struct t8010_lcd, panel);
 	int ret;
 
-	if (pm_suspend_target_state == PM_SUSPEND_ON || !lcd->snapshot_valid ||
-	    lcd->stopped)
+	/*
+	 * Also for an ordinary blank: after DCS sleep alone the panel does not
+	 * always react to the wake commands, and stays black.
+	 */
+	if (!lcd->snapshot_valid || lcd->stopped)
 		return 0;
 	if (!lcd->reset || !lcd->power) {
 		dev_warn_once(lcd->dev, "using DCS-only sleep: missing reset or panel supply\n");
