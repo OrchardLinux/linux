@@ -881,12 +881,29 @@ static void sio_dma_remove(struct platform_device *pdev)
 	}
 }
 
+static void sio_dma_shutdown(struct platform_device *pdev)
+{
+	struct sio_dma *host = platform_get_drvdata(pdev);
+	unsigned int i;
+
+	for (i = 0; i < host->nchans; i++) {
+		struct sio_dma_chan *chan = &host->chans[i];
+
+		sio_dma_terminate_all(&chan->vc.chan);
+		sio_dma_synchronize(&chan->vc.chan);
+		cancel_work_sync(&chan->submit_work);
+		cancel_work_sync(&chan->stop_work);
+		apple_sio_set_notify(host->sio, chan->endpoint, NULL, NULL);
+	}
+}
+
 static struct platform_driver sio_dma_driver = {
 	.driver = {
 		.name = "apple-sio-dma",
 	},
 	.probe = sio_dma_probe,
 	.remove = sio_dma_remove,
+	.shutdown = sio_dma_shutdown,
 };
 module_platform_driver(sio_dma_driver);
 

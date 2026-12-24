@@ -1267,6 +1267,13 @@ static void apple_sio_remove(struct platform_device *pdev)
 	xa_destroy(&sio->pending);
 }
 
+static void apple_sio_shutdown(struct platform_device *pdev)
+{
+	struct apple_sio *sio = platform_get_drvdata(pdev);
+
+	apple_sio_stop(sio);
+}
+
 /* SPI0-3, MCA0-4 and UART0-8, transmit and receive (iOS 16.7.10 ADT) */
 static const struct apple_sio_dma_range apple_sio_s8000_dma_ranges[] = {
 	{ 0x14, 0x1b },
@@ -1392,6 +1399,7 @@ static struct platform_driver apple_sio_driver = {
 	},
 	.probe = apple_sio_probe,
 	.remove = apple_sio_remove,
+	.shutdown = apple_sio_shutdown,
 };
 module_platform_driver(apple_sio_driver);
 
