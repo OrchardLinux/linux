@@ -4546,7 +4546,7 @@ static void sftl_test_gc_preserves_last_sequences(struct kunit *test)
 #define T16_PAGES		256U
 #define T16_BLOCKS		1064U
 #define T16_SUBBLOCKS		1055U
-#define T16_STRIDE		(T16_LANES * T16_PAGES * 4)
+#define T16_MAX_BLOCKS		2088U	/* the N41's */
 #define T16_LPAGES		3906266U
 #define T16_DISK		3906250U
 #define T16_UNMAPPED		0x7fffffU
@@ -4566,11 +4566,16 @@ static void sftl_test_gc_preserves_last_sequences(struct kunit *test)
 /* The same layout on the iPhone 5: 1056 blocks, 1046 superblocks. */
 #define N42_BLOCKS		1056U
 #define N42_SUBBLOCKS		1046U
+/* ... and on the iPhone 5 GSM: 2088 blocks of 128 pages, 2079 superblocks. */
+#define N41_BLOCKS		2088U
+#define N41_SUBBLOCKS		2079U
+#define N41_PAGES		128U
 
 struct t16_fixture {
 	struct apple_ppn provider;
 	struct apple_ppn_ops ops;
 	u16 blocks, subblocks;	/* per CAU; the VFL is in the top two blocks */
+	u16 pages;		/* per block; at most T16_PAGES */
 	u16 vfl_block;		/* bank holding the VFL; the other is erased */
 	bool vfl_both;		/* ... unless set: then it holds an older copy */
 	bool vfl_partial;	/* ... or its page 0 on lane 0 only */
@@ -4606,7 +4611,7 @@ struct t16_fixture {
 	u16 retired_block;	/* when set, every page of it on lane 0 answers 0x45 */
 	bool dirty_ring;	/* free blocks keep lane 1 of page 0 programmed until erased */
 	u16 base_spare;		/* a blank second site the base names, as 13G36 on the P105 */
-	DECLARE_BITMAP(wiped, T16_BLOCKS);	/* erased by the writer */
+	DECLARE_BITMAP(wiped, T16_MAX_BLOCKS);	/* erased by the writer */
 	u32 erases, last_erased;
 	u32 unerased_programs;	/* clean by status: programs into a block not erased first */
 	/* Pages the writer programmed, over the synthetic medium, in two blocks. */
@@ -4631,7 +4636,7 @@ struct t16_fixture {
 	u32 cut_lba, cut_pages, cut_count;
 	bool cut_hit;
 	u32 pad_block;		/* the block of the last pad record programmed */
-	DECLARE_BITMAP(erased_since, T16_BLOCKS);
+	DECLARE_BITMAP(erased_since, T16_MAX_BLOCKS);
 	u32 reads;		/* pages the SFTL read through read_page */
 	/* A disturb after the stage's readback: the second read of the first
 	 * range page programmed since this was set changes one of its runs.
@@ -4796,7 +4801,7 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 		/* LBAs 0..1023 live in the old block; the rest is unmapped. */
 		put_unaligned_le32(0, payload);
 		put_unaligned_le32(0xfffffff0, payload + 4);
-		put_unaligned_le32(T16_OLD * T16_STRIDE, payload + 8);
+		put_unaligned_le32(T16_OLD * T16_LANES * f->pages * 4, payload + 8);
 		put_unaligned_le32(1024, payload + 12);
 		put_unaligned_le32(T16_UNMAPPED, payload + 16);
 		put_unaligned_le32(T16_LPAGES - 1024, payload + 20);
@@ -4806,21 +4811,21 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 	}
 }
 
-static u32 t16_new_slots(void)
+static u32 t16_new_slots(const struct t16_fixture *f)
 {
-	return 3 * T16_PAGES * 4 - T16_SUMMARY;
+	return 3 * f->pages * 4 - T16_SUMMARY;
 }
 
 /* The highest sequence the new block, its summary and the next block reach. */
 static u64 t16_last(const struct t16_fixture *f)
 {
-	return T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + T16_SUMMARY - 1;
+	return T16_CONTEXT_BASE + t16_records(f) + t16_new_slots(f) + T16_SUMMARY - 1;
 }
 
 /* Address slot -> contents of the old, new and context blocks. */
 static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8 *meta)
 {
-	u32 slots = t16_lanes(block) * T16_PAGES * 4;
+	u32 slots = t16_lanes(block) * f->pages * 4;
 
 	memset(payload, 0xff, 4096);
 	memset(meta, 0xff, 16);
@@ -4853,11 +4858,11 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		u64 base = T16_CONTEXT_BASE + t16_records(f);
 		u32 pad_start = T16_NEW_RUN + f->closed_trim;
 
-		if (slot >= t16_new_slots()) {
-			u32 index = slot - t16_new_slots();
+		if (slot >= t16_new_slots(f)) {
+			u32 index = slot - t16_new_slots(f);
 
 			t16_meta(meta, 0x1c, T16_SUMMARY << 1, base,
-				 t16_new_slots() + (f->summary_own_span ? T16_SUMMARY : 0), 0);
+				 t16_new_slots(f) + (f->summary_own_span ? T16_SUMMARY : 0), 0);
 			put_unaligned_le16(T16_SUMMARY, meta + 12);
 			put_unaligned_le16(0xffff, meta + 14);
 			memset(payload, 0, 4096);
@@ -4878,7 +4883,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 				put_unaligned_le32(pad_start, payload);
 				put_unaligned_le32(base >> 16, payload + 4);
 				put_unaligned_le32(0xffff0000, payload + 8);
-				put_unaligned_le32(t16_new_slots() - pad_start, payload + 12);
+				put_unaligned_le32(t16_new_slots(f) - pad_start, payload + 12);
 			}
 			return;
 		}
@@ -4902,7 +4907,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 	if (block == T16_REMNANT && f->remnant && f->remnant_reused &&
 	    slot < 4 && !(f->remnant_mixed && slot == 3)) {
 		u32 index = slot;
-		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + index;
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots(f) + index;
 
 		/* A move keeps its source's user epoch; its higher sequence wins.
 		 * The 'x' payload marker is test-only: a real move copies its source.
@@ -4925,14 +4930,14 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		return;
 	}
 	if (block == T16_NEXT && f->hidden_last && slot < 4) {
-		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots(f) + slot;
 
 		memset(payload, 'h', 4096);
 		t16_meta(meta, 2, 1, sequence, f->hidden_key, sequence >> 16);
 		return;
 	}
 	if (block == T16_NEXT && f->hidden_key && !f->hidden_last && slot < 12) {
-		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots(f) + slot;
 
 		memset(payload, slot < 8 ? 'h' : 'x', 4096);
 		if (slot < 8) {
@@ -4946,7 +4951,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		return;
 	}
 	if (block == T16_NEXT && (f->trim_pre || f->trim_slots)) {
-		u64 base = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots();
+		u64 base = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots(f);
 		u32 above = slot - f->trim_pre;
 
 		/* iOS 9 writes a TRIM as type 2, flag 1: the key is the TRIM tag. */
@@ -4977,7 +4982,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		return;
 	}
 	if (block == T16_NEXT && f->moved_slots) {
-		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() +
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots(f) +
 			       slot - f->moved_pre;
 		u32 key;
 
@@ -5007,7 +5012,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		return;
 	}
 	if (block == T16_NEXT && f->next_block && slot < T16_SUMMARY) {
-		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots(f) + slot;
 
 		memset(payload, 'x', 4096);
 		put_unaligned_le32(T16_NEXT_LBA + slot, payload);
@@ -5063,7 +5068,7 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 	unsigned int lane = cau * 2 + bus, width, index, chunk, i;
 
 	if (bus >= 2 || cau >= 2 || block >= f->blocks ||
-	    page >= (context ? T16_PAGES / 2 : T16_PAGES))
+	    page >= (context ? f->pages / 2 : f->pages))
 		return -EINVAL;
 	memset(data, 0xff, APPLE_PPN_PAGE_SIZE);
 	memset(oob, 0xff, APPLE_PPN_OOB_SIZE);
@@ -5160,7 +5165,7 @@ static int t16_program_page(void *priv, unsigned int bus, unsigned int cau,
 	u8 *raw, *page_buf, oob_buf[APPLE_PPN_OOB_SIZE], status;
 	int ret;
 
-	if (bus >= 2 || cau >= 2 || block >= f->blocks || page >= T16_PAGES)
+	if (bus >= 2 || cau >= 2 || block >= f->blocks || page >= f->pages)
 		return -EINVAL;
 	/* A page the package calls clean may hold data: the writer erases first. */
 	if (f->provider.clean_by_status && !test_bit(block, f->wiped)) {
@@ -5297,6 +5302,7 @@ static struct t16_fixture *t16_fixture(struct kunit *test)
 		.blocks = T16_BLOCKS, .pages = T16_PAGES,
 	};
 	f->blocks = T16_BLOCKS;
+	f->pages = T16_PAGES;
 	f->subblocks = T16_SUBBLOCKS;
 	f->vfl_block = 1063;
 	f->range_records = 32;
@@ -5574,7 +5580,7 @@ static void sftl_test_16gb_trim_flag1(struct kunit *test)
 	u32 i;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
-	base = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots();
+	base = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots(f);
 
 	/* Covered TRIM page, then ordinary records: loads, nothing is unmapped. */
 	f->trim_pre = 4;
@@ -5685,7 +5691,7 @@ static void sftl_test_16gb_hidden_tail(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, info.disk_pages, T16_DISK);
 	KUNIT_EXPECT_EQ(test, info.logical_pages, T16_LPAGES);
 	KUNIT_EXPECT_EQ(test, info.journal_sequence, T16_CONTEXT_BASE + t16_records(f) +
-			t16_new_slots() + 12 - 1);
+			t16_new_slots(f) + 12 - 1);
 	for (i = 0; i < 8; i++) {
 		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, T16_LPAGES - 8 + i, data), 0);
 		KUNIT_EXPECT_EQ(test, get_unaligned_le32(data), T16_LPAGES - 8 + i);
@@ -6470,6 +6476,135 @@ static void sftl_test_n42_write_close_reload(struct kunit *test)
 	t16_expect_page(test, sftl, T16_NEXT_LBA + 500, 'w', T16_NEXT_LBA + 500);
 	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
 	apple_sftl_free(sftl);
+}
+
+/* Fill one block of the iPhone 5 GSM with single 4 KiB writes, no two of them
+ * neighbours: every record is a run of its own in the block's summary.
+ */
+#define N41_SCATTER_LBA		(T16_NEXT_LBA + 500)
+#define N41_SCATTER_PAGES	(N41_PAGES * T16_LANES - 2)	/* the summary takes two */
+
+static struct t16_fixture *n41_scattered(struct kunit *test, unsigned int pages, u64 *last)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	unsigned int i;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->legacy = true;
+	f->provider.blocks = N41_BLOCKS;
+	f->provider.pages = N41_PAGES;
+	f->blocks = N41_BLOCKS;
+	f->subblocks = N41_SUBBLOCKS;
+	f->pages = N41_PAGES;
+	f->vfl_block = N41_BLOCKS - 1;
+	f->ops.program_page = t16_program_page;
+	*last = t16_last(f);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_ASSERT_FALSE(test, info.read_only);
+	KUNIT_ASSERT_EQ(test, info.journal_sequence, *last);
+	for (i = 0; i < pages; i++) {
+		memset(data, 's', 4096);
+		put_unaligned_le32(N41_SCATTER_LBA + 2 * i, data);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, N41_SCATTER_LBA + 2 * i, data, 1), 0);
+	}
+	apple_sftl_free(sftl);
+	for (i = 0; i < ARRAY_SIZE(f->store); i++)
+		if (f->store[i])
+			KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, t16_vfree, f->store[i]), 0);
+	KUNIT_ASSERT_NOT_NULL(test, f->store[0]);
+	return f;
+}
+
+/* A stored page of the first written block, by its position in the superblock. */
+static u8 *n41_raw(struct t16_fixture *f, unsigned int position)
+{
+	return f->store[0] + (position % T16_LANES * T16_PAGES + position / T16_LANES) * T16_RAW;
+}
+
+/* A block of single 4 KiB writes gets a summary with room for all its runs. */
+static void sftl_test_n41_scattered_close_reload(struct kunit *test)
+{
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	struct t16_fixture *f;
+	const unsigned int pages = N41_SCATTER_PAGES + 1;
+	unsigned int i;
+	u64 last;
+
+	/* One page more than the block takes: with a 4-chunk summary it is the
+	 * block's last, and the runs overflow the table.
+	 */
+	f = n41_scattered(test, pages, &last);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, last + pages * 4);
+	for (i = 0; i < pages; i++)
+		t16_expect_page(test, sftl, N41_SCATTER_LBA + 2 * i, 's', N41_SCATTER_LBA + 2 * i);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * Linux closed such a block with a 4-chunk summary until 2026-12: 511 pages
+ * of records and only the first 1024 of their runs, with no end entry (block
+ * 1178 of an iPhone5,1 on 2026-12-24, which every later load refused). The
+ * records past the table are read from their own metadata; one that is not
+ * the block's still refuses the medium.
+ */
+static void sftl_test_n41_cut_summary(struct kunit *test)
+{
+	const u32 extra = N41_SCATTER_LBA + 5000;
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	struct t16_fixture *f;
+	unsigned int chunk;
+	u8 *page, *trailer;
+	u64 last, base;
+
+	f = n41_scattered(test, N41_SCATTER_PAGES, &last);
+	base = last + 1;
+	page = n41_raw(f, N41_SCATTER_PAGES);
+	trailer = n41_raw(f, N41_SCATTER_PAGES + 1);
+	KUNIT_ASSERT_EQ(test, page[APPLE_PPN_PAGE_SIZE], 0x1c);
+	/* The table's first half becomes the whole summary, in the last page. */
+	memcpy(trailer, page, APPLE_PPN_PAGE_SIZE);
+	KUNIT_ASSERT_NE(test, get_unaligned_le32(trailer + APPLE_PPN_PAGE_SIZE - 4), 0U);
+	memset(page, 'e', APPLE_PPN_PAGE_SIZE);
+	for (chunk = 0; chunk < 4; chunk++) {
+		u64 sequence = base + N41_SCATTER_PAGES * 4 + chunk;
+		u8 *meta = trailer + APPLE_PPN_PAGE_SIZE + chunk * 16;
+
+		put_unaligned_le32(extra + chunk, page + chunk * 4096);
+		t16_meta(page + APPLE_PPN_PAGE_SIZE + chunk * 16, 1, 0, sequence, extra + chunk,
+			 sequence >> 16);
+		t16_meta(meta, 0x1c, 4 << 1, base, N41_SCATTER_PAGES * 4 + 4, 0);
+		put_unaligned_le16(4, meta + 12);
+		put_unaligned_le16(0xffff, meta + 14);
+	}
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, last + N41_SCATTER_PAGES * 4 + 4);
+	t16_expect_page(test, sftl, N41_SCATTER_LBA, 's', N41_SCATTER_LBA);
+	t16_expect_page(test, sftl, N41_SCATTER_LBA + 2 * (N41_SCATTER_PAGES - 1), 's',
+			N41_SCATTER_LBA + 2 * (N41_SCATTER_PAGES - 1));
+	t16_expect_page(test, sftl, extra + 3, 'e', extra + 3);
+	apple_sftl_free(sftl);
+
+	/* A record past the table that repeats a sequence is not accepted. */
+	sftl = NULL;
+	t16_meta(page + APPLE_PPN_PAGE_SIZE + 2 * 16, 1, 0, base + N41_SCATTER_PAGES * 4 + 1,
+		 extra + 2, 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 }
 
 /*
@@ -8029,6 +8164,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_live_refs_8k_map),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
 	KUNIT_CASE(sftl_test_n42_write_close_reload),
+	KUNIT_CASE_SLOW(sftl_test_n41_scattered_close_reload),
+	KUNIT_CASE_SLOW(sftl_test_n41_cut_summary),
 	KUNIT_CASE(sftl_test_n42_blank_vfl_bank),
 	KUNIT_CASE(sftl_test_n42_reuse_blank_dirty),
 	KUNIT_CASE(sftl_test_n42_reuse_dirty_not_blank),

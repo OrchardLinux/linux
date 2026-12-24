@@ -98,6 +98,7 @@ struct sftl_geometry {
 	u8 footer_chunks;	/* width of the summary Linux closes a block with,
 				 * in 4 KiB chunks; 0 means SFTL_FOOTER_CHUNKS
 				 */
+	bool cut_summaries;	/* a full summary with no end entry lacks its last runs */
 	/*
 	 * A torn page iOS left in an open block stays where it is: 12H321's
 	 * replay (s_cxt_replay_streams, 0x80dcf8c8) keeps the records before
@@ -352,9 +353,12 @@ static const struct sftl_geometry sftl_16gb_n41 = {
 	.summary_sequences = true,
 	.equal_sequences = true,
 	/* 12H321 closes these 2048-slot blocks with a 4-chunk summary in the
-	 * last page of lane 3 (blocks 1, 100 and 2000 read on 2026-12-20).
+	 * last page of lane 3 (blocks 1, 100 and 2000 read on 2026-12-20). Its
+	 * 1024 entries are too few for a block of single 4 KiB writes, whose
+	 * every record is a run of its own: 8 chunks hold 2040 runs and the end.
 	 */
-	.footer_chunks = 4,
+	.footer_chunks = 8,
+	.cut_summaries = true,
 	/* 12H321 names the previous save's block in a new save, then erases it
 	 * and fills it with data: seen on an N41AP on 2026-12-23 (block 924,
 	 * named by the save in block 2006, held newer type-1 pages).
@@ -2367,6 +2371,41 @@ static int sftl_remember_user_seq(struct apple_sftl *sftl, u32 block, const u8 *
 	return 0;
 }
 
+/*
+ * Linux closed blocks of the N41 with 4-chunk summaries until 2026-12: more
+ * than 1024 runs filled the table, and the rest was cut off with no end
+ * entry. The records are whole, so take the ones past the table from their
+ * own metadata. Their sequences must rise from where the table stops to the
+ * end of the span the summary gives; the replay refuses a missing one.
+ */
+static int sftl_footer_cut(struct apple_sftl *sftl, u32 block, u32 position, u32 records,
+			   u64 next, u64 end, struct sftl_records *journal)
+{
+	unsigned int chunk;
+	int ret;
+
+	for (; position < records; position++) {
+		u32 address = block * sftl_stride(sftl) + position;
+		const u8 *meta;
+
+		if (!(position % (SFTL_PREFETCH * sftl->lpp)))
+			sftl_prefetch_block(sftl, block, position / sftl->lpp,
+					    (records - position) / sftl->lpp);
+		ret = sftl_read_address(sftl, address, &chunk);
+		if (ret)
+			return ret;
+		meta = sftl->oob + chunk * SFTL_META;
+		if ((meta[0] != 1 && meta[0] != 2) || sftl_sequence(meta) < next ||
+		    sftl_sequence(meta) >= end)
+			return -EBADMSG;
+		next = sftl_sequence(meta) + 1;
+		ret = sftl_add_journal(sftl, journal, meta, address, sftl->checkpoint_sequence);
+		if (ret)
+			return ret;
+	}
+	return next == end ? 0 : -EBADMSG;
+}
+
 static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 		       u32 pages, struct sftl_records *journal, u64 *floor)
 {
@@ -2464,6 +2503,16 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 			if (ret)
 				goto out;
 		}
+	}
+	if (!terminated && sftl->geo->cut_summaries &&
+	    position < pages * sftl->lpp - chunks) {
+		dev_info_once(sftl->ppn->dev, "block %u: summary cut after %u of %u records, read from its pages\n",
+			      block, position, pages * sftl->lpp - chunks);
+		ret = sftl_footer_cut(sftl, block, position, pages * sftl->lpp - chunks,
+				      base + relative_end, base + span, journal);
+		if (!ret)
+			ret = sftl_remember_user_seq(sftl, block, footer, index / SFTL_META);
+		goto out;
 	}
 	if (!terminated || position != pages * sftl->lpp - chunks) {
 		ret = -EBADMSG;
@@ -4914,6 +4963,9 @@ static int sftl_close_block(struct apple_sftl *sftl)
 	int ret;
 
 	if (!span || span > U32_MAX)
+		return -EOVERFLOW;
+	/* A loader needs every run and the empty entry after the last one. */
+	if (WARN_ON_ONCE(sftl->footer_runs >= sftl_footer_chunks(sftl) * SFTL_CHUNK / SFTL_META))
 		return -EOVERFLOW;
 	put_unaligned_le64(sftl->append_base << 16 |
 			   (u64)(sftl_footer_chunks(sftl) << 1) << 8 | 0x1c, meta);
