@@ -1774,14 +1774,10 @@ static void isp_unboot(struct t8010_isp *isp)
 	isp->win = NULL;
 }
 
-static void isp_power_off(struct t8010_isp *isp)
+static void isp_power_down_hw(struct t8010_isp *isp)
 {
 	int i;
 
-	isp_unboot(isp);
-	isp->wedged = false;
-	if (!isp->powered)
-		return;
 	disable_irq_nosync(isp->irq);
 	gpiod_set_value_cansleep(isp->pmu_reset, 0);
 	for (i = 2; i >= 0; i--)
@@ -1795,9 +1791,18 @@ static void isp_power_off(struct t8010_isp *isp)
 	for (i = isp->soc->n_rails - 1; i >= 0; i--)
 		regulator_disable(isp->rails[i].consumer);
 	isp->powered = false;
-	/* The window is gone. Drop the DART references so ISP_SYS can turn off. */
+	/* Drop the DART references so ISP_SYS can turn off. */
 	pm_runtime_put_sync(isp->dev);
 	dev_dbg(isp->dev, "off\n");
+}
+
+static void isp_power_off(struct t8010_isp *isp)
+{
+	isp_unboot(isp);
+	isp->wedged = false;
+	if (!isp->powered)
+		return;
+	isp_power_down_hw(isp);
 }
 
 /* boot */
@@ -4852,6 +4857,37 @@ static void isp_remove(struct platform_device *pdev)
 	mutex_unlock(&isp->lock);
 }
 
+static void isp_shutdown(struct platform_device *pdev)
+{
+	struct t8010_isp *isp = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&isp->off_work);
+	mutex_lock(&isp->lock);
+	if (!isp->powered) {
+		mutex_unlock(&isp->lock);
+		return;
+	}
+	if (!isp->users && !isp->vbufs && !isp->streaming) {
+		isp_power_off(isp);
+	} else {
+		bool parked = false;
+
+		/*
+		 * Keep isp->win and heaps intact while V4L2 users or exported
+		 * buffers are still alive; only halt the coprocessor and power
+		 * down the hardware so nothing DMAs across kexec.
+		 */
+		if (isp->booted)
+			parked = isp_power_down_fw(isp);
+		WRITE_ONCE(isp->booted, false);
+		cancel_delayed_work_sync(&isp->poll);
+		if (!parked)
+			isp_stop_cpu(isp);
+		isp_power_down_hw(isp);
+	}
+	mutex_unlock(&isp->lock);
+}
+
 /*
  * System sleep. The delayed power-off (2 s after the cameras close) must not
  * run while the system sleeps: by then the power domains are off and its
@@ -5668,6 +5704,7 @@ static struct platform_driver isp_driver = {
 	},
 	.probe = isp_probe,
 	.remove = isp_remove,
+	.shutdown = isp_shutdown,
 };
 module_platform_driver(isp_driver);
 
