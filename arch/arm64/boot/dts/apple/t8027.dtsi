@@ -999,7 +999,7 @@
 			status = "disabled";
 		};
 
-		usbdev: usb@25d100000 {
+		usbdev: usbdev@25d100000 {
 			compatible = "apple,t8027-dwc2", "apple,dwc2";
 			reg = <0x2 0x5d100000 0x0 0x10000>;
 			interrupt-parent = <&aic>;
