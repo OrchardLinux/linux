@@ -15,7 +15,8 @@ description: |
   It is controlled over SPI with a 5-byte paged register protocol.
 
   Codec pins for the machine's routing: outputs SPKOUT and HPOUT, digital
-  microphone inputs DMIC1A, DMIC1B, DMIC2A and DMIC2B.
+  microphone inputs DMIC1A, DMIC1B, DMIC2A and DMIC2B, and analog headset
+  microphone input MIC2.
 
 allOf:
   - $ref: dai-common.yaml#
@@ -38,11 +39,31 @@ properties:
     maxItems: 1
     description:
       The codec's interrupt line (Apple's audio-codec interrupts). With it,
-      the codec reports headphone plug and unplug.
+      the codec reports headphone/headset plug, unplug, and inline button
+      events.
 
   mute-gpios:
     maxItems: 1
     description: Speaker mute line, asserted while the speakers are muted.
+
+  ext-sw1-gpios:
+    maxItems: 1
+    description:
+      External ground/microphone switch GPIO driven high for CTIA headsets
+      (Apple's function-ext_sw1).
+
+  ext-sw2-gpios:
+    maxItems: 1
+    description:
+      External ground/microphone switch GPIO driven high for OMTP headsets
+      (Apple's function-ext_sw2).
+
+  cirrus,hs-switch-workaround:
+    type: boolean
+    description:
+      Keep external ground switches open and use the codec's internal ground
+      switches while the headphone driver is not settled, suppressing audible
+      switching clicks (Apple's hs-switch-workaround).
 
   cirrus,speaker-max-gain:
     $ref: /schemas/types.yaml#/definitions/int32
