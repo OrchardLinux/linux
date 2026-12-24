@@ -55,6 +55,12 @@ properties:
       Bit of this controller in the AP APB clock enable and reset
       registers.
 
+  sprd,pull-up:
+    type: boolean
+    description:
+      Switch on the controller's internal pull-ups, for boards without
+      resistors on the bus.
+
 required:
   - compatible
   - reg
