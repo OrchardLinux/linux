@@ -584,6 +584,22 @@ static const struct apple_vxd_variant t7000_vxd_variant = {
 };
 
 /*
+ * The A8X core (vxd-version 6): dual-core MSVDX393 with a separate
+ * VDEC0_Integration block at 0x207e30000. Bring up Core 0 in single-core
+ * mode first; do not set .has_integration = true because A8X uses BIT(16)
+ * solely to bring up Core 1, not the A9X/A10 BIT(12) enable bit.
+ */
+static const struct apple_vxd_variant t7001_vxd_variant = {
+	.comms		= &msvdx_comms,
+	.fw_name	= APPLE_VXD_FSA_FW_NAME,
+	.vxd_version	= 6,
+	.sg_frames	= true,
+	.msvdx		= true,
+	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
+	.pipes		= 1,
+};
+
+/*
  * HEVC: AppleD5500 keys its per-SoC HEVC choices on the ADT vxd-version
  * (VACreateDecodeDeviceHEVC 0xfffffff006293f2c): the buffer multiplier
  * (2 for versions 9 and 10), the 0x7474 pair after each slice structure
@@ -661,6 +677,7 @@ static const struct of_device_id apple_vxd_of_match[] = {
 	{ .compatible = "apple,s5l8950x-vxd", .data = &s5l8950x_vxd_variant },
 	{ .compatible = "apple,s5l8960x-vxd", .data = &s5l8960x_vxd_variant },
 	{ .compatible = "apple,t7000-vxd", .data = &t7000_vxd_variant },
+	{ .compatible = "apple,t7001-vxd", .data = &t7001_vxd_variant },
 	{ .compatible = "apple,s8000-vxd", .data = &s8000_vxd_variant },
 	{ .compatible = "apple,s8001-vxd", .data = &s8001_vxd_variant },
 	{ .compatible = "apple,t8010-vxd", .data = &t8010_vxd_variant },
