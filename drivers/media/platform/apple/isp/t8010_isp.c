@@ -2843,6 +2843,18 @@ static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 		ret = isp_set_rate(isp, v);
 	if (!ret)
 		ret = isp_apply_controls(isp, v);
+	/*
+	 * A camera with a lens to move but no focus control yet (the A12X's
+	 * rear): continuous autofocus, as on the A8-style streams. Left at
+	 * rest the J317's lens stands at position 0, far.
+	 */
+	if (!ret && v->cam->af && !v->focus_auto) {
+		u32 af_en[2] = { ch, 1 };
+
+		if (isp_cmd_simple(isp, CMD_CH_AF_CONTINUOUS, 0x10, af_en, 2, NULL) ||
+		    isp_cmd_simple(isp, CMD_CH_AF_ONE_SHOT, 0xc, &ch, 1, NULL))
+			dev_warn(isp->dev, "channel %u: continuous AF not taken\n", ch);
+	}
 	if (ret)
 		return ret;
 	return isp_stream_bufs(isp, v);
@@ -5622,8 +5634,11 @@ static const struct isp_soc isp_t8020 = {
  * iPads before it.
  *
  * The J317 (platform 0xa7) with the rear camera only, on the XR's rear modes
- * until its own presets are read; the firmware also finds the front camera
- * (IMX414) and the infrared sensor, which are not described.
+ * until its own presets are read. Its lens moves: with continuous autofocus
+ * a scene half a metre away came out three times as sharp (the variance of
+ * the luma's Laplacian) as with the lens at rest, position 0. The firmware
+ * also finds the front camera (IMX414) and the infrared sensor, which are
+ * not described.
  */
 static const char * const isp_t8027_rails[] = {
 	"cam-avdd", "cam-avdd2", "cam-avdd3", "cam-avdd4", "cam0", "cam1", "cam2",
@@ -5631,7 +5646,7 @@ static const char * const isp_t8027_rails[] = {
 };
 
 static const struct isp_cam isp_t8027_cams[] = {
-	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
 	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes) },
 };
 
