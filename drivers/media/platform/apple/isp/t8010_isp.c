@@ -332,6 +332,8 @@ struct isp_soc {
 	u32 torch_max;
 	/* the firmware's level for each step 1..torch_max; NULL: the step itself */
 	const u32 *torch_levels;
+	/* every board has the flash, and its enable is not a GPIO of ours (A11) */
+	bool torch_no_gpio;
 	/*
 	 * The A8's stream setup (A9): buffer recycling and the crop, output
 	 * range 1, SIF format {3, 1}, the buffers queued before CH_START
@@ -3761,10 +3763,12 @@ static const u32 isp_s8000_torch_levels[] = { 1, 3, 5, 6 };
 /*
  * Only a board with a flash has the torch: its DT wires the flash's enable
  * (strobe-gpios). The iPads with these ISPs have no flash and no torch.
+ * The A11 is in iPhones only, all with a flash, and Apple's device tree has no
+ * function-torch_enable for it: the firmware's commands alone light it.
  */
 static bool isp_has_torch(struct t8010_isp *isp)
 {
-	return isp->soc->torch_max && isp->strobe;
+	return isp->soc->torch_max && (isp->strobe || isp->soc->torch_no_gpio);
 }
 
 static int isp_set_torch(struct t8010_isp *isp, u32 level)
@@ -5444,6 +5448,7 @@ static const struct isp_soc isp_t8015 = {
 	.n_cams = ARRAY_SIZE(isp_t8015_cams),
 	.controls = true,
 	.torch_max = 255,
+	.torch_no_gpio = true,
 };
 
 /*
