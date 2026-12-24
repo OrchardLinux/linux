@@ -2,7 +2,7 @@
 /*
  * Apple A12 Lightning port. DWC2 and the EHCI/OHCI pair share one PHY.
  * Keep device mode until userspace has released the idle gadget and
- * explicitly requested a bounded session with a powered Camera Adapter.
+ * explicitly requested a session with a Camera Adapter.
  */
 
 #include <linux/delay.h>
@@ -21,7 +21,6 @@
 
 #include "apple-t8020.h"
 
-#define CAMERA_SESSION_MS	60000
 #define CAMERA_POLL_MS		65
 
 struct t8020_role {
@@ -33,7 +32,6 @@ struct t8020_role {
 	struct platform_device *ohci;
 	struct usb_role_switch *sw;
 	struct delayed_work poll;
-	unsigned long deadline;
 	/* Serializes the switch callbacks, poll work and teardown. */
 	struct mutex lock;
 	bool detached;
@@ -177,11 +175,12 @@ static void t8020_poll(struct work_struct *work)
 	guard(mutex)(&port->lock);
 	if (!port->active)
 		return;
-	if (time_after_eq(jiffies, port->deadline) || !apple_camera_valid(port->cam)) {
-		dev_info(port->dev, "ending powered camera session\n");
+	if (!apple_camera_valid(port->cam)) {
+		dev_info(port->dev, "ending host session\n");
 		t8020_restore(port);
 		return;
 	}
+	apple_camera_keepalive(port->cam);
 	schedule_delayed_work(&port->poll, msecs_to_jiffies(CAMERA_POLL_MS));
 }
 
@@ -204,7 +203,6 @@ static int t8020_start(struct t8020_role *port)
 		goto fail;
 	}
 
-	port->deadline = jiffies + msecs_to_jiffies(CAMERA_SESSION_MS);
 	ret = apple_camera_start(port->cam);
 	if (ret)
 		goto fail;
@@ -236,6 +234,7 @@ static int t8020_start(struct t8020_role *port)
 	if (ret)
 		goto fail;
 	port->active = true;
+	apple_camera_keepalive(port->cam);
 	schedule_delayed_work(&port->poll, msecs_to_jiffies(CAMERA_POLL_MS));
 	return 0;
 

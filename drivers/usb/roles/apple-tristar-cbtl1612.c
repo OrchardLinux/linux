@@ -26,6 +26,10 @@
 #define TRI_STATUS_VBUS		GENMASK(1, 0)
 #define TRI_REVISION		0x0f
 
+/* Time for the whole start, and between two passed checks in a session. */
+#define CAMERA_START_MS		20000
+#define CAMERA_WATCHDOG_MS	5000
+
 #define FAN_MODE		0x20
 #define FAN_OFF			0
 #define FAN_LDO			1
@@ -321,6 +325,13 @@ bool apple_camera_valid(struct apple_camera *cam)
 	       camera_supply_ok(cam);
 }
 
+/* The cutoff is a watchdog: the role switch renews it while checks pass. */
+void apple_camera_keepalive(struct apple_camera *cam)
+{
+	if (!READ_ONCE(cam->expired))
+		mod_timer(&cam->cutoff, jiffies + msecs_to_jiffies(CAMERA_WATCHDOG_MS));
+}
+
 int apple_camera_start(struct apple_camera *cam)
 {
 	int ret, val;
@@ -332,7 +343,7 @@ int apple_camera_start(struct apple_camera *cam)
 		return ret ?: -ENODEV;
 
 	/* Backstop even if the controller probe or an I2C transaction stalls. */
-	mod_timer(&cam->cutoff, jiffies + msecs_to_jiffies(65000));
+	mod_timer(&cam->cutoff, jiffies + msecs_to_jiffies(CAMERA_START_MS));
 	cam->acc = true;
 	ret = camera_write(cam->tri, TRI_ACC, cam->pins->acc);
 	if (ret || !camera_route_ok(cam, cam->pins->acc))
