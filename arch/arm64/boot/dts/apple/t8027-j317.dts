@@ -164,3 +164,23 @@
 	firmware-name = "apple/isp-t8027-j3x.bin";
 	status = "okay";
 };
+
+/*
+ * The microphones on the AOP (ADT aop-audio/audio-pdm2 and
+ * alc0/audio-leap-mic), as on the 2020 boards but without their low-power
+ * input: this board's aop-audio has no audio-lp-mic-in.
+ */
+&aop_mic {
+	compatible = "apple,j317-aop-mic";
+	status = "okay";
+};
+
+/*
+ * With the microphones this board has two sound cards: the speakers stay
+ * card 0, the default device of ALSA.
+ */
+/ {
+	aliases {
+		sound0 = &{/sound};
+	};
+};
