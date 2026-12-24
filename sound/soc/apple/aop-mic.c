@@ -86,6 +86,11 @@ static const s32 aop_mic_stage23[64] = {
 struct aop_mic_hw {
 	unsigned int leap_clkcfg;	/* the LEAP clock mux */
 	unsigned int leap_block;	/* the block of the power states below */
+	/*
+	 * No low-power input (the ADT's aop-audio has no audio-lp-mic-in):
+	 * the firmware refuses its channel property (0xe00002c2).
+	 */
+	bool no_lpai;
 };
 
 struct aop_mic {
@@ -271,7 +276,7 @@ static int aop_mic_setup(struct aop_mic *mic)
 
 	ret = aop_mic_attach(mic, AUDIO_DEV_PDM0) ?:
 	      aop_mic_attach(mic, AUDIO_DEV_HPAI);
-	if (!ret)
+	if (!ret && !mic->hw->no_lpai)
 		ret = aop_mic_attach(mic, AUDIO_DEV_LPAI) ?:
 		      aop_mic_set_prop(mic, AUDIO_DEV_LPAI, PROP_LPAI_CHANNELS, &lpai,
 				       sizeof(lpai));
@@ -525,8 +530,16 @@ static const struct aop_mic_hw aop_mic_t8027 = {
 	.leap_block = 0x84000,
 };
 
+/* The 2018 iPad Pro (11-inch): the same microphones, without the low-power input */
+static const struct aop_mic_hw aop_mic_j317 = {
+	.leap_clkcfg = 0x40004,
+	.leap_block = 0x84000,
+	.no_lpai = true,
+};
+
 static const struct of_device_id aop_mic_of_match[] = {
 	{ .compatible = "apple,t8027-aop-mic", .data = &aop_mic_t8027 },
+	{ .compatible = "apple,j317-aop-mic", .data = &aop_mic_j317 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, aop_mic_of_match);
