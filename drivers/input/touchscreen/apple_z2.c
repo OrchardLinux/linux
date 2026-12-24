@@ -20,6 +20,7 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/jiffies.h>
+#include <linux/kexec.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -7169,8 +7170,11 @@ static void apple_z2_shutdown(struct spi_device *spi)
 
 	if (apple_z2_spi_uses_d21_backend(spi))
 		return;
-	if (apple_z2_is_j72(z2))
+	if (kexec_is_in_progress() || apple_z2_is_j72(z2)) {
+		cancel_work_sync(&z2->resume_work);
+		apple_z2_cancel_runtime_stop(z2);
 		apple_z2_stop(z2);
+	}
 }
 
 static int apple_z2_suspend(struct device *dev)
