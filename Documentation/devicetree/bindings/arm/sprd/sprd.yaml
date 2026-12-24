@@ -19,6 +19,11 @@ properties:
     oneOf:
       - items:
           - enum:
+              - samsung,gtexswifi
+          - const: sprd,sc7730
+
+      - items:
+          - enum:
               - sprd,sc9836-openphone
           - const: sprd,sc9836
       - items:
