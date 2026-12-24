@@ -19,7 +19,11 @@
  * The vendor's other fast sources hang off the modem PLLs (312 MHz =
  * CPLL / 2, 460.8 MHz = WPLL / 2) that do not run for the AP here:
  * selecting 312 MHz hung the GPU bus. A clock driver would read the mux
- * while the domain is off.
+ * while the domain is off. Each source has its own gate towards the GPU in
+ * the PMU (vendor scx30g3-clocks.dtsi, clk_*_gpu_gate). The SM-T280's
+ * bootloader only opens the one of the reset source, and the bus hangs on a
+ * GPU access without a clock, so the gates are opened before the mux is
+ * switched.
  *
  * Bring-up glue until there is a power domain driver for this SoC.
  */
@@ -40,6 +44,9 @@
 #define PD_DELAYS_MASK		GENMASK(23, 0)
 #define PD_DELAYS		0x010101
 #define PWR_STATUS0_DBG		0xbc
+#define GPU_CLK_GATE		0x11c
+#define GPU_CLK_GATE_256M	BIT(3)
+#define GPU_CLK_GATE_384M	BIT(5)
 #define AON_APB_EB0		0x00
 
 #define GPU_APB_PHYS		0x60100000
@@ -108,6 +115,9 @@ static int sc7730_pd_power_on(struct generic_pm_domain *genpd)
 		return ret;
 	}
 	udelay(100);
+	if (d == &sc7730_pd_data[SC7730_PD_GPU])
+		sc7730_pd_rmw(pds->pmu + GPU_CLK_GATE, 0,
+			      GPU_CLK_GATE_256M | GPU_CLK_GATE_384M);
 	sc7730_pd_rmw(pds->aon + AON_APB_EB0, 0, d->eb);
 
 	if (d == &sc7730_pd_data[SC7730_PD_GPU] && pds->gpu_apb)
