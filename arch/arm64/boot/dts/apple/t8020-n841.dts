@@ -97,6 +97,7 @@
 };
 
 #include "t8020-iphone-audio.dtsi"
+#include "t8020-iphone-lightning.dtsi"
 
 &sound {
 	model = "iPhone XR Speakers";

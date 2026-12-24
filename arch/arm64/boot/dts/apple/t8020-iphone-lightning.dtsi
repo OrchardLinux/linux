@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Lightning port of the A12 iPhones: an AP-controlled accessory supply and
+ * the CBTL1612 on separate buses. The n841, d321 and d331p ADTs agree.
+ */
+
+&i2c0 {
+	status = "okay";
+
+	accbuck: regulator@52 {
+		compatible = "fcs,fan53740";
+		reg = <0x52>;
+	};
+};
+
+&smc_i2c1 {
+	status = "okay";
+
+	tristar: tristar@1a {
+		compatible = "apple,tristar-cbtl1612";
+		reg = <0x1a>;
+	};
+};
+
+&usb_role {
+	apple,tristar = <&tristar>;
+	apple,accessory-power = <&accbuck>;
+	eis-afe-gpios = <&pinctrl_aop 40 GPIO_ACTIVE_HIGH>;
+	acc-reset-gpios = <&pinctrl_aop 48 GPIO_ACTIVE_LOW>;
+	status = "okay";
+};
