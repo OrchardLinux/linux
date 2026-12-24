@@ -5410,35 +5410,53 @@ static const struct of_device_id apple_h9p_pcie_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_h9p_pcie_of_match);
 
+static bool apple_t7000_port_is_on(struct apple_h9p_pcie *pcie,
+				   unsigned int port)
+{
+	return readl(pcie->base_rc + T7000_RC_PORT_LINK_EN(port)) &
+	       T7000_RC_PORT_LINK_EN_BIT;
+}
+
 /*
- * kexec on S8000/S8003: hand the next kernel the controller as close to a
- * cold boot as possible. Without this the ports stay trained and powered
- * (the baseband link up, its modem running SBL) and the next kernel's probe
- * hangs in the host setup. Every port goes down the way suspend takes it
- * (PME_Turn_Off, PERST#, LTSSM stop, port off) with root routing blocked
- * first, and the endpoints lose power, so the next probe powers them up
- * fresh. There is no storage handover: the warm profile runs without NVMe.
+ * kexec on S8000/S8001/S8003 and T7000/T7001: hand the next kernel the
+ * controller as close to a cold boot as possible. Without this the ports stay
+ * trained and powered (and endpoints stay running) and the next kernel's probe
+ * hangs or fails link training. Every port goes down the way suspend takes it
+ * with root routing blocked first, and the endpoints lose power, so the next
+ * probe powers them up fresh. There is no storage handover: the warm profile
+ * runs without NVMe on S8000/S8003, and T7000/T7001 storage is on ASP.
  */
 static void apple_h9p_pcie_shutdown(struct platform_device *pdev)
 {
 	struct apple_h9p_pcie *pcie = apple_h9p_pcie_lookup(&pdev->dev);
+	bool is_s8003, is_t7000;
 	unsigned int port;
+	u32 ports;
 
-	if (!kexec_in_progress || !pcie ||
-	    pcie->hw->setup_ports != apple_s8003_setup_ports)
+	if (!kexec_in_progress || !pcie)
 		return;
 
+	is_s8003 = pcie->hw->setup_ports == apple_s8003_setup_ports;
+	is_t7000 = pcie->hw->port_down == apple_t7000_port_down;
+	if (!is_s8003 && !is_t7000)
+		return;
+
+	flush_work(&pcie->recover_work);
 	cancel_delayed_work_sync(&pcie->late_work);
+	guard(mutex)(&pcie->slot_lock);
+	ports = pcie->enabled_ports;
+	WRITE_ONCE(pcie->enabled_ports, 0);
 	for (port = 0; port < pcie->num_ports; port++) {
 		void __iomem *cfg = pcie->base_config + port * H9P_CFG_PORT_STRIDE;
 
-		if (!(pcie->enabled_ports & BIT(port)))
+		if (!(ports & BIT(port)))
 			continue;
-		if (apple_s8003_port_is_on(pcie, port)) {
+		if (is_s8003 ? apple_s8003_port_is_on(pcie, port) :
+			       apple_t7000_port_is_on(pcie, port)) {
 			writew(0, cfg + PCI_COMMAND);
 			h9p_rmw(cfg + PCI_PRIMARY_BUS, GENMASK(23, 8), 0);
 		}
-		apple_s8003_port_down(pcie, port);
+		pcie->hw->port_down(pcie, port);
 	}
 	apple_h9p_pcie_pwrctrl_power_off(pcie);
 	dev_info(pcie->dev, "kexec: ports down, endpoints off\n");
