@@ -76,3 +76,91 @@
 	max-brightness = <1941>;
 	status = "okay";
 };
+
+/*
+ * The rear camera (ADT isp, sensor-type 0xa7). The SMC switches the sensors'
+ * supplies and the rear camera's enable; the AP holds the shutdown lines
+ * (function-sensor_shutdown, AP GPIO 5, taken as the rear's). The sensors'
+ * reference clock pads are function-sensor_extclk, _extclk2 and _extclk3.
+ * The front and infrared cameras, the dot projector's enable
+ * (function-rigel_enable) and the torch are left alone.
+ */
+&pinctrl_ap {
+	isp_refclk_gpio: isp-refclk-gpio-pins {
+		pinmux = <APPLE_PINMUX(39, 0)>,
+			 <APPLE_PINMUX(40, 0)>,
+			 <APPLE_PINMUX(46, 0)>;
+	};
+
+	isp_refclk_f1: isp-refclk-f1-pins {
+		pinmux = <APPLE_PINMUX(39, 1)>,
+			 <APPLE_PINMUX(40, 1)>,
+			 <APPLE_PINMUX(46, 1)>;
+	};
+};
+
+&smc {
+	regulators {
+		cam_avdd: cam-avdd {
+			regulator-name = "cam-avdd";
+		};
+
+		cam_avdd2: cam-avdd2 {
+			regulator-name = "cam-avdd2";
+		};
+
+		cam_avdd3: cam-avdd3 {
+			regulator-name = "cam-avdd3";
+		};
+
+		cam_avdd4: cam-avdd4 {
+			regulator-name = "cam-avdd4";
+		};
+
+		cam0: cam0 {
+			regulator-name = "cam0";
+		};
+
+		cam1: cam1 {
+			regulator-name = "cam1";
+		};
+
+		cam2: cam2 {
+			regulator-name = "cam2";
+		};
+
+		rcam_enable: rcam-enable {
+			regulator-name = "rcam-enable";
+		};
+	};
+};
+
+&dart_isp0 {
+	status = "okay";
+};
+
+&dart_isp1 {
+	status = "okay";
+};
+
+&dart_isp2 {
+	status = "okay";
+};
+
+&isp {
+	pinctrl-names = "default", "func1";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	cam-avdd-supply = <&cam_avdd>;
+	cam-avdd2-supply = <&cam_avdd2>;
+	cam-avdd3-supply = <&cam_avdd3>;
+	cam-avdd4-supply = <&cam_avdd4>;
+	cam0-supply = <&cam0>;
+	cam1-supply = <&cam1>;
+	cam2-supply = <&cam2>;
+	rcam-enable-supply = <&rcam_enable>;
+	rear-shutdown-gpios = <&pinctrl_ap 5 GPIO_ACTIVE_HIGH>;
+	apple,platform-id = <0xa7>;
+	firmware-name = "apple/isp-t8027-j3x.bin";
+	status = "okay";
+};
