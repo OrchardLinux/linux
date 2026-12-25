@@ -320,6 +320,7 @@ struct apple_z2_n1_info {
  * @data_hz:		generation-1 report data phase clock (0: 500 kHz)
  * @n1:			N1 bootloader and runtime parameters
  * @recover_control_stall: restart after a sustained control-only runtime loop
+ * @settle_attn: recheck ATN after the N66 controller has settled
  * @shifted_reply_header: accept an interrupt reply whose header arrives one
  *			byte late, leaving only the low checksum byte
  * @upload_hz:		firmware upload clock, if above the device's
@@ -339,6 +340,7 @@ struct apple_z2_chip_info {
 	unsigned int data_hz;
 	const struct apple_z2_n1_info *n1;
 	bool recover_control_stall;
+	bool settle_attn;
 	bool shifted_reply_header;
 	unsigned int upload_hz;	/* firmware upload clock, if above the device's */
 	unsigned int hbpp_blob_max; /* most payload bytes per HBPP data packet */
@@ -2980,6 +2982,18 @@ static int apple_z2_n1_service_locked(struct apple_z2 *z2)
 		ret = apple_z2_n1_attn(z2, false);
 		if (ret <= 0)
 			return ret;
+
+		/*
+		 * On N66, ATN can remain asserted briefly after a frame.
+		 * An immediate read can return a malformed header and cause
+		 * a full resynchronisation. Confirm another frame is pending.
+		 */
+		if (z2->info->settle_attn && i + 1 < APPLE_Z2_N1_IRQ_FRAMES) {
+			usleep_range(500, 600);
+			ret = apple_z2_n1_attn(z2, false);
+			if (ret <= 0)
+				return ret;
+		}
 	}
 
 	return -EOVERFLOW;
@@ -6457,6 +6471,7 @@ static const struct apple_z2_chip_info apple_z2_n102_info = {
  */
 static const struct apple_z2_chip_info apple_z2_n66_info = {
 	.name = "iPhone8,2 Touchscreen",
+	.settle_attn = true,
 	.variant = APPLE_Z2_VARIANT_J71T,
 	.cs_setup_us = 10,
 	.cs_hold_us = 10,
