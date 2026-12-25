@@ -51,6 +51,24 @@ static u32 ave_min_h(u32 codec)
 	return codec == V4L2_PIX_FMT_HEVC ? AVE_MIN_H_HEVC : AVE_MIN_H;
 }
 
+static bool ave_is_video_colorspace(u32 colorspace)
+{
+	switch (colorspace) {
+	case V4L2_COLORSPACE_SMPTE170M:
+	case V4L2_COLORSPACE_SMPTE240M:
+	case V4L2_COLORSPACE_REC709:
+	case V4L2_COLORSPACE_470_SYSTEM_M:
+	case V4L2_COLORSPACE_470_SYSTEM_BG:
+	case V4L2_COLORSPACE_SRGB:
+	case V4L2_COLORSPACE_OPRGB:
+	case V4L2_COLORSPACE_BT2020:
+	case V4L2_COLORSPACE_DCI_P3:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /*
  * The source: NV12 in one plane, chroma right after height lines of luma;
  * for HEVC also P010, the same with 16-bit samples (10 bits in the top).
@@ -77,8 +95,19 @@ static void ave_fill_raw(const struct ave_dev *ave, struct v4l2_pix_format_mplan
 	 * rows (ALIGN(height, 16) / 2 chroma lines starting at bpl * height).
 	 */
 	f->plane_fmt[0].sizeimage = bpl * (h + ch);
-	if (f->colorspace == V4L2_COLORSPACE_DEFAULT)
+	if (!ave_is_video_colorspace(f->colorspace)) {
+		/*
+		 * Normalize default, deprecated (BT878), non-video (JPEG, RAW),
+		 * and unknown colorspaces and clear their companion fields.
+		 * V4L2_COLORSPACE_JPEG is for (Motion-)JPEG and can also leak
+		 * in from clients such as FFmpeg v4l2_m2m that reuse a single
+		 * v4l2_format across TRY_FMT probes of other M2M devices.
+		 */
 		f->colorspace = V4L2_COLORSPACE_REC709;
+		f->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+		f->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+		f->quantization = V4L2_QUANTIZATION_DEFAULT;
+	}
 	memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
 	memset(f->reserved, 0, sizeof(f->reserved));
 }

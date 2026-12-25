@@ -1930,21 +1930,50 @@ static u8 avc_level(const struct ave_params *p, u32 wmb, u32 hmb)
 /* V4L2 colorimetry to the VUI's codes */
 static void avc_colour(const struct ave_params *p, u8 *prim, u8 *xfer, u8 *matrix, bool *full)
 {
+	u8 xfer_func = p->xfer_func ? p->xfer_func :
+		       V4L2_MAP_XFER_FUNC_DEFAULT(p->colorspace);
+	u8 ycbcr_enc = p->ycbcr_enc ? p->ycbcr_enc :
+		       V4L2_MAP_YCBCR_ENC_DEFAULT(p->colorspace);
+	bool xvycc = ycbcr_enc == V4L2_YCBCR_ENC_XV601 ||
+		     ycbcr_enc == V4L2_YCBCR_ENC_XV709;
+
 	switch (p->colorspace) {
-	case V4L2_COLORSPACE_SMPTE170M:
-		*prim = 6;
+	case V4L2_COLORSPACE_REC709:
+	case V4L2_COLORSPACE_SRGB:
+		*prim = 1;
 		break;
-	case V4L2_COLORSPACE_BT2020:
-		*prim = 9;
+	case V4L2_COLORSPACE_470_SYSTEM_M:
+		*prim = 4;
 		break;
 	case V4L2_COLORSPACE_470_SYSTEM_BG:
 		*prim = 5;
 		break;
+	case V4L2_COLORSPACE_SMPTE170M:
+		*prim = 6;
+		break;
+	case V4L2_COLORSPACE_SMPTE240M:
+		*prim = 7;
+		break;
+	case V4L2_COLORSPACE_BT2020:
+		*prim = 9;
+		break;
+	case V4L2_COLORSPACE_DCI_P3:
+		*prim = 11;
+		break;
 	default:
-		*prim = 1;
+		*prim = 2;	/* unspecified (e.g. opRGB) */
 		break;
 	}
-	switch (p->xfer_func ? p->xfer_func : V4L2_MAP_XFER_FUNC_DEFAULT(p->colorspace)) {
+	switch (xfer_func) {
+	case V4L2_XFER_FUNC_709:
+		*xfer = 1;
+		break;
+	case V4L2_XFER_FUNC_SMPTE240M:
+		*xfer = 7;
+		break;
+	case V4L2_XFER_FUNC_NONE:
+		*xfer = 8;
+		break;
 	case V4L2_XFER_FUNC_SRGB:
 		*xfer = 13;
 		break;
@@ -1952,23 +1981,35 @@ static void avc_colour(const struct ave_params *p, u8 *prim, u8 *xfer, u8 *matri
 		*xfer = 16;
 		break;
 	default:
-		*xfer = 1;
+		*xfer = 2;	/* unspecified (e.g. opRGB, DCI-P3) */
 		break;
 	}
-	switch (p->ycbcr_enc ? p->ycbcr_enc : V4L2_MAP_YCBCR_ENC_DEFAULT(p->colorspace)) {
+	if (xvycc && (!p->xfer_func || p->xfer_func == V4L2_XFER_FUNC_709))
+		*xfer = 11;	/* IEC 61966-2-4 (xvYCC) */
+	switch (ycbcr_enc) {
+	case V4L2_YCBCR_ENC_709:
+	case V4L2_YCBCR_ENC_XV709:
+		*matrix = 1;
+		break;
 	case V4L2_YCBCR_ENC_601:
+	case V4L2_YCBCR_ENC_XV601:
 		*matrix = 6;
+		break;
+	case V4L2_YCBCR_ENC_SMPTE240M:
+		*matrix = 7;
 		break;
 	case V4L2_YCBCR_ENC_BT2020:
 		*matrix = 9;
 		break;
+	case V4L2_YCBCR_ENC_BT2020_CONST_LUM:
+		*matrix = 10;
+		break;
 	default:
-		*matrix = 1;
+		*matrix = 2;
 		break;
 	}
-	*full = p->quantization == V4L2_QUANTIZATION_FULL_RANGE ||
-		(p->quantization == V4L2_QUANTIZATION_DEFAULT &&
-		 p->colorspace == V4L2_COLORSPACE_JPEG);
+	/* V4L2 defines xvYCC as limited-range only */
+	*full = !xvycc && p->quantization == V4L2_QUANTIZATION_FULL_RANGE;
 }
 
 /* fill the SPS and PPS structs of AVC_INIT and write their bits there and in s->headers */
