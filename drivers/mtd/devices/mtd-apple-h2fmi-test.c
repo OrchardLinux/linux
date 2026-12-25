@@ -108,11 +108,12 @@ static void h2fmi_n42_geometry_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
 	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
 	KUNIT_EXPECT_FALSE(test, h2fmi_clean_by_status_package(&g));
-	/* The P105 limits are unchanged. */
-	KUNIT_EXPECT_EQ(test, h2fmi_program_block_limit(&g), 1062U);
-	KUNIT_EXPECT_EQ(test, h2fmi_erase_block_limit(&g), 1032U);
+	/* The 16 GB Hynix package (1064 blocks) protects tail 1055..1063. */
+	KUNIT_EXPECT_EQ(test, h2fmi_program_block_limit(&g), 1055U);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_block_limit(&g), 1055U);
+	KUNIT_EXPECT_EQ(test, h2fmi_program_row(&g, 0, 1055, 0, &row), -EPERM);
 	KUNIT_EXPECT_EQ(test, h2fmi_program_row(&g, 0, 1062, 0, &row), -EPERM);
-	KUNIT_ASSERT_EQ(test, h2fmi_program_row(&g, 0, 1061, 0, &row), 0);
+	KUNIT_ASSERT_EQ(test, h2fmi_program_row(&g, 0, 1054, 0, &row), 0);
 	h2fmi_test_params(params, ppn_64gb);
 	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
 	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
@@ -214,12 +215,12 @@ static void h2fmi_erase_row_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 2, 1, &row), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, 1064, &row), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, 0, &row), -EPERM);
-	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 1, 1032, &row), -EPERM);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 1, 1055, &row), -EPERM);
 	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 1, 1063, &row), -EPERM);
 	KUNIT_ASSERT_EQ(test, h2fmi_erase_row(&g, 0, 1, &row), 0);
 	KUNIT_EXPECT_EQ(test, row, 0x100U);
-	KUNIT_ASSERT_EQ(test, h2fmi_erase_row(&g, 1, 1031, &row), 0);
-	KUNIT_EXPECT_EQ(test, row, 0xc0700U);
+	KUNIT_ASSERT_EQ(test, h2fmi_erase_row(&g, 1, 1054, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0xc1e00U);
 	g.slc_pages = 64;
 	KUNIT_EXPECT_FALSE(test, h2fmi_erase_geometry_valid(&g));
 	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, 1, &row), -EOPNOTSUPP);

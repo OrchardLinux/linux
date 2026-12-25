@@ -5323,8 +5323,9 @@ static void t16_expect_page(struct kunit *test, struct apple_sftl *sftl, u32 lba
 	KUNIT_EXPECT_EQ(test, data[4095], fill);
 }
 
-/* The reader registers on the 16 GB layout, read-only, through a summary
- * that counts its own chunks and a padded run, and exposes 16 GB.
+/* The 16 GB layout loads writable behind the LwVM fence, through a summary
+ * that counts its own chunks and a padded run, and exposes 16 GB. A provider
+ * without program_page still refuses writes with -EROFS.
  */
 static void sftl_test_16gb_medium(struct kunit *test)
 {
@@ -5338,7 +5339,8 @@ static void sftl_test_16gb_medium(struct kunit *test)
 	f->legacy = true;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
-	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_TRUE(test, info.fenced_write);
 	KUNIT_EXPECT_EQ(test, info.disk_pages, T16_DISK);
 	KUNIT_EXPECT_EQ(test, info.logical_pages, T16_LPAGES);
 	KUNIT_EXPECT_EQ(test, info.checkpoint_sequence, T16_CONTEXT_BASE + t16_records(f) - 1);
@@ -5397,10 +5399,8 @@ static void sftl_test_16gb_native_summary(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
-/* A block the checkpoint reserves as context but whose first page has no
- * base header does not stop a 16 GB medium from loading: reads need only the
- * checkpoint. Writes stay off, which the reader-only 16 GB layout does anyway.
- * A block with a sequence at or past the checkpoint's is still refused.
+/* A block the checkpoint reserves as context but whose first page holds data
+ * is typed from its pages as a refilled site (stale_context_role).
  */
 static void sftl_test_16gb_context_remnant(struct kunit *test)
 {
@@ -5414,23 +5414,27 @@ static void sftl_test_16gb_context_remnant(struct kunit *test)
 	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
 	apple_sftl_free(sftl);
 
-	/* A block newer than the selected checkpoint may hold a later save. */
+	/* Typed from its data head as a former site 12H321 has refilled. */
 	f->remnant_sequence = T16_CONTEXT_BASE;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 	f->remnant_sequence = T16_CONTEXT_BASE - 1;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_free(sftl);
+	sftl = NULL;
 
-	/* Newer context records are refused, wherever the block's head is. */
+	/* Same when a later chunk holds a context record. */
 	f->remnant_sequence = 0;
 	f->remnant_context = true;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 }
 
 /* iOS erases a former context block and writes data to it after the
- * checkpoint: the role table is older than the journal. The block is not a
- * remnant; replay maps its records and the medium loads. A page that also
- * holds an old record is not that case and is refused.
+ * checkpoint: the role table is older than the journal. With stale_context_role
+ * the block is typed from its data head and the medium loads in both shapes.
  */
 static void sftl_test_16gb_reused_context_block(struct kunit *test)
 {
@@ -5451,8 +5455,9 @@ static void sftl_test_16gb_reused_context_block(struct kunit *test)
 	apple_sftl_free(sftl);
 
 	f->remnant_mixed = true;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
-	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 }
 
 /* 12H321 names the previous save's block in a new save, then erases it and
@@ -5535,7 +5540,7 @@ static void sftl_test_16gb_moved_after_checkpoint(struct kunit *test)
 	f->moved_slots = 8;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
-	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
 	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f) + 8);
 	/* The newer move wins over the summary even with an older user epoch. */
 	for (i = 0; i < 8; i++)
@@ -5549,16 +5554,25 @@ static void sftl_test_16gb_moved_after_checkpoint(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
 	f->new_block = true;
 
-	/* Future epochs and old-epoch keys outside the disk are not moves. */
+	/* 12H321 takes a record by type and LBA (type_lba_records): future
+	 * epochs and hidden-tail keys below lpages load, while keys past lpages
+	 * (and below SFTL_PAD) are still refused.
+	 */
 	f->moved_future = true;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 	f->moved_future = false;
 	f->moved_key = T16_DISK;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	f->moved_key = T16_LPAGES;
 	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
 
 	/* A single bad page at the end is still torn; its data is not mapped. */
-	f->moved_key = 0;
-	f->moved_future = true;
+	f->moved_future = false;
+	f->moved_key = T16_LPAGES;
 	f->moved_slots = 4;
 	f->moved_last = true;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
@@ -5605,28 +5619,41 @@ static void sftl_test_16gb_trim_flag1(struct kunit *test)
 		t16_expect_page(test, sftl, T16_NEXT_LBA + i, 'x', T16_NEXT_LBA + i);
 	apple_sftl_free(sftl);
 
-	/* Another tag with a hidden key, or a TRIM with a bad epoch, is a torn
-	 * page; valid pages after it make the medium inconsistent.
+	/* 12H321 takes a record by type and LBA (type_lba_records): skewed
+	 * epochs, tokens >= SFTL_PAD and flag 2 load; a key past lpages and
+	 * below SFTL_PAD before valid pages is still refused.
 	 */
 	f->trim_slots = 0;
 	f->trim_pre = 4;
 	f->trim_epoch_skew = 1;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 	f->trim_epoch_skew = -1;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 	f->trim_epoch_skew = 0;
 	f->trim_key = 0xffff0002;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 	f->trim_key = 0xffff0000;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 	f->trim_key = 0;
 	f->trim_flag = 2;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 	f->trim_flag = 0;
+	f->trim_key = T16_LPAGES;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
 
 	/* The same page as the last one of the block is a torn tail. */
 	f->trim_last = true;
-	f->trim_key = 0xffff0002;
+	f->trim_key = T16_LPAGES;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	t16_expect_page(test, sftl, 0, 'o', 0);
 	apple_sftl_free(sftl);
@@ -5663,11 +5690,16 @@ static void sftl_test_16gb_closed_trim_flag1(struct kunit *test)
 	t16_expect_page(test, sftl, T16_NEXT_LBA, 'x', T16_NEXT_LBA);
 	apple_sftl_free(sftl);
 
+	/* 12H321 takes a record by type and LBA (type_lba_records). */
 	f->trim_flag = 2;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 	f->trim_flag = 0;
 	f->trim_epoch_skew = 1;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 }
 
 /* iOS 9 writes the hidden tail, past the exported disk, as type 2 with
@@ -5704,17 +5736,22 @@ static void sftl_test_16gb_hidden_tail(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, T16_LPAGES, data), -EINVAL);
 	apple_sftl_free(sftl);
 
-	/* A key inside the disk is a torn page, and data follows it. */
+	/* 12H321 takes a record by type and LBA (type_lba_records): keys below
+	 * lpages and skewed epochs load, while a run crossing lpages is still
+	 * refused.
+	 */
 	f->hidden_key = T16_DISK - 4;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
-	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
-	/* So is a key just past the hidden tail: only the last record is. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 	f->hidden_key = T16_LPAGES - 7;
 	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
-	/* So is a hidden key whose user epoch is not valid yet. */
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 	f->hidden_key = T16_LPAGES - 8;
 	f->hidden_epoch_skew = 1;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 	f->hidden_epoch_skew = 0;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_free(sftl);
@@ -6609,8 +6646,9 @@ static void sftl_test_n41_cut_summary(struct kunit *test)
 
 /*
  * 12H321 formats one VFL bank and leaves the other blank until its first
- * wrap. On the iPhone 5 a blank bank is whole; a bank written on some
- * copies only, or a blank bank on another layout, still degrades the VFL.
+ * wrap. On both 12H321 16 GB layouts (1064-block Hynix and 1056-block SanDisk)
+ * a blank bank is whole; a bank written on some copies only still degrades
+ * the VFL.
  */
 static void sftl_test_n42_blank_vfl_bank(struct kunit *test)
 {
@@ -6621,9 +6659,22 @@ static void sftl_test_n42_blank_vfl_bank(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
-	KUNIT_EXPECT_EQ(test, apple_sftl_vfl_source(sftl, &source), -EROFS);
+	KUNIT_ASSERT_EQ(test, apple_sftl_vfl_source(sftl, &source), 0);
+	KUNIT_EXPECT_EQ(test, source.group, 0);
+	KUNIT_EXPECT_EQ(test, source.page, T16_LANES + 1);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
 	apple_sftl_free(sftl);
 	sftl = NULL;
+
+	f->vfl_partial = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_vfl_source(sftl, &source), -EROFS);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.read_only);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	f->vfl_partial = false;
 
 	f->legacy = true;
 	f->provider.blocks = N42_BLOCKS;
