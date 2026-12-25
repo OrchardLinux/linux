@@ -1008,6 +1008,8 @@
 			clock-names = "otg";
 			phys = <&usb2phy0 PHY_TYPE_USB2>;
 			phy-names = "usb2-phy";
+			power-domains = <&ps_c0_usb2dev>;
+			resets = <&ps_c0_usb2dev>;
 			iommus = <&usb_dart0 0>;
 			dr_mode = "peripheral";
 			status = "disabled";
