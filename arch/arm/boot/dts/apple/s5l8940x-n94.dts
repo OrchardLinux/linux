@@ -18,9 +18,9 @@
  *     D1946.  It takes the same 8-bit register address and has the same GPIO
  *     layout (0x61 + n, eleven pins), so apple-pmu-i2c.c binds it and its
  *     registers dump at boot; the digitizer's two LDOs are described below.
- *     Its own charger encoding, its WLED string enables and its shutdown
- *     sequence are not reversed yet, so backlight, charging, poweroff and the
- *     buttons' PMU wake events still wait.
+ *     Its WLED string enables and its shutdown sequence are not reversed
+ *     yet, so backlight, poweroff and the buttons' PMU wake events still
+ *     wait.
  *   - the display is a 640x960 portrait panel ("lcd,pinot" behind mipi-dsim)
  *     on the CLCD at 0x3a100000, not the iPads' landscape scanout
  *   - the buttons are SoC GPIO 0..4 (Home 0, Hold 1, volume down 2, volume up
@@ -628,6 +628,17 @@
 				#gpio-cells = <2>;
 				#address-cells = <1>;
 				#size-cells = <0>;
+
+				/*
+				 * USB charger: input current limit at 0x3e.  Nothing
+				 * here can tell a wall charger from a computer's port,
+				 * so ask for no more than such a port gives.
+				 */
+				charger@3e {
+					compatible = "apple,pmu-d1881-charger";
+					reg = <0x3e>;
+					input-current-limit-microamp = <500000>;
+				};
 
 				/*
 				 * The digitizer's rails, by the ADT's own indices:
