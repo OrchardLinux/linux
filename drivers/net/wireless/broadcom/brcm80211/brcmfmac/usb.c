@@ -1916,14 +1916,35 @@ static int brcmf_usb_reset_resume(struct usb_interface *intf)
 
 	brcmf_dbg(USB, "Enter\n");
 
+	/* The firmware load of the probe (or of the last reset) comes first;
+	 * brcmf_usb_probe_phase2() completes this again after the new one.
+	 */
+	wait_for_completion(&devinfo->dev_init_done);
+
+	/* The device lost its firmware and brcmf_usb_probe_phase2() attaches
+	 * from scratch: remove the old wiphy and its interfaces first.
+	 */
+	brcmf_bus_cancel_reset_work(devinfo->bus_pub.bus);
+	brcmf_detach(devinfo->dev);
+	brcmf_free(devinfo->dev);
+	brcmf_bus_allow_reset_work(devinfo->bus_pub.bus);
+
 	fwreq = brcmf_usb_prepare_fw_request(devinfo);
-	if (!fwreq)
-		return -ENOMEM;
+	if (!fwreq) {
+		ret = -ENOMEM;
+		goto fail;
+	}
 
 	ret = brcmf_fw_get_firmwares(&usb->dev, fwreq, brcmf_usb_probe_phase2);
-	if (ret < 0)
+	if (ret < 0) {
 		kfree(fwreq);
+		goto fail;
+	}
 
+	return 0;
+
+fail:
+	complete(&devinfo->dev_init_done);
 	return ret;
 }
 
