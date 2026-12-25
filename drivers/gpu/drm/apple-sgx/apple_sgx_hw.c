@@ -153,6 +153,7 @@
 #define SGX_CORE_ID_ID(v)		((v) >> 16)
 #define SGX_CORE_ID_CORES(v)		(((v) >> 8) & 0xf)
 #define SGX_ID_543			0x0119
+#define SGX_ID_554			0x011a
 
 /* MASTER_SOFT_RESET: IPF, DPM, VDM, SLC, PTLA (0x4f0), BIF (0x100), and one
  * bit per core. */
@@ -259,6 +260,7 @@ enum { T_6D8, T_6E0, T_6E8, T_6F0, T_6F8, T_704, T_NUM };
 struct sgx_variant {
 	const char *fw_name;
 	const char *kext;		/* for messages */
+	const char *build;		/* SGX543FW header build string */
 	u32 data_size, const_size;	/* kext __DATA,__data and __TEXT,__const */
 	u32 code_off, code_size;	/* the microkernel, in __data */
 	u32 code2_off, code2_size;	/* more USSE code, a buffer of its own */
@@ -277,6 +279,8 @@ struct sgx_variant {
 					 * +0x18 by one with the 6f8 program's
 					 * address >> 4 */
 	u32 bif_mmu_ctrl;		/* (MASTER_)BIF_MMU_CTRL; 0: not written */
+	u16 ctl_duty_off, ctl_ccb_off, ctl_pd_off, ctl_768_off;
+	u16 tq_meta_off, tq_tail_off;
 	bool tables;			/* the A5's tables and buffers 794-7a0 */
 	u32 clock_khz;			/* the core's, measured (apple_sgx.h) */
 	u32 details_entry;		/* the render details' entry 0; entry 1 is
@@ -305,6 +309,7 @@ struct sgx_variant {
 static const struct sgx_variant sgx_a5 = {
 	.fw_name	= "apple/sgx543.fw",
 	.kext		= "SGXDriver543 (S5L8940X) 12H321",
+	.build		= "12H321",
 	.data_size	= 0x16094,
 	.const_size	= 0x730,
 	.code_off	= 0x60,
@@ -326,6 +331,12 @@ static const struct sgx_variant sgx_a5 = {
 	.limm_n		= 0xf0,
 	.limm_n_val	= 7,
 	.limm_pair	= { 0x7f98, 0x86c8 },
+	.ctl_duty_off	= 0xb0,
+	.ctl_ccb_off	= 0xf4,
+	.ctl_pd_off	= 0xf8,
+	.ctl_768_off	= 0x154,
+	.tq_meta_off	= 0xa0,
+	.tq_tail_off	= 0x108,
 	.bif_mmu_ctrl	= 2,
 	.tables		= true,
 	.clock_khz	= 256500,
@@ -344,6 +355,7 @@ static const struct sgx_variant sgx_a5 = {
 static const struct sgx_variant sgx_a6 = {
 	.fw_name	= "apple/sgx543-s5l8950x.fw",
 	.kext		= "SGXDriver543RC2 (S5L8950X) 12H321",
+	.build		= "12H321",
 	.data_size	= 0x14eb4,
 	.const_size	= 0x300,
 	.code_off	= 0x60,
@@ -365,6 +377,12 @@ static const struct sgx_variant sgx_a6 = {
 	.limm_n		= 0xd0,
 	.limm_n_val	= 6,
 	.limm_pair	= { 0x7998, 0x80c8 },
+	.ctl_duty_off	= 0xb0,
+	.ctl_ccb_off	= 0xf4,
+	.ctl_pd_off	= 0xf8,
+	.ctl_768_off	= 0x154,
+	.tq_meta_off	= 0xa0,
+	.tq_tail_off	= 0x108,
 	.bif_mmu_ctrl	= 3,
 	.tables		= false,
 	.irq_completion	= true,
@@ -406,10 +424,47 @@ static const struct sgx_variant sgx_a6 = {
  * variant names what initSGX writes, and the driver goes no further than
  * initialising the GPU and reading every core back when asked.
  */
+/* SGXDriver554 (S5L8955X) 14G60: initSGX 0x80e58200, loader 0x80e5df04,
+ * setup 0x80e5e5e0 (handlers table 0x80e5eb30), fill 0x80e5ec40. */
 static const struct sgx_variant sgx_a6x = {
-	.kext		= "SGXDriver554 (S5L8955X), iOS 10.2.1",
+	.fw_name	= "apple/sgx554-s5l8955x.fw",
+	.kext		= "SGXDriver554 (S5L8955X) 14G60",
+	.build		= "14G60",
+	.data_size	= 0x15574,
+	.const_size	= 0x300,
+	.code_off	= 0x60,
+	.code_size	= 0x11558,
+	.code2_off	= 0x115b8,
+	.code2_size	= 0x3dc8,
+	.boot_off	= 0x15380,
+	.boot_size	= 0x148,
+	.entry_others	= 0x140,
+	.boot_core0	= 0x60,
+	.boot_core0_to	= 0x9a80,
+	.handlers	= { 0x1a38, 0x1680, 0x1910, 0x1c60, 0x1c68 },
+	.tmpl		= { { 0x084, 0x18 }, { 0x09c, 0x38 }, { 0x0d4, 0x18 },
+			    { 0x0ec, 0x134 }, { 0x220, 0x9c }, { 0x2bc, 0x44 } },
+	.pds_6e8	= 0xa0,
+	.pds_6f0	= { 0x10640, 0xca90, 0x3dd0, 0xa9b0, 0xf50 },
+	.pds_6f8	= { 0xcdb0, 0x3fa0, 0x107f0, 0xaa80 },
+	.limm_6f0	= 0xc0,
+	.limm_n		= 0xd0,
+	.limm_n_val	= 6,
+	.limm_pair	= { 0x7ce8, 0x8418 },
+	.ctl_duty_off	= 0xac,
+	.ctl_ccb_off	= 0xf0,
+	.ctl_pd_off	= 0xf4,
+	.ctl_768_off	= 0x14c,
+	.tq_meta_off	= 0xac,
+	.tq_tail_off	= 0x118,
 	.bif_mmu_ctrl	= 0,
+	.tables		= false,
+	.irq_completion	= true,
+	/* Measured live on P101: 5527 ticks in 5.02 s at 300000 -> 330.3 MHz. */
+	.clock_khz	= 330000,
+	.details_entry	= 0x18,
 	.gpu		= "SGX554",
+	.core_id	= SGX_ID_554,
 	.cores_less_one	= true,
 	.master_core_both = true,
 	.clocks_per_core = true,
@@ -916,20 +971,24 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	/* iOS's defaults when the ADT has no sgx-duty-* / sgx-*-scale /
 	 * sgx-ticks-per-timer properties, which this one has not
 	 * (SGXDriver543::start 0x80bf1e32-, copied here at 0x80bfa908-). */
-	t[0xb0 / 4] = 0x3aba40d9;	/* this+0x84c */
-	t[0xb4 / 4] = 0x44af0000;	/* this+0x850, 1400.0 */
-	t[0xb8 / 4] = 0x3f628c7a;	/* this+0x854 */
-	t[0xbc / 4] = 0x42451141;	/* this+0x844 */
-	t[0xc0 / 4] = 0x41c2f9f9;	/* this+0x840 */
-	t[0xc4 / 4] = 0x428c79f8;	/* this+0x83c */
-	t[0xc8 / 4] = 0x3a3b3ee7;	/* 1 / 1400.0 */
-	t[0xcc / 4] = 0x3f4ccccd;
-	t[0xd0 / 4] = 0x3f7f9724;	/* this+0x858 */
-	t[0xd4 / 4] = 0x3ad1b717;	/* this+0x85c */
-	t[0xe0 / 4] = 0x10;
-	t[0xf4 / 4] = b[B_750].va;
-	t[0xf8 / 4] = lower_32_bits(sgx->pd_dma);
-	t[0x154 / 4] = b[B_768].va;
+	{
+		u32 d = v->ctl_duty_off / 4;
+
+		t[d + 0] = 0x3aba40d9;	/* this+0x84c / 0x814 */
+		t[d + 1] = 0x44af0000;	/* this+0x850, 1400.0 */
+		t[d + 2] = 0x3f628c7a;	/* this+0x854 */
+		t[d + 3] = 0x42451141;	/* this+0x844 */
+		t[d + 4] = 0x41c2f9f9;	/* this+0x840 */
+		t[d + 5] = 0x428c79f8;	/* this+0x83c */
+		t[d + 6] = 0x3a3b3ee7;	/* 1 / 1400.0 */
+		t[d + 7] = 0x3f4ccccd;	/* 0.8 */
+		t[d + 8] = 0x3f7f9724;	/* this+0x858 */
+		t[d + 9] = 0x3ad1b717;	/* this+0x85c */
+		t[d + 12] = 0x10;	/* 0xe0 on 12H321, 0xdc on 14G60 */
+	}
+	t[v->ctl_ccb_off / 4] = b[B_750].va;
+	t[v->ctl_pd_off / 4] = lower_32_bits(sgx->pd_dma);
+	t[v->ctl_768_off / 4] = b[B_768].va;
 
 	/* The transfer queue's hardware context (0x80bfd074): valid, the
 	 * channel's number (this+0x34, set by the base class; 0 here), the
@@ -1076,7 +1135,7 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 	    le32_to_cpu(h->const_size) != v->const_size ||
 	    le32_to_cpu(h->data_off) + v->data_size > fw->size ||
 	    le32_to_cpu(h->const_off) + v->const_size > fw->size ||
-	    strncmp(h->build, "12H321", sizeof(h->build))) {
+	    !v->build || strncmp(h->build, v->build, sizeof(h->build))) {
 		dev_err(sgx->dev, "%s is not %s's microkernel\n", v->fw_name, v->kext);
 		ret = -EINVAL;
 		goto out;
@@ -1401,11 +1460,15 @@ static int sgx_tq_cmd(struct apple_sgx *sgx, u32 flags, u32 val)
 
 	cmd = sgx->buf[B_TQ_CCB].cpu + wo / 4;
 	memset(cmd, 0, SGX_TQ_CMD_SIZE);
-	cmd[0xa0 / 4] = SGX_TQ_CMD_SIZE;
-	cmd[0xa4 / 4] = flags;
-	cmd[0xac / 4] = sva;
-	cmd[0xb0 / 4] = val;
-	cmd[0x108 / 4] = 0x01800000;
+	{
+		u32 m = sgx->var->tq_meta_off / 4;
+
+		cmd[m + 0] = SGX_TQ_CMD_SIZE;
+		cmd[m + 1] = flags;
+		cmd[m + 3] = sva;
+		cmd[m + 4] = val;
+		cmd[sgx->var->tq_tail_off / 4] = 0x01800000;
+	}
 	WRITE_ONCE(scratch[0], 0);
 	wmb();
 	WRITE_ONCE(ctl[0], wo + SGX_TQ_CMD_SIZE);
@@ -2092,10 +2155,14 @@ static int __sgx_blt_submit(struct apple_sgx *sgx, const struct sgx_surf *src, u
 	c[0x2c / 4] = 0x4000;
 	c[0x34 / 4] = ((dst->w - 1) / 32) << 16 | (dst->h - 1) / 32;	/* region box */
 	c[0x38 / 4] = 0x80;
-	c[0xa0 / 4] = size;
-	c[0xac / 4] = sgx->buf[B_SCRATCH].va;		/* completion */
-	c[0xb0 / 4] = seq;
-	c[0x108 / 4] = 0x01800000;
+	{
+		u32 m = sgx->var->tq_meta_off / 4;
+
+		c[m + 0] = size;
+		c[m + 3] = sgx->buf[B_SCRATCH].va;	/* completion */
+		c[m + 4] = seq;
+		c[sgx->var->tq_tail_off / 4] = 0x01800000;
+	}
 	WRITE_ONCE(scratch[0], 0);
 	wmb();
 	WRITE_ONCE(ctl[0], (wo + size) & (SGX_TQ_CCB_SIZE - 1));
@@ -2489,10 +2556,12 @@ static int sgx_regs_show(struct seq_file *s, void *unused)
 			seq_printf(s, "mapped            va 0x%08x pa %pad size 0x%zx\n",
 				   sgx->extra[i].va, &sgx->extra[i].dma, sgx->extra[i].size);
 	}
-	seq_printf(s, "interrupt %d: %s, %u handled, %u unhandled; events master 0x%08x core0 0x%08x core1 0x%08x; host interrupt flags 0x%08x\n",
+	seq_printf(s, "interrupt %d: %s, %u handled, %u unhandled; events master 0x%08x",
 		   sgx->irq, sgx->irq_on ? "on" : "off", sgx->irq_count,
-		   sgx->irq_unhandled, sgx->irq_events_master, sgx->irq_events[0],
-		   sgx->irq_events[1], sgx->irq_host_flags);
+		   sgx->irq_unhandled, sgx->irq_events_master);
+	for (i = 0; i < (int)sgx->ncores; i++)
+		seq_printf(s, " core%d 0x%08x", i, sgx->irq_events[i]);
+	seq_printf(s, "; host interrupt flags 0x%08x\n", sgx->irq_host_flags);
 	seq_printf(s, "microkernel: %s (%d)\n",
 		   sgx->boot_result == 1 ? "up" :
 		   sgx->boot_result ? "failed" : "not started", sgx->boot_result);
@@ -2512,13 +2581,15 @@ static int sgx_boot(struct apple_sgx *sgx)
 	/* Every way to a microkernel start comes here (autoboot, the render
 	 * node's first open, a restart after a hang, debugfs): a GPU without
 	 * one stays as it is, its 2D engine and renders refused. */
-	if (sgx->var->bringup) {
+	if (!sgx->var->fw_name) {
 		spin_lock_irqsave(&sgx->blt_lock, flags);
 		sgx->boot_result = -ENODEV;
 		spin_unlock_irqrestore(&sgx->blt_lock, flags);
 		dev_info(sgx->dev, "no microkernel for the %s: not started\n", sgx->var->gpu);
 		return -ENODEV;
 	}
+	if (!sgx->ncores)
+		return -EAGAIN;
 
 	spin_lock_irqsave(&sgx->blt_lock, flags);
 	sgx->boot_result = 0;
@@ -2700,6 +2771,11 @@ static const struct file_operations sgx_cmd_fops = {
  *
  * a6x_init=1 runs "init" then "screen" at probe.
  */
+static bool a6x_uk;
+module_param(a6x_uk, bool, 0444);
+MODULE_PARM_DESC(a6x_uk,
+		 "S5L8955X (A6X): run the full microkernel and DRM probe path (default off)");
+
 static bool a6x_init;
 module_param(a6x_init, bool, 0444);
 MODULE_PARM_DESC(a6x_init,
@@ -2861,7 +2937,15 @@ static ssize_t sgx_a6x_write(struct file *file, const char __user *ubuf,
 		ret = sgx->drm ? -EBUSY : sgx_a6x_init(sgx, false);
 	else if (!strcmp(cmd, "init-again"))
 		ret = sgx->drm ? -EBUSY : sgx_a6x_init(sgx, true);
-	else if (!strcmp(cmd, "screen"))
+	else if (!strcmp(cmd, "boot")) {
+		if (apple_sgx_drm_busy(sgx)) {
+			ret = -EBUSY;
+		} else {
+			ret = sgx->ncores ? 0 : sgx_a6x_init(sgx, false);
+			if (!ret)
+				ret = sgx_boot(sgx);
+		}
+	} else if (!strcmp(cmd, "screen"))
 		ret = sgx_a6x_screen(sgx);
 	else
 		ret = -EINVAL;
@@ -2888,8 +2972,19 @@ static int sgx_a6x_probe(struct apple_sgx *sgx, struct resource *res)
 	if (ret)
 		return ret;
 
+	sgx->irq = platform_get_irq_optional(to_platform_device(sgx->dev), 0);
+	if (sgx->irq > 0) {
+		ret = devm_request_irq(sgx->dev, sgx->irq, sgx_irq_handler,
+				       IRQF_NO_AUTOEN, dev_name(sgx->dev), sgx);
+		if (ret)
+			return dev_err_probe(sgx->dev, ret, "interrupt %d\n", sgx->irq);
+	}
+
 	sgx->debugfs = debugfs_create_dir("apple-sgx", NULL);
 	debugfs_create_file("regs", 0400, sgx->debugfs, sgx, &sgx_regs_fops);
+	debugfs_create_file("boot", 0200, sgx->debugfs, sgx, &sgx_boot_fops);
+	debugfs_create_file("cmd", 0200, sgx->debugfs, sgx, &sgx_cmd_fops);
+	debugfs_create_file("mem", 0600, sgx->debugfs, sgx, &sgx_mem_fops);
 	debugfs_create_file("a6x", 0600, sgx->debugfs, sgx, &sgx_a6x_fops);
 	platform_set_drvdata(to_platform_device(sgx->dev), sgx);
 
@@ -2977,14 +3072,14 @@ static int apple_sgx_probe(struct platform_device *pdev)
 		return ret;
 
 	/* (the A6X: identified only, unless asked) */
-	if (sgx->var->bringup)
+	if (sgx->var->bringup && !a6x_uk)
 		return sgx_a6x_probe(sgx, res);
 
 	/* The master answers as soon as it has power.  ncores is still 0, so
 	 * only master reads get through. */
 	id = sgx_read(sgx, SGX_MASTER_CORE_ID);
 	rev = sgx_read(sgx, SGX_MASTER_CORE_REVISION);
-	cores = SGX_CORE_ID_CORES(id);
+	cores = SGX_CORE_ID_CORES(id) + (sgx->var->cores_less_one ? 1 : 0);
 	if (SGX_CORE_ID_ID(id) != sgx->var->core_id)
 		return dev_err_probe(dev, -ENODEV,
 				     "CORE_ID 0x%08x is not an %s -- powered?\n", id,
@@ -3129,4 +3224,5 @@ module_platform_driver(apple_sgx_driver);
 MODULE_DESCRIPTION("Apple S5L8940X SGX543MP2 and S5L8950X SGX543MP3: microkernel, queues, render node; S5L8955X SGX554MP4: identification");
 MODULE_FIRMWARE("apple/sgx543.fw");
 MODULE_FIRMWARE("apple/sgx543-s5l8950x.fw");
+MODULE_FIRMWARE("apple/sgx554-s5l8955x.fw");
 MODULE_LICENSE("GPL");
