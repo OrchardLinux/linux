@@ -1,0 +1,15 @@
+What:		/sys/bus/spi/devices/<dev>/pen_scan
+Date:		Dec 2026
+Contact:	linux-input@vger.kernel.org
+Description:
+		Arms (1) or disarms (0) the Apple Pencil scan of an Apple Z2
+		touchscreen that supports it (the iPad 6). The Pencil reaches
+		the host over Bluetooth; whatever connects it writes 1 when it
+		connects and 0 when it goes, as iOS does. While armed, the
+		Pencil tip is reported by the "<touchscreen> Pen" input device.
+		The driver arms the scan again after it restarts the controller
+		(stall recovery, resume).
+
+		Access: Read, Write
+
+		Valid values: 0, 1 (any kstrtobool() spelling on write)
