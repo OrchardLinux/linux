@@ -45,6 +45,13 @@ struct mhi_wwan_dtr {
 static LIST_HEAD(mhi_wwan_dtr_list);
 static DEFINE_MUTEX(mhi_wwan_dtr_lock);
 
+/*
+ * An MHI data TRE carries its payload length as a u16, so a single transfer
+ * request is capped at 0xffff bytes. Larger logical writes are split into
+ * that many TX fragments and sent as a chained transfer (MHI_CHAIN).
+ */
+#define MHI_WWAN_TX_MAX_FRAG	0xffff
+
 struct mhi_wwan_dev {
 	/* Lower level is a mhi dev, upper level is a wwan port */
 	struct mhi_device *mhi_dev;
@@ -263,22 +270,82 @@ static void mhi_wwan_ctrl_stop(struct wwan_port *port)
 static int mhi_wwan_ctrl_tx(struct wwan_port *port, struct sk_buff *skb)
 {
 	struct mhi_wwan_dev *mhiwwan = wwan_port_get_drvdata(port);
-	int ret;
-
-	if (skb->len > mhiwwan->mtu)
-		return -EMSGSIZE;
+	struct mhi_device *mhi_dev = mhiwwan->mhi_dev;
+	struct sk_buff *cur = skb, *next;
+	int nfrags = 0, ret;
 
 	if (!test_bit(MHI_WWAN_UL_CAP, &mhiwwan->flags))
 		return -EOPNOTSUPP;
 
-	/* Queue the packet for MHI transfer and check fullness of the queue */
+	/*
+	 * The wwan core splits a large write() into a chain of linear skbs:
+	 * head->frag_list -> frag->next -> ...  Each skb maps to one MHI TRE,
+	 * so queue the whole chain as a single chained transfer, one TRE per
+	 * fragment (MHI_CHAIN on all but the last, MHI_EOT on the last).
+	 *
+	 * The per-TRE completion (mhi_ul_xfer_cb) consumes every fragment
+	 * individually, so detach each fragment from the chain before it is
+	 * queued: the head skb's frag_list would otherwise be freed again when
+	 * the head itself is consumed, and a fragment's ->next would leak the
+	 * rest of the chain.
+	 */
 	spin_lock_bh(&mhiwwan->tx_lock);
-	ret = mhi_queue_skb(mhiwwan->mhi_dev, DMA_TO_DEVICE, skb, skb->len, MHI_EOT);
-	if (mhi_queue_is_full(mhiwwan->mhi_dev, DMA_TO_DEVICE))
-		wwan_port_txoff(port);
+
+	/* Count the fragments so the whole chain fits in the TX ring at once */
+	for (cur = skb; cur; ) {
+		nfrags++;
+		cur = (cur == skb) ? skb_shinfo(cur)->frag_list : cur->next;
+	}
+
+	if (mhi_get_free_desc_count(mhi_dev, DMA_TO_DEVICE) < nfrags) {
+		spin_unlock_bh(&mhiwwan->tx_lock);
+		return -EAGAIN;
+	}
+
+	for (cur = skb; cur; ) {
+		size_t xfer_len;
+
+		if (cur == skb)
+			next = skb_shinfo(cur)->frag_list;
+		else
+			next = cur->next;
+
+		/* Detach this fragment before queueing it */
+		skb_shinfo(cur)->frag_list = NULL;
+		cur->next = NULL;
+
+		/*
+		 * Only the head skb's ->len includes the fragments after it;
+		 * its own payload is the linear part, ->len - ->data_len.
+		 * Later fragments have no sub-fragments, so ->data_len is 0.
+		 */
+		xfer_len = cur->len - cur->data_len;
+		ret = mhi_queue_skb(mhi_dev, DMA_TO_DEVICE, cur, xfer_len,
+				    next ? MHI_CHAIN : MHI_EOT);
+		if (ret) {
+			/*
+			 * Queueing stopped at this fragment (the ring was
+			 * pre-checked, so this is a channel error or reset,
+			 * whose reset path reclaims any already-queued
+			 * fragments).  Free the not-yet-queued tail; the
+			 * caller's kfree_skb(head) only frees the head skb,
+			 * whose frag_list is already detached.
+			 */
+			kfree_skb(cur);
+			if (next)
+				kfree_skb_list(next);
+			spin_unlock_bh(&mhiwwan->tx_lock);
+			return ret;
+		}
+
+		if (mhi_queue_is_full(mhi_dev, DMA_TO_DEVICE))
+			wwan_port_txoff(port);
+
+		cur = next;
+	}
 	spin_unlock_bh(&mhiwwan->tx_lock);
 
-	return ret;
+	return 0;
 }
 
 static const struct wwan_port_ops wwan_pops = {
@@ -339,6 +406,13 @@ static int mhi_wwan_ctrl_probe(struct mhi_device *mhi_dev,
 	struct mhi_controller *cntrl = mhi_dev->mhi_cntrl;
 	struct mhi_wwan_dev *mhiwwan;
 	struct wwan_port *port;
+	struct wwan_port_caps caps = {
+		/*
+		 * Split large TX writes into MHI-sized fragments so each maps
+		 * to a single chained TRE; see mhi_wwan_ctrl_tx().
+		 */
+		.frag_len = MHI_WWAN_TX_MAX_FRAG,
+	};
 
 	mhiwwan = kzalloc_obj(*mhiwwan);
 	if (!mhiwwan)
@@ -360,7 +434,7 @@ static int mhi_wwan_ctrl_probe(struct mhi_device *mhi_dev,
 
 	/* Register as a wwan port, id->driver_data contains wwan port type */
 	port = wwan_create_port(&cntrl->mhi_dev->dev, id->driver_data,
-				&wwan_pops, NULL, mhiwwan);
+				&wwan_pops, &caps, mhiwwan);
 	if (IS_ERR(port)) {
 		kfree(mhiwwan);
 		return PTR_ERR(port);
