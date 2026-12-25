@@ -2614,9 +2614,19 @@ static unsigned int isp_size_max_fps(struct isp_video *v, const struct isp_mode 
 /* whether @rate is offered for @m's size */
 static bool isp_rate_offered(struct isp_video *v, const struct isp_mode *m, unsigned int rate)
 {
-	if (!isp_has_rates(v->isp))	/* the firmware's rate only */
-		return rate == m->max_fps;
-	return rate <= isp_size_max_fps(v, m);
+	unsigned int i;
+
+	if (isp_has_rates(v->isp))
+		return rate <= isp_size_max_fps(v, m);
+	/* the firmware's rate only: the top rate of one of the size's sensor modes */
+	for (i = 0; i < v->n_modes; i++) {
+		const struct isp_mode *c = &v->modes[i];
+
+		if (c->width == m->width && c->height == m->height &&
+		    isp_mode_visible(v, c) && c->max_fps == rate)
+			return true;
+	}
+	return false;
 }
 
 /*
@@ -5192,9 +5202,10 @@ static const struct isp_soc isp_s8001 = {
  * (5 MP), 1 2592x1460, 2 and 6 1296x972 (binned), 3 1296x728, 4 and 5
  * 640x360; front 0 and 6 1280x960, 1 and 7 1376x776, 2 and 3 640x360, 4
  * 1376x960, 5 640x480. Each preset's top rate is in that reply (+0x1c,
- * fps * 256): rear 0 24 fps (it streamed at about 23), 3 60 fps, the others
- * 29.97; 60 fps is not offered yet. The raw buffers' room is a guess for 16
- * bits per pixel, as on the A9.
+ * fps * 256): rear 0 24 fps (it streamed at about 23), 3 60 fps (59.94),
+ * the others 29.97. 1280x720 and 640x360 come from preset 3 at 30 fps or,
+ * when 60 is asked for, at 60 (AE 30..60). The raw buffers' room is a guess
+ * for 16 bits per pixel, as on the A9.
  */
 static const u32 isp_s5l8960x_pmu_gates[] = { 0x1c, 0x20, 0x1001c, 0x10020 };
 static const struct isp_reg_val isp_s5l8960x_pre_boot[] = {
@@ -5214,7 +5225,12 @@ static const struct isp_mode isp_s5l8960x_rear_modes[] = {
 	S5L8960X_MODE(640, 480, 2, 30, 1296, 972, 32),
 	S5L8960X_MODE(1600, 1200, 0, 24, 2592, 1944, 80),
 	S5L8960X_MODE(2592, 1944, 0, 24, 2592, 1944, 80),
+	/* preset 3 at its top rate; last, the A7's own (see isp_s5l8960x_a8_cams) */
+	S5L8960X_MODE(1280, 720, 3, 60, 1296, 728, 32, .unlisted = true),
+	S5L8960X_MODE(640, 360, 3, 60, 1296, 728, 32, .unlisted = true),
 };
+
+#define S5L8960X_REAR_60	2	/* the 60 fps modes at the end of the rear table */
 
 static const struct isp_mode isp_s5l8960x_front_modes[] = {
 	S5L8960X_MODE(1280, 720, 1, 30, 1376, 776, 32),
@@ -5227,6 +5243,18 @@ static const struct isp_mode isp_s5l8960x_front_modes[] = {
 static const struct isp_cam isp_s5l8960x_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
 	  .modes = isp_s5l8960x_rear_modes, .n_modes = ARRAY_SIZE(isp_s5l8960x_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2, .front = true,
+	  .modes = isp_s5l8960x_front_modes, .n_modes = ARRAY_SIZE(isp_s5l8960x_front_modes) },
+};
+
+/*
+ * The A8 and A8X boards that borrow the A7's modes: their sensors' presets
+ * are not known, so they leave out the A7's 60 fps modes.
+ */
+static const struct isp_cam isp_s5l8960x_a8_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
+	  .modes = isp_s5l8960x_rear_modes,
+	  .n_modes = ARRAY_SIZE(isp_s5l8960x_rear_modes) - S5L8960X_REAR_60 },
 	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2, .front = true,
 	  .modes = isp_s5l8960x_front_modes, .n_modes = ARRAY_SIZE(isp_s5l8960x_front_modes) },
 };
@@ -5293,8 +5321,8 @@ static const struct isp_soc isp_t7001 = {
 	.version = 4,
 	.stop_drain = 0x10081c,
 	.model = "T7001",
-	.cams = isp_s5l8960x_cams,
-	.n_cams = ARRAY_SIZE(isp_s5l8960x_cams),
+	.cams = isp_s5l8960x_a8_cams,
+	.n_cams = ARRAY_SIZE(isp_s5l8960x_a8_cams),
 	.a8_stream = true,
 	/* CH_BUFFER_POOL_CONFIG_GET: the A9's numbering, as on the A7 */
 	.chan_pools = 15,
@@ -5393,8 +5421,8 @@ static const struct isp_soc isp_t7000 = {
 	.version = 4,
 	.stop_drain = 0x10081c,
 	.model = "T7000",
-	.cams = isp_s5l8960x_cams,
-	.n_cams = ARRAY_SIZE(isp_s5l8960x_cams),
+	.cams = isp_s5l8960x_a8_cams,
+	.n_cams = ARRAY_SIZE(isp_s5l8960x_a8_cams),
 	.boards = isp_t7000_boards,
 	.n_boards = ARRAY_SIZE(isp_t7000_boards),
 	.a8_stream = true,
