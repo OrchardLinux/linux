@@ -800,6 +800,7 @@ struct pvr_apple_s8003 {
 	/* stamp events posted and jobs retired (statistics), their difference (kept) */
 	u64 t7000_stamp_events, t7000_jobs_retired;
 	s64 t7000_ev_lead;
+	atomic64_t pm_event7_rx;
 	u32 t7000_ev_cursor, t7000_ev_gen;	/* the next event to count, for start @t7000_ev_gen */
 
 	/* Statistics (debugfs apple_jobs): live per-VM states and A8 PM objects, doorbells */
@@ -1610,6 +1611,10 @@ static int s8003_drain(struct pvr_apple *apple, bool *alive)
 	while (consumer != producer) {
 		const u8 *e = events + consumer * S8003_EVENT_SIZE;
 		u32 type = get_unaligned_le32(e);
+
+		/* Count delivery independently of queue admission and worker success. */
+		if (type == S8003_EVENT_PM_GROW)
+			atomic64_inc(&s->pm_event7_rx);
 
 		if (type == S8003_EVENT_ALIVE) {
 			*alive = true;
@@ -7324,6 +7329,13 @@ static int t7001_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 
 	seq = apple->ta_seq + 1;
 	s8003_fill_ta(p + s8003_slot_of(seq, false).w, job->cmd, job->hwrt, &rt);
+	/*
+	 * J81 19H422 coremem 0x80003170 tests TA work +0x524 before
+	 * posting event 7. The adjacent +0x528 word has a separate use.
+	 * Set this after fill clears the alternating slot, before publish.
+	 */
+	if (t7001_has_sync_pm_grow(s))
+		put32(p + s8003_slot_of(seq, false).w + 0x524, 1);
 	s8003_job_write(s, p, addr, s8003_object_addr(&s->layout, S8003_CHANNEL),
 			s8003_meta_addr(S8003_ROOT_VA + t7000_pm_control_va(vm)), vm->slot[0],
 			vm->slot[0], false, seq, addr + S8003_CH_STAMP + 4, 0, true, 0, false);
@@ -8154,6 +8166,9 @@ static void t7000_report_pm(struct pvr_apple *apple)
 	struct s8003_vm *vm;
 	u32 oom = get32(ta + 0x72c);
 
+	if (t7001_has_sync_pm_grow(s))
+		dev_err(apple_dev(apple), "hang: TA +0x824 %#x pm_event7_rx %lld\n",
+			get32(ta + 0x824), (long long)atomic64_read(&s->pm_event7_rx));
 	dev_err(apple_dev(apple),
 		"hang: TA object +0x728 %#x +0x72c %#x%s; watchdog +0x828.. %08x %08x %08x %08x %08x %08x %08x\n",
 		get32(ta + 0x728), oom, oom == 2 || oom == 3 ? " (out of parameter memory)" : "",
@@ -8561,7 +8576,8 @@ static void t7000_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		   s->t7000_jobs_retired, s->t7000_ev_lead);
 	seq_printf(m, "a8 pm_builds %llu poll_us %u\n", s->t7000_pm_builds, t7000_poll_us(apple));
 	if (t7001_has_sync_pm_grow(s))
-		seq_printf(m, "a8x pm_event7 sync_grows %llu sync_grow_blocks %llu sync_grow_fails %llu sync_reply_fails %llu\n",
+		seq_printf(m, "a8x pm_event7 rx %lld sync_grows %llu sync_grow_blocks %llu sync_grow_fails %llu sync_reply_fails %llu\n",
+			   (long long)atomic64_read(&s->pm_event7_rx),
 			   READ_ONCE(s->t7001_pm_grows), READ_ONCE(s->t7001_pm_grow_blocks),
 			   READ_ONCE(s->t7001_pm_grow_fails), READ_ONCE(s->t7001_pm_reply_fails));
 	for (engine = 0; engine < APPLE_ENGINES; engine++) {
