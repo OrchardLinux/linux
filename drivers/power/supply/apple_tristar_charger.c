@@ -65,6 +65,7 @@
 
 /* PMIC connection state: bit 0 is "connected" on every PMIC */
 #define TRISTAR_CHG_CONNECTED_NOW	BIT(0)
+#define TRISTAR_CHG_STATUS_TIMEOUT	BIT(4)	/* D2365/D2207/D2089/D2045 charge timeout */
 #define TRISTAR_CHG_ADC_START		BIT(7)	/* D2207 ADC control */
 #define TRISTAR_CHG_ADC_LATCH		GENMASK(7, 3)	/* D2207 ADC control + 1 */
 #define D2365_CHARGE_CURRENT		0xa08
@@ -453,6 +454,7 @@ struct tristar_charger {
 	bool handoff_fallback;	/* handoff fell back to code 0; retry baseline */
 	/* Force full source identification if an event arrives after retained sleep. */
 	bool reidentify_on_event;
+	bool timeout_logged;	/* PMIC charge timeout already reported for this attach */
 	unsigned int code;	/* last verified input limit */
 	unsigned int target_code;
 	unsigned int source_ma;
@@ -709,6 +711,9 @@ static void tristar_init_charge_current(struct tristar_charger *chg)
 			 ret);
 		return;
 	}
+	if (!chg->boot_charge_code)
+		dev_warn(chg->dev, "boot pack charge-current reg %#x is 0 mA\n",
+			 chg->pmic->charge_current);
 	chg->cc_supported = true;
 	if (chg->pmic != &tristar_d2365)
 		return;
@@ -1644,6 +1649,7 @@ static void tristar_new_attachment(struct tristar_charger *chg, u64 now)
 	tristar_set_usb(chg, false);
 	chg->present = true;
 	chg->reidentify_on_event = false;
+	chg->timeout_logged = false;
 	chg->sag_limit_ma = 0;
 	WRITE_ONCE(chg->event_code, 0);
 	chg->event_grant_ma = 0;
@@ -1935,6 +1941,7 @@ static bool tristar_check_sag(struct tristar_charger *chg)
 static void tristar_ramp_step(struct tristar_charger *chg, u64 now)
 {
 	struct tristar_pack pack;
+	unsigned int limit_code = chg->target_code;
 	unsigned int next, from_ma;
 	u64 wait;
 
@@ -1950,20 +1957,26 @@ static void tristar_ramp_step(struct tristar_charger *chg, u64 now)
 		return;
 	}
 	if (!tristar_pack_allows_grant(chg, &pack)) {
-		chg->phase = TRISTAR_CHARGING;
-		tristar_withdraw(chg, chg->chip->fallback_code);
-		dev_warn(chg->dev, "battery outside the charging window; holding the fallback\n");
-		return;
+		limit_code = min(chg->target_code, chg->chip->fallback_code);
+		if (chg->code >= limit_code) {
+			chg->phase = TRISTAR_CHARGING;
+			tristar_withdraw(chg, limit_code);
+			dev_warn(chg->dev,
+				 "battery outside the charging window (V=%d uV T=%d I=%d uA); holding %u mA\n",
+				 pack.voltage_uv, pack.temp, pack.current_ua,
+				 tristar_code_ma(chg, limit_code));
+			return;
+		}
 	}
 	if (chg->chip->ramp_step_ms) {
-		next = min(chg->target_code, tristar_ma_code(chg, from_ma + TRISTAR_RAMP_STEP_MA));
+		next = min(limit_code, tristar_ma_code(chg, from_ma + TRISTAR_RAMP_STEP_MA));
 		wait = chg->chip->ramp_step_ms * NSEC_PER_MSEC;
 	} else if (!chg->step_ns && chg->code <= chg->chip->handoff_code) {
 		/* From nothing, iOS writes 100 mA and holds it. */
 		next = chg->chip->handoff_code;
 		wait = TRISTAR_RAMP_HOLD_MS * NSEC_PER_MSEC;
 	} else {
-		next = min(chg->target_code, tristar_ma_code(chg, from_ma + TRISTAR_RAMP_STEP_MA));
+		next = min(limit_code, tristar_ma_code(chg, from_ma + TRISTAR_RAMP_STEP_MA));
 		wait = (u64)(tristar_code_ma(chg, next) - from_ma) * (NSEC_PER_MSEC / 10);
 	}
 	if (tristar_set_code(chg, next)) {
@@ -1974,8 +1987,15 @@ static void tristar_ramp_step(struct tristar_charger *chg, u64 now)
 	}
 	chg->step_ns = now;
 	chg->step_wait_ns = wait;
-	if (next == chg->target_code)
+	if (next == chg->target_code) {
 		chg->phase = TRISTAR_CHARGING;
+	} else if (next == limit_code) {
+		chg->phase = TRISTAR_CHARGING;
+		dev_warn(chg->dev,
+			 "battery outside the charging window (V=%d uV T=%d I=%d uA); holding %u mA\n",
+			 pack.voltage_uv, pack.temp, pack.current_ua,
+			 tristar_code_ma(chg, limit_code));
+	}
 }
 
 /*
@@ -2183,6 +2203,13 @@ static void tristar_poll(struct work_struct *work)
 		goto again;
 	}
 	chg->online = chg->chip->online_status ? status != 0 : tristar_input_present(chg);
+	if (chg->online && !chg->chip->online_status &&
+	    (status & TRISTAR_CHG_STATUS_TIMEOUT) && !chg->timeout_logged) {
+		chg->timeout_logged = true;
+		dev_warn(chg->dev,
+			 "PMIC charger timeout latched (status %#x, limit %u mA)\n",
+			 status, tristar_code_ma(chg, chg->code));
+	}
 	if (!chg->online) {
 		/* The hold of the next attachment starts when input returns. */
 		chg->hold_ns = now;
@@ -2190,6 +2217,7 @@ static void tristar_poll(struct work_struct *work)
 			tristar_set_usb(chg, false);
 			chg->present = false;
 			chg->reidentify_on_event = false;
+			chg->timeout_logged = false;
 			chg->phase = TRISTAR_EMPTY;
 			chg->source[0] = '\0';
 			chg->source_ma = 0;
@@ -2551,6 +2579,10 @@ static const enum power_supply_property tristar_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 };
 
+static char *tristar_supplied_to[] = {
+	"battery",
+};
+
 static const struct power_supply_desc tristar_desc = {
 	.name = "lightning",
 	.type = POWER_SUPPLY_TYPE_USB,
@@ -2811,6 +2843,8 @@ static int tristar_probe(struct platform_device *pdev)
 
 	config.drv_data = chg;
 	config.fwnode = dev_fwnode(dev);
+	config.supplied_to = tristar_supplied_to;
+	config.num_supplicants = ARRAY_SIZE(tristar_supplied_to);
 	chg->psy = devm_power_supply_register(dev, &tristar_desc, &config);
 	if (IS_ERR(chg->psy))
 		return dev_err_probe(dev, PTR_ERR(chg->psy), "failed to register power supply\n");
