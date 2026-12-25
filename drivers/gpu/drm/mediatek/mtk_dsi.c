@@ -1062,8 +1062,10 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 			   of_device_is_compatible(device->dev.of_node,
 						   "amazon,onyx-ili9881c-kd-hsd");
 	dsi->onyx_tah_tg_boe = onyx_lp_line &&
-			       of_device_is_compatible(device->dev.of_node,
-						       "amazon,onyx-jd9365d-tah-tg-boe");
+			       (of_device_is_compatible(device->dev.of_node,
+							"amazon,onyx-jd9365d-tah-tg-boe") ||
+				of_device_is_compatible(device->dev.of_node,
+							"amazon,onyx-jd9365d-kd-hsd"));
 	dsi->lanes = device->lanes;
 	dsi->format = device->format;
 	dsi->mode_flags = device->mode_flags;
