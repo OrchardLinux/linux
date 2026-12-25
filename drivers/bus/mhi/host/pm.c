@@ -155,6 +155,46 @@ void mhi_set_mhi_state(struct mhi_controller *mhi_cntrl, enum mhi_state state)
 			mhi_state_str(state));
 }
 
+/*
+ * Assert MHI RESET and wait for the device to clear it. Bootloaders only
+ * service the reset request from SYSERR, so if the bit is still set after
+ * the first attempt, report the error and retry once through SYSERR.
+ * Returns 0 when RESET is clear, -EIO when the device never cleared it.
+ * With retry_syserr, a device that only services RESET from SYSERR is
+ * rebooted through SYSERR once before giving up.
+ */
+static int mhi_reset_device(struct mhi_controller *mhi_cntrl, bool retry_syserr)
+{
+	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+	enum mhi_ee_type ee = mhi_get_exec_env(mhi_cntrl);
+	enum mhi_state state = mhi_get_mhi_state(mhi_cntrl);
+	int ret;
+
+	mhi_set_mhi_state(mhi_cntrl, MHI_STATE_RESET);
+	ret = mhi_poll_reg_field(mhi_cntrl, mhi_cntrl->regs, MHICTRL,
+				 MHICTRL_RESET_MASK, 0, 25000,
+				 mhi_cntrl->timeout_ms);
+	if (!ret)
+		return 0;
+
+	dev_warn(dev, "Device did not clear MHI Reset (EE: %s, state: %s)\n",
+		 TO_MHI_EXEC_STR(ee), mhi_state_str(state));
+	if (!retry_syserr)
+		return ret;
+
+	mhi_set_mhi_state(mhi_cntrl, MHI_STATE_SYS_ERR);
+	usleep_range(20000, 30000);
+	mhi_set_mhi_state(mhi_cntrl, MHI_STATE_RESET);
+	ret = mhi_poll_reg_field(mhi_cntrl, mhi_cntrl->regs, MHICTRL,
+				 MHICTRL_RESET_MASK, 0, 25000,
+				 mhi_cntrl->timeout_ms);
+	if (ret)
+		dev_err(dev, "Device failed to clear MHI Reset (EE: %s, state: %s)\n",
+			TO_MHI_EXEC_STR(mhi_get_exec_env(mhi_cntrl)),
+			mhi_state_str(mhi_get_mhi_state(mhi_cntrl)));
+	return ret;
+}
+
 /* NOP for backward compatibility, host allowed to ring DB in M2 state */
 static void mhi_toggle_dev_wake_nop(struct mhi_controller *mhi_cntrl)
 {
@@ -174,6 +214,7 @@ int mhi_ready_state_transition(struct mhi_controller *mhi_cntrl)
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	u32 interval_us = 25000; /* poll register field every 25 milliseconds */
 	u32 timeout_ms;
+	enum mhi_ee_type ee;
 	int ret, i;
 
 	/* Check if device entered error state */
@@ -187,8 +228,26 @@ int mhi_ready_state_transition(struct mhi_controller *mhi_cntrl)
 				 MHICTRL_RESET_MASK, 0, interval_us,
 				 mhi_cntrl->timeout_ms);
 	if (ret) {
-		dev_err(dev, "Device failed to clear MHI Reset\n");
-		return ret;
+		ee = mhi_get_exec_env(mhi_cntrl);
+
+		/*
+		 * The SYSERR retry reboots a device that was still running the
+		 * bootloader; in that case SBL1 has to be loaded again before
+		 * READY can be trusted.
+		 */
+		ret = mhi_reset_device(mhi_cntrl, true);
+		if (ret)
+			return ret;
+		/* The retry may have rebooted the device into PBL */
+		if (MHI_IN_PBL(mhi_get_exec_env(mhi_cntrl)) &&
+		    !MHI_IN_PBL(ee)) {
+			write_lock_irq(&mhi_cntrl->pm_lock);
+			mhi_cntrl->ee = mhi_get_exec_env(mhi_cntrl);
+			write_unlock_irq(&mhi_cntrl->pm_lock);
+			dev_info(dev, "Device rebooted into PBL after reset, reloading firmware\n");
+			mhi_fw_load_handler(mhi_cntrl);
+			return 0;
+		}
 	}
 
 	timeout_ms = mhi_cntrl->ready_timeout_ms ?
@@ -491,14 +550,16 @@ static void mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
 		if (mhi_cntrl->rddm_image && mhi_get_exec_env(mhi_cntrl) == MHI_EE_RDDM)
 			goto skip_mhi_reset;
 
-		dev_dbg(dev, "Triggering MHI Reset in device\n");
-		mhi_set_mhi_state(mhi_cntrl, MHI_STATE_RESET);
-
-		/* Wait for the reset bit to be cleared by the device */
-		ret = mhi_poll_reg_field(mhi_cntrl, mhi_cntrl->regs, MHICTRL,
-				 MHICTRL_RESET_MASK, 0, 25000, mhi_cntrl->timeout_ms);
-		if (ret)
-			dev_err(dev, "Device failed to clear MHI Reset\n");
+		/* Trigger MHI Reset so that the device will not access host memory */
+		if (mhi_reset_device(mhi_cntrl, true)) {
+			/*
+			 * The device is still running the bootloader: reboot it
+			 * into PBL so that it does not keep accessing host memory
+			 * after the controller is disabled. The failure is not
+			 * fatal here, the caller cleans up regardless.
+			 */
+			dev_warn(dev, "Device failed to clear MHI Reset while disabling\n");
+		}
 
 		/*
 		 * Device will clear BHI_INTVEC as a part of RESET processing,
@@ -604,7 +665,7 @@ static void mhi_pm_sys_error_transition(struct mhi_controller *mhi_cntrl)
 	struct mhi_event_ctxt *er_ctxt;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	bool reset_device = false;
-	int ret, i;
+	int i;
 
 	dev_dbg(dev, "Transitioning from PM state: %s to: %s\n",
 		to_mhi_pm_state_str(mhi_cntrl->pm_state),
@@ -651,14 +712,7 @@ static void mhi_pm_sys_error_transition(struct mhi_controller *mhi_cntrl)
 
 	/* Trigger MHI RESET so that the device will not access host memory */
 	if (reset_device) {
-		dev_dbg(dev, "Triggering MHI Reset in device\n");
-		mhi_set_mhi_state(mhi_cntrl, MHI_STATE_RESET);
-
-		/* Wait for the reset bit to be cleared by the device */
-		ret = mhi_poll_reg_field(mhi_cntrl, mhi_cntrl->regs, MHICTRL,
-				 MHICTRL_RESET_MASK, 0, 25000, mhi_cntrl->timeout_ms);
-		if (ret) {
-			dev_err(dev, "Device failed to exit MHI Reset state\n");
+		if (mhi_reset_device(mhi_cntrl, false)) {
 			write_lock_irq(&mhi_cntrl->pm_lock);
 			cur_state = mhi_tryset_pm_state(mhi_cntrl,
 							MHI_PM_SYS_ERR_FAIL);
@@ -851,6 +905,25 @@ void mhi_pm_st_worker(struct work_struct *work)
 			break;
 		default:
 			break;
+		}
+
+		/*
+		 * A reset that reboots the device into PBL has to be followed
+		 * by another SBL1 load, otherwise the worker would continue
+		 * with an EE that is no longer current. This only matters for
+		 * the transitions that may have reset the device.
+		 */
+		if ((itr->state == DEV_ST_TRANSITION_READY ||
+		     itr->state == DEV_ST_TRANSITION_SYS_ERR) &&
+		    MHI_IN_PBL(mhi_get_exec_env(mhi_cntrl)) &&
+		    mhi_cntrl->ee != MHI_EE_PBL) {
+			struct device *dev = &mhi_cntrl->mhi_dev->dev;
+
+			write_lock_irq(&mhi_cntrl->pm_lock);
+			mhi_cntrl->ee = mhi_get_exec_env(mhi_cntrl);
+			write_unlock_irq(&mhi_cntrl->pm_lock);
+			dev_info(dev, "Device rebooted into PBL, loading SBL1\n");
+			mhi_fw_load_handler(mhi_cntrl);
 		}
 		kfree(itr);
 	}
