@@ -215,7 +215,6 @@ static const struct sftl_geometry sftl_16gb = {
 	.writer = true,
 	.fenced_write = true,
 	.summary_sequences = true,
-	.equal_sequences = true,
 	.degrade_remnants = true,
 	.hidden_tail_type2 = true,
 	.lpp = 4,

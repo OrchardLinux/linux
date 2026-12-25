@@ -364,7 +364,8 @@ static void account_16gb_header_count(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b.opaque_records, a.opaque_records);
 	KUNIT_EXPECT_TRUE(test, apple_sftl_layout_for(APPLE_SFTL_N42_SUBBLOCKS - 16, 4, &b));
 	KUNIT_EXPECT_FALSE(test, apple_sftl_layout_for(APPLE_SFTL_N42_SUBBLOCKS - 17, 4, &b));
-	KUNIT_EXPECT_FALSE(test, apple_sftl_layout_for(APPLE_SFTL_N42_VFL_FIRST, 4, &b));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_layout_for(1055, 4, &b));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_layout_for(APPLE_SFTL_16GB_VFL_FIRST, 4, &b));
 	/* The N41's 2048-slot superblocks, up to its own VFL. */
 	KUNIT_ASSERT_TRUE(test, apple_sftl_layout_for(APPLE_SFTL_N41_SUBBLOCKS, 4, &b));
 	KUNIT_EXPECT_EQ(test, b.stride, 2048U);
