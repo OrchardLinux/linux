@@ -66,6 +66,12 @@ properties:
       dmic2b-intmic), as on the iPad Air 2. Capture channel 1 then carries
       DMIC2B.
 
+  cirrus,mic2-extmic:
+    type: boolean
+    description:
+      The headset microphone is on analog microphone input 2 (Apple's
+      mic2-extmic), as on the iPad 4.
+
   '#sound-dai-cells':
     const: 0
 
