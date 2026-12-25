@@ -181,6 +181,6 @@
  */
 / {
 	aliases {
-		sound0 = &{/sound};
+		sound0 = &speakers;
 	};
 };
