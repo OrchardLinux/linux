@@ -975,11 +975,18 @@ static int brcmf_usb_dl_cmd(struct brcmf_usbdev_info *devinfo, u8 cmd,
   ret = devinfo->ctl_urb->status;
   goto err;
  }
- if (devinfo->ctl_urb->actual_length != buflen) {
+ /* The boot ROMs of the A5 and A5X radios may answer with less than was
+  * asked for; what they leave out stays as the caller set it. */
+ if (devinfo->ctl_urb->actual_length != buflen &&
+     (!brcmf_usb_s5l_hsic_radio(devinfo->usbdev) ||
+      !devinfo->ctl_urb->actual_length)) {
   ret = -EREMOTEIO;
   goto err;
  }
- memcpy(buffer, tmpbuf, buflen);
+ if (devinfo->ctl_urb->actual_length != buflen)
+  brcmf_dbg(USB, "dl cmd %u: %u of %d bytes\n", cmd,
+	    devinfo->ctl_urb->actual_length, buflen);
+ memcpy(buffer, tmpbuf, devinfo->ctl_urb->actual_length);
  devinfo->ctl_read.wValue = cpu_to_le16(0);
  kfree(tmpbuf);
  return 0;
@@ -1289,13 +1296,16 @@ static int brcmf_usb_dlrun(struct brcmf_usbdev_info *devinfo)
 
  /* Start the image */
 	if (state.state == cpu_to_le32(DL_RUNNABLE)) {
-		if (brcmf_usb_dl_cmd(devinfo, DL_GO, &state, sizeof(state)))
+		/* The s5l radios may leave the boot ROM before they have
+		 * finished answering this; whether the firmware came up is
+		 * checked below, or by the probe after the bus reset. */
+		if (brcmf_usb_dl_cmd(devinfo, DL_GO, &state, sizeof(state)) &&
+		    !brcmf_usb_s5l_hsic_radio(devinfo->usbdev))
 			return -ENODEV;
 		/* J1: the BCM4330's firmware stays on the boot ROM's
 		 * connection and answers there; a bus reset only loses
 		 * it.  Wait up to 2 s for it, without DL_RESETCFG (iOS
-		 * never sends it).  Errors other than a timeout end the
-		 * wait, as in brcmf_usb_resetcfg(). */
+		 * never sends it). */
 		if (le16_to_cpu(devinfo->usbdev->descriptor.idProduct) ==
 		    BRCM_USB_4330_HSIC_DEVICE_ID) {
 			unsigned long end = jiffies + msecs_to_jiffies(2000);
@@ -1307,9 +1317,11 @@ static int brcmf_usb_dlrun(struct brcmf_usbdev_info *devinfo)
 				id.chip = cpu_to_le32(0xDEAD);
 				err = brcmf_usb_dl_cmd(devinfo, DL_GETVER, &id,
 						       sizeof(id));
-				if (err && err != -ETIMEDOUT)
+				/* until it is up, a request may fail in any
+				 * way; only a device that is gone ends this */
+				if (err == -ENODEV || err == -ESHUTDOWN)
 					return err;
-				if (id.chip == cpu_to_le32(BRCMF_POSTBOOT_ID))
+				if (!err && id.chip == cpu_to_le32(BRCMF_POSTBOOT_ID))
 					return 0;
 			} while (time_before(jiffies, end));
 			brcmf_err("BCM4330 firmware did not come up\n");
