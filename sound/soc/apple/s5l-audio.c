@@ -80,6 +80,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <sound/jack.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/tlv.h>
@@ -270,6 +271,7 @@ struct s5l_audio {
 	struct snd_soc_dai_link link;
 	struct snd_soc_dai_link_component cpu, platform, *codecs;
 	struct snd_kcontrol *amp_vol[2];	/* the two amps' "Speaker Volume" */
+	struct snd_soc_jack codec_jack;
 };
 
 /*
@@ -928,6 +930,31 @@ static int s5l_card_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+/* The CS42L81 reports headphone plug and unplug through its interrupt. */
+static int s5l_codec_card_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_card *card = rtd->card;
+	struct s5l_audio *a = snd_soc_card_get_drvdata(card);
+	struct snd_soc_dai *codec_dai;
+	int i, ret, type;
+
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		type = snd_soc_component_get_jack_type(codec_dai->component);
+		if (type <= 0)
+			continue;
+		ret = snd_soc_card_jack_new(card, "Headphone", type,
+					    &a->codec_jack);
+		if (ret) {
+			dev_err(card->dev, "cannot create headphone jack: %d\n", ret);
+			return ret;
+		}
+		return snd_soc_component_set_jack(codec_dai->component,
+						  &a->codec_jack, NULL);
+	}
+
+	return 0;
+}
+
 /* the A6: release the clocks iBoot may have left on the amp's pin group */
 static int s5l8950x_hw_params(struct snd_pcm_substream *ss,
 			      struct snd_pcm_hw_params *params)
@@ -1304,7 +1331,8 @@ static const struct s5l_variant s5l8955x_variant = {
  * The CS42L81 on SPI1 + I2S0 (ADT /arm-io/i2s0/audio-codec): I2S,
  * 2 x 16-bit slots.  I2S0 is the clock master: its BCLK/LRCK come from
  * NCO 0 at 32 fs, and its MCLK pin (nclk / 2 = 12 MHz) clocks the codec
- * through switch pin 0.  Capture-only: DMIC1A is the built-in microphone.
+ * through switch pin 0.  It captures the built-in DMIC1A microphone and
+ * plays through the headphone output; the headphone jack is on GPIO 211.
  */
 static const struct snd_soc_dapm_widget s5l8955x_codec_widgets[] = {
 	SND_SOC_DAPM_INPUT("Internal Mic"),
@@ -1334,6 +1362,7 @@ static const struct s5l_variant s5l8955x_i2s_variant = {
 	.codec_dai = "cs42l81-asp",
 	.card_name = "iPad4Codec",
 	.card_long_name = "iPad 4 microphone",
+	.card_init = s5l_codec_card_init,
 	.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
 		   SND_SOC_DAIFMT_CBP_CFP,
 	.port_prepare = s5x_port_prepare,
@@ -1344,7 +1373,6 @@ static const struct s5l_variant s5l8955x_i2s_variant = {
 	.cdma_rx_attr = CDMA_ATTR_V5_RX,
 	.cdma_dcr = BIT(7),
 	.cdma_dar_full = true,
-	.capture_only = true,
 	.dapm_widgets = s5l8955x_codec_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(s5l8955x_codec_widgets),
 	.dapm_routes = s5l8955x_codec_routes,

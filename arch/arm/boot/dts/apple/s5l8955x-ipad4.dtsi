@@ -7,6 +7,8 @@
  * identity.
  */
 
+#include <dt-bindings/interrupt-controller/irq.h>
+
 #include "s5l8955x.dtsi"
 
 / {
@@ -239,7 +241,8 @@
  * Audio codec: ADT /arm-io/spi1/audio-codec, "audio-control,cs42l81", on
  * SPI1 chip select 0 (function-spi_cs0 = port 0x0d pin 7 = GPIO 111).
  * The control port runs at 100 kHz; the codec's MCLK is the audio_mic
- * node's 12 MHz NCO 0 output on switch pin 0.  Capture uses I2S0.
+ * node's 12 MHz NCO 0 output on switch pin 0.  Capture and headphone
+ * playback use I2S0; the codec's interrupt line is GPIO 211.
  */
 &spi1_ps {
 	status = "okay";
@@ -255,6 +258,7 @@
 		spi-max-frequency = <100000>;
 		clocks = <&audio_mic>;
 		clock-names = "mclk";
+		interrupts-extended = <&gpio 211 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 	};
 };
