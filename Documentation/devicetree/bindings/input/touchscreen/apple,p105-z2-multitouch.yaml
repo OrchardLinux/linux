@@ -18,6 +18,7 @@ properties:
     enum:
       - apple,k93-z2-multitouch
       - apple,n42-z2-multitouch
+      - apple,n94-z2-multitouch
       - apple,p105-z2-multitouch
 
   reg:
@@ -56,7 +57,8 @@ properties:
   firmware-name:
     maxItems: 1
     description:
-      HBPP DATA packet on N42 or an mtprops file containing it on K93 and P105
+      HBPP DATA packet on N42 or an mtprops file containing it on K93, N94 and
+      P105
 
   generation:
     $ref: /schemas/types.yaml#/definitions/uint32
