@@ -260,6 +260,7 @@
 		clocks = <&audio_mic>;
 		clock-names = "mclk";
 		interrupts-extended = <&gpio 211 IRQ_TYPE_LEVEL_LOW>;
+		cirrus,mic2-extmic;
 		#sound-dai-cells = <0>;
 	};
 };
