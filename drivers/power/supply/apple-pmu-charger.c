@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Apple Dialog PMU USB charger (D1946, D1972, D1974, D2018; extensible by match data).
+ * Apple Dialog PMU USB charger (D1881, D1946, D1972, D1974, D2018;
+ * extensible by match data).
  *
  * iBEC hands over with the PMU USB input current limit at 0x02 (~100 mA).
  * Rather than applying a fixed limit regardless of what is plugged in, this
@@ -34,10 +35,11 @@
  *
  * Register write rules:
  *  - Only the chip's input-limit register (ilim_reg), during ADC
- *    sampling its ADC control register (adc.ctl_reg), and on the D1946 the
- *    input suspend bit (insusp_reg, only ever cleared) are written.
+ *    sampling its ADC control register (adc.ctl_reg), and on the D1881, the
+ *    D1946 and the D2018 the input suspend bit (insusp_reg, only ever
+ *    cleared) are written.
  *  - Clear-on-read PMU event registers (0x01..0x09 on D1946 and D1972,
- *    0x01..0x0a on D1974) are never read.
+ *    0x01..0x0a on D1974, 0x01..0x07 on D1881) are never read.
  */
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
@@ -130,6 +132,29 @@
 #define D2018_INSUSP0_SUSPEND	BIT(2)
 #define D2018_ILIM		0x42
 #define D2018_HARD_MAX_MA	2400
+
+/*
+ * Dialog D1881 (iPhone 4S: N94).  From AppleD1881PMUPowerSource (iPhone4,1
+ * 12H321):
+ *   - 0x3e is the USB input current limit, the D1972's code:
+ *     (mA - 70) / 10, 0xff from 2620 mA (0x80cec3a0, 0x80cec3fc).  iBoot
+ *     leaves 0x03 (100 mA), and the PMU puts it back on a VBUS sag.
+ *   - 0x01..0x07 are the events (0x80ce7e8c), 0x08..0x0d the status
+ *     (0x80ce7e7c).  0x09 bit 0 is VBUS online: the interrupt handler
+ *     (0x80cebfc8) takes 0x03 in 0x3e for a sag only while it is set.
+ *   - 0x15 bit 2 is input suspend, set below 70 mA (0x80cec4d4).
+ *   - 0x3f is the charge current, 30 mA/LSB, bit 6 charging off.
+ * On an N94 0x3e = 0x2b (500 mA) on a computer's port took the battery from
+ * -253 mA to +243 mA.  Its ADC is not described: no adc entry.
+ */
+#define D1881_STATUS0		0x09	/* bit 0: VBUS present */
+#define D1881_STATUS0_VBUS	BIT(0)
+#define D1881_INSUSP0		0x15	/* bit 2: input suspend */
+#define D1881_INSUSP0_SUSPEND	BIT(2)
+#define D1881_ILIM		0x3e
+#define D1881_ICHG		0x3f
+#define D1881_MIN_CODE		0x03	/* 100 mA; also the PMU's own sag value */
+#define D1881_HARD_MAX_MA	1000	/* the iPhone's own charger */
 
 #define ILIM_MIN_CODE		0x02	/* D1946/D1974 ~100 mA; their sag value */
 #define ILIM_STEP		8	/* D1946/D1974 codes per ramp step (~100 mA) */
@@ -312,6 +337,31 @@ static u8 d2018_ma_to_code(const struct pmu_chg *c, unsigned int ma)
 		return ILIM_MIN_CODE;
 	return min_t(unsigned int, (8 * ma - 600) / 100, 0xff);
 }
+
+/* D1881: the D1972's code */
+static u8 d1881_ma_to_code(const struct pmu_chg *c, unsigned int ma)
+{
+	ma = min_t(unsigned int, ma, D1881_HARD_MAX_MA);
+	if (ma <= 100)
+		return D1881_MIN_CODE;
+	return (ma - 70) / 10;
+}
+
+static const struct pmu_chg_chip pmu_d1881_chip = {
+	.name = "D1881",
+	.status0_reg = D1881_STATUS0,
+	.vbus_mask = D1881_STATUS0_VBUS,
+	.ilim_reg = D1881_ILIM,
+	.min_code = D1881_MIN_CODE,
+	.ramp_step = 10,
+	.log_regs = { D1881_INSUSP0, D1881_ICHG },
+	.n_log_regs = 2,
+	.insusp_reg = D1881_INSUSP0,
+	.insusp_mask = D1881_INSUSP0_SUSPEND,
+	.hard_max_ma = D1881_HARD_MAX_MA,
+	.ma_to_code = d1881_ma_to_code,
+	.code_to_ma = d1972_code_to_ma,
+};
 
 static const struct pmu_chg_chip pmu_d1946_chip = {
 	.name = "D1946",
@@ -1186,6 +1236,7 @@ static void pmu_chg_shutdown(struct platform_device *pdev)
 }
 
 static const struct of_device_id pmu_chg_of_match[] = {
+	{ .compatible = "apple,pmu-d1881-charger", .data = &pmu_d1881_chip },
 	{ .compatible = "apple,pmu-d1946-charger", .data = &pmu_d1946_chip },
 	{ .compatible = "apple,pmu-d1972-charger", .data = &pmu_d1972_chip },
 	{ .compatible = "apple,pmu-d1974-charger", .data = &pmu_d1974_chip },
