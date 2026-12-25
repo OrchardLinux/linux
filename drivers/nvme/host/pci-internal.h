@@ -25,6 +25,7 @@
 
 #define NVME_MAX_NR_DESCRIPTORS	5
 
+struct apple_ans_crypt;
 struct nvme_dev;
 struct nvme_queue;
 
@@ -203,6 +204,10 @@ struct nvme_iod {
 	struct dma_iova_state meta_dma_state;
 	struct nvme_sgl_desc *meta_descriptor;
 	void *dma_private;
+#ifdef CONFIG_NVME_APPLE_ANS_KEYED_READ
+	/* Apple ANS: read through a keyed-read slot of the NVMMU */
+	const struct apple_ans_crypt *crypt;
+#endif
 };
 
 extern const struct nvme_pci_dma_ops nvme_pci_apple_ans_ops;

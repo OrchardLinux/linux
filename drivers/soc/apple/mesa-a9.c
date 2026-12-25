@@ -57,12 +57,14 @@
 
 #include <linux/atomic.h>
 #include <linux/capability.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/firmware.h>
 #include <linux/fs.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
@@ -74,6 +76,10 @@
 #include <linux/property.h>
 #include <linux/random.h>
 #include <linux/sched/task_stack.h>
+#include <linux/seq_file.h>
+#include <linux/spinlock.h>
+#include <linux/suspend.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
@@ -241,6 +247,27 @@ static inline int mesa_a9_status_parse(const u8 *rx, size_t len,
 	return mesa_status_parse(rx, len, st, 0xff);
 }
 
+/*
+ * Reset reason, status byte 11 bits 4..6.  AppleMesa accepts the completion
+ * of reset type 2 only for 0x10, 0x20 or 0x40; 0x30 is the separate ESD
+ * reason.  The same three values seen without a reset command are a sensor
+ * self-reset.
+ */
+#define MESA_A9_STATUS_RESET_MASK	0x70
+#define MESA_A9_STATUS_RESET_ESD	0x30
+
+static inline bool mesa_a9_status_reset_reason(u8 flags11)
+{
+	switch (flags11 & MESA_A9_STATUS_RESET_MASK) {
+	case 0x10:
+	case 0x20:
+	case 0x40:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /* Reflected CRC-16/IBM, polynomial 0xa001 and initial value zero. */
 static inline u16 mesa_a9_crc16(const u8 *data, size_t len)
 {
@@ -307,6 +334,11 @@ static inline int mesa_a9_sensor_response_extract(const u8 *rx, size_t len,
  * Apple's failcode-8 type-3 retry and the two further resetSensor calls are
  * not run: on this unit that branch failed with 0x2d and 0x16.  Any other
  * failure stops before 0x5b.  j71t has no modulation-ratio, so no 0x61.
+ *
+ * The runtime flow is the same order without the calibration: once the SEP
+ * holds a completed calibration object, a recovery rebuilds only the
+ * volatile session and patch and ends after 0x1f.  Only a restartable
+ * sensor has the teardown step and the runtime flow.
  */
 #define MESA_A9_FAILCODE_COLD		4
 #define MESA_A9_FAILCODE_TYPE1		8
@@ -318,6 +350,7 @@ enum mesa_a9_step {
 	MESA_A9_STEP_NONE,
 	MESA_A9_STEP_RESET,		/* reset type 2: full rail cycle */
 	MESA_A9_STEP_STATUS,		/* physical status: generation, type */
+	MESA_A9_STEP_TEARDOWN,		/* reset callback: conditional SBIO 0x19 */
 	MESA_A9_STEP_REPORT,		/* SBIO 0x17 */
 	MESA_A9_STEP_PAIR,		/* 0x15(type 1), sensor 0x72, 0x16 */
 	MESA_A9_STEP_COUNTER,		/* 0x42, sensor 0x73, 0x18 */
@@ -350,7 +383,7 @@ enum mesa_a9_stop {
 };
 
 static const char *const mesa_a9_step_names[MESA_A9_STEP_COUNT] = {
-	"none", "reset", "status", "report", "pair", "counter",
+	"none", "reset", "status", "teardown", "report", "pair", "counter",
 	"patch_fetch", "patch_load", "params", "commit", "opstate",
 	"cal_load", "cal_info", "cal_params", "cal_serial", "done", "stop",
 };
@@ -367,6 +400,7 @@ struct mesa_a9_flow_result {
 	u32 sep_status;			/* SEP application status, else 0 */
 	u8 command_mode;		/* STATUS: 1..4 from status byte 12 */
 	u8 sensor_type;			/* STATUS: composite sensor type */
+	bool sensor_reset;		/* STATUS: Apple rejected reset state */
 };
 
 struct mesa_a9_flow {
@@ -380,6 +414,9 @@ struct mesa_a9_flow {
 	u32 stop_sep_status;
 	unsigned int steps;		/* steps issued, terminal excluded */
 	u32 failcode;			/* AppleMesaSEPDriver this+0x1f4 */
+	bool restartable;		/* IRQ-completed reset, teardown step */
+	bool runtime;			/* recovery: no calibration step */
+	bool sensor_reset;		/* reset callback saw a reset state */
 	bool status_parsed;		/* handleSensorStatus set generation */
 	bool status_reported;		/* 0x17 accepted */
 	bool session_complete;		/* 0x1f accepted */
@@ -414,7 +451,7 @@ static inline bool mesa_a9_flow_recognized_failure(
  */
 static inline bool mesa_a9_flow_calibration_gate(const struct mesa_a9_flow *flow)
 {
-	return flow->status_parsed && flow->status_reported &&
+	return !flow->runtime && flow->status_parsed && flow->status_reported &&
 	       (flow->session_complete || flow->session_failed) &&
 	       !flow->calibration_loaded;
 }
@@ -483,6 +520,22 @@ static inline enum mesa_a9_step mesa_a9_flow_begin(struct mesa_a9_flow *flow)
 	return flow->step;
 }
 
+/*
+ * The runtime rebuild after a recovery: the same reset, status, 0x17,
+ * session, counter, fresh patch, parameters, 0x01 and 0x1f, and nothing
+ * after them.  The SEP keeps the calibration it accepted earlier, so no
+ * calibration step can be issued, and a type-1 failure has nothing to fall
+ * back to.
+ */
+static inline enum mesa_a9_step mesa_a9_flow_begin_runtime(
+		struct mesa_a9_flow *flow)
+{
+	enum mesa_a9_step step = mesa_a9_flow_begin(flow);
+
+	flow->runtime = true;
+	return step;
+}
+
 /* Consume the pending step's result and issue the next step exactly once. */
 static inline enum mesa_a9_step mesa_a9_flow_next(
 		struct mesa_a9_flow *flow, const struct mesa_a9_flow_result *r)
@@ -497,15 +550,19 @@ static inline enum mesa_a9_step mesa_a9_flow_next(
 
 	switch (flow->step) {
 	case MESA_A9_STEP_STATUS:
-		if (r->ret)
+		if (r->ret) {
+			flow->sensor_reset = r->sensor_reset;
 			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
+		}
 		if (r->command_mode < 1 || r->command_mode > 4)
 			return mesa_a9_flow_stop(flow, MESA_A9_STOP_PROTOCOL, r);
 		flow->status_parsed = true;
 		if (!flow->sanddollar && (r->command_mode != 1 ||
 		    r->sensor_type != MESA_A9_MODE1_SENSOR_TYPE))
 			return mesa_a9_flow_stop(flow, MESA_A9_STOP_UNSUPPORTED, r);
-		next = MESA_A9_STEP_REPORT;
+		/* Only a restartable sensor has a session to tear down. */
+		next = flow->restartable ? MESA_A9_STEP_TEARDOWN :
+					   MESA_A9_STEP_REPORT;
 		break;
 	case MESA_A9_STEP_PAIR:
 		if (!r->ret) {
@@ -517,7 +574,7 @@ static inline enum mesa_a9_step mesa_a9_flow_next(
 				flow->failcode = flow->pair_failcode;
 			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
 		}
-		if (!mesa_a9_flow_recognized_failure(r))
+		if (flow->runtime || !mesa_a9_flow_recognized_failure(r))
 			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
 		/* performKeyExchange: mode 1, type 0x6e, session type 1. */
 		flow->failcode = MESA_A9_FAILCODE_TYPE1;
@@ -554,8 +611,13 @@ static inline enum mesa_a9_step mesa_a9_flow_next(
 			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
 		if (flow->step == MESA_A9_STEP_REPORT)
 			flow->status_reported = true;
-		if (flow->step == MESA_A9_STEP_OPSTATE)
+		if (flow->step == MESA_A9_STEP_OPSTATE) {
 			flow->session_complete = true;
+			if (flow->runtime) {
+				flow->step = MESA_A9_STEP_DONE;
+				return flow->step;
+			}
+		}
 		next = flow->step + 1;
 		break;
 	}
@@ -656,6 +718,30 @@ static int mesa_a9_fresh_optin_next(bool allowed, bool used, bool on,
 /* Apple startup allows three sanity checks; this experiment takes only one. */
 #define MESA_A9_STATUS_MAX_ATTEMPTS 1
 
+/*
+ * AppleMesa completes a physical command on the sensor IRQ, with a 500 ms
+ * response watchdog inside a 1000 ms command deadline, both counted from the
+ * command transfer; for reset type 2, from the end of its rail sequence.  The
+ * watchdog ends the attempt: a later edge never completes it.  The deadline
+ * only bounds the accounting of those late edges.  Accepted recovery starts
+ * are at least 1000 ms apart.
+ */
+#define MESA_A9_CMD_WATCHDOG_MS		500
+#define MESA_A9_CMD_DEADLINE_MS		1000
+/* AppleMesa's status helper for lastCmd 0x18 (reset): two reads, no delay. */
+#define MESA_A9_RESET_STATUS_READS	2
+#define MESA_A9_RECOVERY_SPACING_MS	1000
+/* An explicit restart waits this long for its own recovery pass. */
+#define MESA_A9_RESTART_WAIT_MS		60000
+/* How long a system sleep waits for a recovery pass and the sensor lock. */
+#define MESA_A9_PM_WAIT_MS		2000
+/*
+ * SBIO teardown of the volatile AP session after reset status.  It keeps the
+ * calibration, sensor identity, catacomb configuration, identities and
+ * templates, including an active enrolment engine.
+ */
+#define MESA_A9_SBIO_TEARDOWN_RESET	0x19
+
 /* Proven AppleMesa command frames and bounds. */
 #define MESA_A9_PATCH_MAX		(64 * 1024)
 #define MESA_A9_PATCH_POLL_MS		1000
@@ -701,19 +787,78 @@ static const u8 mesa_a9_capture_pause_tx[] = {
 #define MESA_A9_BIO_STAGES 16
 #define MESA_A9_STATUS_RETRY 5
 
+/* Why a recovery was asked for.  NONE as a retry verdict means "terminal". */
+enum mesa_a9_rec_reason {
+	MESA_A9_REC_NONE,
+	MESA_A9_REC_EXPLICIT,		/* sysfs restart */
+	MESA_A9_REC_BAD_STATUS,		/* malformed or invalid sensor status */
+	MESA_A9_REC_SETUP_TIMEOUT,	/* SetupPatchEnable: no IRQ by deadline */
+	MESA_A9_REC_UPLOAD_TIMEOUT,	/* raw patch: no IRQ by deadline */
+	MESA_A9_REC_PATCH_STATUS,	/* raw patch: status byte 8 not 0x29 */
+	MESA_A9_REC_CAPTURE,		/* capture status or cancel failure */
+	MESA_A9_REC_SENSOR_RESET,	/* sensor self-reset indication */
+	MESA_A9_REC_SEP_RELOAD,		/* SEP application status 0x12d */
+	MESA_A9_REC_SESSION_STEP,	/* another sensor-side bring-up failure */
+	MESA_A9_REC_RESET_TIMEOUT,	/* reset type 2: no IRQ by the watchdog */
+	MESA_A9_REC_RESET_STATUS,	/* reset reason not 0x10/0x20/0x40 */
+	MESA_A9_REC_RESET_ESD,		/* reset reason 0x30 */
+	MESA_A9_REC_COUNT,
+};
+
+static const char *const mesa_a9_rec_names[MESA_A9_REC_COUNT] = {
+	"none", "explicit", "bad_status", "setup_timeout", "upload_timeout",
+	"patch_status", "capture", "sensor_reset", "sep_reload",
+	"session_step", "reset_timeout", "reset_status", "reset_esd",
+};
+
+/* The one physical sensor command that may be in flight. */
+enum mesa_a9_cmd_phase {
+	MESA_A9_CMD_IDLE,
+	MESA_A9_CMD_RESET_WAIT,		/* rails cycled, waiting for the IRQ */
+	MESA_A9_CMD_RESET_STATUS,	/* reading the reset-completion status */
+	MESA_A9_CMD_SETUP_WAIT,		/* 0x60 sent, waiting for the IRQ */
+	MESA_A9_CMD_SETUP_STATUS,	/* reading the setup status */
+	MESA_A9_CMD_UPLOAD_WAIT,	/* raw patch sent, waiting for the IRQ */
+	MESA_A9_CMD_UPLOAD_STATUS,	/* reading the upload status */
+	MESA_A9_CMD_DONE,
+	MESA_A9_CMD_FAILED,
+	MESA_A9_CMD_PHASE_COUNT,
+};
+
+static const char *const mesa_a9_cmd_names[MESA_A9_CMD_PHASE_COUNT] = {
+	"idle", "reset_wait", "reset_status", "setup_wait", "setup_status",
+	"upload_wait", "upload_status", "done", "failed",
+};
+
+static const char *mesa_a9_rec_name(enum mesa_a9_rec_reason reason)
+{
+	return reason < MESA_A9_REC_COUNT ? mesa_a9_rec_names[reason] :
+					    "invalid";
+}
+
+static const char *mesa_a9_cmd_name(enum mesa_a9_cmd_phase phase)
+{
+	return phase < MESA_A9_CMD_PHASE_COUNT ? mesa_a9_cmd_names[phase] :
+						 "invalid";
+}
+
 struct mesa_a9_bio {
 	struct workqueue_struct *queue;
 	struct work_struct work;
 	wait_queue_head_t *wq;
 	/* Snapshots never take the hardware lock, which spans the finger wait. */
 	struct mutex lock;
-	struct sep_bio_a9_identities ids;
+	struct sep_bio_a9_identities5 ids;
 	struct sep_bio_enrol_poll enrol;
 	struct sep_bio_verify_poll verify;
 	u8 label[SEP_BIO_LABEL_LEN];
 	u8 nonce[SEP_BIO_NONCE_LEN];
 	u8 token_nonce[SEP_BIO_NONCE_LEN];
 	u8 token_identity[SEP_BIO_UUID_LEN];
+	/* Shared mode: what the keystore gave for the passcode, until it is sent */
+	u8 enrol_token[SEP_BIO_A9_AUTH_TOKEN_LEN];
+	bool enrol_shared;
+	bool enrol_engine_preserved;
 	u64 minted_mono, minted_boot;
 	u64 generation;
 	bool news;
@@ -745,6 +890,12 @@ struct mesa_variant {
 	bool sanddollar;
 	bool vdd_1v8_optional;
 	bool requires_restored_store;
+	/*
+	 * The sensor is rebuilt within one boot: its reset and patch load
+	 * complete on the IRQ, a fault schedules a recovery, and the start
+	 * can be repeated.  Without it nothing of that code runs.
+	 */
+	bool restartable;
 };
 
 static const struct mesa_variant mesa_t7000 = {
@@ -768,6 +919,7 @@ static const struct mesa_variant mesa_s8000 = {
 	.frame_len = MESA_A9_FRAME_LEN, .on_gap_ms = 1, .on_delay_ms = 100,
 	.off_gap_ms = 1, .off_delay_ms = MESA_A9_OFF_DEFAULT_MS,
 	.catacomb = MESA_CATACOMB_S8000,
+	.restartable = true,
 };
 
 static const struct mesa_variant mesa_t8010 = {
@@ -797,6 +949,98 @@ struct mesa_a9 {
 	 * deadlock against the handler.
 	 */
 	struct mutex lock;
+
+	/*
+	 * Recovery engine.  rec_lock is a short state lock for the fields
+	 * below; it is never held across a sleep and never taken around
+	 * mesa->lock or bio.lock.  ctl_lock orders starts and disarms.  The work runs
+	 * on its own ordered queue and takes mesa->lock only after the
+	 * userspace operation has been cancelled and flushed.
+	 */
+	struct dentry *dbg;		/* read-only state dump */
+	spinlock_t rec_lock;
+	spinlock_t cmd_lock;		/* IRQ completion epoch */
+	struct mutex ctl_lock;		/* orders starts and disarms */
+	struct workqueue_struct *rec_queue;
+	struct delayed_work rec_work;
+	wait_queue_head_t rec_wait;
+	bool stopping;			/* remove/shutdown: nothing requeues */
+	bool rec_enabled;		/* armed and not stopping */
+	bool rec_auto;			/* sysfs recovery: a fault queues a pass */
+	/*
+	 * System sleep, under rec_lock: rec_enabled is clear from
+	 * PM_SUSPEND_PREPARE to PM_POST_SUSPEND and comes back as
+	 * rec_was_enabled.  Unlike a disarm the request that waits is kept,
+	 * and a pass that the sleep cut short is asked for again
+	 * (rec_pause_cut).
+	 */
+	bool rec_paused;
+	bool rec_was_enabled;
+	bool rec_pause_cut;
+	bool pm_irq_off;		/* under mesa->lock: the sleep disabled the IRQ */
+	struct notifier_block pm_nb;
+	bool bringup_running;		/* a start from sysfs is in the flow */
+	struct work_struct state_work;	/* sysfs_notify of sensor_state */
+	bool rec_pending;
+	bool rec_running;
+	bool rec_flushing;		/* the running pass still cancels the op */
+	bool rec_explicit_pending;
+	bool rec_restart_owned;		/* one restart writer at a time */
+	enum mesa_a9_rec_reason rec_reason;
+	enum mesa_a9_rec_reason rec_last_reason;
+	enum mesa_a9_rec_reason rec_last_request;
+	int rec_last_ret;
+	int rec_explicit_ret;
+	u64 rec_generation;		/* last accepted start */
+	u64 rec_done_generation;
+	u64 rec_explicit_done;
+	unsigned long rec_last_start;	/* jiffies of the last accepted start */
+	unsigned int rec_requests;
+	unsigned int rec_attempts;
+	unsigned int rec_successes;
+	unsigned int rec_failures;
+
+	/*
+	 * Physical command engine, under mesa->lock.  The epoch fields are
+	 * also under cmd_lock: the IRQ handler records the first edge that
+	 * completes the armed command in time, or counts a late edge.
+	 */
+	enum mesa_a9_cmd_phase cmd_phase;
+	bool cmd_waiting;
+	bool cmd_timed;			/* response timer running */
+	bool cmd_late_open;		/* after a watchdog end, until the next arm */
+	bool cmd_late_in_deadline;	/* a late edge came by the deadline */
+	u32 cmd_seq;			/* one per armed command */
+	u32 cmd_irq_seq;		/* the command cmd_irq_complete belongs to */
+	int cmd_irq_start;
+	int cmd_irq_complete;		/* 0 until an edge completes it */
+	unsigned long cmd_irq_at;	/* jiffies of that edge */
+	unsigned long cmd_watchdog_at;
+	unsigned long cmd_deadline_at;
+	int cmd_late_irq_last;
+	unsigned int cmd_late_irqs;	/* edges after the watchdog, rejected */
+	int cmd_last_ret;
+	u8 cmd_last_state;
+	u8 cmd_last_status;
+	unsigned int cmd_watchdog_expired;
+	unsigned int cmd_deadline_expired;
+	unsigned int cmd_quarantine_refused;
+
+	/* Reset type 2 as one IRQ-completed command; metadata only. */
+	bool reset_irq_ready;		/* IRQ accepted, status still to read */
+	int reset_result;
+	enum mesa_a9_rec_reason reset_fail_reason;
+	unsigned int reset_commands;
+	int reset_irq_start;
+	int reset_irq_complete;
+	unsigned int reset_irqs;	/* edges since the reset was armed */
+	unsigned int reset_irq_ms;	/* 3V0 on to the accepted edge */
+	unsigned int reset_status_reads;
+	u8 reset_mask;			/* status[11] & 0x70 of the last read */
+	unsigned long reset_rail_on;	/* jiffies of the 3V0 enable */
+
+	/* prepareSession entered and no reset-status teardown has closed it. */
+	bool sep_session_active;
 
 	bool armed;
 	bool arm_used;			/* arm is one-way per boot */
@@ -840,9 +1084,17 @@ struct mesa_a9 {
 	bool patch_loaded;
 	u16 patch_version;
 	int patch_result;
+	enum mesa_a9_rec_reason patch_fail_reason;
+	unsigned int patch_setup_irqs;	/* edges during the setup wait */
+	unsigned int patch_upload_irqs;	/* edges during the upload wait */
+	int patch_setup_irq_start;	/* IRQ generations of the two commands */
+	int patch_setup_irq_complete;
+	int patch_upload_irq_start;
+	int patch_upload_irq_complete;
 	u8 *calibration_buf;
 	size_t calibration_len;
 	bool calibration_attempted;
+	bool calibration_accepted;	/* the SEP holds this unit's calibration */
 	bool calibration_applied;
 	int calibration_result;
 	u32 calibration_sep_status;
@@ -863,6 +1115,7 @@ struct mesa_a9 {
 	bool session_fallback_complete;
 	bool session_teardown_attempted;
 	bool session_teardown_complete;
+	u8 session_teardown_cmd;
 	int session_result;
 	u8 session_failed_cmd;
 	u32 session_sep_status;
@@ -959,8 +1212,128 @@ static int mesa_a9_guard(struct mesa_a9 *mesa, bool require_power)
 	return 0;
 }
 
+/*
+ * A bring-up step loop or a command wait gives up at its next check once
+ * a disarm, remove or shutdown has begun.  Whoever clears rec_enabled or sets
+ * stopping wakes irq_wait afterwards.
+ */
+static bool mesa_a9_run_aborted(struct mesa_a9 *mesa)
+{
+	/* Only a restartable sensor can be disarmed under a running step. */
+	if (!mesa->variant->restartable)
+		return false;
+	return READ_ONCE(mesa->stopping) || !READ_ONCE(mesa->rec_enabled);
+}
+
+/* sensor_state may have changed: tell its pollers, from any context. */
+static void mesa_a9_state_changed(struct mesa_a9 *mesa)
+{
+	if (mesa->variant->restartable && !READ_ONCE(mesa->stopping))
+		schedule_work(&mesa->state_work);
+}
+
+static bool mesa_a9_rec_busy(struct mesa_a9 *mesa)
+{
+	bool busy;
+
+	spin_lock(&mesa->rec_lock);
+	busy = mesa->rec_pending || mesa->rec_running;
+	spin_unlock(&mesa->rec_lock);
+	return busy;
+}
+
+/* Delay that keeps accepted recovery starts at least 1000 ms apart. */
+static unsigned long mesa_a9_rec_delay_locked(struct mesa_a9 *mesa)
+{
+	unsigned long next;
+
+	lockdep_assert_held(&mesa->rec_lock);
+	if (!mesa->rec_attempts)
+		return 0;
+	next = mesa->rec_last_start +
+	       msecs_to_jiffies(MESA_A9_RECOVERY_SPACING_MS);
+	return time_before(jiffies, next) ? next - jiffies : 0;
+}
+
+/*
+ * rec_lock held: queue the pass at the earliest allowed start.  Over a system
+ * sleep the request is only kept; mesa_a9_pm_resume() queues it.
+ */
+static void mesa_a9_rec_queue_locked(struct mesa_a9 *mesa)
+{
+	lockdep_assert_held(&mesa->rec_lock);
+	mesa->rec_pending = true;
+	if (mesa->rec_paused)
+		return;
+	queue_delayed_work(mesa->rec_queue, &mesa->rec_work,
+			   mesa_a9_rec_delay_locked(mesa));
+}
+
+/*
+ * Ask for one automatic recovery while armed and recovery is "auto".  Requests coalesce: a pending
+ * request takes the newest reason (an explicit one keeps its place), and a
+ * pass that is still cancelling the userspace operation absorbs the
+ * request, so concurrent reasons cause at most one later pass.  Never
+ * sleeps; callable with mesa->lock held.
+ */
+static void mesa_a9_recovery_request(struct mesa_a9 *mesa,
+				     enum mesa_a9_rec_reason reason)
+{
+	bool accepted = false, held = false, armed;
+
+	if (!mesa->variant->restartable)
+		return;
+	spin_lock(&mesa->rec_lock);
+	/* Over a system sleep an armed sensor keeps the request for the resume. */
+	armed = mesa->rec_enabled || (mesa->rec_paused && mesa->rec_was_enabled);
+	if (armed && !mesa->rec_auto) {
+		/* recovery=off: the sensor stays failed until a restart. */
+		held = true;
+		mesa->rec_requests++;
+		mesa->rec_last_request = reason;
+	} else if (armed) {
+		accepted = true;
+		mesa->rec_requests++;
+		mesa->rec_last_request = reason;
+		if (!(mesa->rec_running && mesa->rec_flushing)) {
+			if (!mesa->rec_explicit_pending)
+				mesa->rec_reason = reason;
+			mesa_a9_rec_queue_locked(mesa);
+		}
+	}
+	spin_unlock(&mesa->rec_lock);
+	dev_info_ratelimited(mesa->dev, "recovery request: reason=%s accepted=%u\n",
+			     mesa_a9_rec_name(reason), accepted);
+	/* No new operation starts on this sensor until it has been rebuilt. */
+	if (accepted || held) {
+		WRITE_ONCE(mesa->bio.needs_recovery, true);
+		mesa_a9_state_changed(mesa);
+	}
+}
+
+/*
+ * Stop automatic recovery and explicit restarts: nothing new is queued, a
+ * queued pass exits without running, a restart writer stops waiting, and a
+ * running pass or command wait gives up at its next check.  Never sleeps.
+ * @stopping (remove, shutdown) is final.
+ */
+static void mesa_a9_rec_disable(struct mesa_a9 *mesa, bool stopping)
+{
+	spin_lock(&mesa->rec_lock);
+	WRITE_ONCE(mesa->rec_enabled, false);
+	mesa->rec_was_enabled = false;	/* a system sleep does not re-arm */
+	if (stopping)
+		WRITE_ONCE(mesa->stopping, true);
+	mesa->rec_pending = false;
+	mesa->rec_explicit_pending = false;
+	spin_unlock(&mesa->rec_lock);
+	wake_up_all(&mesa->rec_wait);
+	wake_up_all(&mesa->irq_wait);
+}
+
 static void mesa_a9_irq_enable_locked(struct mesa_a9 *mesa);
 static void mesa_a9_irq_disable_locked(struct mesa_a9 *mesa);
+static void mesa_a9_patch_clear_locked(struct mesa_a9 *mesa);
 
 /*
  * Power on: 1V8, 1 ms, 3V0, 100 ms. If 3V0 fails, 1V8 goes back off before
@@ -1050,6 +1423,9 @@ static void mesa_a9_power_off_locked(struct mesa_a9 *mesa)
 	/* The Mesa patch is RAM-only and disappears with either rail. */
 	WRITE_ONCE(mesa->patch_loaded, false);
 	mesa->patch_version = 0;
+	/* A staged copy is stale with it: the next session fetches a fresh one. */
+	if (mesa->variant->restartable)
+		mesa_a9_patch_clear_locked(mesa);
 
 	if (any) {
 		msleep(mesa->power_off_ms);
@@ -1104,15 +1480,50 @@ static void mesa_a9_irq_disable_locked(struct mesa_a9 *mesa)
  * to the sensor, never logs per interrupt and never takes mesa->lock, so it
  * cannot deadlock with disable_irq() or with the status path. Trigger type is
  * whatever firmware put on the interrupt; no IRQF_TRIGGER_* flag is passed.
+ *
+ * On a restartable sensor the count is the IRQ generation.  While a physical
+ * command waits, the first edge after it was armed, and no later than its
+ * 500 ms response watchdog, is recorded as the one that completes it; the
+ * waiter itself runs in process context under mesa->lock and reads the
+ * completion status after the wake-up.  An edge after the watchdog is counted
+ * as late and completes nothing, until the next command is armed.  No work is
+ * queued from here: the waiter may be the recovery work, and a completion
+ * queued behind it on the same ordered queue could only run after it had
+ * timed out.
  */
 static irqreturn_t mesa_a9_irq(int irq, void *data)
 {
 	struct mesa_a9 *mesa = data;
+	unsigned long flags, now = jiffies;
+	bool in_time;
+	int generation;
 
 	if (mesa->variant->sanddollar && !atomic_xchg(&mesa->irq_pending, 1))
 		disable_irq_nosync(irq);
-	atomic_inc(&mesa->irq_count);
-	WRITE_ONCE(mesa->last_irq, jiffies);
+	if (!mesa->variant->restartable) {
+		atomic_inc(&mesa->irq_count);
+		WRITE_ONCE(mesa->last_irq, now);
+		wake_up(&mesa->irq_wait);
+		return IRQ_HANDLED;
+	}
+
+	WRITE_ONCE(mesa->last_irq, now);
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	generation = atomic_inc_return(&mesa->irq_count);
+	/* The response window is half-open: an edge at 500 ms is late. */
+	in_time = !mesa->cmd_timed || time_before(now, mesa->cmd_watchdog_at);
+	if (mesa->cmd_waiting && !mesa->cmd_irq_complete && in_time) {
+		mesa->cmd_irq_complete = generation;
+		mesa->cmd_irq_seq = mesa->cmd_seq;
+		mesa->cmd_irq_at = now;
+	} else if ((mesa->cmd_waiting && !mesa->cmd_irq_complete) ||
+		   mesa->cmd_late_open) {
+		mesa->cmd_late_irqs++;
+		mesa->cmd_late_irq_last = generation;
+		if (time_before(now, mesa->cmd_deadline_at))
+			mesa->cmd_late_in_deadline = true;
+	}
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
 	wake_up(&mesa->irq_wait);
 
 	return IRQ_HANDLED;
@@ -1210,6 +1621,418 @@ static int mesa_a9_status_once_locked(struct mesa_a9 *mesa,
 	return ret;
 }
 
+/*
+ * The completion read of an IRQ-driven command: exactly one 23-byte status
+ * transfer, parsed strictly.  A malformed or all-zero reply is -EPROTO, an
+ * error and a recovery trigger, never "not ready yet": nothing here reads
+ * again.  The caller owns the count, as Apple's status helper does: one read
+ * after SetupPatchEnable and after the raw patch, at most two back to back
+ * after reset type 2.  Only the state and status bytes are kept, as metadata.
+ */
+static int mesa_a9_status_strict_locked(struct mesa_a9 *mesa,
+					struct mesa_a9_status *status)
+{
+	u8 rx[MESA_A9_STATUS_XFER_LEN] = { 0 };
+	int ret;
+
+	ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx, rx, sizeof(rx));
+	if (!ret)
+		ret = mesa_a9_status_parse(rx, sizeof(rx), status);
+	if (!ret) {
+		mesa->cmd_last_state = status->state;
+		mesa->cmd_last_status = status->status;
+	}
+	memzero_explicit(rx, sizeof(rx));
+	return ret;
+}
+
+/*
+ * Arm one physical command: a new sequence number and IRQ generation.  A
+ * command that timed out at 500 ms leaves the engine quarantined until its
+ * 1000 ms outer deadline.  Refuse a new command before then: merely sampling
+ * a new IRQ generation cannot identify a delayed edge from the old physical
+ * command.  At the deadline, release the quarantine and sample the current
+ * generation, making every old edge stale.  The response timer starts
+ * separately after the physical command has actually begun.
+ */
+static int mesa_a9_cmd_arm_locked(struct mesa_a9 *mesa,
+				  enum mesa_a9_cmd_phase phase)
+{
+	unsigned long flags;
+	unsigned int left_ms = 0;
+	bool released = false;
+	int ret = 0;
+
+	if (mesa->irq_requested)
+		synchronize_irq(mesa->spi->irq);
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	if (mesa->cmd_late_open) {
+		if (time_before(jiffies, mesa->cmd_deadline_at)) {
+			left_ms = jiffies_to_msecs(mesa->cmd_deadline_at -
+						    jiffies);
+			mesa->cmd_quarantine_refused++;
+			ret = -EAGAIN;
+			goto out;
+		}
+		mesa->cmd_deadline_expired++;
+		mesa->cmd_late_open = false;
+		mesa->cmd_late_in_deadline = false;
+		released = true;
+	}
+	mesa->cmd_seq++;
+	mesa->cmd_irq_complete = 0;
+	mesa->cmd_irq_at = 0;
+	mesa->cmd_irq_start = atomic_read(&mesa->irq_count);
+	mesa->cmd_phase = phase;
+	mesa->cmd_timed = false;
+	mesa->cmd_waiting = true;
+out:
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+	if (ret)
+		dev_info_ratelimited(mesa->dev,
+				     "command %s: old response quarantine has %u ms left; refusing new command\n",
+				     mesa_a9_cmd_name(phase), left_ms);
+	else if (released)
+		dev_info(mesa->dev,
+			 "command %s: old response quarantine ended at the outer deadline\n",
+			 mesa_a9_cmd_name(phase));
+	return ret;
+}
+
+/* Start the armed command's 500 ms watchdog and 1000 ms deadline now. */
+static void mesa_a9_cmd_start_timer_locked(struct mesa_a9 *mesa)
+{
+	unsigned long flags, now;
+
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	now = jiffies;
+	mesa->cmd_watchdog_at = now + msecs_to_jiffies(MESA_A9_CMD_WATCHDOG_MS);
+	mesa->cmd_deadline_at = now + msecs_to_jiffies(MESA_A9_CMD_DEADLINE_MS);
+	mesa->cmd_timed = true;
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+}
+
+/* Arm a command, start its timer and send it, as one transfer. */
+static int mesa_a9_cmd_send_locked(struct mesa_a9 *mesa,
+				   enum mesa_a9_cmd_phase phase,
+				   const void *tx, size_t len)
+{
+	unsigned long flags;
+	int ret;
+
+	ret = mesa_a9_cmd_arm_locked(mesa, phase);
+	if (ret)
+		return ret;
+	mesa_a9_cmd_start_timer_locked(mesa);
+	ret = mesa_a9_spi_locked(mesa, tx, NULL, len);
+	if (ret) {
+		spin_lock_irqsave(&mesa->cmd_lock, flags);
+		mesa->cmd_waiting = false;
+		spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+	}
+	return ret;
+}
+
+/*
+ * Wait for the edge that completes the armed command.  The 500 ms response
+ * watchdog ends the attempt with -ETIMEDOUT: there is no status polling and
+ * no grace period up to the 1000 ms deadline.  The outcome is decided under
+ * cmd_lock, where the handler recorded the edge against the watchdog, so a
+ * late wake-up cannot turn a 501 ms edge into a success; the edge must also
+ * belong to this command and phase.  A disarm, remove and shutdown end the wait
+ * early.
+ */
+static int mesa_a9_cmd_wait_locked(struct mesa_a9 *mesa,
+				   enum mesa_a9_cmd_phase phase)
+{
+	unsigned long flags, watchdog;
+	bool expired = false;
+	u32 seq;
+	int ret;
+
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	seq = mesa->cmd_seq;
+	watchdog = mesa->cmd_watchdog_at;
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+
+	for (;;) {
+		unsigned long now = jiffies;
+
+		if (READ_ONCE(mesa->cmd_irq_complete) ||
+		    mesa_a9_run_aborted(mesa) || !time_before(now, watchdog))
+			break;
+		wait_event_timeout(mesa->irq_wait,
+				   READ_ONCE(mesa->cmd_irq_complete) != 0 ||
+				   mesa_a9_run_aborted(mesa),
+				   watchdog - now);
+	}
+
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	if (mesa->cmd_irq_complete) {
+		ret = mesa->cmd_irq_seq == seq && mesa->cmd_phase == phase ?
+		      0 : -EPROTO;
+	} else if (mesa_a9_run_aborted(mesa)) {
+		ret = -ECANCELED;
+	} else {
+		/* Later edges are late: counted, never a completion. */
+		expired = true;
+		mesa->cmd_watchdog_expired++;
+		mesa->cmd_late_open = true;
+		ret = -ETIMEDOUT;
+	}
+	mesa->cmd_waiting = false;
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+	if (expired)
+		dev_warn(mesa->dev,
+			 "command %s seq %u: no IRQ by the %d ms response watchdog; attempt ended and is quarantined to %d ms\n",
+			 mesa_a9_cmd_name(phase), seq, MESA_A9_CMD_WATCHDOG_MS,
+			 MESA_A9_CMD_DEADLINE_MS);
+	return ret;
+}
+
+/* Edges seen since the command started (wrap-safe). */
+static unsigned int mesa_a9_cmd_irqs(struct mesa_a9 *mesa)
+{
+	unsigned long flags;
+	unsigned int irqs;
+
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	irqs = (unsigned int)atomic_read(&mesa->irq_count) -
+	       (unsigned int)mesa->cmd_irq_start;
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+	return irqs;
+}
+
+/* The armed command's IRQ generation and the edge that completed it, if any. */
+static void mesa_a9_cmd_generations(struct mesa_a9 *mesa, int *start,
+				    int *complete, unsigned long *at)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	*start = mesa->cmd_irq_start;
+	*complete = mesa->cmd_irq_complete;
+	if (at)
+		*at = mesa->cmd_irq_at;
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+}
+
+/* Close the open command: no edge completes it from here on. */
+static void mesa_a9_cmd_close_locked(struct mesa_a9 *mesa, int ret)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	mesa->cmd_waiting = false;
+	mesa->cmd_phase = ret ? MESA_A9_CMD_FAILED : MESA_A9_CMD_DONE;
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+	mesa->cmd_last_ret = ret;
+}
+
+/*
+ * The power-on half of reset type 2: the rails and delays of
+ * mesa_a9_power_on_locked(), but the IRQ, which completes the reset, cannot
+ * wait for the 100 ms settle.  It goes on once 1V8 is up and the line is
+ * driven, not while it floats with both rails off.  The pin is masked while
+ * disabled (IRQ_DISABLE_UNLAZY), so nothing from the power-off half or an
+ * earlier command is resent.  Establish the command epoch while the IRQ and
+ * both rails are still off, enable delivery after 1V8 is stable enough to
+ * drive the line, then raise 3V0.  Thus a 1V8-ramp edge is dropped, while the
+ * physical reset-completion edge produced after 3V0 belongs to this epoch.
+ */
+static int mesa_a9_reset_power_on_locked(struct mesa_a9 *mesa)
+{
+	int ret;
+
+	if (mesa->powered || mesa->vdd_1v8_on || mesa->vdd_3v0_on)
+		return -EIO;
+	ret = mesa_a9_cmd_arm_locked(mesa, MESA_A9_CMD_RESET_WAIT);
+	if (ret)
+		return ret;
+
+	ret = regulator_enable(mesa->vdd_1v8);
+	if (ret) {
+		dev_err(mesa->dev, "1v8 enable failed: %d\n", ret);
+		return ret;
+	}
+	mesa->vdd_1v8_on = true;
+
+	usleep_range(mesa->on_gap_us, mesa->on_gap_us + 250);
+	/* 1V8 is stable now; unmask before 3V0 can release reset. */
+	mesa_a9_irq_enable_locked(mesa);
+
+	mesa->reset_rail_on = jiffies;
+	ret = regulator_enable(mesa->vdd_3v0);
+	if (ret) {
+		dev_err(mesa->dev,
+			"3v0 enable failed: %d; rolling 1v8 back off\n", ret);
+		mesa_a9_power_off_locked(mesa);
+		return ret;
+	}
+	mesa->vdd_3v0_on = true;
+
+	msleep(mesa->on_delay_ms);
+	WRITE_ONCE(mesa->powered, true);
+	dev_info(mesa->dev, "power on: 1v8 then 3v0 (%u ms settle)\n",
+		 mesa->on_delay_ms);
+	return 0;
+}
+
+/*
+ * AppleMesaSEPDriver::resetSensor always asks the physical Mesa provider for
+ * reset type 2 before resetSensorAndLoadPatch/prepareSession.  AppleMesa maps
+ * that selector to command 0x15, "Power cycle the sensor": on j71t this is a
+ * complete 3V0/1V8 rail cycle using the board delays above, not the short
+ * 0x14 SPI reset.  A failed UID exchange is retried only after this boundary.
+ *
+ * The rail cycle is not the completion: the reset stays pending until the
+ * sensor IRQ, under the 500 ms response watchdog counted from the end of the
+ * rail sequence.  The command stays open for mesa_a9_reset_status_locked(),
+ * which reads and validates the completion status.  Without an IRQ line the
+ * reset cannot complete and is refused.
+ */
+static int mesa_a9_reset_locked(struct mesa_a9 *mesa)
+{
+	enum mesa_a9_rec_reason reason = MESA_A9_REC_NONE;
+	unsigned long irq_at = 0;
+	int ret;
+
+	mesa->reset_commands++;
+	mesa->reset_irq_ready = false;
+	mesa->reset_result = -EINPROGRESS;
+	mesa->reset_fail_reason = MESA_A9_REC_NONE;
+	mesa->reset_irq_start = 0;
+	mesa->reset_irq_complete = 0;
+	mesa->reset_irqs = 0;
+	mesa->reset_irq_ms = 0;
+	mesa->reset_status_reads = 0;
+	mesa->reset_mask = 0;
+
+	if (!mesa->irq_requested) {
+		ret = -ENXIO;
+		goto done;
+	}
+	mesa_a9_power_off_locked(mesa);
+	if (mesa->vdd_1v8_on || mesa->vdd_3v0_on) {
+		ret = -EIO;
+		goto done;
+	}
+	ret = mesa_a9_reset_power_on_locked(mesa);
+	if (ret)
+		goto done;
+	mesa->session_sensor_power_cycles++;
+
+	mesa_a9_cmd_start_timer_locked(mesa);
+	ret = mesa_a9_cmd_wait_locked(mesa, MESA_A9_CMD_RESET_WAIT);
+	mesa->reset_irqs = mesa_a9_cmd_irqs(mesa);
+	mesa_a9_cmd_generations(mesa, &mesa->reset_irq_start,
+				&mesa->reset_irq_complete, &irq_at);
+	if (ret) {
+		if (ret == -ETIMEDOUT)
+			reason = MESA_A9_REC_RESET_TIMEOUT;
+		goto done;
+	}
+	if (time_after(irq_at, mesa->reset_rail_on))
+		mesa->reset_irq_ms = jiffies_to_msecs(irq_at -
+						      mesa->reset_rail_on);
+	WRITE_ONCE(mesa->cmd_phase, MESA_A9_CMD_RESET_STATUS);
+	mesa->reset_irq_ready = true;
+	return 0;
+
+done:
+	mesa_a9_cmd_close_locked(mesa, ret);
+	mesa->reset_result = ret;
+	mesa->reset_fail_reason = reason;
+	dev_warn(mesa->dev,
+		 "reset: failed %d reason=%s irq_start=%d irq_complete=%d irqs=%u\n",
+		 ret, mesa_a9_rec_name(reason), mesa->reset_irq_start,
+		 mesa->reset_irq_complete, mesa->reset_irqs);
+	return ret;
+}
+
+/*
+ * The provider's reset-completion status, after the accepted IRQ.  Apple's
+ * status helper for lastCmd 0x18 reads again, immediately, only when the
+ * first strict read failed.  The reset is complete only for reset reason
+ * 0x10, 0x20 or 0x40 in status[11] & 0x70; 0x30 (ESD) and every other value
+ * end the command, and nothing of handleSensorStatus runs.
+ */
+static int mesa_a9_reset_status_locked(struct mesa_a9 *mesa,
+				       struct mesa_a9_status *st)
+{
+	enum mesa_a9_rec_reason reason = MESA_A9_REC_NONE;
+	int ret;
+
+	if (!mesa->reset_irq_ready ||
+	    READ_ONCE(mesa->cmd_phase) != MESA_A9_CMD_RESET_STATUS)
+		return -EPERM;
+	mesa->reset_irq_ready = false;
+
+	do {
+		mesa->reset_status_reads++;
+		ret = mesa_a9_status_strict_locked(mesa, st);
+	} while (ret && mesa->reset_status_reads < MESA_A9_RESET_STATUS_READS);
+	if (ret) {
+		reason = ret == -EPROTO ? MESA_A9_REC_BAD_STATUS :
+					  MESA_A9_REC_SESSION_STEP;
+		goto done;
+	}
+	mesa->reset_mask = st->flags11 & MESA_A9_STATUS_RESET_MASK;
+	if (!mesa_a9_status_reset_reason(st->flags11)) {
+		ret = -EIO;
+		reason = mesa->reset_mask == MESA_A9_STATUS_RESET_ESD ?
+			 MESA_A9_REC_RESET_ESD : MESA_A9_REC_RESET_STATUS;
+	}
+
+done:
+	mesa_a9_cmd_close_locked(mesa, ret);
+	mesa->reset_result = ret;
+	mesa->reset_fail_reason = reason;
+	if (ret)
+		dev_warn(mesa->dev,
+			 "reset: failed %d reason=%s irq_start=%d irq_complete=%d irq_after_3v0_ms=%u status_reads=%u mask=%#x\n",
+			 ret, mesa_a9_rec_name(reason), mesa->reset_irq_start,
+			 mesa->reset_irq_complete, mesa->reset_irq_ms,
+			 mesa->reset_status_reads, mesa->reset_mask);
+	else
+		dev_info(mesa->dev,
+			 "reset: complete irq_start=%d irq_complete=%d irqs=%u irq_after_3v0_ms=%u status_reads=%u mask=%#x\n",
+			 mesa->reset_irq_start, mesa->reset_irq_complete,
+			 mesa->reset_irqs, mesa->reset_irq_ms,
+			 mesa->reset_status_reads, mesa->reset_mask);
+	return ret;
+}
+
+/*
+ * Apple completes patch setup asynchronously and reads sensor status from
+ * the IRQ path.  Until that edge, Mesa may return an all-zero frame.  Poll a
+ * malformed reply as "not ready" for the same bounded interval already used
+ * by the patch state machine; a bus error remains terminal.  This helper is
+ * deliberately patch-only so other status callers retain their stricter
+ * three-read contract.
+ */
+static int mesa_a9_patch_status_locked(struct mesa_a9 *mesa,
+				       struct mesa_a9_status *status)
+{
+	u8 rx[MESA_A9_STATUS_XFER_LEN] = { 0 };
+	int ret;
+
+	/* Seen on the S8000 sensor only; the others keep the strict read. */
+	if (mesa->variant->catacomb != MESA_CATACOMB_S8000)
+		return mesa_a9_status_once_locked(mesa, status);
+	ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx, rx, sizeof(rx));
+	if (ret)
+		return ret;
+	return mesa_status_parse(rx, sizeof(rx), status,
+				 mesa->variant->status_mask);
+}
+/* An invalid frame during the patch load means "not ready" on S8000 only. */
+static bool mesa_a9_patch_not_ready(const struct mesa_a9 *mesa, int ret)
+{
+	return ret == -EPROTO &&
+	       mesa->variant->catacomb == MESA_CATACOMB_S8000;
+}
+
 static void mesa_a9_patch_clear_locked(struct mesa_a9 *mesa)
 {
 	if (mesa->patch_buf) {
@@ -1255,9 +2078,20 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	mesa->patch_attempted = true;
 	mesa->patch_result = -EINPROGRESS;
 
-	ret = mesa_a9_status_once_locked(mesa, &st);
-	if (ret)
+	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
+				 MESA_A9_POLL_INTERVAL_MS);
+	for (polls = 0; polls < max_polls; polls++) {
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && !mesa_a9_patch_not_ready(mesa, ret))
+			goto done;
+		if (!ret)
+			break;
+		msleep(MESA_A9_POLL_INTERVAL_MS);
+	}
+	if (polls == max_polls) {
+		ret = -ETIMEDOUT;
 		goto done;
+	}
 	if (!mesa_id_matches(mesa, &st)) {
 		ret = -ENODEV;
 		goto done;
@@ -1272,10 +2106,10 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
 	for (polls = 0; polls < max_polls; polls++) {
-		ret = mesa_a9_status_once_locked(mesa, &st);
-		if (ret)
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && !mesa_a9_patch_not_ready(mesa, ret))
 			goto done;
-		if (st.state == 0)
+		if (!ret && st.state == 0)
 			break;
 		msleep(MESA_A9_POLL_INTERVAL_MS);
 	}
@@ -1293,11 +2127,11 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	max_polls = DIV_ROUND_UP(MESA_A9_PATCH_POLL_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
 	for (polls = 0; polls < max_polls; polls++) {
-		ret = mesa_a9_status_once_locked(mesa, &st);
-		if (ret)
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && !mesa_a9_patch_not_ready(mesa, ret))
 			goto done;
 		/* AppleMesa case 0x19 gates completion only on status 0x29. */
-		if (st.raw[MESA_A9_STATUS_ST_STATUS] ==
+		if (!ret && st.raw[MESA_A9_STATUS_ST_STATUS] ==
 					MESA_A9_PATCH_DONE_STATUS) {
 			WRITE_ONCE(mesa->patch_loaded, true);
 			mesa->patch_version = st.raw[15] |
@@ -1315,6 +2149,129 @@ done:
 	mesa->last_status_valid = st.raw[0] == MESA_A9_STATUS_HDR0;
 	mesa->patch_result = ret;
 	mesa_a9_patch_clear_locked(mesa);
+	return ret;
+}
+
+/*
+ * AppleMesa's patch load, as one IRQ-driven handshake, for a restartable
+ * sensor.  SetupPatchEnable
+ * (80 60 00 07 00 00 00) goes out at once, with no status read before it.
+ * Its IRQ is followed by one strict status read, whose state byte must be
+ * zero.  The raw patch then goes out in one transfer, and its IRQ is
+ * followed by one strict status read, whose status byte must be 0x29
+ * (AppleMesa case 0x19).  Any other answer fails at once; nothing is polled
+ * into a timeout.  Each failure names the recovery reason it maps to.  The
+ * patch is wiped whatever the outcome.
+ */
+static int mesa_a9_apply_patch_irq_locked(struct mesa_a9 *mesa)
+{
+	enum mesa_a9_rec_reason reason = MESA_A9_REC_NONE;
+	struct mesa_a9_status st = { };
+	int ret;
+
+	/* A refusal below names no recovery reason of an earlier attempt. */
+	mesa->patch_fail_reason = MESA_A9_REC_NONE;
+	if (!mesa->powered)
+		return -ENODEV;
+	if (!mesa->patch_buf || !mesa->patch_len || mesa->patch_half >= 0)
+		return -EINVAL;
+	if (mesa->cmd_phase != MESA_A9_CMD_IDLE &&
+	    mesa->cmd_phase != MESA_A9_CMD_DONE &&
+	    mesa->cmd_phase != MESA_A9_CMD_FAILED)
+		return -EBUSY;
+	/* Completion is the sensor IRQ; without one the handshake cannot run. */
+	if (!mesa->irq_requested || !mesa->irq_enabled) {
+		ret = -ENXIO;
+		goto done;
+	}
+
+	mesa->patch_attempted = true;
+	mesa->patch_result = -EINPROGRESS;
+	mesa->patch_fail_reason = MESA_A9_REC_NONE;
+	mesa->patch_setup_irqs = 0;
+	mesa->patch_upload_irqs = 0;
+	mesa->patch_setup_irq_start = 0;
+	mesa->patch_setup_irq_complete = 0;
+	mesa->patch_upload_irq_start = 0;
+	mesa->patch_upload_irq_complete = 0;
+
+	ret = mesa_a9_cmd_send_locked(mesa, MESA_A9_CMD_SETUP_WAIT,
+				      mesa_a9_patch_setup_tx,
+				      sizeof(mesa_a9_patch_setup_tx));
+	if (ret) {
+		reason = MESA_A9_REC_SESSION_STEP;
+		goto done;
+	}
+	ret = mesa_a9_cmd_wait_locked(mesa, MESA_A9_CMD_SETUP_WAIT);
+	mesa->patch_setup_irqs = mesa_a9_cmd_irqs(mesa);
+	mesa_a9_cmd_generations(mesa, &mesa->patch_setup_irq_start,
+				&mesa->patch_setup_irq_complete, NULL);
+	if (ret) {
+		if (ret == -ETIMEDOUT)
+			reason = MESA_A9_REC_SETUP_TIMEOUT;
+		goto done;
+	}
+	WRITE_ONCE(mesa->cmd_phase, MESA_A9_CMD_SETUP_STATUS);
+	ret = mesa_a9_status_strict_locked(mesa, &st);
+	if (ret) {
+		reason = ret == -EPROTO ? MESA_A9_REC_BAD_STATUS :
+					  MESA_A9_REC_SESSION_STEP;
+		goto done;
+	}
+	if (st.state != 0) {
+		ret = -EIO;
+		reason = MESA_A9_REC_BAD_STATUS;
+		goto done;
+	}
+
+	/* The SEP-provided blob is the exact raw transfer used by AppleMesa. */
+	ret = mesa_a9_cmd_send_locked(mesa, MESA_A9_CMD_UPLOAD_WAIT,
+				      mesa->patch_buf, mesa->patch_len);
+	if (ret) {
+		reason = MESA_A9_REC_SESSION_STEP;
+		goto done;
+	}
+	ret = mesa_a9_cmd_wait_locked(mesa, MESA_A9_CMD_UPLOAD_WAIT);
+	mesa->patch_upload_irqs = mesa_a9_cmd_irqs(mesa);
+	mesa_a9_cmd_generations(mesa, &mesa->patch_upload_irq_start,
+				&mesa->patch_upload_irq_complete, NULL);
+	if (ret) {
+		if (ret == -ETIMEDOUT)
+			reason = MESA_A9_REC_UPLOAD_TIMEOUT;
+		goto done;
+	}
+	WRITE_ONCE(mesa->cmd_phase, MESA_A9_CMD_UPLOAD_STATUS);
+	ret = mesa_a9_status_strict_locked(mesa, &st);
+	if (ret) {
+		reason = ret == -EPROTO ? MESA_A9_REC_BAD_STATUS :
+					  MESA_A9_REC_SESSION_STEP;
+		goto done;
+	}
+	if (st.status != MESA_A9_PATCH_DONE_STATUS) {
+		ret = -EIO;
+		reason = MESA_A9_REC_PATCH_STATUS;
+		goto done;
+	}
+	WRITE_ONCE(mesa->patch_loaded, true);
+	mesa->patch_version = st.raw[15] | ((st.flags9 & BIT(1)) ? BIT(8) : 0);
+
+done:
+	mesa_a9_cmd_close_locked(mesa, ret);
+	mesa->patch_fail_reason = reason;
+	if (ret)
+		dev_warn(mesa->dev,
+			 "patch: failed %d reason=%s state=%#x status=%#x setup_irqs=%u upload_irqs=%u setup_irq=%d/%d upload_irq=%d/%d\n",
+			 ret, mesa_a9_rec_name(reason), mesa->cmd_last_state,
+			 mesa->cmd_last_status, mesa->patch_setup_irqs,
+			 mesa->patch_upload_irqs, mesa->patch_setup_irq_start,
+			 mesa->patch_setup_irq_complete,
+			 mesa->patch_upload_irq_start,
+			 mesa->patch_upload_irq_complete);
+	mesa->last_status = st;
+	mesa->last_status_valid = st.raw[0] == MESA_A9_STATUS_HDR0;
+	mesa->patch_result = ret;
+	mesa_a9_patch_clear_locked(mesa);
+	memzero_explicit(&st, sizeof(st));
 	return ret;
 }
 
@@ -1373,7 +2330,8 @@ static int mesa_a9_calibration_load_locked(struct mesa_a9 *mesa,
 
 	r->failed_cmd = 0x5b;
 	if (!mesa_a9_flow_step_allowed(&mesa->flow, MESA_A9_STEP_CAL_LOAD) ||
-	    !mesa->powered || mesa->calibration_attempted) {
+	    !mesa->powered || mesa->calibration_attempted ||
+	    mesa->calibration_accepted) {
 		ret = -EPERM;
 		goto done;
 	}
@@ -1403,6 +2361,9 @@ static int mesa_a9_calibration_load_locked(struct mesa_a9 *mesa,
 				&out_len, &r->sep_status);
 	if (!ret && out_len)
 		ret = -EPROTO;
+	/* Once accepted, the calibration lives in the SEP: never sent again. */
+	if (!ret)
+		mesa->calibration_accepted = true;
 done:
 	if (request) {
 		memzero_explicit(request, request_len);
@@ -1809,9 +2770,27 @@ static int mesa_a9_session_status_locked(struct mesa_a9 *mesa,
 {
 	int ret;
 
-	ret = mesa_a9_status_once_locked(mesa, st);
-	if (ret)
-		return ret;
+	if (mesa->variant->restartable) {
+		/* The accepted reset-completion status, read once or twice. */
+		ret = mesa_a9_reset_status_locked(mesa, st);
+		if (ret)
+			return ret;
+		/*
+		 * AppleMesaSEPDriver::handleSensorStatus returns without
+		 * updating the AP session or sending 0x19 when raw byte 8 is
+		 * 0x00, 0x29 or 0x3d.  They are physical reset states, not a
+		 * valid reset-completion callback.
+		 */
+		if (st->raw[8] == 0x00 || st->raw[8] == 0x29 ||
+		    st->raw[8] == 0x3d) {
+			r->sensor_reset = true;
+			return -EPROTO;
+		}
+	} else {
+		ret = mesa_a9_status_once_locked(mesa, st);
+		if (ret)
+			return ret;
+	}
 	if (!mesa_id_matches(mesa, st))
 		return -ENODEV;
 	mesa->session_status_samples++;
@@ -2038,6 +3017,8 @@ static int mesa_a9_patch_fetch_locked(struct mesa_a9 *mesa,
 	return 0;
 }
 
+static int mesa_a9_reset_status_callback_locked(struct mesa_a9 *mesa);
+
 /* Run exactly one flow step; every payload stays inside these helpers. */
 static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
 					enum mesa_a9_step step,
@@ -2054,10 +3035,19 @@ static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
 		mesa->flow.sanddollar = mesa->variant->sanddollar;
 		mesa->flow.pair_failcode = mesa->variant->pair_failcode;
 		/* With apple,aop-mesa the owner sends the AOP's reset notices. */
+		mesa->flow.restartable = mesa->variant->restartable;
 		/* resetSensorAndLoadPatch: reset type 2 is a full rail cycle. */
+		if (mesa->variant->restartable)
+			return mesa_a9_reset_locked(mesa);	/* IRQ-completed */
 		return mesa_a9_session_power_cycle_locked(mesa);
 	case MESA_A9_STEP_STATUS:
 		return mesa_a9_session_status_locked(mesa, st, r);
+	case MESA_A9_STEP_TEARDOWN:
+		r->failed_cmd = MESA_A9_SBIO_TEARDOWN_RESET;
+		ret = mesa_a9_reset_status_callback_locked(mesa);
+		if (!ret)
+			r->failed_cmd = 0;
+		return ret;
 	case MESA_A9_STEP_REPORT:
 		return mesa_a9_session_report_locked(mesa, st, r);
 	case MESA_A9_STEP_PAIR:
@@ -2091,6 +3081,8 @@ static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
 		return mesa_a9_patch_fetch_locked(mesa, r);
 	case MESA_A9_STEP_PATCH_LOAD:
 		r->failed_cmd = 0x06;
+		if (mesa->variant->restartable)
+			return mesa_a9_apply_patch_irq_locked(mesa);
 		return mesa_a9_apply_patch_locked(mesa);
 	case MESA_A9_STEP_PARAMS:
 		ret = mesa_a9_apply_sensor_params_locked(mesa, r);
@@ -2137,6 +3129,593 @@ static int mesa_bio_check_ready(struct mesa_a9 *mesa)
 		return -ENODEV;
 
 	return apple_sep_a9_sbio_check_notifications(MESA_A9_NOTIFY_TAGS);
+}
+
+/*
+ * SBIO 0x19 closes the AP session that an earlier run opened.  Apple sends
+ * it from the valid reset-completion status callback before the next
+ * prepareSession.  Linux does not model Apple's active-provider predicate
+ * for selecting 0x1a, so 0x19 is the only parity-safe command here.  It
+ * takes no input and must return no output and SEP status zero; any failure
+ * leaves the session marked open.
+ */
+static int mesa_a9_session_teardown_locked(struct mesa_a9 *mesa)
+{
+	size_t out_len = 0;
+	u32 status = 0;
+	int ret;
+
+	mesa->session_teardown_attempted = true;
+	mesa->session_teardown_complete = false;
+	mesa->session_teardown_cmd = MESA_A9_SBIO_TEARDOWN_RESET;
+	ret = mesa_a9_sbio_xfer(MESA_A9_SBIO_TEARDOWN_RESET, NULL, 0,
+				NULL, 0, &out_len, &status);
+	mesa->session_teardown_sep_status = status;
+	if (!ret && status)
+		ret = -EIO;
+	if (!ret && out_len)
+		ret = -EPROTO;
+	if (!ret) {
+		mesa->session_teardown_complete = true;
+		mesa->sep_session_active = false;
+	}
+	dev_info(mesa->dev, "teardown %#x: ret=%d sep_status=%#x\n",
+		 MESA_A9_SBIO_TEARDOWN_RESET, ret, status);
+	return ret;
+}
+
+/*
+ * Apple calls this after reset produced one valid physical status and before
+ * prepareSession asks the sensor for its serial.  Tear down an old session
+ * exactly once, then mark the new AP session open before GetSerialNum/0x17:
+ * a failure anywhere in prepareSession must be torn down on the next reset.
+ */
+static int mesa_a9_reset_status_callback_locked(struct mesa_a9 *mesa)
+{
+	int ret = 0;
+
+	if (mesa->sep_session_active)
+		ret = mesa_a9_session_teardown_locked(mesa);
+	if (!ret)
+		mesa->sep_session_active = true;
+	return ret;
+}
+
+/*
+ * Start a run from clean AP-local state: no session, no patch, no open
+ * command.  @cold also restarts the record of the calibration the run will
+ * send.  The accepted calibration, the catacomb and the identities live in
+ * the SEP and are not touched.
+ */
+static void mesa_a9_run_reset_locked(struct mesa_a9 *mesa, bool cold)
+{
+	unsigned long flags;
+
+	WRITE_ONCE(mesa->session_ready, false);
+	WRITE_ONCE(mesa->patch_loaded, false);
+	mesa->patch_version = 0;
+	mesa_a9_patch_clear_locked(mesa);
+	mesa->patch_attempted = false;
+	mesa->patch_result = -ENODATA;
+	mesa->patch_fail_reason = MESA_A9_REC_NONE;
+	mesa->patch_setup_irqs = 0;
+	mesa->patch_upload_irqs = 0;
+	mesa->patch_setup_irq_start = 0;
+	mesa->patch_setup_irq_complete = 0;
+	mesa->patch_upload_irq_start = 0;
+	mesa->patch_upload_irq_complete = 0;
+	mesa->reset_irq_ready = false;
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	mesa->cmd_waiting = false;
+	mesa->cmd_phase = MESA_A9_CMD_IDLE;
+	mesa->cmd_irq_start = atomic_read(&mesa->irq_count);
+	mesa->cmd_irq_complete = 0;
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+	mesa->cmd_last_ret = -ENODATA;
+	mesa->cmd_last_state = 0;
+	mesa->cmd_last_status = 0;
+	mesa->capture_attempted = false;
+	mesa->calibration_attempted = false;
+	mesa->session_teardown_attempted = false;
+	mesa->session_teardown_complete = false;
+	mesa->session_teardown_cmd = 0;
+	mesa->session_teardown_sep_status = 0;
+
+	mesa->session_attempted = true;
+	mesa->session_exchange_complete = false;
+	mesa->session_counter_complete = false;
+	mesa->session_pairing_skipped = false;
+	mesa->session_params_complete = false;
+	mesa->session_commit_complete = false;
+	mesa->session_fallback_attempted = false;
+	mesa->session_fallback_complete = false;
+	mesa->session_result = -EINPROGRESS;
+	mesa->session_failed_cmd = 0;
+	mesa->session_sep_status = 0;
+	mesa->session_initial_sep_status = 0;
+	mesa->session_exchange_type = 0;
+	mesa->session_prepare_failcode = 4;
+	mesa->session_sensor_crc_ok = 0;
+	mesa->session_status_reports = 0;
+	mesa->session_status_samples = 0;
+	mesa->session_sensor_power_cycles = 0;
+	mesa->session_patch_len = 0;
+	mesa->session_command_mode = 0;
+	mesa->session_sensor_type = 0;
+	mesa->session_commit_value = 0;
+	if (!cold)
+		return;
+	mesa->calibration_applied = false;
+	mesa->calibration_sep_status = 0;
+	mesa->calibration_info_len = 0;
+	mesa->calibration_device_serial_sent = false;
+	mesa->calibration_device_serial_skipped = false;
+	mesa->calibration_gate_met = false;
+	mesa->calibration_params_complete = false;
+}
+
+/*
+ * May an automatic recovery fix what stopped this run?  A transport or
+ * protocol failure on the sensor side, a malformed status, a missing IRQ
+ * edge and the SEP's own reload request (0x12d) may.  An SEP verdict, an
+ * unsupported sensor, a calibration the SEP refuses (0x12e, 0x12f), a gate,
+ * a missing IRQ line and a cancelled run do not change with a rail cycle:
+ * those return NONE and are not retried.  Neither is a stop inside
+ * setCalibrationData: transport or protocol corruption there is terminal
+ * (Apple ignores only an SEP status from 0x48), and a retry could not send
+ * those steps again.
+ */
+static enum mesa_a9_rec_reason mesa_a9_flow_retry_reason(
+		const struct mesa_a9 *mesa)
+{
+	const struct mesa_a9_flow *flow = &mesa->flow;
+
+	if (flow->sensor_reset)
+		return MESA_A9_REC_SENSOR_RESET;
+	if (flow->stop_step >= MESA_A9_STEP_CAL_LOAD &&
+	    flow->stop_step <= MESA_A9_STEP_CAL_SERIAL)
+		return MESA_A9_REC_NONE;
+	switch (flow->stop_reason) {
+	case MESA_A9_STOP_RELOAD:
+		return MESA_A9_REC_SEP_RELOAD;
+	case MESA_A9_STOP_TRANSPORT:
+	case MESA_A9_STOP_PROTOCOL:
+		break;
+	default:
+		return MESA_A9_REC_NONE;
+	}
+	if (flow->stop_ret == -ECANCELED || flow->stop_ret == -ENXIO)
+		return MESA_A9_REC_NONE;
+	if (flow->stop_step == MESA_A9_STEP_PATCH_LOAD &&
+	    mesa->patch_fail_reason != MESA_A9_REC_NONE)
+		return mesa->patch_fail_reason;
+	/* The reset command: its watchdog, status reads and reset reason. */
+	if ((flow->stop_step == MESA_A9_STEP_RESET ||
+	     flow->stop_step == MESA_A9_STEP_STATUS) &&
+	    mesa->reset_fail_reason != MESA_A9_REC_NONE)
+		return mesa->reset_fail_reason;
+	if (flow->stop_step == MESA_A9_STEP_STATUS && flow->stop_ret == -EPROTO)
+		return MESA_A9_REC_BAD_STATUS;
+	return MESA_A9_REC_SESSION_STEP;
+}
+
+/*
+ * One bring-up under mesa->lock: Apple's resetSensor and, while the SEP
+ * holds no completed calibration, setCalibrationData. A prior AP session is
+ * closed by the validated reset-status callback, before prepareSession. The
+ * flow core decides every transition; this loop only executes and records,
+ * and gives up between steps on a disarm, remove or shutdown.
+ *
+ * Without a completed calibration this is the cold flow, which needs the
+ * staged same-unit blob and fails closed without it.  With one it is the
+ * runtime flow, which never sends 0x5b, 0x63 or 0x48.  A stop powers the
+ * sensor down and wipes the patch; the staged calibration is kept only for
+ * a retry that still has to send it.  @retry says whether an automatic
+ * recovery may fix the failure.
+ *
+ * Keep the complete transaction in kernel memory.  Neither the status-derived
+ * session material, the calibration nor the proprietary patch blob is
+ * exported or logged.
+ */
+static int mesa_a9_bringup_locked(struct mesa_a9 *mesa,
+				  enum mesa_a9_rec_reason *retry)
+{
+	struct mesa_a9_status st = { };
+	struct mesa_a9_flow_result r = { };
+	const bool runtime = mesa->calibration_applied;
+	enum mesa_a9_step step, ran;
+	int ret;
+
+	*retry = MESA_A9_REC_NONE;
+	if (!runtime && (!mesa->calibration_buf || !mesa->calibration_len))
+		return -ENOKEY;
+
+	mesa_a9_run_reset_locked(mesa, !runtime);
+	for (step = runtime ? mesa_a9_flow_begin_runtime(&mesa->flow) :
+			      mesa_a9_flow_begin(&mesa->flow);
+	     step != MESA_A9_STEP_DONE && step != MESA_A9_STEP_STOP;
+	     step = mesa_a9_flow_next(&mesa->flow, &r)) {
+		memset(&r, 0, sizeof(r));
+		if (mesa_a9_run_aborted(mesa)) {
+			r.ret = -ECANCELED;
+			step = mesa_a9_flow_stop(&mesa->flow,
+						 MESA_A9_STOP_TRANSPORT, &r);
+			break;
+		}
+		ran = step;
+		r.ret = mesa_a9_flow_run_step_locked(mesa, step, &st, &r);
+		if (ran <= MESA_A9_STEP_OPSTATE) {
+			if (r.ret) {
+				mesa->session_result = r.ret;
+				mesa->session_failed_cmd = r.failed_cmd;
+				mesa->session_sep_status = r.sep_status;
+			} else if (ran == MESA_A9_STEP_OPSTATE) {
+				mesa->session_result = 0;
+			}
+		} else {
+			mesa->calibration_sep_status = r.sep_status;
+			if (r.ret)
+				mesa->calibration_result = r.ret;
+		}
+		if (ran == MESA_A9_STEP_PAIR &&
+		    mesa_a9_flow_recognized_failure(&r))
+			mesa->session_prepare_failcode = MESA_A9_FAILCODE_TYPE1;
+	}
+
+	if (!runtime) {
+		/* A rejected 0x48 is ignored by Apple: the calibration still counts. */
+		mesa->calibration_applied = mesa->flow.calibration_complete;
+		if (mesa->flow.calibration_complete)
+			mesa->calibration_result = 0;
+	}
+	WRITE_ONCE(mesa->session_ready, step == MESA_A9_STEP_DONE);
+	mesa->last_status = st;
+	mesa->last_status_valid = st.raw[0] == MESA_A9_STATUS_HDR0;
+	memzero_explicit(&st, sizeof(st));
+	memzero_explicit(&r, sizeof(r));
+
+	dev_info(mesa->dev,
+		 "flow %s: stop_step=%s reason=%s ret=%d cmd=%#x sep_status=%#x steps=%u\n",
+		 mesa_a9_step_name(step),
+		 mesa_a9_step_name(mesa->flow.stop_step),
+		 mesa_a9_stop_name(mesa->flow.stop_reason),
+		 mesa->flow.stop_ret, mesa->flow.stop_cmd,
+		 mesa->flow.stop_sep_status, mesa->flow.steps);
+	if (mesa->session_ready) {
+		/* Anything still staged was not needed: the SEP has it. */
+		mesa_a9_calibration_clear_locked(mesa);
+		WRITE_ONCE(mesa->bio.needs_recovery, false);
+		apple_sep_a9_bio_sensor_ready();
+		return 0;
+	}
+
+	*retry = mesa_a9_flow_retry_reason(mesa);
+	ret = mesa->flow.stop_ret ? mesa->flow.stop_ret : -ECANCELED;
+	/* Rails off, patch gone; the blob stays only for a retry that needs it. */
+	mesa_a9_patch_clear_locked(mesa);
+	mesa_a9_power_off_locked(mesa);
+	if (*retry == MESA_A9_REC_NONE || mesa->calibration_accepted)
+		mesa_a9_calibration_clear_locked(mesa);
+	return ret;
+}
+
+/*
+ * One recovery pass in Apple's order: the sensor is marked not ready and the
+ * userspace operation is cancelled and allowed to finish, not replayed. An
+ * automatic reset preserves an enrol engine for 0x19; an explicit restart
+ * may abort a previously preserved engine first. That happens outside
+ * mesa->lock, which the operation needs to finish. Then, under mesa->lock,
+ * reset/status conditionally tears down the old AP session and rebuilds the
+ * volatile session and patch.
+ */
+static int mesa_a9_recover(struct mesa_a9 *mesa, bool explicit,
+			   enum mesa_a9_rec_reason *retry)
+{
+	struct mesa_a9_bio *bio = &mesa->bio;
+	size_t out_len;
+	u32 status;
+	int ret = 0;
+
+	*retry = MESA_A9_REC_NONE;
+	WRITE_ONCE(mesa->session_ready, false);
+	mutex_lock(&bio->lock);
+	WRITE_ONCE(bio->needs_recovery, true);
+	if (bio->active) {
+		/* Automatic 0x19 recovery preserves Apple's live enrol engine. */
+		if (!explicit && bio->enrol.state != SEP_BIO_STATE_IDLE)
+			WRITE_ONCE(bio->enrol_engine_preserved, true);
+		WRITE_ONCE(bio->cancel, true);
+	}
+	mutex_unlock(&bio->lock);
+	wake_up_all(&mesa->irq_wait);
+	flush_work(&bio->work);
+
+	spin_lock(&mesa->rec_lock);
+	mesa->rec_flushing = false;
+	spin_unlock(&mesa->rec_lock);
+
+	mutex_lock(&mesa->lock);
+	if (mesa_a9_run_aborted(mesa)) {
+		ret = -ECANCELED;
+	} else if (explicit && READ_ONCE(bio->enrol_engine_preserved)) {
+		/* A manual restart may end the engine before the reset callback. */
+		out_len = 0;
+		status = 0;
+		ret = mesa_a9_sbio_xfer(0x05, NULL, 0, NULL, 0,
+					&out_len, &status);
+		if (!ret && (status || out_len))
+			ret = status ? -EIO : -EPROTO;
+		if (!ret)
+			WRITE_ONCE(bio->enrol_engine_preserved, false);
+	}
+	if (!ret)
+		ret = mesa_a9_bringup_locked(mesa, retry);
+	mutex_unlock(&mesa->lock);
+	return ret;
+}
+
+/*
+ * The recovery work.  One pass at a time on an ordered queue; accepted
+ * starts are at least 1000 ms apart.  A failure that a rail cycle may fix is
+ * queued again while armed, without a fixed attempt cap; a disarm, remove and
+ * shutdown clear rec_enabled first and then cancel this synchronously.
+ */
+static void mesa_a9_recovery_work(struct work_struct *work)
+{
+	struct mesa_a9 *mesa = container_of(to_delayed_work(work),
+					    struct mesa_a9, rec_work);
+	enum mesa_a9_rec_reason reason, retry;
+	u64 generation;
+	bool explicit;
+	int ret;
+
+	spin_lock(&mesa->rec_lock);
+	if (mesa->rec_paused) {
+		/* The request stays for mesa_a9_pm_resume(). */
+		spin_unlock(&mesa->rec_lock);
+		return;
+	}
+	if (!mesa->rec_pending || !mesa->rec_enabled) {
+		mesa->rec_pending = false;
+		mesa->rec_explicit_pending = false;
+		spin_unlock(&mesa->rec_lock);
+		wake_up_all(&mesa->rec_wait);
+		return;
+	}
+	if (mesa_a9_rec_delay_locked(mesa)) {
+		mesa_a9_rec_queue_locked(mesa);
+		spin_unlock(&mesa->rec_lock);
+		return;
+	}
+	reason = mesa->rec_reason;
+	explicit = mesa->rec_explicit_pending;
+	mesa->rec_reason = MESA_A9_REC_NONE;
+	mesa->rec_pending = false;
+	mesa->rec_explicit_pending = false;
+	mesa->rec_running = true;
+	mesa->rec_flushing = true;
+	mesa->rec_pause_cut = false;
+	generation = ++mesa->rec_generation;
+	mesa->rec_last_start = jiffies;
+	mesa->rec_attempts++;
+	spin_unlock(&mesa->rec_lock);
+	mesa_a9_state_changed(mesa);
+
+	dev_info_ratelimited(mesa->dev, "recovery %llu: reason=%s explicit=%u\n",
+			     (unsigned long long)generation,
+			     mesa_a9_rec_name(reason), explicit);
+	ret = mesa_a9_recover(mesa, explicit, &retry);
+	dev_info_ratelimited(mesa->dev, "recovery %llu: ret=%d retry=%s\n",
+			     (unsigned long long)generation, ret,
+			     mesa_a9_rec_name(retry));
+
+	spin_lock(&mesa->rec_lock);
+	mesa->rec_running = false;
+	mesa->rec_flushing = false;
+	mesa->rec_last_reason = reason;
+	mesa->rec_last_ret = ret;
+	mesa->rec_done_generation = generation;
+	if (explicit) {
+		mesa->rec_explicit_done = generation;
+		mesa->rec_explicit_ret = ret;
+	}
+	if (ret)
+		mesa->rec_failures++;
+	else
+		mesa->rec_successes++;
+	if (mesa->rec_pause_cut && ret) {
+		/*
+		 * A system sleep stopped this pass and left the sensor cold.
+		 * Ask for it again, also if the sleep was refused meanwhile.
+		 */
+		if (!mesa->rec_pending) {
+			mesa->rec_reason = retry != MESA_A9_REC_NONE ? retry :
+									reason;
+			mesa->rec_pending = true;
+		}
+	} else if (mesa->rec_paused) {
+		/* What was asked for during the pass waits for the resume. */
+	} else if (!mesa->rec_enabled) {
+		mesa->rec_pending = false;
+		mesa->rec_explicit_pending = false;
+	} else if (ret && retry != MESA_A9_REC_NONE && !mesa->rec_pending &&
+		   mesa->rec_auto) {
+		mesa->rec_reason = retry;
+		mesa->rec_pending = true;
+	}
+	mesa->rec_pause_cut = false;
+	if (mesa->rec_pending)
+		mesa_a9_rec_queue_locked(mesa);
+	spin_unlock(&mesa->rec_lock);
+	wake_up_all(&mesa->rec_wait);
+	mesa_a9_state_changed(mesa);
+}
+
+/*
+ * a disarm, remove and shutdown: disable recovery, refuse a new operation,
+ * cancel the running one and wait for it, then cancel the recovery work
+ * synchronously.  No driver lock may be held: both workers take
+ * mesa->lock.
+ */
+static void mesa_a9_quiesce(struct mesa_a9 *mesa, bool stopping)
+{
+	struct mesa_a9_bio *bio = &mesa->bio;
+
+	mesa_a9_rec_disable(mesa, stopping);
+	WRITE_ONCE(mesa->session_ready, false);
+	mutex_lock(&bio->lock);
+	if (bio->active)
+		WRITE_ONCE(bio->cancel, true);
+	mutex_unlock(&bio->lock);
+	wake_up_all(&mesa->irq_wait);
+	flush_work(&bio->work);
+	cancel_delayed_work_sync(&mesa->rec_work);
+}
+
+static bool mesa_a9_rec_running(struct mesa_a9 *mesa)
+{
+	bool running;
+
+	spin_lock(&mesa->rec_lock);
+	running = mesa->rec_running;
+	spin_unlock(&mesa->rec_lock);
+	return running;
+}
+
+/*
+ * The resume half, and the undo of a refused sleep: the IRQ comes back if the
+ * sensor still has its rails, recovery is enabled again unless the sensor was
+ * disarmed meanwhile, and a request that was kept is queued.  Returns whether
+ * a pass was queued.
+ */
+static bool mesa_a9_pm_resume(struct mesa_a9 *mesa)
+{
+	bool queued = false;
+
+	mutex_lock(&mesa->lock);
+	if (mesa->pm_irq_off) {
+		mesa->pm_irq_off = false;
+		if (mesa->powered)
+			mesa_a9_irq_enable_locked(mesa);
+	}
+	mutex_unlock(&mesa->lock);
+
+	spin_lock(&mesa->rec_lock);
+	if (mesa->rec_paused) {
+		mesa->rec_paused = false;
+		WRITE_ONCE(mesa->rec_enabled,
+			   mesa->rec_was_enabled && !mesa->stopping);
+		if (!mesa->rec_enabled) {
+			mesa->rec_pending = false;
+			mesa->rec_explicit_pending = false;
+		} else if (mesa->rec_pending) {
+			mesa_a9_rec_queue_locked(mesa);
+			queued = true;
+		}
+	}
+	spin_unlock(&mesa->rec_lock);
+	wake_up_all(&mesa->rec_wait);
+	return queued;
+}
+
+/*
+ * Before a system sleep, and before the freezer: no recovery pass, no sensor
+ * command and no sensor interrupt may run into the suspend of the SPI
+ * controller, the SEP mailbox or the disk.  Both workers are not freezable.
+ *
+ * Recovery is paused like a disarm pauses it, so a running pass gives up at its
+ * next check and leaves the sensor cold, but the request that waits is kept
+ * and a pass that was cut short is asked for again at the resume.  A match or
+ * an enrolment that runs is not cancelled: the sleep is refused.
+ */
+static int mesa_a9_pm_prepare(struct mesa_a9 *mesa)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(MESA_A9_PM_WAIT_MS);
+	const char *why;
+
+	/* As mesa_bio_lock_idle(): never wait behind a finger wait. */
+	if (READ_ONCE(mesa->bio.active)) {
+		dev_warn(mesa->dev, "sleep refused: sensor operation running\n");
+		return -EBUSY;
+	}
+
+	spin_lock(&mesa->rec_lock);
+	if (mesa->stopping) {
+		spin_unlock(&mesa->rec_lock);
+		return 0;
+	}
+	mesa->rec_was_enabled = mesa->rec_enabled;
+	mesa->rec_paused = true;
+	WRITE_ONCE(mesa->rec_enabled, false);
+	if (mesa->rec_running)
+		mesa->rec_pause_cut = true;
+	spin_unlock(&mesa->rec_lock);
+	/* A command wait of the running pass gives up; a restart writer waits on. */
+	wake_up_all(&mesa->irq_wait);
+
+	why = "recovery pass running";
+	if (!wait_event_timeout(mesa->rec_wait, !mesa_a9_rec_running(mesa),
+				msecs_to_jiffies(MESA_A9_PM_WAIT_MS)))
+		goto refuse;
+	/* Not running, so this only takes a queued pass off its timer. */
+	cancel_delayed_work_sync(&mesa->rec_work);
+
+	why = "sensor busy";
+	while (!mutex_trylock(&mesa->lock)) {
+		if (!time_before(jiffies, deadline))
+			goto refuse;
+		msleep(20);
+	}
+	if (READ_ONCE(mesa->bio.active)) {
+		mutex_unlock(&mesa->lock);
+		why = "sensor operation running";
+		goto refuse;
+	}
+	mesa->pm_irq_off = mesa->irq_enabled;
+	mesa_a9_irq_disable_locked(mesa);
+	mutex_unlock(&mesa->lock);
+	return 0;
+
+refuse:
+	mesa_a9_pm_resume(mesa);
+	dev_warn(mesa->dev, "sleep refused: %s\n", why);
+	return -EBUSY;
+}
+
+/* A notifier that refuses gets no PM_POST_SUSPEND: the refusal undoes itself. */
+static int mesa_a9_pm_notify(struct notifier_block *nb, unsigned long action,
+			     void *data)
+{
+	struct mesa_a9 *mesa = container_of(nb, struct mesa_a9, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		return notifier_from_errno(mesa_a9_pm_prepare(mesa));
+	case PM_POST_SUSPEND:
+		dev_info(mesa->dev, "resumed, recovery queued=%d\n",
+			 mesa_a9_pm_resume(mesa));
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
+/* After mesa_a9_quiesce(), with mesa->lock held: leave the sensor cold. */
+static void mesa_a9_disarm_locked(struct mesa_a9 *mesa)
+{
+	unsigned long flags;
+
+	mesa_a9_irq_disable_locked(mesa);
+	mesa_a9_power_off_locked(mesa);
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	mesa->cmd_waiting = false;
+	mesa->cmd_phase = MESA_A9_CMD_IDLE;
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+	WRITE_ONCE(mesa->session_ready, false);
+	mesa_a9_patch_clear_locked(mesa);
+	mesa_a9_calibration_clear_locked(mesa);
+	mesa->armed = false;
+	mesa_a9_state_changed(mesa);
 }
 
 /*
@@ -2622,7 +4201,7 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 	unsigned int max_polls, polls, poll_ms, logged = 0;
 	unsigned int seen_state = ~0U, seen_status = ~0U, seen_flags9 = ~0U;
 	unsigned int seen_flags11 = ~0U, seen_context = ~0U;
-	bool started = false;
+	bool started = false, fault = false, sensor_reset = false;
 	int pause_ret, relay_ret = 0, ret;
 	int irqs;
 	unsigned int rearms = 0;
@@ -2662,8 +4241,10 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 
 	ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
 				 sizeof(mesa_a9_capture_start_tx));
-	if (ret)
+	if (ret) {
+		fault = true;
 		goto done;
+	}
 	started = true;
 
 	poll_ms = clamp(capture_poll_ms, 1U, 2000U);
@@ -2679,14 +4260,31 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 		need_lift = time_before(jiffies, lift_deadline);
 	}
 	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
-		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
+		/* A disarm, remove and shutdown end a finger wait too. */
+		if ((mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) ||
+		    mesa_a9_run_aborted(mesa)) {
 			ret = -ECANCELED;
 			goto pause;
 		}
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		mesa->capture_polls++;
-		if (ret)
+		if (ret) {
+			fault = true;
 			goto pause;
+		}
+		/*
+		 * Apple treats state 0x09, and reset flag values 0x10/0x20/0x40
+		 * observed without a reset command, as a sensor self-reset.  A
+		 * capture never sends that command, so the volatile patch/session
+		 * must be rebuilt before another operation.
+		 */
+		if (mesa->variant->restartable &&
+		    (st.state == 0x09 || mesa_a9_status_reset_reason(st.flags11))) {
+			sensor_reset = true;
+			fault = true;
+			ret = -EIO;
+			goto pause;
+		}
 		/* Status bytes are not secret: log each change (bounded). */
 		if ((st.state != seen_state || st.status != seen_status ||
 		     st.flags9 != seen_flags9 || st.flags11 != seen_flags11 ||
@@ -2712,8 +4310,10 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 			rearms++;
 			ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
 						 sizeof(mesa_a9_capture_start_tx));
-			if (ret)
+			if (ret) {
+				fault = true;
 				goto pause;
+			}
 			if (!mesa->bio.capturing || rearms <= 32)
 				dev_info(&mesa->spi->dev, "capture: idle, re-armed (%u)\n", rearms);
 		}
@@ -2736,6 +4336,7 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 					mesa->variant->frame_len : mesa->variant->fallback_len;
 			else if (st.context != frame_len) {
 				ret = -EPROTO;
+				fault = true;
 				goto pause;
 			}
 			put_unaligned_le32(frame_len, read_cmd + 7);
@@ -2763,8 +4364,10 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 				if (!ret)
 					ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
 								 sizeof(mesa_a9_capture_start_tx));
-				if (ret)
+				if (ret) {
+					fault = true;
 					goto pause;
+				}
 				dev_info(&mesa->spi->dev, "capture: %s, frame dropped\n",
 					 stale ? "frame from before the operation" : "resting finger");
 				clear_since = 0;
@@ -2786,7 +4389,8 @@ wait:
 		irqs = atomic_read(&mesa->irq_count);
 		wait_event_timeout(mesa->irq_wait,
 				   atomic_read(&mesa->irq_count) != irqs ||
-				   (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)),
+				   (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) ||
+				   mesa_a9_run_aborted(mesa),
 				   msecs_to_jiffies(poll_ms));
 	}
 	if (!mesa->bio.capturing && polls == max_polls) {
@@ -2795,8 +4399,10 @@ wait:
 	}
 
 	ret = mesa_a9_spi_locked(mesa, read_cmd, NULL, sizeof(read_cmd));
-	if (ret)
+	if (ret) {
+		fault = true;
 		goto pause;
+	}
 
 	frame = kvzalloc(frame_len, GFP_KERNEL);
 	zeros = kvzalloc(frame_len, GFP_KERNEL);
@@ -2805,8 +4411,10 @@ wait:
 		goto pause;
 	}
 	ret = mesa_a9_spi_locked(mesa, zeros, frame, frame_len);
-	if (ret)
+	if (ret) {
+		fault = true;
 		goto pause;
+	}
 
 	if (frame_len == mesa->variant->frame_len && mesa->variant->subarray_len) {
 		size_t n = mesa->variant->subarray_len, off;
@@ -2897,6 +4505,8 @@ pause:
 	pause_ret = started ?
 		mesa_a9_spi_locked(mesa, mesa_a9_capture_pause_tx, NULL,
 				   sizeof(mesa_a9_capture_pause_tx)) : 0;
+	if (pause_ret)
+		fault = true;
 	if (!ret && pause_ret)
 		ret = pause_ret;
 done:
@@ -2910,6 +4520,25 @@ done:
 	mesa->last_status_valid = st.raw[0] == MESA_A9_STATUS_HDR0;
 	mesa->capture_result = ret;
 	memzero_explicit(&image_result, sizeof(image_result));
+	/*
+	 * On a restartable sensor a status or transfer failure is a sensor
+	 * fault and the SEP's 0x12d asks for a reload: both schedule a
+	 * recovery.  The operation itself fails here and is not replayed.
+	 */
+	if (!mesa->variant->restartable)
+		return ret;
+	if ((fault ||
+	     (relay_ret &&
+	      mesa->relay_sep_status == MESA_A9_SEP_RELOAD_REQUIRED)) &&
+	    mesa->bio.capturing &&
+	    mesa->bio.enrol.state != SEP_BIO_STATE_IDLE)
+		WRITE_ONCE(mesa->bio.enrol_engine_preserved, true);
+	if (sensor_reset)
+		mesa_a9_recovery_request(mesa, MESA_A9_REC_SENSOR_RESET);
+	else if (fault)
+		mesa_a9_recovery_request(mesa, MESA_A9_REC_CAPTURE);
+	else if (relay_ret && mesa->relay_sep_status == MESA_A9_SEP_RELOAD_REQUIRED)
+		mesa_a9_recovery_request(mesa, MESA_A9_REC_SEP_RELOAD);
 	return ret;
 }
 
@@ -2993,7 +4622,26 @@ static void mesa_a9_reset_enroll_report(struct mesa_a9 *mesa)
 	mesa->relay_sep_status = 0;
 }
 
-static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
+/*
+ * In shared mode the SEP holds the fingerprints of an installed iOS.  Enrolling,
+ * deleting or saving would seal them to keys iOS does not have, so each such
+ * path ends here, before anything is sent to sepOS.  Logged once per path.
+ * A delete and the save after it pass while the sep-bio file is in write-back
+ * mode: its holder writes the result into the files of iOS.  So does the one
+ * enrolment that the file may start there, with a token for iOS's passcode.
+ */
+#define mesa_a9_shared_refused(mesa, what)				\
+({									\
+	bool __shared = apple_sep_a9_xart_shared();			\
+									\
+	if (__shared)							\
+		dev_warn_once(&(mesa)->spi->dev,			\
+			      "shared mode: %s refused\n", what);	\
+	__shared;							\
+})
+
+static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches,
+				 const u8 *token)
 {
 	static const u8 no_catacomb[4] = { 0xff, 0xff, 0xff, 0xff };
 	u8 record[MESA_A9_MATCH_MODE_LEN] = { };
@@ -3002,6 +4650,9 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	unsigned int i, idle = 0;
 	int ret;
 
+	if (!(token && apple_sep_a9_bio_enrolling()) &&
+	    mesa_a9_shared_refused(mesa, "enrol"))
+		return -EPERM;
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
 		return ret;
@@ -3024,7 +4675,8 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	ret = mesa_a9_drain_notifications_locked(mesa, true);
 	if (ret)
 		goto out;
-	if (!mesa->enroll_no_catacomb_sent && !mesa->bio.global_loaded &&
+	/* Never beside the fingers of iOS: it would start an empty record */
+	if (!token && !mesa->enroll_no_catacomb_sent && !mesa->bio.global_loaded &&
 	    !mesa->bio.user_loaded && !mesa->bio.ids.count) {
 		ret = mesa_a9_sbio_xfer(0x2d, no_catacomb, sizeof(no_catacomb),
 					NULL, 0, &out_len, &status);
@@ -3037,10 +4689,16 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	}
 	put_unaligned_le32(MESA_A9_USER_ID, record + 4);
 	put_unaligned_le32(1, record + 8);	/* auth-token form, length 0 */
+	if (token) {
+		/* A keybag with a passcode wants the keystore's token for it */
+		put_unaligned_le32(SEP_BIO_A9_AUTH_TOKEN_LEN, record + 12);
+		memcpy(record + 16, token, SEP_BIO_A9_AUTH_TOKEN_LEN);
+	}
 	out_len = 0;
 	status = 0;
 	ret = mesa_a9_sbio_xfer(0x03, record, sizeof(record), NULL, 0,
 				&out_len, &status);
+	memzero_explicit(record, sizeof(record));
 	if (ret) {
 		mesa->enroll_failed_cmd = 0x03;
 		mesa->enroll_sep_status = status;
@@ -3079,14 +4737,18 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	/* Exhausting the debugfs touch budget is not a completed enrolment. */
 	if (!ret && !mesa->enroll_complete)
 		ret = -ENODATA;
-	if (ret && !mesa->enroll_complete) {
+	if (ret && !mesa->enroll_complete &&
+	    !READ_ONCE(mesa->bio.enrol_engine_preserved)) {
 		int abort_ret;
 
 		/* 0x05 leaves EnrollMode even when no frame was ready. */
 		abort_ret = mesa_a9_sbio_xfer(0x05, NULL, 0, NULL, 0, &out_len, &status);
 		if (abort_ret) {
-			WRITE_ONCE(mesa->bio.needs_recovery, true);
 			dev_warn(mesa->dev, "enrol abort failed: %d SEP %#x\n", abort_ret, status);
+			if (mesa->variant->restartable)
+				mesa_a9_recovery_request(mesa, MESA_A9_REC_CAPTURE);
+			else
+				WRITE_ONCE(mesa->bio.needs_recovery, true);
 		}
 	}
 out:
@@ -3098,7 +4760,7 @@ out:
 	return ret;
 }
 
-static int mesa_bio_find(const struct sep_bio_a9_identities *ids, const u8 *uuid)
+static int mesa_bio_find(const struct sep_bio_a9_identities5 *ids, const u8 *uuid)
 {
 	unsigned int i;
 
@@ -3106,6 +4768,20 @@ static int mesa_bio_find(const struct sep_bio_a9_identities *ids, const u8 *uuid
 		if (!memcmp(ids->id[i].uuid, uuid, SEP_BIO_UUID_LEN))
 			return i;
 	return -ENOENT;
+}
+
+/*
+ * The table holds the five identities that the enclave can, which is what a
+ * catacomb of iOS may bring.  An enrolment here stops at three: a catacomb is
+ * saved through a 64 KiB buffer, the templates of one finger grow to 19 KiB
+ * as it is used, and a finger that cannot be saved is lost at the next boot.
+ */
+#define MESA_A9_BIO_ENROL_MAX	3U
+
+static u32 mesa_bio_capacity(void)
+{
+	return apple_sep_a9_xart_shared() ? SEP_BIO_A9_CAPACITY5 :
+					    MESA_A9_BIO_ENROL_MAX;
 }
 
 static void mesa_bio_info(void *priv, struct sep_bio_info *out)
@@ -3118,8 +4794,10 @@ static void mesa_bio_info(void *priv, struct sep_bio_info *out)
 	/* The local index cannot attest to a live SEP identity count. */
 	out->enrolled = bio->ids.count;
 	/* Capacity is usable slots in this context, not a hardware count. */
-	out->capacity = mesa_bio_enrol_blocked(mesa) ? 0 : SEP_BIO_A9_CAPACITY;
+	out->capacity = mesa_bio_enrol_blocked(mesa) ? 0 : mesa_bio_capacity();
 	out->enroll_stages = MESA_A9_BIO_STAGES;
+	if (apple_sep_a9_xart_shared())
+		out->reserved[0] |= SEP_BIO_INFO_ENROL_UNSUPPORTED;
 	mutex_unlock(&bio->lock);
 }
 
@@ -3140,11 +4818,20 @@ static void mesa_bio_clear_op(struct mesa_a9_bio *bio)
 	memzero_explicit(bio->nonce, sizeof(bio->nonce));
 	memzero_explicit(bio->token_nonce, sizeof(bio->token_nonce));
 	memset(bio->token_identity, 0, sizeof(bio->token_identity));
+	memzero_explicit(bio->enrol_token, sizeof(bio->enrol_token));
+	bio->enrol_shared = false;
 	memset(bio->label, 0, sizeof(bio->label));
 	WRITE_ONCE(bio->news, false);
 }
 
-static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce)
+/* @token: an enrolment beside the fingers of iOS, which may be five */
+static u32 mesa_bio_enrol_max(const u8 *token)
+{
+	return token ? SEP_BIO_A9_CAPACITY5 : MESA_A9_BIO_ENROL_MAX;
+}
+
+static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce,
+			  const u8 *token)
 {
 	struct mesa_a9_bio *bio = &mesa->bio;
 	bool fresh_enrol;
@@ -3155,6 +4842,8 @@ static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce
 		      !(bio->global_loaded && bio->user_loaded);
 	if (bio->active || (bio->restoring && !fresh_enrol) || bio->testing)
 		ret = -EBUSY;
+	else if (bio->enrol_engine_preserved)
+		ret = -EAGAIN;
 	else
 		ret = mesa_bio_check_ready(mesa);
 	if (!ret && label && mesa_t7000_needs_consent(mesa))
@@ -3167,12 +4856,23 @@ static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce
 				 "bio start: fresh-provisioning opt-in active on a missing/unrestored store\n");
 		}
 	}
-	if (!ret && label && bio->ids.count >= SEP_BIO_A9_CAPACITY)
+	if (!ret && label && bio->ids.count >= mesa_bio_enrol_max(token))
 		ret = -ENOSPC;
+	/*
+	 * The first template of a user also binds the keybag, and a user
+	 * without a record gets an empty one: not with the keybag of iOS.
+	 */
+	else if (!ret && token && !(bio->global_loaded && bio->user_loaded &&
+				    bio->ids.count))
+		ret = -ENODATA;
 	if (ret)
 		goto out;
 	mesa_bio_clear_op(bio);
 	WRITE_ONCE(bio->cancel, false);
+	if (token) {
+		memcpy(bio->enrol_token, token, sizeof(bio->enrol_token));
+		bio->enrol_shared = true;
+	}
 	if (label) {
 		memcpy(bio->label, label, sizeof(bio->label));
 		bio->enrol.state = SEP_BIO_STATE_PENDING;
@@ -3198,12 +4898,29 @@ out:
 
 static int mesa_bio_enrol(void *priv, const struct sep_bio_enrol_start *req)
 {
-	return mesa_bio_start(priv, req->label, NULL);
+	/* Here, so that the ioctl fails and not the worker behind it. */
+	if (mesa_a9_shared_refused((struct mesa_a9 *)priv, "enrol start"))
+		return -EPERM;
+	return mesa_bio_start(priv, req->label, NULL, NULL);
+}
+
+/*
+ * The enrolment of write-back: the misc layer lets it through at its step of
+ * that mode only, and holds its lock from that check to the end of this.
+ */
+static int mesa_bio_enrol_token(void *priv,
+				const struct sep_bio_a9_enrol_start *req)
+{
+	if (!apple_sep_a9_bio_enrolling()) {
+		mesa_a9_shared_refused((struct mesa_a9 *)priv, "enrol start");
+		return -EPERM;
+	}
+	return mesa_bio_start(priv, req->label, NULL, req->token);
 }
 
 static int mesa_bio_verify(void *priv, const struct sep_bio_verify_start *req)
 {
-	return mesa_bio_start(priv, NULL, req->nonce);
+	return mesa_bio_start(priv, NULL, req->nonce, NULL);
 }
 
 /* Only an explicit negative result counts as a non-match. */
@@ -3254,7 +4971,7 @@ static int mesa_bio_match(struct mesa_a9 *mesa)
 
 static int mesa_bio_record(struct mesa_a9 *mesa, const u8 *label)
 {
-	struct sep_bio_a9_identities *ids = &mesa->bio.ids;
+	struct sep_bio_a9_identities5 *ids = &mesa->bio.ids;
 	const u8 *uuid = mesa->enroll_identity + sizeof(__le32);
 	int i;
 
@@ -3264,7 +4981,7 @@ static int mesa_bio_record(struct mesa_a9 *mesa, const u8 *label)
 	/* A new enrolment must not relabel an existing finger. */
 	if (mesa_bio_find(ids, uuid) >= 0)
 		return -EEXIST;
-	if (ids->count >= SEP_BIO_A9_CAPACITY)
+	if (ids->count >= SEP_BIO_A9_CAPACITY5)
 		return -ENOSPC;
 	i = ids->count++;
 	memcpy(ids->id[i].uuid, uuid, SEP_BIO_UUID_LEN);
@@ -3277,7 +4994,8 @@ static void mesa_bio_work(struct work_struct *work)
 {
 	struct mesa_a9_bio *bio = container_of(work, struct mesa_a9_bio, work);
 	struct mesa_a9 *mesa = container_of(bio, struct mesa_a9, bio);
-	bool enrol, stored = false, dirty = false;
+	bool enrol, stored = false, dirty = false, shared;
+	u8 token[SEP_BIO_A9_AUTH_TOKEN_LEN];
 	int ret;
 
 	mutex_lock(&mesa->lock);
@@ -3286,6 +5004,11 @@ static void mesa_bio_work(struct work_struct *work)
 		mesa_a9_reset_enroll_report(mesa);
 	else
 		mesa->relay_sep_status = 0;
+	mutex_lock(&bio->lock);
+	shared = enrol && bio->enrol_shared;
+	memcpy(token, bio->enrol_token, sizeof(token));
+	memzero_explicit(bio->enrol_token, sizeof(bio->enrol_token));
+	mutex_unlock(&bio->lock);
 	bio->capturing = true;
 	if (READ_ONCE(bio->cancel))
 		ret = -ECANCELED;
@@ -3295,16 +5018,22 @@ static void mesa_bio_work(struct work_struct *work)
 		 !(enrol && mesa_bio_fresh_enrol_allowed(mesa) &&
 		   !(bio->global_loaded && bio->user_loaded)))
 		ret = -EBUSY;
-	else if (enrol && bio->ids.count >= SEP_BIO_A9_CAPACITY)
+	else if (enrol &&
+		 bio->ids.count >= mesa_bio_enrol_max(shared ? token : NULL))
 		ret = -ENOSPC;
 	else if (enrol) {
-		ret = mesa_a9_enroll_locked(mesa, 0);
+		ret = mesa_a9_enroll_locked(mesa, 0, shared ? token : NULL);
 		stored = mesa->enroll_complete;
 	} else {
 		ret = mesa_a9_capture_once_locked(mesa, 1, true);
-		if (READ_ONCE(bio->cancel) && mesa_a9_match_cancel_locked(mesa))
-			WRITE_ONCE(bio->needs_recovery, true);
+		if (READ_ONCE(bio->cancel) && mesa_a9_match_cancel_locked(mesa)) {
+			if (mesa->variant->restartable)
+				mesa_a9_recovery_request(mesa, MESA_A9_REC_CAPTURE);
+			else
+				WRITE_ONCE(bio->needs_recovery, true);
+		}
 	}
+	memzero_explicit(token, sizeof(token));
 	bio->capturing = false;
 	mutex_lock(&bio->lock);
 	if (enrol) {
@@ -3329,6 +5058,9 @@ static void mesa_bio_work(struct work_struct *work)
 		}
 		mesa->enroll_result = ret;
 		memzero_explicit(mesa->enroll_identity, sizeof(mesa->enroll_identity));
+		/* Before the caller can see the end and ask for the save */
+		if (shared)
+			apple_sep_a9_bio_enrol_done(!ret);
 		bio->enrol.guidance = SEP_BIO_GUIDANCE_NONE;
 		bio->enrol.status = 0;
 		if (ret) {
@@ -3507,6 +5239,10 @@ static int mesa_bio_delete(void *priv, const struct sep_bio_delete *req)
 	bool removed = false;
 	int index, ret;
 
+	/* Write-back removes single identities; it never empties the table. */
+	if (!(req && apple_sep_a9_bio_writeback()) &&
+	    mesa_a9_shared_refused(mesa, "delete"))
+		return -EPERM;
 	ret = mesa_bio_lock_idle(mesa);
 	if (ret)
 		return ret;
@@ -3658,11 +5394,16 @@ static int mesa_t7000_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32 *len)
 {
 	struct mesa_a9 *mesa = priv;
+	u32 capacity = *len;
 	u8 key[24] = {};
 	size_t length;
 	u32 status;
 	int ret;
 
+	/* A load stays: it changes nothing that is stored. */
+	if (cmd != SEP_BIO_A9_CATACOMB_LOAD && !apple_sep_a9_bio_writeback() &&
+	    mesa_a9_shared_refused(mesa, "catacomb save"))
+		return -EPERM;
 	ret = mesa_bio_lock_idle(mesa);
 	if (ret)
 		return ret;
@@ -3681,9 +5422,13 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 	put_unaligned_le32(kind == SEP_BIO_A9_GLOBAL ? U32_MAX : MESA_A9_USER_ID, key);
 	switch (cmd) {
 	case SEP_BIO_A9_CATACOMB_PREPARE:
-		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, SEP_BIO_A9_BLOB_MAX,
+		if (capacity < SEP_BIO_A9_BLOB_MAX || capacity > SEP_BIO_A9_LOAD_MAX) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, capacity,
 					&length, &status);
-		if (!ret && (length < 0x40 || length > SEP_BIO_A9_BLOB_MAX))
+		if (!ret && (length < 0x40 || length > capacity))
 			ret = -EPROTO;
 		if (!ret)
 			*len = length;
@@ -3718,7 +5463,7 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 	return ret;
 }
 
-static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities *ids, bool set)
+static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities5 *ids, bool set)
 {
 	struct mesa_a9 *mesa = priv;
 	struct mesa_a9_bio *bio = &mesa->bio;
@@ -3737,7 +5482,7 @@ static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities *ids, bo
 		ret = -EPERM;
 		goto out;
 	}
-	if (ids->count > SEP_BIO_A9_CAPACITY || ids->reserved) {
+	if (ids->count > SEP_BIO_A9_CAPACITY5 || ids->reserved) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -3781,6 +5526,7 @@ static const struct apple_sep_a9_bio_ops mesa_bio_ops = {
 	.delete = mesa_bio_delete,
 	.blob = mesa_bio_blob,
 	.identities = mesa_bio_identities,
+	.enrol_token = mesa_bio_enrol_token,
 };
 
 /*
@@ -3856,6 +5602,94 @@ clear:
 	return ret;
 }
 
+/*
+ * prepare_sensor on a restartable sensor.  It can be repeated within one
+ * boot: after a failure, and after disarm.  While the SEP holds no completed
+ * calibration this is the cold flow and the factory calibration comes from
+ * the firmware loader; afterwards it is the runtime flow, which sends none.
+ * A failure that a rail cycle may fix schedules an automatic recovery and is
+ * still returned here.  Refused while a recovery is queued or running, and
+ * once the session is up (restart rebuilds a working one).
+ *
+ * This half checks, stages the calibration and arms, under ctl_lock, which
+ * orders it against a disarm.  The flow then runs under mesa->lock alone, so
+ * that a disarm can end it.
+ */
+static int mesa_a9_start_arm_locked(struct mesa_a9 *mesa)
+{
+	const struct firmware *fw;
+	int ret;
+
+	lockdep_assert_held(&mesa->lock);
+	if (!mesa->mode_supported || !mesa->irq_requested ||
+	    READ_ONCE(mesa->stopping))
+		return -ENODEV;
+	if (mesa_a9_rec_busy(mesa))
+		return -EBUSY;
+	if (READ_ONCE(mesa->session_ready))
+		return -EALREADY;
+	ret = apple_sep_a9_sbio_check_notifications(MESA_A9_NOTIFY_TAGS);
+	if (ret)
+		return ret;
+
+	/* A blob kept for a retry that still has to send it is used as it is. */
+	if (!mesa->calibration_applied && !mesa->calibration_buf) {
+		mesa->calibration_buf = kvzalloc(MESA_A9_CALIBRATION_MAX, GFP_KERNEL);
+		if (!mesa->calibration_buf)
+			return -ENOMEM;
+		ret = request_firmware_into_buf(&fw, "apple/mesa/FSCl.bin", mesa->dev,
+						mesa->calibration_buf,
+						MESA_A9_CALIBRATION_MAX);
+		if (ret)
+			goto clear;
+		if (fw->data == mesa->calibration_buf &&
+		    fw->size <= MESA_A9_CALIBRATION_MAX)
+			mesa->calibration_len = fw->size;
+		release_firmware(fw);
+		if (!mesa_a9_calibration_serial(mesa)) {
+			ret = -EINVAL;
+			goto clear;
+		}
+		/* Firmware lookup can sleep. Do not start if the service left. */
+		ret = apple_sep_a9_sbio_check_notifications(MESA_A9_NOTIFY_TAGS);
+		if (ret)
+			goto clear;
+	}
+
+	mesa->armed = true;
+	spin_lock(&mesa->rec_lock);
+	/* Over a system sleep the resume enables it. */
+	if (mesa->rec_paused)
+		mesa->rec_was_enabled = !mesa->stopping;
+	else
+		WRITE_ONCE(mesa->rec_enabled, !mesa->stopping);
+	spin_unlock(&mesa->rec_lock);
+	WRITE_ONCE(mesa->bringup_running, true);
+	mesa_a9_state_changed(mesa);
+	return 0;
+clear:
+	mesa_a9_calibration_clear_locked(mesa);
+	return ret;
+}
+
+/* The flow of an armed start.  A disarm ends it at its next check. */
+static int mesa_a9_start_run_locked(struct mesa_a9 *mesa)
+{
+	enum mesa_a9_rec_reason retry = MESA_A9_REC_NONE;
+	int ret;
+
+	lockdep_assert_held(&mesa->lock);
+	ret = mesa_a9_power_on_locked(mesa);
+	if (!ret) {
+		ret = mesa_a9_bringup_locked(mesa, &retry);
+		if (ret && retry != MESA_A9_REC_NONE)
+			mesa_a9_recovery_request(mesa, retry);
+	}
+	WRITE_ONCE(mesa->bringup_running, false);
+	mesa_a9_state_changed(mesa);
+	return ret;
+}
+
 static ssize_t prepare_sensor_store(struct device *dev, struct device_attribute *attr,
 				    const char *buf, size_t count)
 {
@@ -3872,6 +5706,23 @@ static ssize_t prepare_sensor_store(struct device *dev, struct device_attribute 
 		session_only = true;
 	else
 		return -EINVAL;
+	if (mesa->variant->restartable) {
+		if (session_only)
+			return -EOPNOTSUPP;
+		mutex_lock(&mesa->ctl_lock);
+		ret = mesa_bio_lock_idle(mesa);
+		if (!ret) {
+			ret = mesa_a9_start_arm_locked(mesa);
+			if (ret)
+				mutex_unlock(&mesa->lock);
+		}
+		mutex_unlock(&mesa->ctl_lock);
+		if (ret)
+			return ret;
+		ret = mesa_a9_start_run_locked(mesa);
+		mutex_unlock(&mesa->lock);
+		return ret ? ret : count;
+	}
 	ret = mesa_bio_lock_idle(mesa);
 	if (ret)
 		return ret;
@@ -3891,6 +5742,223 @@ static ssize_t session_ready_show(struct device *dev, struct device_attribute *a
 	return sysfs_emit(buf, "%u\n", ready ? 1U : 0U);
 }
 static DEVICE_ATTR_RO(session_ready);
+
+/* The restart writer's wait ends on its own pass, a disarm or removal. */
+static bool mesa_a9_restart_settled(struct mesa_a9 *mesa, u64 ticket)
+{
+	bool settled;
+
+	spin_lock(&mesa->rec_lock);
+	settled = mesa->rec_explicit_done >= ticket || mesa->stopping ||
+		  (!mesa->rec_enabled && !mesa->rec_paused);
+	spin_unlock(&mesa->rec_lock);
+	return settled;
+}
+
+/*
+ * restart: one explicit recovery (the same proven 0x19 reset teardown),
+ * legal after a failed start or patch load and repeatable without a disarm.
+ * The writer waits, without any driver lock held, for the pass that serves
+ * its request and returns that pass's errno, or the byte count on success.
+ * One writer at a time; refused while disarmed, while stopping, and while
+ * write-back holds a delete or save sequence open.
+ */
+static ssize_t restart_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+	u64 ticket = 0;
+	long left;
+	int ret;
+
+	ret = mesa_a9_may_mutate();
+	if (ret)
+		return ret;
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	if (apple_sep_a9_bio_writeback())
+		return -EBUSY;
+
+	spin_lock(&mesa->rec_lock);
+	if (mesa->stopping) {
+		ret = -ENODEV;
+	} else if (!mesa->rec_enabled) {
+		ret = -EACCES;
+	} else if (mesa->rec_restart_owned) {
+		ret = -EBUSY;
+	} else {
+		mesa->rec_restart_owned = true;
+		/* The next accepted start is the pass that serves this request. */
+		ticket = mesa->rec_generation + 1;
+		mesa->rec_requests++;
+		mesa->rec_explicit_pending = true;
+		mesa->rec_reason = MESA_A9_REC_EXPLICIT;
+		mesa_a9_rec_queue_locked(mesa);
+	}
+	spin_unlock(&mesa->rec_lock);
+	if (ret)
+		return ret;
+	WRITE_ONCE(mesa->bio.needs_recovery, true);
+	mesa_a9_state_changed(mesa);
+
+	left = wait_event_interruptible_timeout(mesa->rec_wait,
+						mesa_a9_restart_settled(mesa, ticket),
+						msecs_to_jiffies(MESA_A9_RESTART_WAIT_MS));
+
+	spin_lock(&mesa->rec_lock);
+	if (mesa->rec_explicit_done >= ticket)
+		ret = mesa->rec_explicit_ret;
+	else if (mesa->stopping)
+		ret = -ENODEV;
+	else if (!mesa->rec_enabled && !mesa->rec_paused)
+		ret = -ECANCELED;
+	else if (left < 0)
+		ret = -EINTR;	/* the pass still runs; do not restart it */
+	else
+		ret = -ETIMEDOUT;
+	mesa->rec_restart_owned = false;
+	spin_unlock(&mesa->rec_lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(restart);
+
+/*
+ * disarm: the running operation is cancelled and waited for, recovery stops,
+ * the rails go off.  A calibration that the SEP holds, the catacomb and the
+ * identities are not touched, so prepare_sensor afterwards takes the runtime
+ * flow.  No driver lock is held while the operation and the work are flushed.
+ */
+static ssize_t disarm_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+	int ret;
+
+	ret = mesa_a9_may_mutate();
+	if (ret)
+		return ret;
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+
+	mutex_lock(&mesa->ctl_lock);
+	mesa_a9_quiesce(mesa, false);
+	mutex_lock(&mesa->lock);
+	mesa_a9_disarm_locked(mesa);
+	mutex_unlock(&mesa->lock);
+	mutex_unlock(&mesa->ctl_lock);
+	dev_info(mesa->dev, "disarmed; rails off\n");
+	return count;
+}
+static DEVICE_ATTR_WO(disarm);
+
+static ssize_t recovery_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n", READ_ONCE(mesa->rec_auto) ? "auto" : "off");
+}
+
+/*
+ * recovery: "auto" lets a sensor fault queue a recovery pass, "off" leaves
+ * the sensor failed until a restart is written.  A pass that is already
+ * queued or running is not stopped.
+ */
+static ssize_t recovery_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+	bool on;
+	int ret;
+
+	ret = mesa_a9_may_mutate();
+	if (ret)
+		return ret;
+	if (sysfs_streq(buf, "auto"))
+		on = true;
+	else if (sysfs_streq(buf, "off"))
+		on = false;
+	else
+		return -EINVAL;
+	spin_lock(&mesa->rec_lock);
+	WRITE_ONCE(mesa->rec_auto, on);
+	spin_unlock(&mesa->rec_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(recovery);
+
+/*
+ * One word for what the sensor is doing, pollable:
+ *   off          not prepared, or disarmed
+ *   preparing    prepare_sensor is running its flow
+ *   quarantined  a command got no answer by its 500 ms watchdog and its
+ *                1000 ms deadline has not passed: no new command yet
+ *   recovering   a recovery pass is queued or running
+ *   ready        session and patch are up, a match or enrolment may start
+ *   failed       prepared, not ready, and no recovery is on its way
+ */
+static const char *mesa_a9_sensor_state(struct mesa_a9 *mesa)
+{
+	unsigned long flags;
+	bool quarantined;
+
+	if (!READ_ONCE(mesa->armed))
+		return "off";
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	quarantined = mesa->cmd_late_open &&
+		      time_before(jiffies, mesa->cmd_deadline_at);
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+	if (quarantined)
+		return "quarantined";
+	if (mesa_a9_rec_busy(mesa))
+		return "recovering";
+	if (READ_ONCE(mesa->bringup_running))
+		return "preparing";
+	if (mesa_bio_present(mesa) && !READ_ONCE(mesa->bio.needs_recovery))
+		return "ready";
+	return "failed";
+}
+
+static ssize_t sensor_state_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%s\n",
+			  mesa_a9_sensor_state(dev_get_drvdata(dev)));
+}
+static DEVICE_ATTR_RO(sensor_state);
+
+static ssize_t recovery_count_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+	unsigned int n;
+
+	spin_lock(&mesa->rec_lock);
+	n = mesa->rec_attempts;
+	spin_unlock(&mesa->rec_lock);
+	return sysfs_emit(buf, "%u\n", n);
+}
+static DEVICE_ATTR_RO(recovery_count);
+
+static ssize_t recovery_failures_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+	unsigned int n;
+
+	spin_lock(&mesa->rec_lock);
+	n = mesa->rec_failures;
+	spin_unlock(&mesa->rec_lock);
+	return sysfs_emit(buf, "%u\n", n);
+}
+static DEVICE_ATTR_RO(recovery_failures);
+
+static void mesa_a9_state_work(struct work_struct *work)
+{
+	struct mesa_a9 *mesa = container_of(work, struct mesa_a9, state_work);
+
+	sysfs_notify(&mesa->dev->kobj, NULL, "sensor_state");
+}
 
 /*
  * Opt-in for first-use provisioning on T7000: the enrolment paths refuse a
@@ -3947,7 +6015,120 @@ static struct attribute *mesa_a9_attrs[] = {
 	&dev_attr_enroll_fresh_allow.attr,
 	NULL,
 };
-ATTRIBUTE_GROUPS(mesa_a9);
+
+static const struct attribute_group mesa_a9_group = {
+	.attrs = mesa_a9_attrs,
+};
+
+/* Only a restartable sensor has these files. */
+static struct attribute *mesa_a9_restart_attrs[] = {
+	&dev_attr_restart.attr,
+	&dev_attr_disarm.attr,
+	&dev_attr_recovery.attr,
+	&dev_attr_sensor_state.attr,
+	&dev_attr_recovery_count.attr,
+	&dev_attr_recovery_failures.attr,
+	NULL,
+};
+
+static umode_t mesa_a9_restart_visible(struct kobject *kobj,
+				       struct attribute *attr, int n)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(kobj_to_dev(kobj));
+
+	return mesa && mesa->variant->restartable ? attr->mode : 0;
+}
+
+static const struct attribute_group mesa_a9_restart_group = {
+	.attrs = mesa_a9_restart_attrs,
+	.is_visible = mesa_a9_restart_visible,
+};
+
+static const struct attribute_group *mesa_a9_groups[] = {
+	&mesa_a9_group,
+	&mesa_a9_restart_group,
+	NULL,
+};
+
+/*
+ * debugfs mesa-a9/state: a read-only dump of the recovery, command, reset
+ * and patch-load records of a restartable sensor, for diagnosis.  Nothing
+ * here is control and no program should depend on it: sensor_state,
+ * session_ready, recovery_count and recovery_failures are the interface.
+ */
+static int mesa_a9_state_show(struct seq_file *s, void *unused)
+{
+	struct mesa_a9 *mesa = s->private;
+	unsigned long flags;
+
+	if (!mutex_trylock(&mesa->lock))
+		return -EBUSY;
+	seq_printf(s, "sensor_state=%s armed=%u powered=%u session_ready=%u patch_loaded=%u\n",
+		   mesa_a9_sensor_state(mesa), mesa->armed, mesa->powered,
+		   mesa->session_ready, mesa->patch_loaded);
+	seq_printf(s, "calibration_applied=%u calibration_accepted=%u needs_recovery=%u enrol_engine_preserved=%u sep_session_active=%u\n",
+		   mesa->calibration_applied, mesa->calibration_accepted,
+		   mesa->bio.needs_recovery, mesa->bio.enrol_engine_preserved,
+		   mesa->sep_session_active);
+	seq_printf(s, "flow=%s flow_stop_step=%s flow_stop_reason=%s flow_stop_ret=%d flow_stop_cmd=%#x flow_stop_sep_status=%#x\n",
+		   mesa->flow.runtime ? "runtime" : "cold",
+		   mesa_a9_step_name(mesa->flow.stop_step),
+		   mesa_a9_stop_name(mesa->flow.stop_reason),
+		   mesa->flow.stop_ret, mesa->flow.stop_cmd,
+		   mesa->flow.stop_sep_status);
+	seq_printf(s, "session_teardown_attempted=%u session_teardown_complete=%u session_teardown_cmd=%#x session_teardown_sep_status=%#x\n",
+		   mesa->session_teardown_attempted,
+		   mesa->session_teardown_complete, mesa->session_teardown_cmd,
+		   mesa->session_teardown_sep_status);
+	spin_lock(&mesa->rec_lock);
+	seq_printf(s, "recovery_enabled=%u recovery_auto=%u recovery_stopping=%u recovery_pending=%u recovery_in_progress=%u recovery_generation=%llu recovery_done_generation=%llu\n",
+		   mesa->rec_enabled, mesa->rec_auto, mesa->stopping,
+		   mesa->rec_pending, mesa->rec_running,
+		   (unsigned long long)mesa->rec_generation,
+		   (unsigned long long)mesa->rec_done_generation);
+	seq_printf(s, "recovery_reason=%s recovery_last_reason=%s recovery_last_request=%s recovery_last_ret=%d recovery_requests=%u recovery_attempts=%u recovery_successes=%u recovery_failures=%u\n",
+		   mesa_a9_rec_name(mesa->rec_reason),
+		   mesa_a9_rec_name(mesa->rec_last_reason),
+		   mesa_a9_rec_name(mesa->rec_last_request), mesa->rec_last_ret,
+		   mesa->rec_requests, mesa->rec_attempts, mesa->rec_successes,
+		   mesa->rec_failures);
+	spin_unlock(&mesa->rec_lock);
+	spin_lock_irqsave(&mesa->cmd_lock, flags);
+	seq_printf(s, "command_phase=%s command_seq=%u command_irq_seq=%u command_irq_start=%d command_irq_complete=%d command_waiting=%u command_late_open=%u command_late_irqs=%u\n",
+		   mesa_a9_cmd_name(mesa->cmd_phase), mesa->cmd_seq,
+		   mesa->cmd_irq_seq, mesa->cmd_irq_start,
+		   mesa->cmd_irq_complete, mesa->cmd_waiting,
+		   mesa->cmd_late_open, mesa->cmd_late_irqs);
+	spin_unlock_irqrestore(&mesa->cmd_lock, flags);
+	seq_printf(s, "command_last_ret=%d command_last_state=%#x command_last_status=%#x command_watchdog_ms=%d command_deadline_ms=%d command_watchdog_expired=%u command_deadline_expired=%u command_quarantine_refused=%u\n",
+		   mesa->cmd_last_ret, mesa->cmd_last_state,
+		   mesa->cmd_last_status, MESA_A9_CMD_WATCHDOG_MS,
+		   MESA_A9_CMD_DEADLINE_MS, mesa->cmd_watchdog_expired,
+		   mesa->cmd_deadline_expired, mesa->cmd_quarantine_refused);
+	seq_printf(s, "reset_commands=%u reset_result=%d reset_fail_reason=%s reset_irq_start=%d reset_irq_complete=%d reset_irqs=%u reset_irq_after_3v0_ms=%u reset_status_reads=%u reset_mask=%#x\n",
+		   mesa->reset_commands, mesa->reset_result,
+		   mesa_a9_rec_name(mesa->reset_fail_reason),
+		   mesa->reset_irq_start, mesa->reset_irq_complete,
+		   mesa->reset_irqs, mesa->reset_irq_ms,
+		   mesa->reset_status_reads, mesa->reset_mask);
+	seq_printf(s, "patch_result=%d patch_fail_reason=%s patch_setup_irqs=%u patch_upload_irqs=%u patch_setup_irq_start=%d patch_setup_irq_complete=%d patch_upload_irq_start=%d patch_upload_irq_complete=%d\n",
+		   mesa->patch_result, mesa_a9_rec_name(mesa->patch_fail_reason),
+		   mesa->patch_setup_irqs, mesa->patch_upload_irqs,
+		   mesa->patch_setup_irq_start, mesa->patch_setup_irq_complete,
+		   mesa->patch_upload_irq_start,
+		   mesa->patch_upload_irq_complete);
+	mutex_unlock(&mesa->lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mesa_a9_state);
+
+/* Runs after the devm IRQ is freed: the descriptor's lazy disable again. */
+static void mesa_a9_irq_lazy_restore(void *data)
+{
+	struct spi_device *spi = data;
+
+	irq_clear_status_flags(spi->irq, IRQ_DISABLE_UNLAZY);
+}
 
 /*
  * Probe is a resource acquisition, not a bring-up. No rail is enabled, no
@@ -3992,8 +6173,19 @@ static int mesa_a9_probe(struct spi_device *spi)
 	mesa->session_result = -ENODATA;
 	mesa->capture_result = -ENODATA;
 	mesa->relay_result = -ENODATA;
+	mesa->rec_last_ret = -ENODATA;
+	mesa->rec_explicit_ret = -ENODATA;
+	mesa->cmd_last_ret = -ENODATA;
+	mesa->reset_result = -ENODATA;
+	mesa->rec_auto = true;
 	mutex_init(&mesa->lock);
+	mutex_init(&mesa->ctl_lock);
+	spin_lock_init(&mesa->rec_lock);
+	spin_lock_init(&mesa->cmd_lock);
 	init_waitqueue_head(&mesa->irq_wait);
+	init_waitqueue_head(&mesa->rec_wait);
+	INIT_DELAYED_WORK(&mesa->rec_work, mesa_a9_recovery_work);
+	INIT_WORK(&mesa->state_work, mesa_a9_state_work);
 	spi_set_drvdata(spi, mesa);
 
 	/* Named supplies, in the same order the power-on sequence uses. */
@@ -4055,6 +6247,21 @@ static int mesa_a9_probe(struct spi_device *spi)
 	if (spi->irq < 0)
 		return dev_err_probe(dev, spi->irq, "IRQ lookup\n");
 	if (spi->irq > 0) {
+		/*
+		 * A restartable sensor completes its reset on this IRQ, which
+		 * goes on once 1V8 is up.  Disabling masks the pin at once: an
+		 * edge while it is off (rails down, a command ended) is
+		 * dropped, not latched and resent by the next enable_irq()
+		 * into a command armed after it.
+		 */
+		if (mesa->variant->restartable) {
+			irq_set_status_flags(spi->irq, IRQ_DISABLE_UNLAZY);
+			ret = devm_add_action_or_reset(dev,
+						       mesa_a9_irq_lazy_restore,
+						       spi);
+			if (ret)
+				return ret;
+		}
 		ret = devm_request_threaded_irq(dev, spi->irq, NULL,
 						mesa_a9_irq,
 						IRQF_ONESHOT | IRQF_NO_AUTOEN,
@@ -4065,15 +6272,32 @@ static int mesa_a9_probe(struct spi_device *spi)
 		mesa->irq_requested = true;
 	}
 
+	/* One ordered queue serializes recovery passes; nothing runs yet. */
+	if (mesa->variant->restartable) {
+		mesa->rec_queue = alloc_ordered_workqueue("mesa-a9-recovery", 0);
+		if (!mesa->rec_queue)
+			return -ENOMEM;
+	}
 	mutex_init(&mesa->bio.lock);
 	INIT_WORK(&mesa->bio.work, mesa_bio_work);
 	mesa->bio.queue = alloc_ordered_workqueue("mesa-a9-bio", 0);
-	if (!mesa->bio.queue)
-		return -ENOMEM;
+	if (!mesa->bio.queue) {
+		ret = -ENOMEM;
+		goto err_rec_queue;
+	}
 	ret = apple_sep_a9_bio_register(&mesa_bio_ops, mesa, &mesa->bio.wq);
 	if (ret) {
 		destroy_workqueue(mesa->bio.queue);
-		return ret;
+		goto err_rec_queue;
+	}
+	if (mesa->variant->restartable) {
+		mesa->pm_nb.notifier_call = mesa_a9_pm_notify;
+		if (register_pm_notifier(&mesa->pm_nb))
+			dev_warn(dev,
+				 "no sleep notifier: recovery is not ordered against system sleep\n");
+		mesa->dbg = debugfs_create_dir("mesa-a9", NULL);
+		debugfs_create_file("state", 0400, mesa->dbg, mesa,
+				    &mesa_a9_state_fops);
 	}
 
 	dev_info(dev,
@@ -4082,6 +6306,11 @@ static int mesa_a9_probe(struct spi_device *spi)
 		 mesa->xfer_hz, mesa->power_off_ms, spi->irq);
 
 	return 0;
+
+err_rec_queue:
+	if (mesa->rec_queue)
+		destroy_workqueue(mesa->rec_queue);
+	return ret;
 }
 
 /*
@@ -4092,7 +6321,22 @@ static void mesa_a9_remove(struct spi_device *spi)
 {
 	struct mesa_a9 *mesa = spi_get_drvdata(spi);
 
+	/*
+	 * A restartable sensor: mark the driver stopping, which ends a restart
+	 * writer's wait, then cancel the operation and the recovery work with
+	 * no driver lock held; nothing is queued again after that.
+	 */
+	if (mesa->variant->restartable) {
+		unregister_pm_notifier(&mesa->pm_nb);
+		mesa_a9_quiesce(mesa, true);
+	}
 	apple_sep_a9_bio_unregister(mesa);
+	if (mesa->variant->restartable) {
+		debugfs_remove_recursive(mesa->dbg);
+		cancel_delayed_work_sync(&mesa->rec_work);
+		destroy_workqueue(mesa->rec_queue);
+		cancel_work_sync(&mesa->state_work);
+	}
 	destroy_workqueue(mesa->bio.queue);
 	mutex_lock(&mesa->lock);
 	mesa_a9_patch_clear_locked(mesa);
@@ -4109,6 +6353,10 @@ static void mesa_a9_shutdown(struct spi_device *spi)
 {
 	struct mesa_a9 *mesa = spi_get_drvdata(spi);
 
+	if (mesa->variant->restartable) {
+		unregister_pm_notifier(&mesa->pm_nb);
+		mesa_a9_quiesce(mesa, true);
+	}
 	apple_sep_a9_bio_unregister(mesa);
 	mutex_lock(&mesa->lock);
 	mesa_a9_patch_clear_locked(mesa);
