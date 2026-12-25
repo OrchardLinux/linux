@@ -328,7 +328,9 @@
  * I2C2 (CN-L/R on switch pin 1), sharing active-low reset on AP GPIO 207
  * and level-low fault IRQ on AP GPIO 210. MCA cluster 1 front-end drives
  * both switch ports simultaneously (pin 1 + pin 2) at 48 kHz, 128 BCLKs/frame,
- * 8x16-bit TDM slots (playback slots 0..3), via SmartIO TX1A endpoint 0x2c.
+ * 8x16-bit TDM slots, via SmartIO TX1A endpoint 0x2c. The amplifiers take
+ * their sample from every other slot (0, 2, 4, 6), so the four channels go
+ * there.
  */
 / {
 	sound {
@@ -340,7 +342,7 @@
 
 		cpu {
 			sound-dai = <&mca 7>, <&mca 1>, <&mca 2>;
-			dai-tdm-slot-tx-mask = <1 1 1 1 0 0 0 0>;
+			dai-tdm-slot-tx-mask = <1 0 1 0 1 0 1 0>;
 		};
 
 		codec {
