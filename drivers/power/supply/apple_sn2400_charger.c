@@ -61,6 +61,8 @@
 #define SN2400_MAX_VBUS_DROOP_UV	400000
 /* Below this a droop counts; above it VBUS is healthy whatever the no-load value */
 #define SN2400_DROOP_FLOOR_UV		4600000
+/* A limit learned from a droop is tried again after this long without one */
+#define SN2400_RELEARN_MS		120000
 #define SN2400_MIN_VBUS_UV		4000000
 #define SN2400_FAST_POLL_MS		300
 #define SN2400_STABLE_POLL_MS		2000
@@ -119,6 +121,19 @@ static int control = -1;
 module_param(control, int, 0644);
 MODULE_PARM_DESC(control,
 		 "Charger control: -1 = follow the DT (default), 0 = read-only, 1 = run the charging policy");
+
+/*
+ * A USB host caps the input at its grant, 500 mA from a USB 2.0 port. Many
+ * computer ports give more (a BC 1.2 charging downstream port gives 1.5 A
+ * while enumerated; under iOS an iPhone 8 draws 900 mA from a laptop port),
+ * but this driver does not detect the port type. Opt-in: with a USB host, let
+ * the input go above the grant, up to this value; VBUS droop still finds what
+ * the source gives.
+ */
+static unsigned int usb_host_max_ma;
+module_param(usb_host_max_ma, uint, 0644);
+MODULE_PARM_DESC(usb_host_max_ma,
+		 "Input limit with a USB host, in mA, when above its grant (default 0 = the grant)");
 
 /*
  * Charge limit, opt-in: with VBUS present, battery charging stops at the end
@@ -182,6 +197,8 @@ struct sn2400_charger {
 	bool session_reset;
 	/* What the USB host allows (dwc2 vbus_draw); 0 = no USB session */
 	unsigned int usb_grant_ua;
+	/* When VBUS last drooped (the limit was lowered) */
+	unsigned long droop_at;
 	/* The cap the probe stopped at; 0 when VBUS droop stopped it */
 	unsigned int settle_cap_ua;
 	/* A USB host configured the device during this VBUS session */
@@ -213,8 +230,10 @@ struct sn2400_charger {
 	/* Charge limit: thresholds in percent, and whether it holds now */
 	unsigned int charge_start, charge_end;
 	bool charge_held;
-	/* The thresholds are registered on the gauge's power supply */
+	/* The thresholds were offered on the gauge's power supply... */
 	bool charge_ext;
+	/* ... and are registered there, with their remove action */
+	bool charge_ext_reg;
 	/* The input is known to be off (0x10 OFF, 0x09 = 0) */
 	bool input_off;
 	/* 0x0d may be changed at runtime: control mode, no keep-charge-limit */
@@ -464,7 +483,7 @@ static unsigned int sn2400_input_cap(struct sn2400_charger *charger)
 	unsigned int cap = charger->session_max_input_ua;
 
 	if (sn2400_usb_host(charger, grant))
-		cap = min(cap, grant);
+		cap = min(cap, max(grant, READ_ONCE(usb_host_max_ma) * 1000));
 	if (charger->acc) {
 		unsigned int ma = 0;
 
@@ -685,7 +704,10 @@ static void sn2400_charge_limit_unregister(void *data)
 {
 	struct sn2400_charger *charger = data;
 
-	power_supply_unregister_extension(charger->gauge, &sn2400_charge_limit_ext);
+	/* A gauge being unregistered has taken its sysfs files along */
+	if (!READ_ONCE(charger->gauge->removing))
+		power_supply_unregister_extension(charger->gauge,
+						  &sn2400_charge_limit_ext);
 }
 
 /* The thresholds on the gauge's power supply, once it is found */
@@ -703,6 +725,7 @@ static void sn2400_charge_limit_register(struct sn2400_charger *charger)
 		ret = devm_add_action_or_reset(charger->dev,
 					       sn2400_charge_limit_unregister,
 					       charger);
+	charger->charge_ext_reg = !ret;
 	if (ret)
 		dev_warn(charger->dev, "no charge limit on %s: %pe\n",
 			 charger->gauge->desc->name, ERR_PTR(ret));
@@ -713,8 +736,31 @@ static void sn2400_charge_limit_register(struct sn2400_charger *charger)
  * may change its charge limit then gives the gauge's battery the thresholds
  * and charge_behaviour, where desktops look for them.
  */
+/*
+ * The gauge was unregistered (its driver unbound, its 1-Wire slave removed):
+ * let it go, so that the gauge registered after it is found. Its power
+ * supply is gone from sysfs, the charge limit's files with it, so the
+ * extension is not unregistered from it (that would remove the files
+ * again); its small registration stays with the old power supply.
+ */
+static void sn2400_drop_gauge(struct sn2400_charger *charger)
+{
+	if (charger->charge_ext_reg)
+		devm_remove_action(charger->dev, sn2400_charge_limit_unregister,
+				   charger);
+	charger->charge_ext = false;
+	charger->charge_ext_reg = false;
+	/* (its driver may be gone too: the device's name, not its desc) */
+	dev_info(charger->dev, "gauge %s went away\n",
+		 dev_name(&charger->gauge->dev));
+	put_device(&charger->gauge->dev);
+	charger->gauge = NULL;
+}
+
 static void sn2400_find_gauge(struct sn2400_charger *charger)
 {
+	if (charger->gauge && READ_ONCE(charger->gauge->removing))
+		sn2400_drop_gauge(charger);
 	if (!charger->gauge) {
 		struct sn2400_gauge_match match = { .battery = charger->battery };
 
@@ -1194,6 +1240,7 @@ static void sn2400_charger_work(struct work_struct *work)
 			ret = sn2400_lower_input_limit(charger, &input_limit_ua);
 			if (ret)
 				goto fail_safe;
+			charger->droop_at = jiffies;
 			charger->settle_cap_ua = 0;
 			charger->state = input_limit_ua ?
 				SN2400_FOLDBACK_SETTLE : SN2400_FOLDBACK_NOLOAD;
@@ -1214,6 +1261,7 @@ static void sn2400_charger_work(struct work_struct *work)
 			ret = sn2400_lower_input_limit(charger, &input_limit_ua);
 			if (ret)
 				goto fail_safe;
+			charger->droop_at = jiffies;
 			charger->settle_cap_ua = 0;
 			if (!input_limit_ua)
 				charger->state = SN2400_FOLDBACK_NOLOAD;
@@ -1229,10 +1277,26 @@ static void sn2400_charger_work(struct work_struct *work)
 				next_poll_ms = SN2400_FAST_POLL_MS;
 			}
 		} else if (charger->target_limit_ua) {
-			/* VBUS droop found this source's limit: keep it. */
+			/*
+			 * VBUS droop found this source's limit: keep it, for a
+			 * while. A droop can also be the phone's own load step
+			 * (the camera flash) on a source that gives more:
+			 * after SN2400_RELEARN_MS without one, probe up again.
+			 */
 			charger->session_max_input_ua =
 				min(charger->session_max_input_ua,
 				    charger->target_limit_ua);
+			if (charger->session_max_input_ua < charger->max_input_ua &&
+			    time_is_before_jiffies(charger->droop_at +
+					msecs_to_jiffies(SN2400_RELEARN_MS))) {
+				dev_info(charger->dev,
+					 "no VBUS droop for %u s: probing above %u mA again\n",
+					 SN2400_RELEARN_MS / 1000,
+					 charger->session_max_input_ua / 1000);
+				charger->session_max_input_ua = charger->max_input_ua;
+				charger->state = SN2400_FOLDBACK_PROBE;
+				next_poll_ms = SN2400_FAST_POLL_MS;
+			}
 		}
 		break;
 	}
@@ -1294,8 +1358,13 @@ static void sn2400_put_battery(void *data)
 {
 	struct sn2400_charger *charger = data;
 
+	/*
+	 * sn2400_match_gauge() took a device reference only, not a power
+	 * supply one: power_supply_put() would also drop the gauge's use
+	 * count, after which all its properties read -ENODEV.
+	 */
 	if (charger->gauge)
-		power_supply_put(charger->gauge);
+		put_device(&charger->gauge->dev);
 	fwnode_handle_put(charger->battery);
 }
 
