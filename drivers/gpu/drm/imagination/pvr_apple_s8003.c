@@ -220,10 +220,23 @@ enum {
 /* Events: the first word */
 #define S8003_EVENT_ALIVE		0
 #define S8003_EVENT_STAMP		1
+#define S8003_EVENT_PM_GROW		7
 
-/* The device-control command that carries nothing, and the ring's doorbell */
+/* Device-control commands and the ring's doorbell */
 #define S8003_DC_NONE			8
+#define S8003_DC_PM_GROW		9
 #define S8003_MTS_DEVICE_CONTROL	(ROGUE_CR_MTS_SCHEDULE_TASK_COUNTED | ROGUE_CR_MTS_SCHEDULE_DM_DM0)
+
+#define T7001_PM_GROW_QUEUE_SIZE	8
+#define T7001_PM_GROW_BATCH		10
+#define T7001_PM_GROW_CHUNKS		(T7001_PM_GROW_BATCH * 8)
+
+struct t7001_pm_grow_req {
+	u32 gen;
+	u32 pm_id;
+	u32 word1;
+	u32 word3;
+};
 
 #define S8003_ALIVE_TIMEOUT_US		3000000
 #define S8003_DC_TIMEOUT_US		3000000
@@ -334,11 +347,12 @@ struct t7000_soc {
 	u32 pbe_3d;			/* the 3D record's PBE register words, 16 bytes a target */
 	u32 word_3d4;			/* the 3D record's +0x3d4; AGXG3 writes none */
 	/*
-	 * A new VM's PM pool at least, in blocks (0: a8_pm_blocks alone). Neither
-	 * the A8 nor the A8X driver has a partial render or a grow inside a scene,
-	 * so a scene larger than the pool stops the TA for good (a GPU hang).
+	 * A new VM's PM pool at least, in blocks (0: a8_pm_blocks alone), and
+	 * the maximum blocks that fit in one PM set (0: T7000_PM_BLOCKS_MAX).
+	 * Only A8X can request more blocks during a scene (event 7).
 	 */
 	u32 pm_blocks;
+	u32 pm_blocks_max;
 };
 
 /*
@@ -720,6 +734,29 @@ struct pvr_apple_s8003 {
 	struct s8003_vm *t7000_frag_vm;	/* the last fragment record's VM (submit_lock) */
 	bool t7000_mmu_arm;		/* a lockup event came from the MMU-fault arm */
 	/*
+	 * A8X synchronous mid-scene PB grow (Event 7 -> deferred DC cmd 9).
+	 * Lock order (strict total order):
+	 *   vm->prepare_lock -> apple->submit_lock -> s->pm_lock ->
+	 *   s->dc_lock -> s->event_lock -> s->pm_grow_lock
+	 * t7001_pm_grow_work() never takes apple->submit_lock so mid-scene
+	 * growth completes even while a waiter holds submit_lock and stop()
+	 * can synchronously cancel pm_grow_work before core_off().
+	 */
+	struct mutex pm_lock;		/* t7001 PM grow state and VM lookup */
+	struct mutex dc_lock;		/* serializes DC ring writes and doorbell */
+	spinlock_t pm_grow_lock;	/* protects pm_grow_q and pm_grow_stopped */
+	struct work_struct pm_grow_work;
+	struct t7001_pm_grow_req pm_grow_q[T7001_PM_GROW_QUEUE_SIZE];
+	struct page *pm_grow_pages[T7001_PM_GROW_CHUNKS];
+	dma_addr_t pm_grow_dmas[T7001_PM_GROW_CHUNKS];
+	u32 pm_grow_head;
+	u32 pm_grow_tail;
+	bool pm_grow_stopped;
+	u64 t7001_pm_grows;
+	u64 t7001_pm_grow_blocks;
+	u64 t7001_pm_grow_fails;
+	u64 t7001_pm_reply_fails;
+	/*
 	 * The A8's job timeline (debugfs apple_jobs), per engine: the system
 	 * counter at the doorbell; the firmware's own timestamps of the job
 	 * (start, end), read once when the job retires; under fence_lock.
@@ -763,6 +800,7 @@ struct pvr_apple_s8003 {
 	/* stamp events posted and jobs retired (statistics), their difference (kept) */
 	u64 t7000_stamp_events, t7000_jobs_retired;
 	s64 t7000_ev_lead;
+	atomic64_t pm_event7_rx;
 	u32 t7000_ev_cursor, t7000_ev_gen;	/* the next event to count, for start @t7000_ev_gen */
 
 	/* Statistics (debugfs apple_jobs): live per-VM states and A8 PM objects, doorbells */
@@ -1254,6 +1292,7 @@ static void pvr_apple_s8003_fini(struct pvr_apple *apple)
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	unsigned int i;
 
+	cancel_work_sync(&s->pm_grow_work);
 	/* A firmware left running keeps its memory (t7000_stuck()) */
 	if (s->stuck)
 		return;
@@ -1501,13 +1540,40 @@ static int s8003_ring_discard(u8 *ctl)
 	return 0;
 }
 
+static bool t7001_has_sync_pm_grow(const struct pvr_apple_s8003 *s);
+
+static bool t7001_pm_grow_enqueue(struct pvr_apple_s8003 *s, const u8 *e)
+{
+	unsigned long flags;
+	u32 next;
+
+	spin_lock_irqsave(&s->pm_grow_lock, flags);
+	if (READ_ONCE(s->pm_grow_stopped)) {
+		spin_unlock_irqrestore(&s->pm_grow_lock, flags);
+		return true;
+	}
+	next = (s->pm_grow_tail + 1) % T7001_PM_GROW_QUEUE_SIZE;
+	if (next == s->pm_grow_head) {
+		spin_unlock_irqrestore(&s->pm_grow_lock, flags);
+		return false;
+	}
+	s->pm_grow_q[s->pm_grow_tail] = (struct t7001_pm_grow_req) {
+		.gen = READ_ONCE(s->gen),
+		.pm_id = get_unaligned_le32(e + 0x08),
+		.word1 = get_unaligned_le32(e + 0x04),
+		.word3 = get_unaligned_le32(e + 0x0c),
+	};
+	s->pm_grow_tail = next;
+	schedule_work(&s->pm_grow_work);
+	spin_unlock_irqrestore(&s->pm_grow_lock, flags);
+	return true;
+}
+
 /*
  * Read what the firmware posted, in the order Apple's kext does: the log
  * lanes, the events, statistics, trace. A full ring stalls the firmware.
- * Events other than "alive" and a job's stamp are a fault or a recovery
- * request: they are logged, and end a wait for a job the firmware gave up. An
- * error is a ring whose indices are not the host's and the firmware's any
- * more.
+ * An unrecognized event is a fault or a recovery request. A ring with
+ * invalid indices is a protocol error.
  */
 static int s8003_drain(struct pvr_apple *apple, bool *alive)
 {
@@ -1546,10 +1612,17 @@ static int s8003_drain(struct pvr_apple *apple, bool *alive)
 		const u8 *e = events + consumer * S8003_EVENT_SIZE;
 		u32 type = get_unaligned_le32(e);
 
+		/* Count delivery independently of queue admission and worker success. */
+		if (type == S8003_EVENT_PM_GROW)
+			atomic64_inc(&s->pm_event7_rx);
+
 		if (type == S8003_EVENT_ALIVE) {
 			*alive = true;
 		} else if (type == S8003_EVENT_STAMP) {
 			WRITE_ONCE(s->stamped, true);
+		} else if (type == S8003_EVENT_PM_GROW && t7001_has_sync_pm_grow(s) &&
+			   t7001_pm_grow_enqueue(s, e)) {
+			/* Handled asynchronously by t7001_pm_grow_work() */
 		} else {
 			dev_warn_ratelimited(apple_dev(apple), "firmware fault event type=%u slot=%u: %*ph\n",
 					     type, get_unaligned_le32(e + 0x0c),
@@ -1935,6 +2008,49 @@ static u32 s8003_ring_consumer(struct pvr_apple *apple, u8 *ctl)
 }
 
 /*
+ * Give the firmware a single 5-word device-control command and wait until it
+ * consumes the entry. Serialized against other DC commands by s->dc_lock
+ * (never called under s->event_lock, as s8003_ring_consumer() drains events).
+ */
+static int s8003_device_control_words(struct pvr_apple *apple, const u32 words[5])
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	u8 *ctl = s8003_object(s, S8003_DC_CTL);
+	u8 *ring = s8003_object(s, S8003_DC_RING);
+	u32 producer, consumer, target;
+	u8 *entry;
+	unsigned int i;
+	int err;
+
+	BUILD_BUG_ON(S8003_DC_SIZE != 5 * sizeof(u32));
+	lockdep_assert_held(&s->pm_lock);
+	guard(mutex)(&s->dc_lock);
+	if (READ_ONCE(s->pm_grow_stopped) || READ_ONCE(apple->stopping))
+		return -ECANCELED;
+	producer = ring_read(ctl, S8003_RING_PRODUCER);
+	if (producer >= APPLE_RING_ENTRIES || ring_read(ctl, S8003_RING_CONSUMER) != producer)
+		return -EPROTO;
+	entry = ring + producer * S8003_DC_SIZE;
+	for (i = 0; i < 5; i++)
+		put32(entry + 4 * i, words[i]);
+	target = (producer + 1) % APPLE_RING_ENTRIES;
+	wmb();	/* command words are visible before the producer index moves */
+	WRITE_ONCE(*(__le32 *)(ctl + S8003_RING_PRODUCER), cpu_to_le32(target));
+	mb();	/* the index is in memory before the firmware is told */
+
+	err = s->v->doorbell(apple, ROGUE_CR_MTS_SCHEDULE_DM_DM0);
+	if (err)
+		return err;
+	err = read_poll_timeout(s8003_ring_consumer, consumer,
+				consumer == target || READ_ONCE(s->pm_grow_stopped) ||
+				READ_ONCE(apple->stopping),
+				100, S8003_DC_TIMEOUT_US, false, apple, ctl);
+	if (!err && consumer != target)
+		return -ECANCELED;
+	return err;
+}
+
+/*
  * Give the firmware @n device-control commands of two words and wait until
  * it took them.
  */
@@ -1943,11 +2059,12 @@ static int s8003_device_control(struct pvr_apple *apple, const u32 (*cmd)[2], un
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	u8 *ctl = s8003_object(s, S8003_DC_CTL);
 	u8 *ring = s8003_object(s, S8003_DC_RING);
-	u32 producer = ring_read(ctl, S8003_RING_PRODUCER);
-	u32 consumer, target;
+	u32 producer, consumer, target;
 	unsigned int i;
 	int err;
 
+	guard(mutex)(&s->dc_lock);
+	producer = ring_read(ctl, S8003_RING_PRODUCER);
 	if (producer >= APPLE_RING_ENTRIES || ring_read(ctl, S8003_RING_CONSUMER) != producer)
 		return -EPROTO;
 	for (i = 0; i < n; i++) {
@@ -2289,6 +2406,7 @@ static void pvr_apple_s8003_vm_fini(struct pvr_apple *apple, struct pvr_vm_conte
 		for (e = 0; e < s->v->vm_slots; e++)
 			__set_bit(vm->slot[e], s->parked);
 	}
+	mutex_lock(&s->pm_lock);
 	if (s->pm_last == vm)
 		s->pm_last = NULL;
 	if (s->t7000_geom_vm == vm)
@@ -2297,12 +2415,16 @@ static void pvr_apple_s8003_vm_fini(struct pvr_apple *apple, struct pvr_vm_conte
 		s->t7000_frag_vm = NULL;
 	if (s->pm_prev == vm)
 		s->pm_prev = NULL;
+	vm->t7000.built = 0;
+	vm->t7000.open = false;
+	vm->t7000.ta_seq = 0;
 	s8003_wb_sets_update(s);
 	for (e = 0; e < 2; e++) {
 		if (vm->slot[e])
 			__clear_bit(vm->slot[e], s->slots);
 	}
 	s->v->vm_put(apple, vm);
+	mutex_unlock(&s->pm_lock);
 	mutex_unlock(&apple->submit_lock);
 	if (s->v->vm_unmap)
 		s->v->vm_unmap(apple, vm_ctx);
@@ -3934,8 +4056,9 @@ static void s8003_jobs_reset(struct pvr_apple_s8003 *s)
 	memset(s->a9_frag_end_seq, 0, sizeof(s->a9_frag_end_seq));
 	spin_unlock_irqrestore(&s->apple->fence_lock, flags);
 	bitmap_zero(s->parked, S8003_SLOTS);
-	if (!++s->gen)
-		s->gen = 1;
+	mutex_lock(&s->pm_lock);
+	WRITE_ONCE(s->gen, s->gen + 1 ?: 1);
+	mutex_unlock(&s->pm_lock);
 	xa_for_each(&s->vms, index, vm)
 		for (i = 0; i < ARRAY_SIZE(vm->pm); i++)
 			vm->pm[i].rec_seq = 0;
@@ -4028,6 +4151,8 @@ static void s8003_irq_init(struct pvr_apple *apple)
 
 static const struct s8003_variant *s8003_variant_of(const struct pvr_apple_chip *chip);
 
+static void t7001_pm_grow_work(struct work_struct *work);
+
 static int pvr_apple_s8003_init(struct pvr_apple *apple)
 {
 	const struct s8003_variant *v = s8003_variant_of(apple->chip);
@@ -4060,12 +4185,20 @@ static int pvr_apple_s8003_init(struct pvr_apple *apple)
 	s->ch_root = v->channels_root || v->root_channel[0];
 	s->pm_sets_va = v->root_channel[0] ? S8003_PM_SETS_ROOT_VA : S8003_PM_SETS_VA;
 	INIT_DELAYED_WORK(&s->drain_work, s8003_drain_work);
+	INIT_WORK(&s->pm_grow_work, t7001_pm_grow_work);
+	spin_lock_init(&s->pm_grow_lock);
 	spin_lock_init(&s->tag_lock);
 	spin_lock_init(&s->set_lock);
 	mutex_init(&s->pm_shared_lock);
 	xa_init(&s->vms);
 	s->next_slot = v->slot_first;
 	err = devm_mutex_init(dev, &s->event_lock);
+	if (err)
+		return err;
+	err = devm_mutex_init(dev, &s->pm_lock);
+	if (err)
+		return err;
+	err = devm_mutex_init(dev, &s->dc_lock);
 	if (err)
 		return err;
 
@@ -4196,6 +4329,13 @@ static int pvr_apple_s8003_start(struct pvr_apple *apple)
 			s->park_vm = NULL;
 		}
 	}
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&s->pm_grow_lock, flags);
+		WRITE_ONCE(s->pm_grow_stopped, false);
+		spin_unlock_irqrestore(&s->pm_grow_lock, flags);
+	}
 	schedule_delayed_work(&s->drain_work, msecs_to_jiffies(S8003_DRAIN_MS));
 	return 0;
 }
@@ -4209,11 +4349,23 @@ static int pvr_apple_s8003_start(struct pvr_apple *apple)
 static void pvr_apple_s8003_stop(struct pvr_apple *apple, bool recover)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
+	unsigned long flags;
 
 	if (READ_ONCE(apple->stopping))
 		cancel_delayed_work(&s->drain_work);
 	else
 		cancel_delayed_work_sync(&s->drain_work);
+	/*
+	 * Block new Event 7 enqueueing and synchronously cancel the grow
+	 * worker before powering the core off. Safe under submit_lock because
+	 * t7001_pm_grow_work() never acquires submit_lock.
+	 */
+	spin_lock_irqsave(&s->pm_grow_lock, flags);
+	WRITE_ONCE(s->pm_grow_stopped, true);
+	s->pm_grow_head = 0;
+	s->pm_grow_tail = 0;
+	spin_unlock_irqrestore(&s->pm_grow_lock, flags);
+	cancel_work_sync(&s->pm_grow_work);
 	if (pm_runtime_status_suspended(apple_dev(apple)))
 		return;
 	s->v->core_off(apple);
@@ -4355,6 +4507,8 @@ static unsigned int t7000_settle(struct pvr_apple *apple)
 #define T7000_PM_LIST			0x60000	/* 0x2000 per set */
 #define T7000_PM_SETS			7	/* one per user slot */
 #define T7000_PM_SET_SIZE		0x2000
+#define T7001_PM_SLICE			0x24
+#define T7001_PM_BLOCKS_MAX		((T7000_PM_SET_SIZE - 0x80) / T7001_PM_SLICE)
 #define T7000_ROOT_SIZE			(T7000_PM_CONTROL + T7000_PM_SETS * T7000_PM_SET_SIZE)
 #define T7000_SHARED_SIZE		(T7000_PM_LIST + T7000_PM_SETS * T7000_PM_SET_SIZE)
 
@@ -5073,9 +5227,11 @@ static const struct t7000_soc t7000_soc_a8x = {
 	 * pool). On the default 32 blocks (1024 pages) both stopped the TA on
 	 * their first run after every boot, with 834 pages in use, until the
 	 * stall floor raised the pool to the most one set holds. The A8X starts
-	 * there (7.6 MiB a VM; the J81 has 2 GB).
+	 * at 61 blocks (7.6 MiB a VM on a 2 GB tablet) and its 0x24-byte slices
+	 * allow up to 224 blocks (28 MiB) in the existing 0x2000-byte set.
 	 */
-	.pm_blocks = 61,		/* T7000_PM_BLOCKS_MAX */
+	.pm_blocks = 61,
+	.pm_blocks_max = T7001_PM_BLOCKS_MAX,
 	.rev_major = 7,
 	.chip_info = { 3, 2, 8 },
 	.settle_ms = 100,
@@ -6376,7 +6532,7 @@ static int t7001_submit_compute(struct pvr_apple *apple, struct s8003_vm *vm, st
  * queue starts at 2 and its steady PMs held 8 (0x100 pages), as dumped:
  * iOS grows the pool, from the firmware's feedback between scenes and with
  * tag-5 grow records ("Synchronous PB Grow" in the kext's firmware
- * state dump), and this driver has no grow inside a scene and no partial
+ * state dump), and the A8 has no grow inside a scene and no partial
  * render. So it starts larger (a8_pm_blocks; on the iPod, 2 blocks held a
  * 256x256 mesh of 8192 small triangles but not 16384, some 20-32 bytes a
  * triangle, so 32 blocks hold about 128k), grows from the feedback
@@ -6389,7 +6545,18 @@ static int t7001_submit_compute(struct pvr_apple *apple, struct s8003_vm *vm, st
 #define T7000_PM_FEEDBACK_TAKEN		0x60	/* list: 1 once the host took them */
 static unsigned int a8_pm_blocks = 32;
 module_param(a8_pm_blocks, uint, 0644);
-MODULE_PARM_DESC(a8_pm_blocks, "A8: a new VM's PM pool in 128 KiB blocks (2..61, default 32 = 4 MiB; the A8X starts at 61)");
+MODULE_PARM_DESC(a8_pm_blocks, "A8/A8X: a new VM's PM pool in 128 KiB blocks (2..61 on A8, up to 224 on A8X; default 32, A8X starts at 61)");
+
+static bool t7001_has_sync_pm_grow(const struct pvr_apple_s8003 *s)
+{
+	return s->v->soc && s->v->soc->pm_blocks_max > T7000_PM_BLOCKS_MAX;
+}
+
+static u32 t7000_pm_blocks_max(const struct pvr_apple_s8003 *s)
+{
+	return t7001_has_sync_pm_grow(s) ?
+	       s->v->soc->pm_blocks_max : T7000_PM_BLOCKS_MAX;
+}
 
 /* A new VM's pool: a8_pm_blocks, raised to the SoC's start and the stall floor */
 static u32 t7000_new_pool_blocks(const struct pvr_apple_s8003 *s)
@@ -6398,7 +6565,7 @@ static u32 t7000_new_pool_blocks(const struct pvr_apple_s8003 *s)
 
 	if (s->v->soc)
 		blocks = max(blocks, s->v->soc->pm_blocks);
-	return clamp(blocks, 2u, (u32)T7000_PM_BLOCKS_MAX);
+	return clamp(blocks, 2u, t7000_pm_blocks_max(s));
 }
 
 /*
@@ -6704,6 +6871,7 @@ static int t7000_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 			}
 		}
 		mutex_lock(&apple->submit_lock);
+		mutex_lock(&s->pm_lock);
 		vm->t7000.aux = aux;
 		vm->t7000.aux_map = aux_map;
 		vm->t7000.stack = stack;
@@ -6712,33 +6880,38 @@ static int t7000_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 		vm->t7000.pool_map = pool_map;
 		vm->t7000.blocks = blocks;
 		vm->t7000.want = blocks;
+		mutex_unlock(&s->pm_lock);
 		mutex_unlock(&apple->submit_lock);
 	}
 	/*
 	 * A larger pool the feedback or a stall asked for: allocated here, in
 	 * the submitting process, and taken by a geometry job once the scenes
-	 * on the old one are done (t7000_submit_geom()).
+	 * on the old one are done (t7000_submit_geom()). The A8X (a9_channels)
+	 * grows its chunk pool in place on Event 7 and does not use next_pool.
 	 */
-	mutex_lock(&apple->submit_lock);
-	blocks = max(vm->t7000.want, READ_ONCE(s->t7000_pm_floor));
-	blocks = a9 || !READ_ONCE(a8_pm_grow) || vm->t7000.next_pool || blocks <= vm->t7000.blocks ? 0 :
-		 min_t(u32, blocks, T7000_PM_BLOCKS_MAX);
-	mutex_unlock(&apple->submit_lock);
-	if (blocks) {
-		struct pvr_gem_object *pool = NULL;
-		u8 *pool_map = NULL;
+	if (!a9) {
+		mutex_lock(&apple->submit_lock);
+		blocks = max(vm->t7000.want, READ_ONCE(s->t7000_pm_floor));
+		blocks = !READ_ONCE(a8_pm_grow) || vm->t7000.next_pool ||
+			 blocks <= vm->t7000.blocks ? 0 :
+			 min_t(u32, blocks, t7000_pm_blocks_max(s));
+		mutex_unlock(&apple->submit_lock);
+		if (blocks) {
+			struct pvr_gem_object *pool = NULL;
+			u8 *pool_map = NULL;
 
-		if (!t7000_pm_obj(apple, (size_t)blocks * T7000_PM_SLICE_PAGES * SZ_4K, &pool,
-				  &pool_map)) {
-			mutex_lock(&apple->submit_lock);
-			if (!vm->t7000.next_pool) {
-				vm->t7000.next_pool = pool;
-				vm->t7000.next_pool_map = pool_map;
-				vm->t7000.next_blocks = blocks;
-				pool = NULL;
+			if (!t7000_pm_obj(apple, (size_t)blocks * T7000_PM_SLICE_PAGES * SZ_4K,
+					  &pool, &pool_map)) {
+				mutex_lock(&apple->submit_lock);
+				if (!vm->t7000.next_pool) {
+					vm->t7000.next_pool = pool;
+					vm->t7000.next_pool_map = pool_map;
+					vm->t7000.next_blocks = blocks;
+					pool = NULL;
+				}
+				mutex_unlock(&apple->submit_lock);
+				t7000_pm_obj_put(apple, &pool, &pool_map);
 			}
-			mutex_unlock(&apple->submit_lock);
-			t7000_pm_obj_put(apple, &pool, &pool_map);
 		}
 	}
 	/*
@@ -6768,7 +6941,6 @@ out:
  */
 #define T7001_PM_PAGE			SZ_16K
 #define T7001_PM_BLOCK_CHUNKS		8
-#define T7001_PM_SLICE			0x24
 
 static void t7001_pool_free(struct pvr_apple *apple, struct s8003_vm *vm)
 {
@@ -6790,10 +6962,13 @@ static void t7001_pool_free(struct pvr_apple *apple, struct s8003_vm *vm)
 
 static int t7001_pool_alloc(struct pvr_apple *apple, struct s8003_vm *vm, u32 blocks)
 {
+	struct pvr_apple_s8003 *s = apple->chip_data;
 	u32 i, n = blocks * T7001_PM_BLOCK_CHUNKS;
+	u32 cap = t7001_has_sync_pm_grow(s) ?
+		  t7000_pm_blocks_max(s) * T7001_PM_BLOCK_CHUNKS : n;
 
-	vm->t7000.chunk = kvcalloc(n, sizeof(*vm->t7000.chunk), GFP_KERNEL);
-	vm->t7000.chunk_dma = kvcalloc(n, sizeof(*vm->t7000.chunk_dma), GFP_KERNEL);
+	vm->t7000.chunk = kvcalloc(cap, sizeof(*vm->t7000.chunk), GFP_KERNEL);
+	vm->t7000.chunk_dma = kvcalloc(cap, sizeof(*vm->t7000.chunk_dma), GFP_KERNEL);
 	if (!vm->t7000.chunk || !vm->t7000.chunk_dma) {
 		kvfree(vm->t7000.chunk);
 		kvfree(vm->t7000.chunk_dma);
@@ -6828,15 +7003,20 @@ static int t7001_pm_build(struct pvr_apple *apple, struct s8003_vm *vm)
 	u8 *list = s->shared.map + t7000_pm_list_va(vm);
 	u32 list_meta = s8003_meta_addr(S8003_SHARED_VA + t7000_pm_list_va(vm)), previous = 0;
 	u32 blocks = vm->t7000.blocks, pages = blocks * T7000_PM_SLICE_PAGES;
+	u32 max_pages = (t7001_has_sync_pm_grow(s) ?
+			 t7000_pm_blocks_max(s) : blocks) * T7000_PM_SLICE_PAGES;
 	u8 *record = control + S8003_PM_RECORD;
 	u8 *free = vm->t7000.stack_map;
 	unsigned int i, j, k;
 
-	BUILD_BUG_ON(0x80 + T7000_PM_BLOCKS_MAX * T7001_PM_SLICE > T7000_PM_SET_SIZE);
-	BUILD_BUG_ON(4 * T7000_PM_BLOCKS_MAX * T7000_PM_SLICE_PAGES > T7000_PM_STACK_SIZE);
-	if (!blocks || blocks > T7000_PM_BLOCKS_MAX || vm->t7000.nchunks != blocks * T7001_PM_BLOCK_CHUNKS)
+	lockdep_assert_held(&s->pm_lock);
+	BUILD_BUG_ON(0x80 + T7001_PM_BLOCKS_MAX * T7001_PM_SLICE > T7000_PM_SET_SIZE);
+	BUILD_BUG_ON(4 * T7001_PM_BLOCKS_MAX * T7000_PM_SLICE_PAGES > T7000_PM_STACK_SIZE);
+	if (!blocks || blocks > t7000_pm_blocks_max(s) ||
+	    vm->t7000.nchunks != blocks * T7001_PM_BLOCK_CHUNKS)
 		return -EINVAL;
 	vm->t7000.built = 0;
+	vm->t7000.ta_seq = 0;
 	s->t7000_pm_builds++;
 	memset(free, 0, T7000_PM_STACK_SIZE);
 	memset(vm->t7000.aux_map, 0, T7000_PM_AUX_SIZE);
@@ -6858,13 +7038,13 @@ static int t7001_pm_build(struct pvr_apple *apple, struct s8003_vm *vm)
 	put32(list + T7000_PM_FEEDBACK_TAKEN, 1);
 	put32(control + 0x10, previous);
 	put64(control + 0x14, T7000_PM_STACK_VA);
-	put32(control + 0x1c, pages * 4);
+	put32(control + 0x1c, max_pages * 4);
 	put32(control + 0x20, pages);
 	put32(control + 0x24, pages - 1);
 	put32(control + 0x34, T7001_PM_PAGE);
 	put32(control + 0x40, list_meta);
-	put32(control + 0x54, pages);
-	put32(control + 0x58, pages);
+	put32(control + 0x54, max_pages);
+	put32(control + 0x58, max_pages);
 	put64(record + 0xa8, T7000_PM_AUX_VA);
 	put64(record + 0xa0, T7000_PM_AUX_VA + 0x80);
 	put64(record + 0xb0, T7000_PM_AUX_VA + 0x80 + 0x10000);
@@ -6872,6 +7052,220 @@ static int t7001_pm_build(struct pvr_apple *apple, struct s8003_vm *vm)
 	wmb();
 	vm->t7000.built = s->gen;
 	return 0;
+}
+
+static struct s8003_vm *t7001_pm_find_vm(struct pvr_apple_s8003 *s, u32 pm_id, u32 gen)
+{
+	struct s8003_vm *vm = s->t7000_geom_vm;
+	unsigned long index;
+
+	lockdep_assert_held(&s->pm_lock);
+	if (vm && vm->slot[0] == pm_id && vm->t7000.built == gen && vm->t7000.chunk)
+		return vm;
+	xa_for_each(&s->vms, index, vm) {
+		if (vm->slot[0] == pm_id && vm->t7000.built == gen && vm->t7000.chunk)
+			return vm;
+	}
+	return NULL;
+}
+
+/*
+ * Whether @vm has an A8X geometry job whose TA has not finished yet. With
+ * a8_joint=1, t7001_submit_frag() clears vm->t7000.open while the TA is still
+ * running behind the 3D's firmware barrier, so Event 7 growth checks TA
+ * completion directly rather than vm->t7000.open.
+ */
+static bool t7001_ta_pending(struct pvr_apple *apple, const struct s8003_vm *vm)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+
+	lockdep_assert_held(&s->pm_lock);
+	if (!vm->t7000.ta_seq)
+		return false;
+	return (s32)(s8003_engine_done(apple, APPLE_ENGINE_GEOM) - vm->t7000.ta_seq) < 0;
+}
+
+static void t7001_pm_chunks_free(struct device *dev, struct page **pages,
+				 dma_addr_t *dmas, u32 from, u32 end)
+{
+	u32 i;
+
+	for (i = from; i < end; i++) {
+		if (!pages[i])
+			continue;
+		dma_unmap_page(dev, dmas[i], T7001_PM_PAGE, DMA_BIDIRECTIONAL);
+		__free_pages(pages[i], get_order(T7001_PM_PAGE));
+		pages[i] = NULL;
+	}
+}
+
+/*
+ * A8X synchronous mid-scene PB grow (AGXG4G Event 7 -> growImmediately -> DC
+ * cmd 9): allocate up to T7001_PM_GROW_BATCH new 128 KiB blocks outside
+ * locks, append forward-linked 0x24-byte slices into the VM's PM list under
+ * s->pm_lock, and send the 5-word DC cmd 9 reply (or new_head_meta = 0 on
+ * allocation/cap failure) so the stalled TA either resumes or fails cleanly.
+ * Never takes apple->submit_lock, avoiding deadlock with idle/slot waiters.
+ */
+static void t7001_pm_grow_work(struct work_struct *work)
+{
+	struct pvr_apple_s8003 *s = container_of(work, struct pvr_apple_s8003, pm_grow_work);
+	struct pvr_apple *apple = s->apple;
+	struct device *dev = apple_dev(apple);
+	struct page **new_pages = s->pm_grow_pages;
+	dma_addr_t *new_dmas = s->pm_grow_dmas;
+	u32 max_blocks = t7000_pm_blocks_max(s);
+
+	BUILD_BUG_ON(ARRAY_SIZE(s->pm_grow_pages) != T7001_PM_GROW_BATCH * T7001_PM_BLOCK_CHUNKS);
+
+	for (;;) {
+		struct t7001_pm_grow_req req;
+		struct s8003_vm *vm;
+		unsigned long flags;
+		u32 want = 0, alloc_blocks = 0, add = 0;
+		u32 new_head_meta = 0, prev_tail_meta = 0;
+		u32 scene = 0;
+		u32 dc_words[5];
+		u32 j, k;
+		int err;
+
+		spin_lock_irqsave(&s->pm_grow_lock, flags);
+		if (s->pm_grow_head == s->pm_grow_tail) {
+			spin_unlock_irqrestore(&s->pm_grow_lock, flags);
+			return;
+		}
+		req = s->pm_grow_q[s->pm_grow_head];
+		s->pm_grow_head = (s->pm_grow_head + 1) % T7001_PM_GROW_QUEUE_SIZE;
+		spin_unlock_irqrestore(&s->pm_grow_lock, flags);
+
+		mutex_lock(&s->pm_lock);
+		if (!READ_ONCE(apple->booted) || READ_ONCE(apple->stopping) ||
+		    READ_ONCE(s->pm_grow_stopped) || READ_ONCE(s->stuck) ||
+		    READ_ONCE(apple->fault) || READ_ONCE(s->gen) != req.gen) {
+			mutex_unlock(&s->pm_lock);
+			continue;
+		}
+		vm = t7001_pm_find_vm(s, req.pm_id, req.gen);
+		if (!vm || !t7001_ta_pending(apple, vm)) {
+			mutex_unlock(&s->pm_lock);
+			continue;
+		}
+		scene = vm->t7000.ta_seq;
+		if (vm->t7000.blocks < max_blocks)
+			want = min_t(u32, T7001_PM_GROW_BATCH, max_blocks - vm->t7000.blocks);
+		mutex_unlock(&s->pm_lock);
+
+		memset(new_pages, 0, sizeof(s->pm_grow_pages));
+		for (j = 0; j < want; j++) {
+			u32 base = j * T7001_PM_BLOCK_CHUNKS;
+			bool ok = true;
+
+			for (k = 0; k < T7001_PM_BLOCK_CHUNKS; k++) {
+				struct page *pg;
+				dma_addr_t dma;
+
+				pg = alloc_pages(GFP_KERNEL | __GFP_ZERO |
+						 __GFP_NORETRY | __GFP_NOWARN,
+						 get_order(T7001_PM_PAGE));
+				if (!pg) {
+					ok = false;
+					break;
+				}
+				dma = dma_map_page(dev, pg, 0, T7001_PM_PAGE, DMA_BIDIRECTIONAL);
+				if (dma_mapping_error(dev, dma)) {
+					__free_pages(pg, get_order(T7001_PM_PAGE));
+					ok = false;
+					break;
+				}
+				new_pages[base + k] = pg;
+				new_dmas[base + k] = dma;
+			}
+			if (!ok) {
+				t7001_pm_chunks_free(dev, new_pages, new_dmas,
+						     base, base + T7001_PM_BLOCK_CHUNKS);
+				break;
+			}
+			alloc_blocks++;
+		}
+
+		mutex_lock(&s->pm_lock);
+		if (!READ_ONCE(apple->booted) || READ_ONCE(apple->stopping) ||
+		    READ_ONCE(s->pm_grow_stopped) || READ_ONCE(s->stuck) ||
+		    READ_ONCE(apple->fault) || READ_ONCE(s->gen) != req.gen) {
+			mutex_unlock(&s->pm_lock);
+			t7001_pm_chunks_free(dev, new_pages, new_dmas,
+					     0, alloc_blocks * T7001_PM_BLOCK_CHUNKS);
+			continue;
+		}
+		vm = t7001_pm_find_vm(s, req.pm_id, req.gen);
+		if (!vm || !t7001_ta_pending(apple, vm) || vm->t7000.ta_seq != scene) {
+			mutex_unlock(&s->pm_lock);
+			t7001_pm_chunks_free(dev, new_pages, new_dmas,
+					     0, alloc_blocks * T7001_PM_BLOCK_CHUNKS);
+			continue;
+		}
+		if (alloc_blocks && vm->t7000.blocks < max_blocks)
+			add = min_t(u32, alloc_blocks, max_blocks - vm->t7000.blocks);
+
+		if (add) {
+			u32 old_blocks = vm->t7000.blocks;
+			u8 *list = s->shared.map + t7000_pm_list_va(vm);
+			u32 list_meta = s8003_meta_addr(S8003_SHARED_VA + t7000_pm_list_va(vm));
+
+			new_head_meta = list_meta + 0x80 + old_blocks * T7001_PM_SLICE;
+			prev_tail_meta = list_meta + 0x80 + (old_blocks - 1) * T7001_PM_SLICE;
+
+			for (j = 0; j < add; j++) {
+				u32 at = 0x80 + (old_blocks + j) * T7001_PM_SLICE;
+				u32 dst_base = (old_blocks + j) * T7001_PM_BLOCK_CHUNKS;
+				u32 src_base = j * T7001_PM_BLOCK_CHUNKS;
+				u32 next_meta = (j + 1 < add) ?
+						list_meta + at + T7001_PM_SLICE : 0;
+
+				put32(list + at, next_meta);
+				for (k = 0; k < T7001_PM_BLOCK_CHUNKS; k++) {
+					vm->t7000.chunk[dst_base + k] = new_pages[src_base + k];
+					vm->t7000.chunk_dma[dst_base + k] = new_dmas[src_base + k];
+					put32(list + at + 4 + 4 * k,
+					      (u32)(new_dmas[src_base + k] >> 12));
+				}
+			}
+			vm->t7000.blocks += add;
+			vm->t7000.nchunks += add * T7001_PM_BLOCK_CHUNKS;
+			wmb();	/* new PM slices are visible before DC cmd 9 names them */
+			vm->t7000.want = max(vm->t7000.want, vm->t7000.blocks);
+			s->t7001_pm_grows++;
+			s->t7001_pm_grow_blocks += add;
+			dev_dbg(dev, "A8X sync PM grow: pm_id %u: %u -> %u blocks (head %#x prev %#x)\n",
+				req.pm_id, old_blocks, vm->t7000.blocks,
+				new_head_meta, prev_tail_meta);
+		} else {
+			s->t7001_pm_grow_fails++;
+			dev_warn_ratelimited(dev,
+					     "A8X sync PM grow failed: pm_id %u blocks %u/%u (alloc %u)\n",
+					     req.pm_id, vm->t7000.blocks,
+					     max_blocks, alloc_blocks);
+		}
+
+		dc_words[0] = S8003_DC_PM_GROW;
+		dc_words[1] = new_head_meta;
+		dc_words[2] = prev_tail_meta;
+		dc_words[3] = req.word1;
+		dc_words[4] = req.word3;
+		err = s8003_device_control_words(apple, dc_words);
+		if (err && !(err == -ECANCELED &&
+			     (READ_ONCE(s->pm_grow_stopped) || READ_ONCE(apple->stopping)))) {
+			s->t7001_pm_reply_fails++;
+			dev_err(dev, "A8X sync PM grow DC reply failed: %d\n", err);
+			pvr_apple_firmware_fault(apple);
+		}
+		mutex_unlock(&s->pm_lock);
+
+		if (add < alloc_blocks)
+			t7001_pm_chunks_free(dev, new_pages, new_dmas,
+					     add * T7001_PM_BLOCK_CHUNKS,
+					     alloc_blocks * T7001_PM_BLOCK_CHUNKS);
+	}
 }
 
 static void t7000_pm_feedback(struct pvr_apple *apple, struct s8003_vm *vm);
@@ -6896,23 +7290,29 @@ static int t7001_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	u32 seq;
 	int err;
 
-	if (!vm->t7000.stack || !vm->t7000.nchunks)
-		return s8003_submit_error(apple, vm, "geometry", -EINVAL, S8003_REFUSED_NOT_PREPARED,
-					  "not prepared");
 	err = s8003_rt_derive(dataset, &rt);
 	if (err)
 		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_RT,
 					  "rt derive");
 	/* Every earlier scene is done here (a geometry job waits for the last fragment job): take the last scene's feedback */
+	mutex_lock(&s->pm_lock);
+	if (!vm->t7000.stack || !vm->t7000.nchunks) {
+		mutex_unlock(&s->pm_lock);
+		return s8003_submit_error(apple, vm, "geometry", -EINVAL,
+					  S8003_REFUSED_NOT_PREPARED, "not prepared");
+	}
 	if (vm->t7000.built == s->gen && !vm->t7000.open)
 		t7000_pm_feedback(apple, vm);
 	s->t7000_geom_vm = vm;
 	if (vm->t7000.built != s->gen || vm->t7000.open) {
 		err = t7001_pm_build(apple, vm);
-		if (err)
+		if (err) {
+			mutex_unlock(&s->pm_lock);
 			return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_PM,
 						  "PM set build");
+		}
 	}
+	mutex_unlock(&s->pm_lock);
 	t1 = arch_timer_read_counter();
 	/* The record slot of the job before the last one is free again (two alternating records) */
 	if (apple->ta_seq)
@@ -6929,14 +7329,23 @@ static int t7001_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 
 	seq = apple->ta_seq + 1;
 	s8003_fill_ta(p + s8003_slot_of(seq, false).w, job->cmd, job->hwrt, &rt);
+	/*
+	 * J81 19H422 coremem 0x80003170 tests TA work +0x524 before
+	 * posting event 7. The adjacent +0x528 word has a separate use.
+	 * Set this after fill clears the alternating slot, before publish.
+	 */
+	if (t7001_has_sync_pm_grow(s))
+		put32(p + s8003_slot_of(seq, false).w + 0x524, 1);
 	s8003_job_write(s, p, addr, s8003_object_addr(&s->layout, S8003_CHANNEL),
 			s8003_meta_addr(S8003_ROOT_VA + t7000_pm_control_va(vm)), vm->slot[0],
 			vm->slot[0], false, seq, addr + S8003_CH_STAMP + 4, 0, true, 0, false);
+	mutex_lock(&s->pm_lock);
 	vm->t7000.open = true;
 	vm->t7000.hwrt = job->hwrt;
 	vm->t7000.ta_seq = seq;
 	vm->t7000.rgn_addr = job->hwrt->data.rgn_header_dev_addr;
-	apple->ta_seq = seq;
+	mutex_unlock(&s->pm_lock);
+	WRITE_ONCE(apple->ta_seq, seq);
 	t7000_publish(apple, APPLE_ENGINE_GEOM, (2 * seq) % S8003_CH_ENTRIES);
 	return seq;
 }
@@ -7031,8 +7440,10 @@ static int t7001_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	s8003_job_write(s, p, addr, s8003_object_addr(&s->layout, S8003_CHANNEL + 1),
 			s8003_meta_addr(S8003_ROOT_VA + t7000_pm_control_va(vm)), vm->slot[0],
 			vm->slot[0], true, seq, ta_addr + S8003_CH_STAMP + 4, vm->t7000.ta_seq, true, 0, true);
+	mutex_lock(&s->pm_lock);
 	s->t7000_frag_vm = vm;
 	vm->t7000.open = false;
+	mutex_unlock(&s->pm_lock);
 	apple->frag_seq = seq;
 	t7000_publish(apple, APPLE_ENGINE_FRAG, (2 * seq) % S8003_CH_ENTRIES);
 	return seq;
@@ -7303,6 +7714,7 @@ static void t7000_pm_feedback(struct pvr_apple *apple, struct s8003_vm *vm)
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	u8 *list = s->shared.map + t7000_pm_list_va(vm);
 	u32 high, margin, request, target, blocks = vm->t7000.blocks;
+	u32 max_blocks = t7000_pm_blocks_max(s);
 
 	lockdep_assert_held(&apple->submit_lock);
 	if (get32(list + T7000_PM_FEEDBACK_TAKEN) == 1)
@@ -7330,12 +7742,12 @@ static void t7000_pm_feedback(struct pvr_apple *apple, struct s8003_vm *vm)
 	wmb();
 	/* Not from this pool: ignored */
 	if (high > blocks * T7000_PM_SLICE_PAGES ||
-	    margin > T7000_PM_BLOCKS_MAX * T7000_PM_SLICE_PAGES)
+	    margin > max_blocks * T7000_PM_SLICE_PAGES)
 		return;
 	target = DIV_ROUND_UP(max(3 * high, T7000_PM_SLICE_PAGES + margin), T7000_PM_SLICE_PAGES);
 	if (target <= blocks && request)
 		target = blocks + request;
-	target = min_t(u32, target, T7000_PM_BLOCKS_MAX);
+	target = min_t(u32, target, max_blocks);
 	if (target > vm->t7000.want) {
 		dev_dbg(apple_dev(apple),
 			"A8 PM pool feedback: high-water %u pages, margin %u, request %u: %u -> %u blocks\n",
@@ -7751,14 +8163,19 @@ static void t7000_report_pm(struct pvr_apple *apple)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	const u8 *ta = s8003_object(s, S8003_CHANNEL);
-	struct s8003_vm *vm = s->t7000_geom_vm;
+	struct s8003_vm *vm;
 	u32 oom = get32(ta + 0x72c);
 
+	if (t7001_has_sync_pm_grow(s))
+		dev_err(apple_dev(apple), "hang: TA +0x824 %#x pm_event7_rx %lld\n",
+			get32(ta + 0x824), (long long)atomic64_read(&s->pm_event7_rx));
 	dev_err(apple_dev(apple),
 		"hang: TA object +0x728 %#x +0x72c %#x%s; watchdog +0x828.. %08x %08x %08x %08x %08x %08x %08x\n",
 		get32(ta + 0x728), oom, oom == 2 || oom == 3 ? " (out of parameter memory)" : "",
 		get32(ta + 0x828), get32(ta + 0x82c), get32(ta + 0x830), get32(ta + 0x834),
 		get32(ta + 0x838), get32(ta + 0x83c), get32(ta + 0x840));
+	mutex_lock(&s->pm_lock);
+	vm = s->t7000_geom_vm;
 	if (vm && vm->slot[0] && vm->t7000.stack_map) {
 		const u8 *control = s->root.map + t7000_pm_control_va(vm);
 		const u8 *list = s->shared.map + t7000_pm_list_va(vm);
@@ -7772,15 +8189,19 @@ static void t7000_report_pm(struct pvr_apple *apple)
 			get32(list + T7000_PM_FEEDBACK + 12), get32(list + T7000_PM_FEEDBACK_TAKEN),
 			top < T7000_PM_STACK_SIZE / 4 ? get32(vm->t7000.stack_map + 4 * top) : 0);
 		if (oom == 2 || (oom == 3 && !top)) {
-			u32 blocks = min_t(u32, 2 * vm->t7000.blocks, T7000_PM_BLOCKS_MAX);
+			u32 blocks = min_t(u32, 2 * vm->t7000.blocks, t7000_pm_blocks_max(s));
+			u32 floor_cap = t7001_has_sync_pm_grow(s) ?
+					s->v->soc->pm_blocks : t7000_pm_blocks_max(s);
+			u32 floor = min(blocks, floor_cap);
 
-			WRITE_ONCE(s->t7000_pm_floor, max(s->t7000_pm_floor, blocks));
-			if (READ_ONCE(a8_pm_grow))
+			WRITE_ONCE(s->t7000_pm_floor, max(s->t7000_pm_floor, floor));
+			if (READ_ONCE(a8_pm_grow) && !t7001_has_sync_pm_grow(s))
 				vm->t7000.want = max(vm->t7000.want, blocks);
 			dev_err(apple_dev(apple), "hang: new VMs' PM pools from now on at least %u blocks\n",
 				s->t7000_pm_floor);
 		}
 	}
+	mutex_unlock(&s->pm_lock);
 	if (s->stuck || !t7000_r0_gate(apple))
 		return;
 	dev_err(apple_dev(apple), "hang: R0+0x348 (PM top index) %#x\n",
@@ -8135,7 +8556,7 @@ static void t7000_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 	seq_printf(m, "a8 pm_blocks new VMs %u (a8_pm_blocks %u, SoC start %u, stall floor %u, max %u)\n",
 		   t7000_new_pool_blocks(s), READ_ONCE(a8_pm_blocks),
 		   s->v->soc ? s->v->soc->pm_blocks : 0, READ_ONCE(s->t7000_pm_floor),
-		   (u32)T7000_PM_BLOCKS_MAX);
+		   t7000_pm_blocks_max(s));
 	seq_printf(m, "a8 compute prev_still_retiring %llu longest_mirror_wait_us %llu\n",
 		   s->t7000_cu_mirror_behind, s->t7000_cu_mirror_wait_max_us);
 	seq_printf(m, "a8 doorbells %lld in_fender_state_0 %lld pll5_relocking %lld not_rung %lld\n",
@@ -8154,6 +8575,11 @@ static void t7000_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		   s->t7000_irq_rings, s->t7000_irq_none, s->t7000_stamp_events,
 		   s->t7000_jobs_retired, s->t7000_ev_lead);
 	seq_printf(m, "a8 pm_builds %llu poll_us %u\n", s->t7000_pm_builds, t7000_poll_us(apple));
+	if (t7001_has_sync_pm_grow(s))
+		seq_printf(m, "a8x pm_event7 rx %lld sync_grows %llu sync_grow_blocks %llu sync_grow_fails %llu sync_reply_fails %llu\n",
+			   (long long)atomic64_read(&s->pm_event7_rx),
+			   READ_ONCE(s->t7001_pm_grows), READ_ONCE(s->t7001_pm_grow_blocks),
+			   READ_ONCE(s->t7001_pm_grow_fails), READ_ONCE(s->t7001_pm_reply_fails));
 	for (engine = 0; engine < APPLE_ENGINES; engine++) {
 		const struct pvr_apple_stat *st[3] = {
 			&s->t7000_fw_wait_us[engine], &s->t7000_fw_run_us[engine],
