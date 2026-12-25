@@ -50,7 +50,9 @@
  * The A6 (S5L8950X, an SGX543MP3) has the same register banks and the
  * same initialisation, but its kext is another build (SGXDriver543RC2) with
  * a microkernel of its own, apple/sgx543-s5l8950x.fw: what differs between
- * the two builds is in struct sgx_variant.
+ * the two builds is in struct sgx_variant.  So does the A6X's (S5L8955X,
+ * an SGX554MP4) from iOS 10.2.1's SGXDriver554, apple/sgx554-s5l8955x.fw,
+ * which is in bring-up: it runs only a step at a time from debugfs a6x.
  */
 
 #include <linux/bits.h>
@@ -67,6 +69,7 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
+#include <linux/mm.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -256,9 +259,31 @@ enum { T_6D8, T_6E0, T_6E8, T_6F0, T_6F8, T_704, T_NUM };
  * for BIF_MMU_CTRL (3 where the A5 has 2) and the SLC bypass (no erratum
  * 31195 bits).  The iOS addresses each value comes from are with it.
  */
+/* The block the microkernel finds through its LIMM at +0x18 (the 740
+ * buffer): where its fields are.  0: not there. */
+struct sgx_ctl_layout {
+	u16 duty;	/* the ten duty and timing words iOS writes by default */
+	u16 ticks;	/* sgx-ticks-per-timer's default */
+	u16 ten;	/* the word iOS sets to 0x10 */
+	u16 ccb;	/* the kernel CCB (750) */
+	u16 pd;		/* the page directory */
+	u16 b768;	/* the 768 buffer */
+};
+
+/* A transfer command's words the kernel writes (sgx_tq_cmd()), as offsets
+ * into its 0x140 bytes. */
+struct sgx_tq_layout {
+	u16 size;	/* the command's size */
+	u16 flags;	/* SGXMKIF_TQFLAGS_* (the payload's word 1, which it must
+			 * leave 0) */
+	u16 done;	/* {address, value} the microkernel writes when done */
+	u16 magic;	/* 0x01800000 */
+};
+
 struct sgx_variant {
 	const char *fw_name;
 	const char *kext;		/* for messages */
+	const char *build;		/* the iOS build the firmware's header names */
 	u32 data_size, const_size;	/* kext __DATA,__data and __TEXT,__const */
 	u32 code_off, code_size;	/* the microkernel, in __data */
 	u32 code2_off, code2_size;	/* more USSE code, a buffer of its own */
@@ -277,6 +302,9 @@ struct sgx_variant {
 					 * +0x18 by one with the 6f8 program's
 					 * address >> 4 */
 	u32 bif_mmu_ctrl;		/* (MASTER_)BIF_MMU_CTRL; 0: not written */
+	u8 code_base_last;		/* initSGX zeroes USE_CODE_BASE 2 to this */
+	struct sgx_ctl_layout ctl;
+	struct sgx_tq_layout tq;
 	bool tables;			/* the A5's tables and buffers 794-7a0 */
 	u32 clock_khz;			/* the core's, measured (apple_sgx.h) */
 	u32 details_entry;		/* the render details' entry 0; entry 1 is
@@ -296,15 +324,23 @@ struct sgx_variant {
 	u32 slc_ctrl;
 	u32 reg_804, reg_a74;
 	bool reg_ab8;			/* 0xab8 written 0 */
-	/* No microkernel, nothing iOS's: the GPU is identified at probe and
-	 * initialised only when asked (a6x_init, debugfs a6x) */
+	/* Bring-up: the GPU is identified at probe and goes further only a
+	 * step at a time from debugfs a6x -- initialised, its microkernel
+	 * started, a transfer sent.  Nothing else starts the microkernel, and
+	 * renders and the screen's copies are refused. */
 	bool bringup;
 };
+
+/* The A5's and the A6's 12H321 kexts: SGXDriver543's fill (0x80bfa884) */
+#define SGX_CTL_12H321	{ .duty = 0xb0, .ten = 0xe0, .ccb = 0xf4, .pd = 0xf8, .b768 = 0x154 }
+/* and IMGSGXTQChannel's command (0x80bfd19c) */
+#define SGX_TQ_12H321	{ .size = 0xa0, .flags = 0xa4, .done = 0xac, .magic = 0x108 }
 
 /* SGXDriver543: loader 0x80bf9754, setup 0x80bfa080, fill 0x80bfa884. */
 static const struct sgx_variant sgx_a5 = {
 	.fw_name	= "apple/sgx543.fw",
 	.kext		= "SGXDriver543 (S5L8940X) 12H321",
+	.build		= "12H321",
 	.data_size	= 0x16094,
 	.const_size	= 0x730,
 	.code_off	= 0x60,
@@ -327,6 +363,9 @@ static const struct sgx_variant sgx_a5 = {
 	.limm_n_val	= 7,
 	.limm_pair	= { 0x7f98, 0x86c8 },
 	.bif_mmu_ctrl	= 2,
+	.code_base_last	= 14,
+	.ctl		= SGX_CTL_12H321,
+	.tq		= SGX_TQ_12H321,
 	.tables		= true,
 	.clock_khz	= 256500,
 	.details_entry	= 0x20,		/* 0x80bf74f4; the TA command's +0x58 */
@@ -344,6 +383,7 @@ static const struct sgx_variant sgx_a5 = {
 static const struct sgx_variant sgx_a6 = {
 	.fw_name	= "apple/sgx543-s5l8950x.fw",
 	.kext		= "SGXDriver543RC2 (S5L8950X) 12H321",
+	.build		= "12H321",
 	.data_size	= 0x14eb4,
 	.const_size	= 0x300,
 	.code_off	= 0x60,
@@ -366,6 +406,9 @@ static const struct sgx_variant sgx_a6 = {
 	.limm_n_val	= 6,
 	.limm_pair	= { 0x7998, 0x80c8 },
 	.bif_mmu_ctrl	= 3,
+	.code_base_last	= 14,
+	.ctl		= SGX_CTL_12H321,
+	.tq		= SGX_TQ_12H321,
 	.tables		= false,
 	.irq_completion	= true,
 	/* Told 256500, the timer ticked 6461 times in 5.02 s (flight
@@ -400,16 +443,98 @@ static const struct sgx_variant sgx_a6 = {
  *    while the master's is held, cleared after it (0x80e55214);
  *  - SLC_CTRL 0x0044ce00 (literal at 0x80e553c8), bypass 0x04000000;
  *  - 0x804 = 0xc00, 0xa74 = 0x11a08200 (0x80e55684), and 0xab8 = 0;
- *  - no BIF_MMU_CTRL, in the master's bank or the cores'.
+ *  - no BIF_MMU_CTRL, in the master's bank or the cores';
+ *  - USE_CODE_BASE 2 to 15 from the saved code bases, 0 at the first start
+ *    (0x80e554ee), where the A5's writes 2 to 14.
  *
- * Its CORE_ID is not known, and there is no microkernel for it here: this
- * variant names what initSGX writes, and the driver goes no further than
- * initialising the GPU and reading every core back when asked.
+ * CORE_ID 0x011a4301, revision 1.2.5, measured on the P103 (2026-12-09).
+ *
+ * The microkernel is another build of the A6's: SGXDriver554's loader
+ * (0x80e5aec0), setup (0x80e5b5a0) and fill (0x80e5bbe0, called from
+ * initSGX at 0x80e55420/0x80e55492) do what SGXDriver543RC2's do, buffer for
+ * buffer and patch for patch, with this's fields 8 bytes lower (its 6cc is
+ * the A5's 6d4, its 738 the A5's 740, and so on).  From them:
+ *
+ *  - the code buffer: the boot program (__data 0x15380, 0x148 bytes) at 0,
+ *    the microkernel (__data 0x60, 0x11558 bytes) at 0x1000 (0x80e5aece-);
+ *    the second code buffer is __data 0x115b8, 0x3dc8 bytes (0x80e5b0ee);
+ *  - the PDS templates: the A6's offsets and sizes in __const
+ *    (0x80e5af7c-0x80e5b116);
+ *  - the handlers: the table at 0x80e5baf0 (0x1a38, 0x1680, 0x1910, 0x1c60)
+ *    and 0x1c68 (0x80e5b808), stored at this+0x724..0x734.  Which is which
+ *    follows from their use: POWER from deinitSGX with Data[1] 1 and a wait
+ *    for POWEROFF_COMPLETE (0x80e5576e), TRANSFER from IMGSGXTQChannel's kick
+ *    with Data[1] its context (0x80e5e328), HWPERF from the perf-counter
+ *    setter (0x80e5c404), TA (0x80e5db98) and RECOVER (0x80e5db44);
+ *  - LIMMs (0x80e5b81c-0x80e5ba9a and 0x80e5bf28-0x80e5c064) and the PDS
+ *    programs' USE addresses (0x80e5bdb8-0x80e5bf1a, 0x80e5c066-);
+ *  - the boot program's words: 0x60 sends core 0 to 0x9a80 in the
+ *    microkernel (0x80e5c0de), 0x140 the others into the second code
+ *    buffer (0x80e5c10c); the cores' entries are 0x40 and 0x140
+ *    (0x80e5b58a, 0x80e5b58e, written at 0x80e55336-0x80e5536c);
+ *  - the 740 block (here 0x19c bytes, 0x80e5bbf8): the A5's fields, each 4
+ *    bytes lower from the duty words on and 8 bytes lower at the end, and
+ *    sgx-ticks-per-timer's default 0x3e80 (0x80e52f72) after the duty words.
+ *
+ * Every LIMM patched holds the placeholder 0xdeadbeef in the firmware, and
+ * no other word of the microkernel does.  Four in the second code buffer
+ * do (+0x1138/+0x1150, +0x1868/+0x1880); the kext never writes that buffer
+ * (only its address is taken), so they stay as iOS leaves them.  The GPU's
+ * page table entries are the A5's: pa | flags, VALID bit 0, READONLY 2,
+ * CACHECONSISTENT 3, EDMPROTECT 4 (0x80e56634, 0x80e566e2-0x80e566fc).
+ *
+ * The kernel CCB command, the host control block and the transfer
+ * queue's context are the A5's (0x80e5c2b0, 0x80e5bccc-0x80e5bd68,
+ * 0x80e5e228).  The transfer command is not: IMGSGXTQChannel's builder
+ * (0x80e5e350) puts the payload's second register block 0xc bytes later
+ * (+0x84) and with it everything the kernel writes -- size +0xac, flags
+ * (the payload's word 1, which it must leave 0, 0x80e57dac) +0xb0, the
+ * completion +0xb8/+0xbc, the dependencies +0xc0 -- and 0x01800000 at
+ * +0x118, after a new word at +0x114.
+ *
+ * The microkernel comes from the user's own iOS 10.2.1 kernelcache:
+ * IMGSGX554's __data and __const in the A5's container,
+ * apple/sgx554-s5l8955x.fw, its header naming the unit's build, 14D15.
+ * The core clock is not measured yet: the A6's until it is (debugfs a6x
+ * "uk-clock" measures it).  Nothing runs it but debugfs a6x, a step at a
+ * time; renders (whose command iOS 10 changed too) and the screen's copies
+ * are refused.
  */
 static const struct sgx_variant sgx_a6x = {
-	.kext		= "SGXDriver554 (S5L8955X), iOS 10.2.1",
+	.fw_name	= "apple/sgx554-s5l8955x.fw",
+	.kext		= "SGXDriver554 (S5L8955X) 14D15",
+	.build		= "14D15",
+	.data_size	= 0x15574,
+	.const_size	= 0x300,
+	.code_off	= 0x60,
+	.code_size	= 0x11558,
+	.code2_off	= 0x115b8,
+	.code2_size	= 0x3dc8,
+	.boot_off	= 0x15380,
+	.boot_size	= 0x148,
+	.entry_others	= 0x140,
+	.boot_core0	= 0x60,
+	.boot_core0_to	= 0x9a80,
+	.handlers	= { 0x1a38, 0x1680, 0x1910, 0x1c60, 0x1c68 },
+	.tmpl		= { { 0x084, 0x18 }, { 0x09c, 0x38 }, { 0x0d4, 0x18 },
+			    { 0x0ec, 0x134 }, { 0x220, 0x9c }, { 0x2bc, 0x44 } },
+	.pds_6e8	= 0xa0,
+	.pds_6f0	= { 0x10640, 0xca90, 0x3dd0, 0xa9b0, 0xf50 },
+	.pds_6f8	= { 0xcdb0, 0x3fa0, 0x107f0, 0xaa80 },
+	.limm_6f0	= 0xc0,
+	.limm_n		= 0xd0,
+	.limm_n_val	= 6,
+	.limm_pair	= { 0x8418, 0x7ce8 },
 	.bif_mmu_ctrl	= 0,
+	.code_base_last	= 15,
+	.ctl		= { .duty = 0xac, .ticks = 0xd4, .ten = 0xdc, .ccb = 0xf0, .pd = 0xf4,
+			    .b768 = 0x14c },
+	.tq		= { .size = 0xac, .flags = 0xb0, .done = 0xb8, .magic = 0x118 },
+	.tables		= false,
+	/* not measured: the A6's (uk-clock) */
+	.clock_khz	= 330000,
 	.gpu		= "SGX554",
+	.core_id	= 0x011a,
 	.cores_less_one	= true,
 	.master_core_both = true,
 	.clocks_per_core = true,
@@ -790,7 +915,7 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	const struct sgx_variant *v = sgx->var;
 	struct sgx_buf *b = sgx->buf;
 	u32 *code = b[B_CODE].cpu, *uk = code + UK_START / 4;
-	u32 *pds, *t, i;
+	u32 *pds, *t, *d, i;
 	const struct { u32 off; u32 imm; } consts[] = {
 		{ 0x0000, 0x01001000 }, { 0x0058, 0x00800900 },
 		{ v->limm_n, v->limm_n_val },
@@ -905,9 +1030,10 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	}
 
 	/* The block the microkernel finds through the LIMM at +0x18: the other
-	 * buffers and the page directory (0x80bfa898-).  The timing and duty
-	 * cycle parameters iOS puts at +0xb0..+0xd8 come from ADT properties;
-	 * they stay zero here, but for the 0.8 iOS always writes. */
+	 * buffers and the page directory (0x80bfa898-; the SGX554's 0x80e5bc00-,
+	 * its fields where v->ctl says).  The timing and duty cycle parameters
+	 * iOS puts in the duty words come from ADT properties; they stay zero
+	 * here, but for the 0.8 iOS always writes. */
 	t = b[B_740].cpu;
 	t[0] = b[B_740].va;
 	t[1] = b[B_HOST].va;
@@ -915,21 +1041,25 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	t[0x14 / 4] = 2;
 	/* iOS's defaults when the ADT has no sgx-duty-* / sgx-*-scale /
 	 * sgx-ticks-per-timer properties, which this one has not
-	 * (SGXDriver543::start 0x80bf1e32-, copied here at 0x80bfa908-). */
-	t[0xb0 / 4] = 0x3aba40d9;	/* this+0x84c */
-	t[0xb4 / 4] = 0x44af0000;	/* this+0x850, 1400.0 */
-	t[0xb8 / 4] = 0x3f628c7a;	/* this+0x854 */
-	t[0xbc / 4] = 0x42451141;	/* this+0x844 */
-	t[0xc0 / 4] = 0x41c2f9f9;	/* this+0x840 */
-	t[0xc4 / 4] = 0x428c79f8;	/* this+0x83c */
-	t[0xc8 / 4] = 0x3a3b3ee7;	/* 1 / 1400.0 */
-	t[0xcc / 4] = 0x3f4ccccd;
-	t[0xd0 / 4] = 0x3f7f9724;	/* this+0x858 */
-	t[0xd4 / 4] = 0x3ad1b717;	/* this+0x85c */
-	t[0xe0 / 4] = 0x10;
-	t[0xf4 / 4] = b[B_750].va;
-	t[0xf8 / 4] = lower_32_bits(sgx->pd_dma);
-	t[0x154 / 4] = b[B_768].va;
+	 * (SGXDriver543::start 0x80bf1e32-, copied here at 0x80bfa908-; the
+	 * SGX554's the same, 0x80e52f22-0x80e52f78, copied at 0x80e5bc5c-). */
+	d = &t[v->ctl.duty / 4];
+	d[0] = 0x3aba40d9;	/* this+0x84c */
+	d[1] = 0x44af0000;	/* this+0x850, 1400.0 */
+	d[2] = 0x3f628c7a;	/* this+0x854 */
+	d[3] = 0x42451141;	/* this+0x844 */
+	d[4] = 0x41c2f9f9;	/* this+0x840 */
+	d[5] = 0x428c79f8;	/* this+0x83c */
+	d[6] = 0x3a3b3ee7;	/* 1 / 1400.0 */
+	d[7] = 0x3f4ccccd;
+	d[8] = 0x3f7f9724;	/* this+0x858 */
+	d[9] = 0x3ad1b717;	/* this+0x85c */
+	if (v->ctl.ticks)
+		t[v->ctl.ticks / 4] = 0x3e80;
+	t[v->ctl.ten / 4] = 0x10;
+	t[v->ctl.ccb / 4] = b[B_750].va;
+	t[v->ctl.pd / 4] = lower_32_bits(sgx->pd_dma);
+	t[v->ctl.b768 / 4] = b[B_768].va;
 
 	/* The transfer queue's hardware context (0x80bfd074): valid, the
 	 * channel's number (this+0x34, set by the base class; 0 here), the
@@ -1034,7 +1164,7 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_ENABLE, SGX_EVENT_SW_EVENT);
 	sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_ENABLE2, 0);
 	sgx_write(sgx, SGX_BCAST + SGX_REG_13C, 0);
-	for (i = 2; i <= 14; i++)
+	for (i = 2; i <= sgx->var->code_base_last; i++)
 		sgx_write(sgx, SGX_BCAST + SGX_USE_CODE_BASE(i), 0);
 	sgx_write(sgx, SGX_BCAST + SGX_USE_CODE_BASE(0),
 		  0x0c000000 | (b[B_CODE].va >> 6));
@@ -1053,13 +1183,14 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_MASTER_REG_4A58, 0x0804300f);
 }
 
-static int sgx_boot_ukernel(struct apple_sgx *sgx)
+/* The microkernel's firmware, checked against the variant, and the buffers
+ * it goes into, allocated and mapped (memory only: no register is touched).
+ * On success the caller releases *fwp. */
+static int sgx_uk_prepare(struct apple_sgx *sgx, const struct firmware **fwp)
 {
 	const struct sgx_variant *v = sgx->var;
 	const struct firmware *fw;
 	const struct sgx_fw_header *h;
-	u32 *host, val;
-	unsigned int n;
 	int ret;
 
 	ret = request_firmware(&fw, v->fw_name, sgx->dev);
@@ -1068,7 +1199,8 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 			v->fw_name, ret);
 		return ret;
 	}
-	/* Both kexts are 12H321's; the sizes tell them apart. */
+	/* The A5's and the A6's kexts are both 12H321's; the sizes tell them
+	 * apart.  (The A6X's is in the same container.) */
 	h = (const void *)fw->data;
 	if (fw->size < sizeof(*h) || memcmp(h->magic, "SGX543FW", 8) ||
 	    le32_to_cpu(h->version) != 1 ||
@@ -1076,22 +1208,48 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 	    le32_to_cpu(h->const_size) != v->const_size ||
 	    le32_to_cpu(h->data_off) + v->data_size > fw->size ||
 	    le32_to_cpu(h->const_off) + v->const_size > fw->size ||
-	    strncmp(h->build, "12H321", sizeof(h->build))) {
+	    strncmp(h->build, v->build, sizeof(h->build))) {
 		dev_err(sgx->dev, "%s is not %s's microkernel\n", v->fw_name, v->kext);
 		ret = -EINVAL;
-		goto out;
+		goto fail;
 	}
 
 	ret = sgx_bufs_alloc(sgx);
 	if (ret) {
 		dev_err(sgx->dev, "GPU buffers: %d\n", ret);
-		goto out;
+		goto fail;
 	}
 	ret = sgx_blt_init(sgx);
 	if (ret) {
 		dev_err(sgx->dev, "2D engine: %d\n", ret);
-		goto out;
+		goto fail;
 	}
+	*fwp = fw;
+	return 0;
+fail:
+	release_firmware(fw);
+	return ret;
+}
+
+static void sgx_uk_fill_fw(struct apple_sgx *sgx, const struct firmware *fw)
+{
+	const struct sgx_fw_header *h = (const void *)fw->data;
+
+	sgx_uk_fill(sgx, fw->data + le32_to_cpu(h->data_off),
+		    fw->data + le32_to_cpu(h->const_off));
+}
+
+static int sgx_boot_ukernel(struct apple_sgx *sgx)
+{
+	const struct sgx_variant *v = sgx->var;
+	const struct firmware *fw;
+	u32 *host, val;
+	unsigned int n;
+	int ret;
+
+	ret = sgx_uk_prepare(sgx, &fw);
+	if (ret)
+		return ret;
 
 	/* Quiet while the GPU is reset under it; back on once it is up. */
 	if (sgx->irq_on) {
@@ -1099,10 +1257,11 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 		WRITE_ONCE(sgx->irq_on, false);
 	}
 
-	/* From a clean GPU: clocks and master reset again, then load. */
-	sgx_init(sgx, true);
-	sgx_uk_fill(sgx, fw->data + le32_to_cpu(h->data_off),
-		    fw->data + le32_to_cpu(h->const_off));
+	/* From a clean GPU: clocks and master reset again, then load.  (For
+	 * the SGX554 "again" adds the cores' reset, which iOS does only on the
+	 * way back from a power state: from the second start on.) */
+	sgx_init(sgx, !v->core_reset || sgx->boots);
+	sgx_uk_fill_fw(sgx, fw);
 	/* sgx_uk_regs() invalidates the MMU's caches (BIF_CTRL_INVAL): what
 	 * was mapped until now needs nothing more from the first kick */
 	atomic_set(&sgx->mmu_dirty, 0);
@@ -1126,10 +1285,12 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 	}
 	dev_info(sgx->dev, "starting the microkernel: code at GPU 0x%08x, page directory %pad\n",
 		 sgx->buf[B_CODE].va, &sgx->pd_dma);
+	if (v->bringup)
+		msleep(50);	/* (the line out before the kick) */
 
 	/* The handshake: host-control word 0 cleared, the kick count bumped,
 	 * core 0 kicked; the microkernel sets bit 0 when it is up
-	 * (0x80bf3eae-0x80bf3f08). */
+	 * (0x80bf3eae-0x80bf3f08; the SGX554's 0x80e5556a-0x80e5559c). */
 	host = sgx->buf[B_HOST].cpu;
 	WRITE_ONCE(host[0], 0);
 	WRITE_ONCE(sgx->buf[B_KICKER].cpu[0], 1);
@@ -1377,9 +1538,13 @@ static int sgx_power_cmd(struct apple_sgx *sgx, u32 powercmd)
  * "tq FLAGS VAL" sends one with no register words and no dependencies, its
  * completion written to the scratch buffer, and waits for VAL there.  With
  * FLAGS = 0x20 (DUMMYTRANSFER in the DDK: "uKernel only updates syncobjects
- * / status values") that is all the microkernel does. */
+ * / status values") that is all the microkernel does.
+ *
+ * Those are the 12H321 kexts' offsets; iOS 10's SGX554 has the kernel's
+ * words 0xc bytes later and 0x1800000 at +0x118 (sgx_a6x, sgx_tq_layout). */
 #define SGX_TQ_CMD_SIZE			0x140
 #define SGX_TQ_CCB_SIZE			0x10000
+#define SGX_TQFLAGS_DUMMYTRANSFER	0x20
 
 /* A TA command: 0x120 bytes for this SGX (rgen.py's CMD_SIZE); the render
  * node takes up to SGX_R_CMD_MAX (apple_sgx_drm.h's APPLE_SGX_TA_CMD_*). */
@@ -1401,11 +1566,11 @@ static int sgx_tq_cmd(struct apple_sgx *sgx, u32 flags, u32 val)
 
 	cmd = sgx->buf[B_TQ_CCB].cpu + wo / 4;
 	memset(cmd, 0, SGX_TQ_CMD_SIZE);
-	cmd[0xa0 / 4] = SGX_TQ_CMD_SIZE;
-	cmd[0xa4 / 4] = flags;
-	cmd[0xac / 4] = sva;
-	cmd[0xb0 / 4] = val;
-	cmd[0x108 / 4] = 0x01800000;
+	cmd[sgx->var->tq.size / 4] = SGX_TQ_CMD_SIZE;
+	cmd[sgx->var->tq.flags / 4] = flags;
+	cmd[sgx->var->tq.done / 4] = sva;
+	cmd[sgx->var->tq.done / 4 + 1] = val;
+	cmd[sgx->var->tq.magic / 4] = 0x01800000;
 	WRITE_ONCE(scratch[0], 0);
 	wmb();
 	WRITE_ONCE(ctl[0], wo + SGX_TQ_CMD_SIZE);
@@ -1655,6 +1820,9 @@ int apple_sgx_render_queue(struct apple_sgx *sgx, const u32 *src, u32 len, u32 p
 	u32 cva = sgx->buf[B_R_CTX].va, *cmd, wo, size;
 	int ret;
 
+	/* (iOS 10 changed the TA command as well: not known for the SGX554) */
+	if (sgx->var->bringup)
+		return -EOPNOTSUPP;
 	if (sgx->boot_result != 1)
 		return -ENODEV;
 	if (len < SGX_R_CMD_MIN || len > SGX_R_CMD_MAX || (len & 7))
@@ -1713,6 +1881,8 @@ int apple_sgx_render_rekick(struct apple_sgx *sgx)
 	u32 *ctx = sgx->buf[B_R_CTX].cpu;
 	int ret;
 
+	if (sgx->var->bringup)
+		return -EOPNOTSUPP;
 	if (sgx->boot_result != 1)
 		return -ENODEV;
 	WRITE_ONCE(ctx[0], 1);
@@ -1842,6 +2012,17 @@ struct sgx_surf {		/* a rectangle of a linear BGRA8888 surface */
 	u32 va;			/* its first pixel */
 	u32 w, h, stride;	/* pixels */
 };
+
+/* The pixel back end's first state word for a linear BGRA8888 target.  The
+ * A5's GL driver (sgx2d's capture) has 0x00110000.  The A6X's, iOS 10.2.1's
+ * IMGSGX554GLDriver (the function at 0x2c81aad6 in the iPad 4's shared
+ * cache, called for its render targets' end-of-tile programs), builds it as
+ * 0x8000 for a linear target -- 0x04008000 and 0x08008000 for its two other
+ * memory layouts -- or'd with the format's word from its table (0x00100000
+ * for GL_BGRA / GL_UNSIGNED_BYTE, 0 for GL_RGBA) and with 0x02000000 for
+ * sRGB: 0x00108000.  The other five words it builds as the A5's are. */
+#define SGX_PBE0_BGRA_LINEAR		0x00110000
+#define SGX_PBE0_BGRA_LINEAR_A6X	0x00108000
 
 /* the overlay's quad's ISP word: every transfer's, 0x01d80000, and bit 25,
  * blending, as sgx2d's translucent quads have it.  Without it the ISP keeps
@@ -1998,7 +2179,8 @@ static int __sgx_blt_submit(struct apple_sgx *sgx, const struct sgx_surf *src, u
 	emit[1] = 0x488b0281a00c0000ull;
 	emit[2] = 0xe9a30084a0000000ull;
 	emit[3] = 0xf920000000000000ull;
-	emit[4] = usse_limm(0, 0, 0x00110000, false);
+	emit[4] = usse_limm(0, 0, sgx->var == &sgx_a6x ? SGX_PBE0_BGRA_LINEAR_A6X :
+			    SGX_PBE0_BGRA_LINEAR, false);
 	emit[5] = usse_limm(0, 1, dst->va, false);
 	emit[6] = usse_limm(0, 2, dst->stride / 2 - 1, false);
 	emit[7] = usse_limm(0, 3, 0, false);
@@ -2092,10 +2274,10 @@ static int __sgx_blt_submit(struct apple_sgx *sgx, const struct sgx_surf *src, u
 	c[0x2c / 4] = 0x4000;
 	c[0x34 / 4] = ((dst->w - 1) / 32) << 16 | (dst->h - 1) / 32;	/* region box */
 	c[0x38 / 4] = 0x80;
-	c[0xa0 / 4] = size;
-	c[0xac / 4] = sgx->buf[B_SCRATCH].va;		/* completion */
-	c[0xb0 / 4] = seq;
-	c[0x108 / 4] = 0x01800000;
+	c[sgx->var->tq.size / 4] = size;
+	c[sgx->var->tq.done / 4] = sgx->buf[B_SCRATCH].va;	/* completion */
+	c[sgx->var->tq.done / 4 + 1] = seq;
+	c[sgx->var->tq.magic / 4] = 0x01800000;
 	WRITE_ONCE(scratch[0], 0);
 	wmb();
 	WRITE_ONCE(ctl[0], (wo + size) & (SGX_TQ_CCB_SIZE - 1));
@@ -2272,6 +2454,9 @@ int apple_sgx_fb_show(struct apple_sgx *sgx, u32 va, u32 stride, u32 w, u32 h, u
 {
 	struct sgx_surf s = { .va = va, .w = w, .h = h, .stride = stride }, d;
 
+	/* (bring-up: the 2D engine is debugfs a6x's alone) */
+	if (sgx->var->bringup)
+		return -EOPNOTSUPP;
 	if (rot & 1)
 		swap(w, h);
 	if (!sgx_fb_rect_ok(sgx, x, y, w, h))
@@ -2501,24 +2686,12 @@ static int sgx_regs_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(sgx_regs);
 
-/* Any write starts the microkernel, from a reset GPU each time. */
 /* Start (or restart) the microkernel; sgx->lock held.  The 2D engine is out
  * of service meanwhile -- fbcon draws with the CPU. */
-static int sgx_boot(struct apple_sgx *sgx)
+static int sgx_boot_go(struct apple_sgx *sgx)
 {
 	unsigned long flags;
 	int ret;
-
-	/* Every way to a microkernel start comes here (autoboot, the render
-	 * node's first open, a restart after a hang, debugfs): a GPU without
-	 * one stays as it is, its 2D engine and renders refused. */
-	if (sgx->var->bringup) {
-		spin_lock_irqsave(&sgx->blt_lock, flags);
-		sgx->boot_result = -ENODEV;
-		spin_unlock_irqrestore(&sgx->blt_lock, flags);
-		dev_info(sgx->dev, "no microkernel for the %s: not started\n", sgx->var->gpu);
-		return -ENODEV;
-	}
 
 	spin_lock_irqsave(&sgx->blt_lock, flags);
 	sgx->boot_result = 0;
@@ -2532,9 +2705,30 @@ static int sgx_boot(struct apple_sgx *sgx)
 	sgx->blt_broken = false;
 	sgx->blt_pending = 0;
 	spin_unlock_irqrestore(&sgx->blt_lock, flags);
-	if (!ret && fbcon_gpu)
+	if (!ret && fbcon_gpu && !sgx->var->bringup)
 		sgx_fbcon_hook(sgx);
 	return ret;
+}
+
+/* Every way to a microkernel start but debugfs a6x comes here (autoboot,
+ * the render node's first open, a restart after a hang, debugfs boot): a
+ * GPU in bring-up stays as it is, its 2D engine and renders refused.
+ * sgx->lock held. */
+static int sgx_boot(struct apple_sgx *sgx)
+{
+	unsigned long flags;
+
+	if (sgx->var->bringup) {
+		/* (one debugfs started stays up) */
+		spin_lock_irqsave(&sgx->blt_lock, flags);
+		if (sgx->boot_result != 1)
+			sgx->boot_result = -ENODEV;
+		spin_unlock_irqrestore(&sgx->blt_lock, flags);
+		dev_info(sgx->dev, "the %s's microkernel starts from debugfs a6x only: not started\n",
+			 sgx->var->gpu);
+		return -ENODEV;
+	}
+	return sgx_boot_go(sgx);
 }
 
 static void sgx_boot_work(struct work_struct *work)
@@ -2678,16 +2872,15 @@ static const struct file_operations sgx_cmd_fops = {
 	.llseek = noop_llseek,
 };
 
-/* ---- the A6X's SGX554MP4: identified, initialised on request ------------- */
+/* ---- the A6X's SGX554MP4: bring-up, a step at a time -------------------- */
 
 /*
- * The S5L8955X's GPU is not one this driver can run: no microkernel, and
- * its CORE_ID never seen.  At probe it is powered and identified from the
- * master's bank alone -- the one bank that answers before anything is
- * written -- and the driver stays bound with no core bank open, debugfs
- * apple-sgx/regs showing the master.  Going further is asked for, a step
- * at a time, so that each step's log can be read before the next is
- * tried (a read of a bank that does not answer hangs the bus):
+ * The S5L8955X's GPU is in bring-up.  At probe it is powered and identified
+ * from the master's bank alone -- the one bank that answers before
+ * anything is written -- and the driver stays bound with no core bank
+ * open, debugfs apple-sgx/regs showing the master.  Going further is asked
+ * for, a step at a time, so that each step's log can be read before the
+ * next is tried (a read of a bank that does not answer hangs the bus):
  *
  *   echo init > apple-sgx/a6x        initSGX's clocks, reset and system-
  *                                    level cache (iOS's first start), then
@@ -2697,8 +2890,21 @@ static const struct file_operations sgx_cmd_fops = {
  *   echo screen > apple-sgx/a6x      the render node and KMS (no 2D
  *                                    engine: a screen only where the
  *                                    display controller can be pointed)
+ *   echo uk-check > apple-sgx/a6x    the microkernel's firmware loaded and
+ *                                    laid out in memory, no register
+ *                                    written
+ *   echo uk-start > apple-sgx/a6x    the microkernel started ("init"
+ *                                    first) and its answer waited for
+ *   echo uk-clock > apple-sgx/a6x    its timer counted for two seconds
+ *   echo tq-dummy > apple-sgx/a6x    one transfer that does nothing but
+ *                                    write its completion
+ *   echo fill X Y W H ARGB > apple-sgx/a6x
+ *                                    one 2D job on the framebuffer, read
+ *                                    back
+ *   echo power-off > apple-sgx/a6x   POWER: the microkernel stops
  *
- * a6x_init=1 runs "init" then "screen" at probe.
+ * a6x_init=1 runs "init" then "screen" at probe.  Nothing else starts the
+ * microkernel (sgx_boot()).
  */
 static bool a6x_init;
 module_param(a6x_init, bool, 0444);
@@ -2742,8 +2948,9 @@ static int sgx_a6x_identify(struct apple_sgx *sgx, struct resource *res)
 		 sgx_read(sgx, SGX_MASTER_CORE), sgx_read(sgx, SGX_MASTER_CLKGATECTL),
 		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS), sgx_read(sgx, SGX_MASTER_CLKGATECTL2),
 		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS2), sgx_read(sgx, SGX_MASTER_SOFT_RESET));
-	if (SGX_CORE_ID_ID(id) == SGX_ID_543)
-		dev_warn(dev, "an SGX543's ID: not the SGX554 iOS 10 runs here\n");
+	if (SGX_CORE_ID_ID(id) != sgx->var->core_id)
+		dev_warn(dev, "ID 0x%04x: not the %s's, 0x%04x\n", SGX_CORE_ID_ID(id),
+			 sgx->var->gpu, sgx->var->core_id);
 	return 0;
 }
 
@@ -2774,6 +2981,7 @@ static int sgx_a6x_init(struct apple_sgx *sgx, bool again)
 	}
 
 	sgx->ncores = cores;
+	sgx->a6x_up = false;
 	dev_info(dev, "initialising the %s as SGXDriver554's initSGX does%s: %u cores, MASTER_CORE 0x%02x, SLC_CTRL 0x%08x\n",
 		 sgx->var->gpu, again ? " on its way back from a power state (cores reset)" : "",
 		 cores, (cores - 1) | (cores - 1) << 4, sgx->var->slc_ctrl);
@@ -2803,8 +3011,153 @@ static int sgx_a6x_init(struct apple_sgx *sgx, bool again)
 			return -EIO;
 		}
 	}
-	dev_info(dev, "%sMP%u rev %u.%u.%u: %u cores up, clocks on; no microkernel\n",
+	sgx->a6x_up = true;
+	dev_info(dev, "%sMP%u rev %u.%u.%u: %u cores up, clocks on; microkernel not started (uk-check, uk-start)\n",
 		 sgx->var->gpu, cores, (rev >> 16) & 0xff, (rev >> 8) & 0xff, rev & 0xff, cores);
+	return 0;
+}
+
+/* "uk-check": the microkernel's firmware checked and laid out in the GPU's
+ * memory as a start would, then what the microkernel will be told, read
+ * back -- memory only, no register written.  Under sgx->lock. */
+static int sgx_a6x_uk_check(struct apple_sgx *sgx)
+{
+	const struct sgx_variant *v = sgx->var;
+	const struct firmware *fw;
+	struct sgx_buf *b = sgx->buf;
+	u32 *code, *t;
+	int ret, i;
+
+	if (sgx->boot_result == 1)
+		return -EBUSY;		/* not under a running microkernel */
+	dev_info(sgx->dev, "uk-check: %s, memory only\n", v->fw_name);
+	ret = sgx_uk_prepare(sgx, &fw);
+	if (ret)
+		return ret;
+	sgx_uk_fill_fw(sgx, fw);
+	dev_info(sgx->dev, "uk-check: %s, %zu bytes, build %.16s: %s\n", v->fw_name, fw->size,
+		 ((const struct sgx_fw_header *)fw->data)->build, v->kext);
+	release_firmware(fw);
+
+	code = b[B_CODE].cpu;
+	t = b[B_740].cpu;
+	dev_info(sgx->dev, "uk-check: code GPU 0x%08x (microkernel at +0x%x, 0x%x bytes), code2 0x%08x, 740 0x%08x, host 0x%08x, kernel CCB 0x%08x/0x%08x, kicker 0x%08x, page directory %pad\n",
+		 b[B_CODE].va, UK_START, v->code_size, b[B_CODE2].va, b[B_740].va, b[B_HOST].va,
+		 b[B_750].va, b[B_758].va, b[B_KICKER].va, &sgx->pd_dma);
+	dev_info(sgx->dev, "uk-check: boot words +0x%x 0x%08x_%08x (core 0, to +0x%x), +0x%x 0x%08x_%08x (the other cores' entry); core 0 entry +0x%x\n",
+		 v->boot_core0, code[v->boot_core0 / 4 + 1], code[v->boot_core0 / 4],
+		 UK_START + v->boot_core0_to, v->entry_others, code[v->entry_others / 4 + 1],
+		 code[v->entry_others / 4], UK_ENTRY_CORE0);
+	for (i = 0; i < SGX_CMD_NUM; i++)
+		dev_info(sgx->dev, "uk-check: handler %-8s service 0x%05x (GPU 0x%08x)\n",
+			 uk_handler_names[i], (UK_START + v->handlers[i]) >> 3,
+			 b[B_CODE].va + UK_START + v->handlers[i]);
+	dev_info(sgx->dev, "uk-check: 740 +0x0 0x%08x +0x4 0x%08x +0x8 0x%08x +0x%x 0x%08x +0x%x 0x%08x +0x%x 0x%08x +0x%x 0x%08x\n",
+		 t[0], t[1], t[2], v->ctl.ten, t[v->ctl.ten / 4], v->ctl.ccb, t[v->ctl.ccb / 4],
+		 v->ctl.pd, t[v->ctl.pd / 4], v->ctl.b768, t[v->ctl.b768 / 4]);
+	dev_info(sgx->dev, "uk-check: transfer context 0x%08x, CCB 0x%08x; scratch 0x%08x; 2D engine %s\n",
+		 b[B_TQ_CTX].va, b[B_TQ_CCB].va, b[B_SCRATCH].va,
+		 sgx->fb_w ? "has the framebuffer" : "has no framebuffer");
+	return 0;
+}
+
+/* "uk-start": the microkernel started as sgx_boot() does elsewhere --
+ * clocks and reset again, the memory laid out, initSGX's registers, the
+ * MMU checked, core 0 kicked -- and its answer waited for.  Under
+ * sgx->lock. */
+static int sgx_a6x_uk_start(struct apple_sgx *sgx)
+{
+	u32 *host;
+	int ret;
+
+	if (!sgx->a6x_up)
+		return -EAGAIN;		/* "init" first */
+	if (sgx->boot_result == 1)
+		return -EBUSY;
+	dev_info(sgx->dev, "uk-start: start %u of the %s's microkernel%s; the GPU runs from here (MMU on, %u cores, timer clock %u kHz)\n",
+		 sgx->boots + 1, sgx->var->gpu,
+		 sgx->var->core_reset && sgx->boots ?
+		 ", with the cores' reset (iOS's way back from a power state, not tried yet)" : "",
+		 sgx->ncores, sgx->clock_khz);
+	sgx_a6x_say();
+	ret = sgx_boot_go(sgx);
+	if (ret)
+		return ret;
+	host = sgx->buf[B_HOST].cpu;
+	dev_info(sgx->dev, "uk-start: up; host init 0x%08x power 0x%08x lockups %u time wraps %u assert 0x%08x; CCB write %u read %u\n",
+		 READ_ONCE(host[HOST_INIT_STATUS]), READ_ONCE(host[HOST_POWER_STATUS]),
+		 READ_ONCE(host[HOST_UK_LOCKUPS]), READ_ONCE(host[HOST_TIME_WRAPS]),
+		 READ_ONCE(host[HOST_ASSERT_FAIL]), READ_ONCE(sgx->buf[B_758].cpu[0]),
+		 READ_ONCE(sgx->buf[B_758].cpu[1]));
+	return 0;
+}
+
+/* "uk-clock": the host control block's first 16 words over two seconds.
+ * The microkernel's timer ticks once every HOST_UK_TIMER_CLOCK core clocks
+ * and counts in time wraps, so the core clock is its ticks a second times
+ * the value it was told (66f327852's method).  Memory only. */
+static int sgx_a6x_uk_clock(struct apple_sgx *sgx)
+{
+	u32 *host = sgx->buf[B_HOST].cpu, a[16], z[16], ticks;
+	ktime_t t0;
+	u64 us;
+	int i;
+
+	if (sgx->boot_result != 1)
+		return -ENODEV;
+	t0 = ktime_get();
+	for (i = 0; i < 16; i++)
+		a[i] = READ_ONCE(host[i]);
+	msleep(2000);
+	for (i = 0; i < 16; i++)
+		z[i] = READ_ONCE(host[i]);
+	us = max_t(s64, ktime_us_delta(ktime_get(), t0), 1);
+	for (i = 0; i < 16; i++)
+		if (a[i] != z[i])
+			dev_info(sgx->dev, "uk-clock: host +0x%02x 0x%08x -> 0x%08x\n",
+				 i * 4, a[i], z[i]);
+	ticks = z[HOST_TIME_WRAPS] - a[HOST_TIME_WRAPS];
+	dev_info(sgx->dev, "uk-clock: time wraps %u in %llu us, told %u: core clock about %llu kHz\n",
+		 ticks, us, sgx->clock_khz,
+		 div64_u64((u64)ticks * sgx->clock_khz * 1000, us));
+	return 0;
+}
+
+/* "fill X Y W H ARGB": one 2D job on the framebuffer, waited for, then the
+ * rectangle's first and last pixels read back from memory. */
+static int sgx_a6x_fill(struct apple_sgx *sgx, u32 x, u32 y, u32 w, u32 h, u32 argb)
+{
+	u32 got[2] = { 0, 0 }, at[2][2] = { { x, y }, { x + w - 1, y + h - 1 } };
+	int ret, i;
+
+	if (sgx->boot_result != 1)
+		return -ENODEV;
+	if (!sgx_fb_rect_ok(sgx, x, y, w, h))
+		return -EINVAL;
+	dev_info(sgx->dev, "fill: %ux%u at %u,%u with 0x%08x on the 2D engine (a 3D render of one quad)\n",
+		 w, h, x, y, argb);
+	sgx_a6x_say();
+	ret = sgx_fb_fill(sgx, x, y, w, h, argb, BLT_SYNC);
+	if (ret) {
+		dev_err(sgx->dev, "fill: %d; scratch 0x%08x, tq write 0x%x read 0x%x, lockups %u, BIF_FAULT master 0x%08x core0 0x%08x\n",
+			ret, READ_ONCE(sgx->buf[B_SCRATCH].cpu[0]),
+			READ_ONCE(sgx->buf[B_TQ_CTL].cpu[0]), READ_ONCE(sgx->buf[B_TQ_CTL].cpu[1]),
+			READ_ONCE(sgx->buf[B_HOST].cpu[HOST_UK_LOCKUPS]),
+			sgx_read(sgx, SGX_MASTER_BIF_FAULT),
+			sgx_read(sgx, SGX_CORE(0) + SGX_BIF_FAULT));
+		return ret;
+	}
+	for (i = 0; i < 2; i++) {
+		phys_addr_t pa = sgx->fb_pa + (at[i][1] * sgx->fb_stride + at[i][0]) * 4;
+		void *p = memremap(pa & PAGE_MASK, PAGE_SIZE, MEMREMAP_WC);
+
+		if (!p)
+			continue;
+		got[i] = READ_ONCE(*(u32 *)(p + offset_in_page(pa)));
+		memunmap(p);
+	}
+	dev_info(sgx->dev, "fill: done; pixel %u,%u reads 0x%08x, %u,%u 0x%08x (asked 0x%08x)\n",
+		 at[0][0], at[0][1], got[0], at[1][0], at[1][1], got[1], argb);
 	return 0;
 }
 
@@ -2831,8 +3184,12 @@ static int sgx_a6x_show(struct seq_file *s, void *unused)
 	mutex_lock(&sgx->lock);
 	seq_printf(s, "gpu %s\nMASTER_CORE_ID 0x%08x (ID 0x%04x, cores field %u)\nMASTER_CORE_REVISION 0x%08x\n",
 		   sgx->var->gpu, id, SGX_CORE_ID_ID(id), SGX_CORE_ID_CORES(id), sgx->core_rev);
-	seq_printf(s, "cores initialised %u\nscreen %s\n", sgx->ncores,
+	seq_printf(s, "cores initialised %u%s\nscreen %s\n", sgx->ncores,
+		   sgx->a6x_up ? ", all answered" : "",
 		   sgx->drm ? (sgx->kms ? "registered" : "render node only") : "no");
+	seq_printf(s, "firmware %s\nmicrokernel %s (%d), %u start(s)\n", sgx->var->fw_name,
+		   sgx->boot_result == 1 ? "up" : sgx->boot_result ? "failed or refused" :
+		   "not started", sgx->boot_result, sgx->boots);
 	mutex_unlock(&sgx->lock);
 	return 0;
 }
@@ -2846,23 +3203,46 @@ static ssize_t sgx_a6x_write(struct file *file, const char __user *ubuf,
 			     size_t len, loff_t *ppos)
 {
 	struct apple_sgx *sgx = ((struct seq_file *)file->private_data)->private;
-	char buf[16], *cmd;
-	int ret;
+	char buf[64], cmd[16];
+	u32 a[5] = { 0 };
+	int ret, n;
 
 	if (len >= sizeof(buf))
 		return -EINVAL;
 	if (copy_from_user(buf, ubuf, len))
 		return -EFAULT;
 	buf[len] = 0;
-	cmd = strim(buf);
+	n = sscanf(buf, "%15s %i %i %i %i %i", cmd, &a[0], &a[1], &a[2], &a[3], &a[4]);
+	if (n < 1)
+		return -EINVAL;
 
 	mutex_lock(&sgx->lock);
-	if (!strcmp(cmd, "init"))
-		ret = sgx->drm ? -EBUSY : sgx_a6x_init(sgx, false);
+	/* (init and init-again reset the GPU: not under the screen or a
+	 * running microkernel) */
+	if ((!strcmp(cmd, "init") || !strcmp(cmd, "init-again")) &&
+	    (sgx->drm || sgx->boot_result == 1))
+		ret = -EBUSY;
+	else if (!strcmp(cmd, "init"))
+		ret = sgx_a6x_init(sgx, false);
 	else if (!strcmp(cmd, "init-again"))
-		ret = sgx->drm ? -EBUSY : sgx_a6x_init(sgx, true);
+		ret = sgx_a6x_init(sgx, true);
 	else if (!strcmp(cmd, "screen"))
 		ret = sgx_a6x_screen(sgx);
+	else if (!strcmp(cmd, "uk-check"))
+		ret = sgx_a6x_uk_check(sgx);
+	else if (!strcmp(cmd, "uk-start"))
+		ret = sgx_a6x_uk_start(sgx);
+	else if (!strcmp(cmd, "uk-clock"))
+		ret = sgx_a6x_uk_clock(sgx);
+	else if (!strcmp(cmd, "tq-dummy")) {
+		sgx->a6x_seq = (sgx->a6x_seq + 1) | 0x55400000;
+		dev_info(sgx->dev, "tq-dummy: a transfer with DUMMYTRANSFER and no work, its completion 0x%08x to scratch\n",
+			 sgx->a6x_seq);
+		ret = sgx_tq_cmd(sgx, SGX_TQFLAGS_DUMMYTRANSFER, sgx->a6x_seq);
+	} else if (!strcmp(cmd, "fill") && n == 6)
+		ret = sgx_a6x_fill(sgx, a[0], a[1], a[2], a[3], a[4]);
+	else if (!strcmp(cmd, "power-off"))
+		ret = sgx_power_cmd(sgx, SGX_POWERCMD_POWEROFF);
 	else
 		ret = -EINVAL;
 	mutex_unlock(&sgx->lock);
@@ -2891,6 +3271,8 @@ static int sgx_a6x_probe(struct apple_sgx *sgx, struct resource *res)
 	sgx->debugfs = debugfs_create_dir("apple-sgx", NULL);
 	debugfs_create_file("regs", 0400, sgx->debugfs, sgx, &sgx_regs_fops);
 	debugfs_create_file("a6x", 0600, sgx->debugfs, sgx, &sgx_a6x_fops);
+	/* (the GPU's memory once uk-check or uk-start has laid it out) */
+	debugfs_create_file("mem", 0600, sgx->debugfs, sgx, &sgx_mem_fops);
 	platform_set_drvdata(to_platform_device(sgx->dev), sgx);
 
 	if (!a6x_init) {
@@ -3126,7 +3508,8 @@ static struct platform_driver apple_sgx_driver = {
 };
 module_platform_driver(apple_sgx_driver);
 
-MODULE_DESCRIPTION("Apple S5L8940X SGX543MP2 and S5L8950X SGX543MP3: microkernel, queues, render node; S5L8955X SGX554MP4: identification");
+MODULE_DESCRIPTION("Apple S5L8940X SGX543MP2 and S5L8950X SGX543MP3: microkernel, queues, render node; S5L8955X SGX554MP4: bring-up");
 MODULE_FIRMWARE("apple/sgx543.fw");
 MODULE_FIRMWARE("apple/sgx543-s5l8950x.fw");
+MODULE_FIRMWARE("apple/sgx554-s5l8955x.fw");
 MODULE_LICENSE("GPL");
