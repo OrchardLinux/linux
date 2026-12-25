@@ -370,9 +370,19 @@
 			status = "okay";
 
 			touch@0 {
-				compatible = "apple,z2-multitouch";
+				compatible = "apple,n94-z2-multitouch";
 				reg = <0>;
 				spi-max-frequency = <5000000>;
+				/*
+				 * N1F56,1, booted by the driver.  What iOS 8.4.1
+				 * does on this phone: 0x16e4 as the FLL M value,
+				 * the panel's MtCl (mtcal.bin) at 0x10009000.
+				 */
+				firmware-name = "N94.mtprops";
+				apple,firmware-execute-address = <0x10001800>;
+				apple,calibration-address = <0x10009000>;
+				apple,fll-mval = <0x16e4>;
+				apple,scan-start-report = [9f 0b 0b 02];
 				/*
 				 * The ADT's OIPG records are (port << 8) | pin and a
 				 * pad is port * 8 + pin: function-reset 0x0407 is
@@ -404,6 +414,9 @@
 				 * reason, from its own corner measurements.
 				 */
 				touchscreen-inverted-y;
+				/* the 3.5" panel's active area */
+				touchscreen-x-mm = <50>;
+				touchscreen-y-mm = <75>;
 				hv-supply = <&touch_ana>;
 				core-supply = <&touch_ldo>;
 				pmuclk-supply = <&touch_32k>;
