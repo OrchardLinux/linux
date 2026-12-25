@@ -92,6 +92,9 @@ static struct dentry *hx_touch_debugfs_root;
  * the way AppleMultitouchZ2SPI's MTSPIBootloader_Z2 does it rather than the
  * N1 way: enable_download held from before the reset until EXECUTE, the Z2
  * calibration sequence, and no wake command after EXECUTE.
+ * n94_calib: performCalibSeq of an N1 bootloader over a Z2 (the iPhone 4S's
+ * N1F56): the FLL M value goes to 0x1000300c rather than 0x10003060 and
+ * clk32 is not enabled at 0x10003518.
  * cs_delay_us: once the controller runs, the wait either side of a
  * transfer when the device tree gives no cs-setup/cs-hold; 0 keeps the
  * 1 ms the boot needs.
@@ -100,6 +103,7 @@ struct hx_touch_variant {
     bool raw_packet;
     bool n1spi_reads;
     bool z2_bootloader;
+    bool n94_calib;
     unsigned int cs_delay_us;
 };
 
@@ -140,6 +144,7 @@ struct hx_touch_data {
     bool raw_packet;
     bool n1spi_reads;
     bool z2_bootloader;
+    bool n94_calib;
     unsigned int cs_delay_us;
     u32 ref_clk_div;
     u32 execute_addr;
@@ -1254,23 +1259,26 @@ static int hx_touch_z2_calibrate(struct hx_touch_data *hxt)
 static int hx_touch_n1_calibrate(struct hx_touch_data *hxt)
 {
 	u32 version, apu_en;
-	int i, ret;
+	int i, n, ret;
 	struct {
 		u32 addr, value;
 	} regs[] = {
-		{ 0x10003060, hxt->fll_mval },	/* FLL M value */
+		{ hxt->n94_calib ? 0x1000300c : 0x10003060,
+		  hxt->fll_mval },		/* FLL M value */
 		{ 0x1000305c, hxt->ref_clk_div },		/* reference clock divider */
 		{ 0x10003058, 6 },
 		{ 0x10003000, 3 },		/* constant calibration */
-		{ 0x10003518, 1 },		/* clk32 enable */
+		{ 0x10003518, 1 },		/* clk32 enable, not on N94 */
 	};
+
+	n = ARRAY_SIZE(regs) - (hxt->n94_calib ? 1 : 0);
 
 	ret = hx_touch_hbpp_read(hxt, 0x10008ffc, &version);
 	if (ret)
 		return ret;
 	if (version == 0x434d11a0)
 		regs[3].value = 2;
-	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+	for (i = 0; i < n; i++) {
 		ret = hx_touch_hbpp_write(hxt, regs[i].addr, regs[i].value);
 		if (ret)
 			return ret;
@@ -1726,6 +1734,7 @@ static int hx_touch_spi_probe(struct spi_device *spi)
         hxt->raw_packet = variant->raw_packet;
         hxt->n1spi_reads = variant->n1spi_reads;
         hxt->z2_bootloader = variant->z2_bootloader;
+        hxt->n94_calib = variant->n94_calib;
         hxt->cs_delay_us = variant->cs_delay_us;
         hxt->ref_clk_div = 0x20;
         of_property_read_u32(np, "apple,ref-clk-div-val", &hxt->ref_clk_div);
@@ -1883,9 +1892,14 @@ static const struct hx_touch_variant hx_touch_n42 = {
     .n1spi_reads = true,
 };
 
+static const struct hx_touch_variant hx_touch_n94 = {
+    .n94_calib = true,
+};
+
 static const struct of_device_id hx_touch_of_match[] = {
     { .compatible = "apple,k93-z2-multitouch", .data = &hx_touch_k93 },
     { .compatible = "apple,n42-z2-multitouch", .data = &hx_touch_n42 },
+    { .compatible = "apple,n94-z2-multitouch", .data = &hx_touch_n94 },
     { .compatible = "apple,p105-z2-multitouch", .data = &hx_touch_p105 },
     { .compatible = "apple,z2-multitouch" },
     { },
@@ -1895,6 +1909,7 @@ MODULE_DEVICE_TABLE(of, hx_touch_of_match);
 static const struct spi_device_id hx_touch_spi_ids[] = {
 	{ "k93-z2-multitouch" },
 	{ "n42-z2-multitouch" },
+	{ "n94-z2-multitouch" },
 	{ "p105-z2-multitouch" },
 	{ "z2-multitouch" },
 	{ }
@@ -1975,5 +1990,6 @@ MODULE_DESCRIPTION("S5L8940X multi-touch driver");
 MODULE_AUTHOR("Corellium LLC");
 MODULE_FIRMWARE("K93.mtprops");
 MODULE_FIRMWARE("K93a.mtprops");
+MODULE_FIRMWARE("N94.mtprops");
 MODULE_FIRMWARE("P105.mtprops");
 MODULE_LICENSE("GPL v2");
