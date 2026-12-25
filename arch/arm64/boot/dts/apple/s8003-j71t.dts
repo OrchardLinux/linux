@@ -23,3 +23,34 @@
 &wifi {
 	brcm,board-type = "apple,feara";
 };
+
+/*
+ * The SEP's TZ0 window and root page as the tethered pongoOS boot route
+ * leaves them on j71t. They depend on the boot route, not only on the
+ * board; the SEP driver checks the real TZ0 range before a cold boot.
+ */
+/ {
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* sep_xnu_cmd: j71t TZ0 window. Linux never maps its contents. */
+		sep_tz0: sep-tz0@87bc64000 {
+			reg = <0x8 0x7bc64000 0 0xcf8000>;
+			no-map;
+		};
+
+		/* sepOS root shared memory handed over by pongoOS. */
+		sep_root: sep-shmem@87adb0000 {
+			reg = <0x8 0x7adb0000 0x0 0x4000>;
+			no-map;
+		};
+	};
+};
+
+&sep {
+	compatible = "apple,s8003-sep", "apple,s8000-sep";
+	memory-region = <&sep_root>, <&sep_tz0>;
+	memory-region-names = "root", "tz0";
+};
