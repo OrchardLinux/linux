@@ -2764,6 +2764,7 @@ F:	Documentation/devicetree/bindings/mailbox/apple,mailbox.yaml
 F:	Documentation/devicetree/bindings/mfd/apple,smc.yaml
 F:	Documentation/devicetree/bindings/mfd/apple,pmic.yaml
 F:	Documentation/devicetree/bindings/net/bluetooth/brcm,bcm4377-bluetooth.yaml
+F:	Documentation/devicetree/bindings/net/nfc/nxp,66v10.yaml
 F:	Documentation/devicetree/bindings/nvme/apple,nvme-ans.yaml
 F:	Documentation/devicetree/bindings/nvmem/apple,efuses.yaml
 F:	Documentation/devicetree/bindings/nvmem/apple,pmic-nvmem.yaml
@@ -2806,6 +2807,7 @@ F:	drivers/iommu/io-pgtable-dart.c
 F:	drivers/irqchip/irq-apple-aic.c
 F:	drivers/mfd/macsmc.c
 F:      drivers/mfd/simple-mfd-spmi.c
+F:	drivers/nfc/apple-stockholm.c
 F:	drivers/nvme/host/apple.c
 F:	drivers/nvme/host/pci-apple-ans.c
 F:	drivers/nvme/host/pci-internal.h
