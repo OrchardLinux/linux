@@ -19,6 +19,7 @@
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
+#include <linux/input-event-codes.h>
 #include <linux/interrupt.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
@@ -26,6 +27,7 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
+#include <sound/control.h>
 #include <sound/jack.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -47,9 +49,19 @@
 #define CS42L81_PWR_CTL1_REVA0		BIT(7)
 #define CS42L81_PWR_CTL2	0x0007
 /*
+ * Headset Type Detect (HTD) and internal ground/mic switch matrix,
+ * 0x0008-0x000c (iOS AppleCS42L81Mikey HTD base 0x0008).
+ */
+#define CS42L81_HTD_CTL0	0x0008
+#define CS42L81_HTD_CTL1	0x0009
+#define CS42L81_HTD_CTL2	0x000a
+#define CS42L81_HTD_STAT	0x000b
+#define CS42L81_HTD_CTL4	0x000c
+/*
  * Bits 1/3/5 power the bias of the analog mics mic1/mic3/mic4. iOS sets
  * them only for mics with a "<mic>-bias" or "<mic>-intmic" ADT property,
- * so on J71t (DMICs only) it never touches them.
+ * so on J71t (DMICs only) it never touches them. External MIC2 bias is
+ * controlled by the HSDET/Mikey block (0x0070-0x0076) instead.
  */
 #define CS42L81_ADC_PWR		0x000d
 /* iOS updateRouting: 7 cleared for output, 6 for input, 5 for either */
@@ -79,6 +91,7 @@
 #define CS42L81_ASP_SLOTS	10
 #define CS42L81_INT_STATUS1	0x002e
 #define CS42L81_INT_STATUS2	0x002f
+#define CS42L81_INT_STATUS2_HTD_DONE	BIT(6)
 #define CS42L81_INT_STATUS2_PDN_DONE	BIT(7)
 #define CS42L81_INT_STATUS3	0x0033
 /*
@@ -94,12 +107,21 @@
 #define CS42L81_HSDET_CTL6	0x0076
 #define CS42L81_HSDET_STATUS	0x0077
 #define CS42L81_HSDET_STATUS_PLUG	BIT(7)
+#define CS42L81_HSDET_CLASS	0x0078
+#define CS42L81_HSDET_CLASS_3POLE	BIT(0)
+#define CS42L81_HSDET_CLASS_MIC		BIT(1)
+#define CS42L81_JACK_DEBOUNCE_MS	200
 #define CS42L81_JACK_SETTLE_MS		3000	/* after a core power-up */
 #define CS42L81_HSDET_MASK4	0x0079	/* bits 7:5 mask INT_STATUS4 7:5 */
 #define CS42L81_HSDET_MASK5	0x007a
 #define CS42L81_INT_STATUS4	0x007b
 #define CS42L81_INT_STATUS4_PLUG	GENMASK(6, 5)
 #define CS42L81_INT_STATUS5	0x007c
+#define CS42L81_INT_STATUS5_S0_PRESS	BIT(0)
+#define CS42L81_INT_STATUS5_S0_RELEASE	BIT(1)
+#define CS42L81_INT_STATUS5_S0_MASK	(CS42L81_INT_STATUS5_S0_PRESS | \
+					 CS42L81_INT_STATUS5_S0_RELEASE)
+#define CS42L81_INT_STATUS5_CLASS_DONE	GENMASK(4, 3)
 #define CS42L81_INT_STATUS6	0x0106
 /* Playback mixer bus n source: 0x19 + slot selects ASP RX slot. */
 #define CS42L81_MIX_SRC(n)	(0x010b + (n))
@@ -120,11 +142,14 @@
  * and toggles 0x40 (dmic1a) / 0x80 (dmic1b); 0xc4 is its no-input value.
  */
 #define CS42L81_ADC_ROUTE	0x0203
+#define CS42L81_ADC_ROUTE_ANALOG	0x04	/* bit 2 set for analog ADC (MIC2) */
 #define CS42L81_ADC_ROUTE_NONE		0xc4
 #define CS42L81_ADC_ROUTE_DMIC1		0xc0
 #define CS42L81_ADC_ROUTE_DMIC1A	0x40	/* DMIC1A only */
-#define CS42L81_ADC_CTL_A	0x0204	/* [1:0] ADC A +20 dB boost (inferred) */
+#define CS42L81_ADC_CTL_A	0x0204	/* [1:0] boost, [5:4] OMTP invert */
+#define CS42L81_ADC_CTL_A_OMTP		(BIT(5) | BIT(4))
 #define CS42L81_ADC_RATE_A	0x0205	/* [3:0] rate, [7:4] analog inputs */
+#define CS42L81_ADC_RATE_A_MIC2		0x50	/* [5:4]=01 ADC A, [7:6]=01 ADC B */
 #define CS42L81_ADC_PGA_A	0x0206	/* analog PGA, 0 for DMICs */
 #define CS42L81_ADC_PGA_B	0x0207
 #define CS42L81_ADC_VOL_A	0x0208	/* signed, 1 dB (inferred), 0x80 mute */
@@ -142,7 +167,8 @@
 /* DMIC2 (2A + 2B) control: iOS writes it as 0x0215 when a DMIC2 is in use */
 #define CS42L81_DMIC2_CTL	0x0216
 #define CS42L81_HPCP_CTL	0x0219
-#define CS42L81_DRV_PDN		0x0220	/* bit 5 HP PDN, bit 3 line PDN */
+#define CS42L81_DRV_PDN		0x0220	/* bit 6 HTD gate, bit 5 HP, bit 3 line */
+#define CS42L81_DRV_PDN_HTD_GATE	BIT(6)
 #define CS42L81_DRV_PDN_HP		BIT(5)
 #define CS42L81_DRV_PDN_LINE		BIT(3)
 #define CS42L81_DRV_CTL1	0x0221
@@ -167,6 +193,7 @@
 #define CS42L81_INT_STATUS7	0x0528
 #define CS42L81_UNLOCK		0x9901
 #define CS42L81_UNLOCK_KEY		0xa5
+#define CS42L81_HTD_GATE	0x9906	/* 0x80 during HTD sense, 0x00 normal */
 #define CS42L81_TRIM1		0xc81f
 #define CS42L81_TRIM2		0xc85f
 #define CS42L81_TRIM3		0xc96f
@@ -194,6 +221,33 @@
 #define CS42L81_ADC_VOL_0DB	96
 #define CS42L81_ADC_VOL_MAX	128
 
+/* Headset mic analog preamp+PGA: 1 dB steps, 0 = -12 dB, 12 = 0 dB, 71 = +59 dB */
+#define CS42L81_MIC2_VOL_0DB		12
+#define CS42L81_MIC2_VOL_MAX		71
+#define CS42L81_MIC2_VOL_DEFAULT	32	/* +20 dB */
+
+/* External/internal switch matrix modes (iOS AppleCSHTDCodecMikey::setSwitchConfig) */
+#define CS42L81_SW_OFF			0
+#define CS42L81_SW_CTIA			1
+#define CS42L81_SW_OMTP			2
+#define CS42L81_SW_3POLE		3
+#define CS42L81_SW_BIT8			BIT(8)
+#define CS42L81_SW_FORCE_INTERNAL	BIT(9)
+
+/* Mikey / HSDET operating modes (iOS AppleCSCodecMikey::setMode) */
+#define CS42L81_HSDET_MODE_OFF		0
+#define CS42L81_HSDET_MODE_NO_BIAS	1
+#define CS42L81_HSDET_MODE_MIC_BIAS	2
+#define CS42L81_HSDET_MODE_IDLE		3
+#define CS42L81_HSDET_MODE_HTD		4
+#define CS42L81_HSDET_MODE_SINGLE_BTN	7
+#define CS42L81_HSDET_MODE_CLASSIFY	10
+
+/* Capture source selector */
+#define CS42L81_MIC_AUTO		0
+#define CS42L81_MIC_INTERNAL		1
+#define CS42L81_MIC_HEADSET		2
+
 #define CS42L81_PDN_POLL_US	10000
 #define CS42L81_PDN_TIMEOUT_US	1000000	/* iOS: 100 x 10 ms */
 
@@ -208,8 +262,16 @@ struct cs42l81 {
 	struct regmap *regmap;
 	struct clk *mclk;
 	struct gpio_desc *mute_gpio;
+	struct gpio_desc *ext_sw1;
+	struct gpio_desc *ext_sw2;
+	bool hs_switch_workaround;
+	bool has_htd;
+	bool ext_sw1_state;
+	bool ext_sw2_state;
 	u8 *xfer_buf;		/* 2 x 5 bytes, DMA-safe */
 	u8 dmic2_src;		/* channel 1's DMIC2A/2B source, 0: DMIC1B */
+
+	struct mutex lock;	/* protects regmap sequences and codec state */
 
 	unsigned int rate_code;
 	unsigned int slot_bytes;
@@ -230,14 +292,24 @@ struct cs42l81 {
 
 	/* capture */
 	unsigned int adc_vol;	/* control value, 0..CS42L81_ADC_VOL_MAX */
+	unsigned int mic2_vol;	/* control value, 0..CS42L81_MIC2_VOL_MAX */
 	unsigned int adc_switch;
+	unsigned int mic_src;	/* CS42L81_MIC_* */
 	bool adc_on;
+	bool cap_headset;
 
 	/* headphone jack */
 	struct snd_soc_component *component;
 	struct snd_soc_jack *jack;
-	struct mutex jack_lock;	/* jack */
+	struct mutex jack_lock;	/* protects jack pointer and reporting */
 	struct delayed_work jack_work;
+	bool has_jack;
+	int jack_state;		/* -1: unknown, 0: unplugged, 1: plugged */
+	int jack_type;
+	bool jack_omtp;
+	unsigned int switch_mode;
+	bool mode_force_internal;
+	unsigned int hsdet_mode;
 };
 
 static int cs42l81_bus_write(void *context, unsigned int reg, unsigned int val)
@@ -371,6 +443,245 @@ static void cs42l81_set_asp(struct cs42l81 *cs)
 		regmap_write(map, CS42L81_ASP_PAIR_RATE(n), c | c << 4);
 }
 
+/* --- Switch matrix & HSDET / Mikey helpers (caller holds cs->lock) -------- */
+
+static void cs42l81_set_htd_gate(struct cs42l81 *cs, bool active)
+{
+	regmap_update_bits(cs->regmap, CS42L81_DRV_PDN,
+			   CS42L81_DRV_PDN_HTD_GATE,
+			   active ? CS42L81_DRV_PDN_HTD_GATE : 0);
+	regmap_write(cs->regmap, CS42L81_HTD_GATE, active ? 0x80 : 0x00);
+}
+
+/*
+ * Break-before-make switch matrix (based on AppleCSHTDCodecMikey::setSwitchConfig,
+ * opening any outgoing external FET before closing an incoming one so CTIA and
+ * OMTP ground paths are never closed simultaneously):
+ *   1. Clear any unneeded external switch GPIO (+50 ms settle)
+ *   2. Write 0x000a (clearing internal ground bit where external FET will close),
+ *      0x0009, and 0x000c[3:2]
+ *   3. Assert any newly-needed external switch GPIO (+50 ms settle)
+ *
+ * When cirrus,hs-switch-workaround is set and the HP driver is not settled,
+ * force_internal keeps external switches open and internal ground active to
+ * suppress switching clicks until HP settles.
+ */
+static void cs42l81_set_switch_config(struct cs42l81 *cs, unsigned int mode)
+{
+	struct regmap *map = cs->regmap;
+	unsigned int reg09, reg0a, reg0a_eff;
+	bool force_internal, want_sw1, want_sw2, changed;
+
+	switch (mode & 3) {
+	case CS42L81_SW_CTIA:
+		reg09 = 0x00;
+		reg0a = 0xa6;
+		break;
+	case CS42L81_SW_OMTP:
+		reg09 = 0x10;
+		reg0a = 0x59;
+		break;
+	case CS42L81_SW_3POLE:
+		reg09 = 0x20;
+		reg0a = 0xf3;
+		break;
+	default:
+		reg09 = 0x20;
+		reg0a = 0x00;
+		break;
+	}
+
+	force_internal = !!(mode & CS42L81_SW_FORCE_INTERNAL) ||
+			 (cs->hs_switch_workaround && !cs->hp_settled);
+
+	want_sw1 = !force_internal && !!(reg0a & BIT(1)) && cs->ext_sw1;
+	want_sw2 = !force_internal && !!(reg0a & BIT(0)) && cs->ext_sw2;
+
+	changed = false;
+	if (!want_sw1 && cs->ext_sw1 && cs->ext_sw1_state) {
+		gpiod_set_value_cansleep(cs->ext_sw1, 0);
+		cs->ext_sw1_state = false;
+		changed = true;
+	}
+	if (!want_sw2 && cs->ext_sw2 && cs->ext_sw2_state) {
+		gpiod_set_value_cansleep(cs->ext_sw2, 0);
+		cs->ext_sw2_state = false;
+		changed = true;
+	}
+	if (changed)
+		msleep(50);
+
+	reg0a_eff = reg0a;
+	if (want_sw1)
+		reg0a_eff &= ~BIT(1);
+	if (want_sw2)
+		reg0a_eff &= ~BIT(0);
+
+	regmap_write(map, CS42L81_HTD_CTL2, reg0a_eff);
+	regmap_write(map, CS42L81_HTD_CTL1,
+		     reg09 | ((mode & CS42L81_SW_BIT8) ? 0x40 : 0));
+	regmap_update_bits(map, CS42L81_HTD_CTL4, 0x0c,
+			   (mode & CS42L81_SW_BIT8) ? 0x0c : 0);
+
+	changed = false;
+	if (want_sw1 && !cs->ext_sw1_state) {
+		gpiod_set_value_cansleep(cs->ext_sw1, 1);
+		cs->ext_sw1_state = true;
+		changed = true;
+	}
+	if (want_sw2 && !cs->ext_sw2_state) {
+		gpiod_set_value_cansleep(cs->ext_sw2, 1);
+		cs->ext_sw2_state = true;
+		changed = true;
+	}
+	if (changed)
+		msleep(50);
+}
+
+static void cs42l81_reapply_switch_config(struct cs42l81 *cs)
+{
+	unsigned int mode;
+
+	if (!cs->hs_switch_workaround || cs->jack_state < 0 ||
+	    cs->switch_mode == CS42L81_SW_OFF)
+		return;
+
+	mode = cs->switch_mode;
+	if (cs->mode_force_internal)
+		mode |= CS42L81_SW_FORCE_INTERNAL;
+
+	cs42l81_set_switch_config(cs, mode);
+}
+
+/* iOS AppleCSHTDCodecMikey::setMode / AppleCSCodecMikey::setMode */
+static void cs42l81_hsdet_set_mode(struct cs42l81 *cs, unsigned int mode,
+				   bool unmask)
+{
+	struct regmap *map = cs->regmap;
+	unsigned int ctl0, ctl1_hi, ctl4, unmask4, unmask5;
+	unsigned int val;
+
+	if (mode == CS42L81_HSDET_MODE_NO_BIAS ||
+	    mode == CS42L81_HSDET_MODE_MIC_BIAS) {
+		cs->mode_force_internal = true;
+		if (cs->switch_mode != CS42L81_SW_OFF)
+			cs42l81_set_switch_config(cs, cs->switch_mode |
+						  CS42L81_SW_FORCE_INTERNAL);
+	} else if (cs->mode_force_internal) {
+		cs->mode_force_internal = false;
+		if (cs->switch_mode != CS42L81_SW_OFF)
+			cs42l81_set_switch_config(cs, cs->switch_mode);
+	}
+
+	switch (mode) {
+	case CS42L81_HSDET_MODE_OFF:
+	case CS42L81_HSDET_MODE_IDLE:
+		ctl0 = 0x01;
+		ctl1_hi = 0xc0;
+		ctl4 = 0x03;
+		unmask4 = CS42L81_INT_STATUS4_PLUG;
+		unmask5 = 0x00;
+		break;
+	case CS42L81_HSDET_MODE_NO_BIAS:
+		ctl0 = 0x01;
+		ctl1_hi = 0x80;
+		ctl4 = 0x03;
+		unmask4 = CS42L81_INT_STATUS4_PLUG;
+		unmask5 = 0x00;
+		break;
+	case CS42L81_HSDET_MODE_MIC_BIAS:
+		ctl0 = 0x01;
+		ctl1_hi = 0x00;
+		ctl4 = 0x0d;
+		unmask4 = CS42L81_INT_STATUS4_PLUG;
+		unmask5 = CS42L81_INT_STATUS5_S0_MASK;
+		break;
+	case CS42L81_HSDET_MODE_HTD:
+		ctl0 = 0x01;
+		ctl1_hi = 0xc0;
+		ctl4 = 0x06;
+		unmask4 = CS42L81_INT_STATUS4_PLUG;
+		unmask5 = 0x00;
+		break;
+	case CS42L81_HSDET_MODE_SINGLE_BTN:
+		ctl0 = 0xc1;
+		ctl1_hi = 0xc0;
+		ctl4 = 0x1f;
+		unmask4 = 0xe0;
+		unmask5 = CS42L81_INT_STATUS5_S0_MASK;
+		break;
+	case CS42L81_HSDET_MODE_CLASSIFY:
+		ctl0 = 0x01;
+		ctl1_hi = 0xc0;
+		ctl4 = 0x9e;
+		unmask4 = CS42L81_INT_STATUS4_PLUG;
+		unmask5 = CS42L81_INT_STATUS5_CLASS_DONE;
+		break;
+	default:
+		return;
+	}
+
+	regmap_write(map, CS42L81_HSDET_CTL0, 0x01);
+	regmap_update_bits(map, CS42L81_HSDET_CTL1, 0xc0, ctl1_hi);
+	regmap_write(map, CS42L81_HSDET_CTL4, ctl4);
+	if (ctl4 & 0x04)
+		msleep(35);
+	else if (ctl4 & 0x01)
+		fsleep(10000);
+	else
+		fsleep(15000);
+
+	if (ctl0 != 0x01)
+		regmap_write(map, CS42L81_HSDET_CTL0, ctl0);
+
+	cs->hsdet_mode = mode;
+
+	if (unmask && cs->spi->irq > 0) {
+		regmap_read(map, CS42L81_INT_STATUS4, &val);
+		regmap_read(map, CS42L81_INT_STATUS5, &val);
+		regmap_update_bits(map, CS42L81_HSDET_MASK4, 0xe0,
+				   0xe0 & ~unmask4);
+		regmap_update_bits(map, CS42L81_HSDET_MASK5, 0xfb,
+				   0xfb & ~unmask5);
+	} else {
+		regmap_update_bits(map, CS42L81_HSDET_MASK4, 0xe0,
+				   0xe0 & ~CS42L81_INT_STATUS4_PLUG);
+		regmap_update_bits(map, CS42L81_HSDET_MASK5, 0xfb, 0xfb);
+	}
+}
+
+static void cs42l81_update_mic_bias(struct cs42l81 *cs)
+{
+	if (!cs->has_jack || !cs->has_htd)
+		return;
+
+	/*
+	 * Never energize headset mic bias into an empty jack or 3-pole TRS
+	 * plug (whose sleeve shorts MIC2 to ground), even if userspace forces
+	 * Capture Source to Headset.
+	 */
+	if (cs->adc_on && cs->cap_headset &&
+	    cs->jack_type == SND_JACK_HEADSET) {
+		if (cs->hsdet_mode != CS42L81_HSDET_MODE_MIC_BIAS)
+			cs42l81_hsdet_set_mode(cs, CS42L81_HSDET_MODE_MIC_BIAS,
+					       true);
+	} else if (cs->hsdet_mode == CS42L81_HSDET_MODE_MIC_BIAS) {
+		if (cs->jack_type == SND_JACK_HEADSET) {
+			regmap_update_bits(cs->regmap, CS42L81_HSDET_CTL5,
+					   0x3f, 0x36);
+			cs42l81_hsdet_set_mode(cs,
+					       CS42L81_HSDET_MODE_SINGLE_BTN,
+					       true);
+		} else if (cs->jack_state == 1) {
+			cs42l81_hsdet_set_mode(cs, CS42L81_HSDET_MODE_IDLE,
+					       true);
+		} else {
+			cs42l81_hsdet_set_mode(cs, CS42L81_HSDET_MODE_OFF,
+					       true);
+		}
+	}
+}
+
 static void cs42l81_apply_spk_volume(struct cs42l81 *cs)
 {
 	unsigned int v = CS42L81_VOL_MUTE;
@@ -409,47 +720,110 @@ static unsigned int cs42l81_dmic_ctl(struct cs42l81 *cs)
 	return CS42L81_DMIC1_CTL_EN | div;
 }
 
+static bool cs42l81_use_headset_mic(struct cs42l81 *cs)
+{
+	if (!cs->has_htd)
+		return false;
+
+	return cs->mic_src == CS42L81_MIC_HEADSET ||
+	       (cs->mic_src == CS42L81_MIC_AUTO &&
+		cs->jack_type == SND_JACK_HEADSET);
+}
+
 /*
- * iOS DMIC gain (control 0x170, 0x60 = 0 dB): from +12 dB on, the ADC
- * +20 dB boost is on and the digital volume carries the rest.
+ * iOS analog MIC2 3-stage preamp + PGA gain (control 0x170, 1 dB steps,
+ * ctrl = dB + 12 in [0..71] for -12..+59 dB):
+ *   0..31  (-12..+19 dB): 0x00 (+0 dB preamp)  | ((ctrl + 0x34) & 0x3f)
+ *   32..51 (+20..+39 dB): 0x40 (+20 dB preamp) | ((ctrl - 20 + 0x34) & 0x3f)
+ *   52..71 (+40..+59 dB): 0x80 (+40 dB preamp) | ((ctrl - 40 + 0x34) & 0x3f)
+ */
+static u8 cs42l81_mic2_pga(unsigned int ctrl)
+{
+	unsigned int stage, pga;
+
+	if (ctrl < 32) {
+		stage = 0x00;
+		pga = (ctrl + 0x34) & 0x3f;
+	} else if (ctrl < 52) {
+		stage = 0x40;
+		pga = (ctrl - 20 + 0x34) & 0x3f;
+	} else {
+		stage = 0x80;
+		pga = (ctrl - 40 + 0x34) & 0x3f;
+	}
+
+	return stage | pga;
+}
+
+/*
+ * iOS capture gain:
+ * - Internal DMICs: +20 dB ADC boost from +12 dB on, digital volume carries
+ *   the rest; analog PGA is 0.
+ * - Analog MIC2 (mic2-extmic): 3-stage analog preamp+PGA in 0x0206/0x0207,
+ *   0 dB digital volume (0x80 when muted), boost 0, and OMTP polarity invert
+ *   in 0x0204[5:4] when an OMTP headset is connected.
  */
 static void cs42l81_apply_adc_volume(struct cs42l81 *cs)
 {
 	struct regmap *map = cs->regmap;
-	int db = (int)cs->adc_vol - CS42L81_ADC_VOL_0DB;
-	unsigned int boost = 0, vol = CS42L81_ADC_VOL_MUTE;
 
-	if (cs->adc_switch) {
-		if (db >= 12) {
-			boost = CS42L81_ADC_BOOST;
-			db -= 20;
+	if (cs->cap_headset) {
+		unsigned int omtp = cs->jack_omtp ? CS42L81_ADC_CTL_A_OMTP : 0;
+		unsigned int pga = 0, vol = CS42L81_ADC_VOL_MUTE;
+
+		if (cs->adc_switch) {
+			pga = cs42l81_mic2_pga(cs->mic2_vol);
+			vol = 0x00;
 		}
-		vol = db & 0xff;
+
+		regmap_update_bits(map, CS42L81_ADC_CTL_A, 0x73, omtp);
+		regmap_write(map, CS42L81_ADC_PGA_A, pga);
+		regmap_write(map, CS42L81_ADC_PGA_B, pga);
+		regmap_write(map, CS42L81_ADC_VOL_A, vol);
+		regmap_update_bits(map, CS42L81_ADC_CTL_C, 0x43, 0);
+		regmap_write(map, CS42L81_ADC_VOL_B, vol);
+		return;
 	}
 
-	regmap_update_bits(map, CS42L81_ADC_CTL_A, 0x73, boost);
-	regmap_write(map, CS42L81_ADC_PGA_A, 0);
-	regmap_write(map, CS42L81_ADC_PGA_B, 0);
-	regmap_write(map, CS42L81_ADC_VOL_A, vol);
-	regmap_update_bits(map, CS42L81_ADC_CTL_C, 0x43, boost);
-	regmap_write(map, CS42L81_ADC_VOL_B, vol);
+	{
+		int db = (int)cs->adc_vol - CS42L81_ADC_VOL_0DB;
+		unsigned int boost = 0, vol = CS42L81_ADC_VOL_MUTE;
+
+		if (cs->adc_switch) {
+			if (db >= 12) {
+				boost = CS42L81_ADC_BOOST;
+				db -= 20;
+			}
+			vol = db & 0xff;
+		}
+
+		regmap_update_bits(map, CS42L81_ADC_CTL_A, 0x73, boost);
+		regmap_write(map, CS42L81_ADC_PGA_A, 0);
+		regmap_write(map, CS42L81_ADC_PGA_B, 0);
+		regmap_write(map, CS42L81_ADC_VOL_A, vol);
+		regmap_update_bits(map, CS42L81_ADC_CTL_C, 0x43, boost);
+		regmap_write(map, CS42L81_ADC_VOL_B, vol);
+	}
 }
 
 /*
  * Channel n's source. iOS updateRouting takes it from the mic's index in
- * its table: DMIC1A/1B go through ADC A/B (0x18/0x1c), DMIC2A/2B are
- * sources of their own (0x20/0x24).
+ * its table: analog MIC2 and DMIC1A/1B go through ADC A/B (0x18/0x1c),
+ * DMIC2A/2B are sources of their own (0x20/0x24).
  */
 static unsigned int cs42l81_src(struct cs42l81 *cs, unsigned int n)
 {
+	if (cs->cap_headset)
+		return cs42l81_adc_src[n];
+
 	return n == 1 && cs->dmic2_src ? cs->dmic2_src : cs42l81_adc_src[n];
 }
 
-/* iOS updateRouting with an input stream: 0x0216 as 0x0215 if DMIC2 is in use */
+/* iOS updateRouting with an input stream: 0x0215 is also written for MIC2 */
 static void cs42l81_set_dmic_ctl(struct cs42l81 *cs)
 {
 	regmap_write(cs->regmap, CS42L81_DMIC1_CTL, cs42l81_dmic_ctl(cs));
-	if (cs->dmic2_src)
+	if (!cs->cap_headset && cs->dmic2_src)
 		regmap_write(cs->regmap, CS42L81_DMIC2_CTL, cs42l81_dmic_ctl(cs));
 }
 
@@ -474,31 +848,54 @@ static void cs42l81_set_asp_tx(struct cs42l81 *cs)
 			     (lanes >> (24 - 8 * n)) & 0xff);
 }
 
-/* iOS updateRouting with the input stream active: DMIC1A and DMIC1B, 2A or 2B */
-static void cs42l81_capture_power_up(struct cs42l81 *cs)
+static void cs42l81_capture_apply(struct cs42l81 *cs)
 {
 	struct regmap *map = cs->regmap;
+	bool headset = cs42l81_use_headset_mic(cs);
 	unsigned int ch;
 
+	cs->cap_headset = headset;
+
+	if (cs->adc_on)
+		regmap_set_bits(map, CS42L81_ASP_PWR, CS42L81_ASP_PWR_TX_PDN);
+
 	cs42l81_set_asp_tx(cs);
-	for (ch = 0; ch < 2; ch++) {
-		/* digital input: no analog input select bits */
-		regmap_update_bits(map, CS42L81_ADC_RATE_A, ch ? 0xc0 : 0x30, 0);
+	regmap_update_bits(map, CS42L81_ADC_RATE_A, 0xf0,
+			   headset ? CS42L81_ADC_RATE_A_MIC2 : 0);
+	for (ch = 0; ch < 2; ch++)
 		regmap_write(map, CS42L81_ADC_SRC(ch), cs42l81_src(cs, ch));
-	}
+
 	cs42l81_apply_adc_volume(cs);
-	/* CS42L81_ADC_PWR (analog mic bias) stays as it is, as on iOS */
-	/* iOS toggles 0x80 for DMIC1B only */
-	regmap_write(map, CS42L81_ADC_ROUTE, cs->dmic2_src ? CS42L81_ADC_ROUTE_DMIC1A :
-						    CS42L81_ADC_ROUTE_DMIC1);
-	regmap_write(map, CS42L81_ADC_CTL_B,
-		     cs->dmic2_src ? 0 : CS42L81_ADC_CTL_B_DMIC2_PDN);
+
+	/*
+	 * CS42L81_ADC_PWR (internal mic1/3/4 bias) stays untouched: MIC2 bias
+	 * comes from the HSDET block (Mode 2).
+	 */
+	if (headset) {
+		regmap_write(map, CS42L81_ADC_ROUTE, CS42L81_ADC_ROUTE_ANALOG);
+		regmap_write(map, CS42L81_ADC_CTL_B, CS42L81_ADC_CTL_B_DMIC2_PDN);
+	} else {
+		/* iOS toggles 0x80 for DMIC1B only */
+		regmap_write(map, CS42L81_ADC_ROUTE,
+			     cs->dmic2_src ? CS42L81_ADC_ROUTE_DMIC1A :
+					     CS42L81_ADC_ROUTE_DMIC1);
+		regmap_write(map, CS42L81_ADC_CTL_B,
+			     cs->dmic2_src ? 0 : CS42L81_ADC_CTL_B_DMIC2_PDN);
+	}
+
 	regmap_clear_bits(map, CS42L81_ASP_PWR, CS42L81_ASP_PWR_TX_PDN);
 	regmap_set_bits(map, CS42L81_ASP_CTL, 0x01);
 	cs42l81_set_dmic_ctl(cs);
 	regmap_clear_bits(map, CS42L81_PATH_PWR, CS42L81_PATH_PWR_ADC_PDN |
 			  CS42L81_PATH_PWR_COMMON_PDN);
 	cs->adc_on = true;
+	cs42l81_update_mic_bias(cs);
+}
+
+/* iOS updateRouting with the input stream active */
+static void cs42l81_capture_power_up(struct cs42l81 *cs)
+{
+	cs42l81_capture_apply(cs);
 }
 
 /* iOS updateRouting once the input stream is gone; 0x0215 is left as is */
@@ -507,10 +904,12 @@ static void cs42l81_capture_power_down(struct cs42l81 *cs)
 	struct regmap *map = cs->regmap;
 
 	cs->adc_on = false;
+	cs->cap_headset = false;
 	regmap_write(map, CS42L81_ADC_ROUTE, CS42L81_ADC_ROUTE_NONE);
 	regmap_write(map, CS42L81_ADC_CTL_B, CS42L81_ADC_CTL_B_DMIC2_PDN);
 	regmap_set_bits(map, CS42L81_ASP_PWR, CS42L81_ASP_PWR_TX_PDN);
 	regmap_set_bits(map, CS42L81_PATH_PWR, CS42L81_PATH_PWR_ADC_PDN);
+	cs42l81_update_mic_bias(cs);
 }
 
 static void cs42l81_hp_cp_on(struct cs42l81 *cs)
@@ -604,6 +1003,9 @@ static void cs42l81_jack_init(struct cs42l81 *cs)
 	regmap_write(map, CS42L81_HSDET_CTL4, 0x03);
 	regmap_update_bits(map, CS42L81_HSDET_CTL5, 0x3f, 0x36);
 	fsleep(10000);
+
+	cs->hsdet_mode = CS42L81_HSDET_MODE_IDLE;
+	cs->mode_force_internal = false;
 
 	regmap_update_bits(map, CS42L81_HSDET_MASK4, 0xe0,
 			   0xe0 & ~CS42L81_INT_STATUS4_PLUG);
@@ -706,6 +1108,19 @@ static void cs42l81_core_power_down(struct cs42l81 *cs)
 
 	/* iOS disableAudio (vtable +0x608) */
 	cs->core_on = false;
+	if (cs->ext_sw1) {
+		gpiod_set_value_cansleep(cs->ext_sw1, 0);
+		cs->ext_sw1_state = false;
+	}
+	if (cs->ext_sw2) {
+		gpiod_set_value_cansleep(cs->ext_sw2, 0);
+		cs->ext_sw2_state = false;
+	}
+	cs->jack_state = -1;
+	cs->jack_type = 0;
+	cs->jack_omtp = false;
+	cs->switch_mode = CS42L81_SW_OFF;
+	cs->mode_force_internal = false;
 	regmap_write(map, CS42L81_HP_VOL_A, CS42L81_HP_MUTE);
 	regmap_write(map, CS42L81_HP_VOL_B, CS42L81_HP_MUTE);
 	regmap_write(map, CS42L81_LINE_VOL_A, CS42L81_HP_MUTE);
@@ -743,6 +1158,8 @@ static int cs42l81_core_event(struct snd_soc_dapm_widget *w,
 		snd_soc_dapm_to_component(w->dapm);
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
 
+	guard(mutex)(&cs->lock);
+
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		return cs42l81_core_power_up(cs);
@@ -761,6 +1178,8 @@ static int cs42l81_spk_event(struct snd_soc_dapm_widget *w,
 		snd_soc_dapm_to_component(w->dapm);
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
 	struct regmap *map = cs->regmap;
+
+	guard(mutex)(&cs->lock);
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
@@ -804,6 +1223,8 @@ static int cs42l81_hp_event(struct snd_soc_dapm_widget *w,
 	struct regmap *map = cs->regmap;
 	unsigned int spk_pdn;
 
+	guard(mutex)(&cs->lock);
+
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		gpiod_set_value_cansleep(cs->mute_gpio, 1);
@@ -827,6 +1248,12 @@ static int cs42l81_hp_event(struct snd_soc_dapm_widget *w,
 		msleep(60);
 		cs->hp_settled = true;
 		cs42l81_apply_hp_volume(cs);
+		/*
+		 * iOS updateRouting calls mikey->reapplySwitchConfig() after
+		 * the 60 ms HP settle so hs-switch-workaround hands ground to
+		 * the external FET cleanly without a pop/click.
+		 */
+		cs42l81_reapply_switch_config(cs);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
 		cs->hp_on = false;
@@ -840,6 +1267,7 @@ static int cs42l81_hp_event(struct snd_soc_dapm_widget *w,
 		msleep(20);
 		if (cs->hp_cp_on)
 			cs42l81_hp_cp_off(cs);
+		cs42l81_reapply_switch_config(cs);
 		break;
 	}
 
@@ -852,6 +1280,8 @@ static int cs42l81_adc_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *component =
 		snd_soc_dapm_to_component(w->dapm);
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&cs->lock);
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
@@ -870,6 +1300,8 @@ static const DECLARE_TLV_DB_SCALE(cs42l81_spk_tlv, -10200, 50, 0);
 /* HP: 0.5 dB steps from -50 dB. Capture: 1 dB steps from -96 dB (inferred) */
 static const DECLARE_TLV_DB_SCALE(cs42l81_hp_tlv, -5000, 50, 0);
 static const DECLARE_TLV_DB_SCALE(cs42l81_adc_tlv, -9600, 100, 0);
+/* Headset mic analog preamp+PGA: 1 dB steps from -12 dB to +59 dB */
+static const DECLARE_TLV_DB_SCALE(cs42l81_mic2_tlv, -1200, 100, 0);
 
 /*
  * The volumes are computed values spread over several registers (and the
@@ -883,6 +1315,7 @@ enum {
 	CS42L81_CTL_HP_VOL,
 	CS42L81_CTL_HP_SW,
 	CS42L81_CTL_ADC_VOL,
+	CS42L81_CTL_MIC2_VOL,
 	CS42L81_CTL_ADC_SW,
 };
 
@@ -895,6 +1328,8 @@ static unsigned int *cs42l81_ctl_field(struct cs42l81 *cs, unsigned int id)
 		return &cs->hp_switch;
 	case CS42L81_CTL_ADC_VOL:
 		return &cs->adc_vol;
+	case CS42L81_CTL_MIC2_VOL:
+		return &cs->mic2_vol;
 	case CS42L81_CTL_ADC_SW:
 		return &cs->adc_switch;
 	default:
@@ -932,6 +1367,8 @@ static int cs42l81_ctl_get(struct snd_kcontrol *kcontrol,
 	struct soc_mixer_control *mc =
 		(struct soc_mixer_control *)kcontrol->private_value;
 
+	guard(mutex)(&cs->lock);
+
 	if (mc->reg == CS42L81_CTL_SPK_SW)
 		ucontrol->value.integer.value[0] = cs->spk_switch;
 	else
@@ -952,6 +1389,8 @@ static int cs42l81_ctl_put(struct snd_kcontrol *kcontrol,
 
 	if (v < 0 || v > cs42l81_ctl_max(cs, mc))
 		return -EINVAL;
+
+	guard(mutex)(&cs->lock);
 
 	if (mc->reg == CS42L81_CTL_SPK_SW) {
 		if (v == cs->spk_switch)
@@ -979,6 +1418,43 @@ static int cs42l81_ctl_put(struct snd_kcontrol *kcontrol,
 			cs42l81_apply_adc_volume(cs);
 		break;
 	}
+	return 1;
+}
+
+static const char * const cs42l81_mic_texts[] = {
+	"Auto", "Internal", "Headset",
+};
+
+static SOC_ENUM_SINGLE_EXT_DECL(cs42l81_mic_enum, cs42l81_mic_texts);
+
+static int cs42l81_mic_src_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&cs->lock);
+	ucontrol->value.enumerated.item[0] = cs->mic_src;
+	return 0;
+}
+
+static int cs42l81_mic_src_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+	unsigned int val = ucontrol->value.enumerated.item[0];
+
+	if (val >= ARRAY_SIZE(cs42l81_mic_texts))
+		return -EINVAL;
+
+	guard(mutex)(&cs->lock);
+	if (val == cs->mic_src)
+		return 0;
+
+	cs->mic_src = val;
+	if (cs->adc_on && cs42l81_use_headset_mic(cs) != cs->cap_headset)
+		cs42l81_capture_apply(cs);
 	return 1;
 }
 
@@ -1015,6 +1491,13 @@ static const struct snd_kcontrol_new cs42l81_controls[] = {
 	CS42L81_CTL("Capture Switch", CS42L81_CTL_ADC_SW, 1),
 };
 
+static const struct snd_kcontrol_new cs42l81_htd_controls[] = {
+	CS42L81_CTL_TLV("Headset Mic Capture Volume", CS42L81_CTL_MIC2_VOL,
+			CS42L81_MIC2_VOL_MAX, cs42l81_mic2_tlv),
+	SOC_ENUM_EXT("Capture Source", cs42l81_mic_enum,
+		     cs42l81_mic_src_get, cs42l81_mic_src_put),
+};
+
 /*
  * iOS never drives the speakers and the headphones together. Until the
  * codec's plug-detect status bit is known, userspace picks the output.
@@ -1049,6 +1532,8 @@ static const struct snd_soc_dapm_widget cs42l81_widgets[] = {
 	SND_SOC_DAPM_INPUT("DMIC1B"),
 	SND_SOC_DAPM_INPUT("DMIC2A"),
 	SND_SOC_DAPM_INPUT("DMIC2B"),
+	/* analog headset microphone (ADT mic2-extmic) */
+	SND_SOC_DAPM_INPUT("MIC2"),
 	SND_SOC_DAPM_ADC_E("ADC", NULL, SND_SOC_NOPM, 0, 0, cs42l81_adc_event,
 			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_AIF_OUT("ASPTX", "ASP Capture", 0, SND_SOC_NOPM, 0, 0),
@@ -1067,6 +1552,7 @@ static const struct snd_soc_dapm_route cs42l81_routes[] = {
 	{ "ADC", NULL, "DMIC1B" },
 	{ "ADC", NULL, "DMIC2A" },
 	{ "ADC", NULL, "DMIC2B" },
+	{ "ADC", NULL, "MIC2" },
 	{ "ASPTX", NULL, "ADC" },
 };
 
@@ -1094,6 +1580,8 @@ static int cs42l81_hw_params(struct snd_pcm_substream *substream,
 		return code;
 	if (width != 16 && width != 32)
 		return -EINVAL;
+
+	guard(mutex)(&cs->lock);
 
 	if (code == cs->rate_code && width / 8 == cs->slot_bytes)
 		return 0;
@@ -1146,8 +1634,260 @@ static struct snd_soc_dai_driver cs42l81_dai = {
 	.symmetric_sample_bits = 1,
 };
 
+/* --- Jack detection, HTD polarity probe & S0 button ----------------------- */
+
+/*
+ * Hardware HTD CTIA/OMTP polarity detection (iOS AppleCSHTDCodecMikey
+ * detectHeadsetType, caller holds cs->lock with MCLK enabled).
+ */
+static void cs42l81_detect_polarity(struct cs42l81 *cs)
+{
+	struct regmap *map = cs->regmap;
+	unsigned int done = 0, stat = 0, res = 0;
+	unsigned int sw = CS42L81_SW_CTIA;
+	bool omtp = false;
+
+	regmap_write(map, CS42L81_HTD_CTL0, 0xd7);
+
+	if (!cs->hp_settled) {
+		bool gate_on = true;
+		unsigned int attempt;
+
+		cs42l81_set_switch_config(cs, CS42L81_SW_3POLE |
+					  CS42L81_SW_FORCE_INTERNAL);
+		cs42l81_hsdet_set_mode(cs, CS42L81_HSDET_MODE_HTD, false);
+		regmap_read(map, CS42L81_INT_STATUS2, &done);
+
+		cs42l81_set_htd_gate(cs, true);
+		usleep_range(100, 150);
+
+		for (attempt = 0; attempt < 2; attempt++) {
+			regmap_write(map, CS42L81_HTD_CTL1, 0xe0);
+			usleep_range(1000, 1500);
+			regmap_read(map, CS42L81_INT_STATUS2, &done);
+			regmap_read(map, CS42L81_HTD_STAT, &stat);
+			dev_dbg(cs->dev, "HTD attempt %u: st2=%#x stat=%#x\n",
+				attempt, done, stat);
+
+			if (done & CS42L81_INT_STATUS2_HTD_DONE) {
+				res = stat & 0x03;
+			} else {
+				dev_warn(cs->dev, "HTD polarity detect timeout\n");
+				res = 0;
+			}
+
+			if (attempt == 0 && res == 3) {
+				cs42l81_set_switch_config(cs, CS42L81_SW_3POLE);
+				cs42l81_set_htd_gate(cs, false);
+				gate_on = false;
+				usleep_range(100, 150);
+				continue;
+			}
+			break;
+		}
+
+		if (gate_on) {
+			cs42l81_set_htd_gate(cs, false);
+			usleep_range(100, 150);
+		}
+
+		if (res == 1) {
+			sw = CS42L81_SW_OMTP;
+			omtp = true;
+		}
+	} else {
+		/* Fallback when HP is already active: probe CTIA then OMTP */
+		unsigned int probe[2];
+		unsigned int i;
+
+		cs42l81_hsdet_set_mode(cs, CS42L81_HSDET_MODE_IDLE, false);
+		for (i = 0; i < 2; i++) {
+			cs42l81_set_switch_config(cs, i ? CS42L81_SW_OMTP :
+						      CS42L81_SW_CTIA);
+			regmap_update_bits(map, CS42L81_HSDET_CTL5, 0x3f, 0x17);
+			cs42l81_hsdet_set_mode(cs, CS42L81_HSDET_MODE_HTD,
+					       false);
+			regmap_read(map, CS42L81_HTD_STAT, &stat);
+			probe[i] = (stat & 0x40) ? (((stat >> 7) & 1) ^ 1) : 2;
+			cs42l81_hsdet_set_mode(cs, CS42L81_HSDET_MODE_IDLE,
+					       false);
+		}
+		if (probe[0] >= 2 && probe[1] < 2) {
+			sw = CS42L81_SW_OMTP;
+			omtp = true;
+		}
+	}
+
+	cs->jack_omtp = omtp;
+	cs->switch_mode = sw;
+	cs42l81_set_switch_config(cs, sw);
+}
+
+/*
+ * Mode 10 (0x0074 = 0x9e) 3-pole vs 4-pole classification (caller holds
+ * cs->lock with MCLK enabled). Returns SND_JACK_HEADPHONE, SND_JACK_HEADSET,
+ * or 0 if unplugged mid-detection.
+ */
+static int cs42l81_classify_jack(struct cs42l81 *cs, bool *is_3pole)
+{
+	struct regmap *map = cs->regmap;
+	unsigned int cls = 0, st5 = 0, status = 0, tone;
+	unsigned int t;
+
+	*is_3pole = false;
+
+	cs42l81_hsdet_set_mode(cs, CS42L81_HSDET_MODE_IDLE, false);
+	regmap_update_bits(map, CS42L81_HSDET_CTL5, 0x3f, 0x36);
+	regmap_read(map, CS42L81_INT_STATUS4, &status);
+	regmap_read(map, CS42L81_INT_STATUS5, &st5);
+
+	cs42l81_hsdet_set_mode(cs, CS42L81_HSDET_MODE_CLASSIFY, false);
+
+	for (t = 0; t < 50; t++) {
+		if (regmap_read(map, CS42L81_HSDET_STATUS, &status) ||
+		    !(status & CS42L81_HSDET_STATUS_PLUG))
+			return 0;
+
+		regmap_read(map, CS42L81_INT_STATUS5, &st5);
+		if (regmap_read(map, CS42L81_HSDET_CLASS, &cls))
+			break;
+		if (st5 & CS42L81_INT_STATUS5_CLASS_DONE)
+			break;
+		msleep(20);
+	}
+
+	dev_dbg(cs->dev, "jack classify (%s): class=%#x st5=%#x (%u ms)\n",
+		cs->jack_omtp ? "OMTP" : "CTIA", cls, st5, 35 + 20 * t);
+
+	if (cls & CS42L81_HSDET_CLASS_3POLE) {
+		*is_3pole = true;
+		return SND_JACK_HEADPHONE;
+	}
+
+	tone = (cls >> 4) & 0x7;
+	if ((cls & CS42L81_HSDET_CLASS_MIC) || (tone >= 1 && tone <= 4))
+		return SND_JACK_HEADSET;
+
+	/* Re-check open/ambiguous mic once (iOS MicOpen check) */
+	regmap_update_bits(map, CS42L81_HSDET_CTL5, 0x3f, 0x3c);
+	regmap_clear_bits(map, CS42L81_HSDET_CTL4, BIT(0));
+	fsleep(12000);
+	if (!regmap_read(map, CS42L81_HSDET_CLASS, &cls) &&
+	    (cls & CS42L81_HSDET_CLASS_MIC))
+		return SND_JACK_HEADSET;
+
+	return SND_JACK_HEADPHONE;
+}
+
 /* iOS AppleCSCodecMikey: headphones are in while 0x0077 bit 7 is set */
-static void cs42l81_jack_report(struct cs42l81 *cs)
+static void cs42l81_jack_update(struct cs42l81 *cs)
+{
+	unsigned int val;
+	int present, type = 0;
+	bool requeue = false;
+
+	scoped_guard(mutex, &cs->lock) {
+		if (!cs->core_on) {
+			cs->jack_state = -1;
+			return;
+		}
+
+		if (regmap_read(cs->regmap, CS42L81_HSDET_STATUS, &val))
+			return;
+
+		present = !!(val & CS42L81_HSDET_STATUS_PLUG);
+		dev_dbg(cs->dev, "plug status %#x (present=%d prev=%d)\n",
+			val, present, cs->jack_state);
+
+		if (present == cs->jack_state)
+			return;
+
+		cs->jack_state = present;
+
+		if (!present) {
+			cs->jack_omtp = false;
+			cs->jack_type = 0;
+			cs->switch_mode = CS42L81_SW_OFF;
+			cs->mode_force_internal = false;
+			cs42l81_hsdet_set_mode(cs, CS42L81_HSDET_MODE_OFF, true);
+			cs42l81_set_switch_config(cs, CS42L81_SW_OFF);
+			type = 0;
+		} else {
+			bool is_3pole = false;
+
+			cs42l81_detect_polarity(cs);
+			type = cs42l81_classify_jack(cs, &is_3pole);
+			if (!type) {
+				/* Unplugged during classification */
+				cs->jack_state = 0;
+				cs->jack_omtp = false;
+				cs->jack_type = 0;
+				cs->switch_mode = CS42L81_SW_OFF;
+				cs->mode_force_internal = false;
+				cs42l81_hsdet_set_mode(cs,
+						       CS42L81_HSDET_MODE_OFF,
+						       true);
+				cs42l81_set_switch_config(cs, CS42L81_SW_OFF);
+			} else {
+				if (is_3pole) {
+					cs->switch_mode = CS42L81_SW_3POLE;
+					cs42l81_set_switch_config(cs,
+								  CS42L81_SW_3POLE);
+				}
+				cs->jack_type = type;
+				if (type == SND_JACK_HEADSET) {
+					unsigned int mode;
+
+					regmap_update_bits(cs->regmap,
+							   CS42L81_HSDET_CTL5,
+							   0x3f, 0x36);
+					mode = (cs->adc_on &&
+						cs42l81_use_headset_mic(cs)) ?
+					       CS42L81_HSDET_MODE_MIC_BIAS :
+					       CS42L81_HSDET_MODE_SINGLE_BTN;
+					cs42l81_hsdet_set_mode(cs, mode, true);
+				} else {
+					cs42l81_hsdet_set_mode(cs,
+							       CS42L81_HSDET_MODE_IDLE,
+							       true);
+				}
+			}
+		}
+
+		if (cs->adc_on) {
+			if (cs42l81_use_headset_mic(cs) != cs->cap_headset)
+				cs42l81_capture_apply(cs);
+			else if (cs->cap_headset)
+				cs42l81_apply_adc_volume(cs);
+		}
+
+		/*
+		 * Re-read plug status before dropping cs->lock: hsdet_set_mode()
+		 * clears latched plug interrupts, so an unplug/re-plug during
+		 * the 0.2-1.5 s classification window could otherwise be missed.
+		 */
+		if (!regmap_read(cs->regmap, CS42L81_HSDET_STATUS, &val) &&
+		    !!(val & CS42L81_HSDET_STATUS_PLUG) != cs->jack_state)
+			requeue = true;
+	}
+
+	/*
+	 * Report outside cs->lock: snd_soc_jack_report() takes dapm_mutex,
+	 * while DAPM events take cs->lock under dapm_mutex.
+	 */
+	scoped_guard(mutex, &cs->jack_lock) {
+		if (cs->jack)
+			snd_soc_jack_report(cs->jack, type,
+					    SND_JACK_HEADSET | SND_JACK_BTN_0);
+	}
+
+	if (requeue)
+		mod_delayed_work(system_freezable_wq, &cs->jack_work,
+				 msecs_to_jiffies(CS42L81_JACK_DEBOUNCE_MS));
+}
+
+/* Plain plug detection for boards without DT headset switch/HTD opt-in. */
+static void cs42l81_jack_report_simple(struct cs42l81 *cs)
 {
 	unsigned int val;
 
@@ -1169,20 +1909,58 @@ static irqreturn_t cs42l81_irq(int irq, void *data)
 {
 	struct cs42l81 *cs = data;
 	unsigned int st4 = 0, st5 = 0;
+	bool is_headset = false;
 
 	if (clk_prepare_enable(cs->mclk))
 		return IRQ_NONE;
 
-	/* latched, read to clear */
-	regmap_read(cs->regmap, CS42L81_INT_STATUS4, &st4);
-	regmap_read(cs->regmap, CS42L81_INT_STATUS5, &st5);
-	dev_dbg(cs->dev, "interrupt status %#x %#x\n", st4, st5);
+	if (!cs->has_htd) {
+		regmap_read(cs->regmap, CS42L81_INT_STATUS4, &st4);
+		regmap_read(cs->regmap, CS42L81_INT_STATUS5, &st5);
+		dev_dbg(cs->dev, "interrupt status %#x %#x\n", st4, st5);
+		if (st4 | st5)
+			cs42l81_jack_report_simple(cs);
+		clk_disable_unprepare(cs->mclk);
+		return (st4 | st5) ? IRQ_HANDLED : IRQ_NONE;
+	}
 
-	if (st4 | st5)
-		cs42l81_jack_report(cs);
+	/* latched, read to clear */
+	scoped_guard(mutex, &cs->lock) {
+		regmap_read(cs->regmap, CS42L81_INT_STATUS4, &st4);
+		regmap_read(cs->regmap, CS42L81_INT_STATUS5, &st5);
+		is_headset = (cs->jack_type == SND_JACK_HEADSET);
+	}
 
 	clk_disable_unprepare(cs->mclk);
-	return st4 | st5 ? IRQ_HANDLED : IRQ_NONE;
+
+	dev_dbg(cs->dev, "interrupt status %#x %#x\n", st4, st5);
+	if (!(st4 | st5))
+		return IRQ_NONE;
+
+	if (st4 & CS42L81_INT_STATUS4_PLUG)
+		mod_delayed_work(system_freezable_wq, &cs->jack_work,
+				 msecs_to_jiffies(CS42L81_JACK_DEBOUNCE_MS));
+
+	if (is_headset && (st5 & CS42L81_INT_STATUS5_S0_MASK)) {
+		guard(mutex)(&cs->jack_lock);
+		if (cs->jack) {
+			if ((st5 & CS42L81_INT_STATUS5_S0_PRESS) &&
+			    (st5 & CS42L81_INT_STATUS5_S0_RELEASE)) {
+				snd_soc_jack_report(cs->jack, SND_JACK_BTN_0,
+						    SND_JACK_BTN_0);
+				snd_soc_jack_report(cs->jack, 0,
+						    SND_JACK_BTN_0);
+			} else if (st5 & CS42L81_INT_STATUS5_S0_PRESS) {
+				snd_soc_jack_report(cs->jack, SND_JACK_BTN_0,
+						    SND_JACK_BTN_0);
+			} else {
+				snd_soc_jack_report(cs->jack, 0,
+						    SND_JACK_BTN_0);
+			}
+		}
+	}
+
+	return IRQ_HANDLED;
 }
 
 static void cs42l81_jack_work(struct work_struct *work)
@@ -1190,23 +1968,84 @@ static void cs42l81_jack_work(struct work_struct *work)
 	struct cs42l81 *cs = container_of(work, struct cs42l81, jack_work.work);
 
 	if (!clk_prepare_enable(cs->mclk)) {
-		cs42l81_jack_report(cs);
+		if (cs->has_htd)
+			cs42l81_jack_update(cs);
+		else
+			cs42l81_jack_report_simple(cs);
 		clk_disable_unprepare(cs->mclk);
 	}
+}
+
+/*
+ * simple-audio-card creates one "<component>-jack Jack" control that asserts
+ * for both plain headphones and a headset. Add a second "Headset Mic Jack"
+ * control keyed on SND_JACK_MICROPHONE so UCM2 can distinguish 4-pole headsets
+ * from 3-pole headphones.
+ */
+static void cs42l81_add_mic_jack_control(struct snd_soc_component *component,
+					 struct snd_soc_jack *jk)
+{
+	static const char name[] = "Headset Mic";
+	struct snd_ctl_elem_id id = { .iface = SNDRV_CTL_ELEM_IFACE_CARD };
+	int ret;
+
+	if (!jk->jack)
+		return;
+
+	snprintf(id.name, sizeof(id.name), "%s Jack", name);
+	if (snd_ctl_find_id(jk->jack->card, &id))
+		return;
+
+	ret = snd_jack_add_new_kctl(jk->jack, name, SND_JACK_MICROPHONE);
+	if (ret)
+		dev_warn(component->dev, "no headset mic jack control: %d\n",
+			 ret);
 }
 
 static int cs42l81_set_jack(struct snd_soc_component *component,
 			    struct snd_soc_jack *jack, void *data)
 {
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+	int state, type;
 
-	scoped_guard(mutex, &cs->jack_lock)
-		cs->jack = jack;
-
-	if (jack && !clk_prepare_enable(cs->mclk)) {
-		cs42l81_jack_report(cs);
-		clk_disable_unprepare(cs->mclk);
+	if (!cs->has_htd) {
+		scoped_guard(mutex, &cs->jack_lock)
+			cs->jack = jack;
+		if (jack && !clk_prepare_enable(cs->mclk)) {
+			cs42l81_jack_report_simple(cs);
+			clk_disable_unprepare(cs->mclk);
+		}
+		return 0;
 	}
+
+	scoped_guard(mutex, &cs->jack_lock) {
+		cs->jack = jack;
+		if (jack) {
+			cs42l81_add_mic_jack_control(component, jack);
+			if (jack->jack)
+				snd_jack_set_key(jack->jack, SND_JACK_BTN_0,
+						 KEY_PLAYPAUSE);
+		}
+	}
+
+	if (!jack || !cs->has_jack)
+		return 0;
+
+	scoped_guard(mutex, &cs->lock) {
+		state = cs->jack_state;
+		type = cs->jack_type;
+	}
+
+	if (state >= 0) {
+		guard(mutex)(&cs->jack_lock);
+		if (cs->jack)
+			snd_soc_jack_report(cs->jack, type,
+					    SND_JACK_HEADSET | SND_JACK_BTN_0);
+	} else {
+		mod_delayed_work(system_freezable_wq, &cs->jack_work,
+				 msecs_to_jiffies(CS42L81_JACK_DEBOUNCE_MS));
+	}
+
 	return 0;
 }
 
@@ -1215,7 +2054,10 @@ static int cs42l81_get_jack_type(struct snd_soc_component *component)
 {
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
 
-	return cs->spi->irq > 0 ? SND_JACK_HEADPHONE : 0;
+	if (cs->spi->irq <= 0)
+		return 0;
+	return cs->has_htd ? (SND_JACK_HEADSET | SND_JACK_BTN_0) :
+			     SND_JACK_HEADPHONE;
 }
 
 /*
@@ -1225,6 +2067,15 @@ static int cs42l81_get_jack_type(struct snd_soc_component *component)
 static int cs42l81_component_probe(struct snd_soc_component *component)
 {
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	if (cs->has_htd) {
+		ret = snd_soc_add_component_controls(component,
+						     cs42l81_htd_controls,
+						     ARRAY_SIZE(cs42l81_htd_controls));
+		if (ret)
+			return ret;
+	}
 
 	if (cs->spi->irq <= 0)
 		return 0;
@@ -1252,8 +2103,8 @@ static int cs42l81_suspend(struct device *dev)
 	if (!cs->component)
 		return 0;
 
-	cancel_delayed_work_sync(&cs->jack_work);
 	disable_irq(cs->spi->irq);
+	cancel_delayed_work_sync(&cs->jack_work);
 	dapm = snd_soc_component_to_dapm(cs->component);
 	snd_soc_dapm_disable_pin(dapm, "Core");
 	snd_soc_dapm_sync(dapm);
@@ -1271,6 +2122,20 @@ static int cs42l81_resume(struct device *dev)
 	dapm = snd_soc_component_to_dapm(cs->component);
 	snd_soc_dapm_force_enable_pin(dapm, "Core");
 	snd_soc_dapm_sync(dapm);
+
+	if (cs->has_htd) {
+		scoped_guard(mutex, &cs->lock) {
+			cs->jack_state = -1;
+			cs->jack_type = 0;
+			cs->jack_omtp = false;
+			if (cs->switch_mode != CS42L81_SW_OFF) {
+				cs->switch_mode = CS42L81_SW_OFF;
+				cs->mode_force_internal = false;
+				cs42l81_set_switch_config(cs, CS42L81_SW_OFF);
+			}
+		}
+	}
+
 	enable_irq(cs->spi->irq);
 
 	/*
@@ -1359,6 +2224,28 @@ static int cs42l81_spi_probe(struct spi_device *spi)
 		return dev_err_probe(dev, PTR_ERR(cs->mute_gpio),
 				     "failed to get mute GPIO\n");
 
+	/* optional external CTIA/OMTP ground switches (open by default) */
+	cs->ext_sw1 = devm_gpiod_get_optional(dev, "ext-sw1", GPIOD_OUT_LOW);
+	if (IS_ERR(cs->ext_sw1))
+		return dev_err_probe(dev, PTR_ERR(cs->ext_sw1),
+				     "failed to get ext-sw1 GPIO\n");
+
+	cs->ext_sw2 = devm_gpiod_get_optional(dev, "ext-sw2", GPIOD_OUT_LOW);
+	if (IS_ERR(cs->ext_sw2))
+		return dev_err_probe(dev, PTR_ERR(cs->ext_sw2),
+				     "failed to get ext-sw2 GPIO\n");
+
+	cs->hs_switch_workaround =
+		device_property_read_bool(dev, "cirrus,hs-switch-workaround");
+	/*
+	 * Enable HTD polarity/type classification, switch-matrix handling,
+	 * and headset microphone support only on boards with wired external
+	 * CTIA/OMTP ground switch GPIOs. cirrus,hs-switch-workaround is a
+	 * click-suppression quirk for those switches, not an independent
+	 * indicator of headset-mic wiring.
+	 */
+	cs->has_htd = cs->ext_sw1 || cs->ext_sw2;
+
 	/*
 	 * Maximum speaker gain in 0.01 dB (the ADT's spkr-gain-db, -3.0 dB
 	 * on the iPad 5): the volume control stops there.
@@ -1385,9 +2272,17 @@ static int cs42l81_spi_probe(struct spi_device *spi)
 	cs->hp_vol = CS42L81_HP_VOL_DEFAULT;
 	cs->hp_switch = 1;
 	cs->adc_vol = CS42L81_ADC_VOL_0DB;
+	cs->mic2_vol = CS42L81_MIC2_VOL_DEFAULT;
 	cs->adc_switch = 1;
+	cs->mic_src = CS42L81_MIC_AUTO;
+	cs->jack_state = -1;
+	cs->has_jack = spi->irq > 0;
 
 	ret = cs42l81_check_id(cs);
+	if (ret)
+		return ret;
+
+	ret = devm_mutex_init(dev, &cs->lock);
 	if (ret)
 		return ret;
 
