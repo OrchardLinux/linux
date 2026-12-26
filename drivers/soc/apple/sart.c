@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/types.h>
 
 #define APPLE_SART_MAX_ENTRIES 16
@@ -87,6 +88,7 @@ struct apple_sart_ops {
 	unsigned int size_shift;
 	unsigned int paddr_shift;
 	size_t size_max;
+	bool has_size_reg;
 };
 
 struct apple_sart {
@@ -97,6 +99,10 @@ struct apple_sart {
 
 	unsigned long protected_entries;
 	unsigned long used_entries;
+
+	u32 saved_config[APPLE_SART_MAX_ENTRIES];
+	u32 saved_paddr[APPLE_SART_MAX_ENTRIES];
+	u32 saved_size[APPLE_SART_MAX_ENTRIES];
 };
 
 static void sart0_get_entry(struct apple_sart *sart, int index, u8 *flags,
@@ -242,6 +248,7 @@ static struct apple_sart_ops sart_ops_v3 = {
 	.size_shift = APPLE_SART3_SIZE_SHIFT,
 	.paddr_shift = APPLE_SART3_PADDR_SHIFT,
 	.size_max = APPLE_SART3_SIZE_MAX,
+	.has_size_reg = true,
 };
 
 static int apple_sart_probe(struct platform_device *pdev)
@@ -418,6 +425,41 @@ static void apple_sart_shutdown(struct platform_device *pdev)
 	}
 }
 
+static int apple_sart_suspend_noirq(struct device *dev)
+{
+	struct apple_sart *sart = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
+		sart->saved_paddr[i] = readl(sart->regs + APPLE_SART3_PADDR(i));
+		if (sart->ops->has_size_reg)
+			sart->saved_size[i] = readl(sart->regs + APPLE_SART3_SIZE(i));
+		sart->saved_config[i] = readl(sart->regs + APPLE_SART3_CONFIG(i));
+	}
+
+	return 0;
+}
+
+static int apple_sart_resume_noirq(struct device *dev)
+{
+	struct apple_sart *sart = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
+		writel(sart->saved_paddr[i], sart->regs + APPLE_SART3_PADDR(i));
+		if (sart->ops->has_size_reg)
+			writel(sart->saved_size[i], sart->regs + APPLE_SART3_SIZE(i));
+		writel(sart->saved_config[i], sart->regs + APPLE_SART3_CONFIG(i));
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops apple_sart_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_sart_suspend_noirq,
+				  apple_sart_resume_noirq)
+};
+
 static const struct of_device_id apple_sart_of_match[] = {
 	{
 		.compatible = "apple,t6000-sart",
@@ -451,6 +493,7 @@ static struct platform_driver apple_sart_driver = {
 	.driver = {
 		.name = "apple-sart",
 		.of_match_table = apple_sart_of_match,
+		.pm = pm_sleep_ptr(&apple_sart_pm_ops),
 	},
 	.probe = apple_sart_probe,
 	.shutdown = apple_sart_shutdown,
