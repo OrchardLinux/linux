@@ -10,8 +10,10 @@
  */
 
 #include <linux/ctype.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
+#include <linux/kstrtox.h>
 #include <linux/limits.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
@@ -23,6 +25,7 @@
 #include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
+#include <linux/seq_file.h>
 #include <linux/workqueue.h>
 
 #define MAX_STRING_LENGTH 256
@@ -872,6 +875,245 @@ static int macsmc_power_event(struct notifier_block *nb, unsigned long event, vo
 	return NOTIFY_DONE;
 }
 
+#ifdef CONFIG_DEBUG_FS
+static int macsmc_write_scalar_key(struct apple_smc *smc, smc_key key, u32 val)
+{
+	struct apple_smc_key_info info;
+	int ret;
+
+	ret = apple_smc_get_key_info(smc, key, &info);
+	if (ret < 0)
+		return ret;
+
+	switch (info.size) {
+	case 1:
+		ret = apple_smc_write_u8(smc, key, (u8)val);
+		break;
+	case 2:
+		ret = apple_smc_write_u16(smc, key, (u16)val);
+		break;
+	case 4:
+		ret = apple_smc_write_u32(smc, key, val);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return ret < 0 ? ret : 0;
+}
+
+static int macsmc_read_scalar_key(struct apple_smc *smc, smc_key key, u32 *val)
+{
+	struct apple_smc_key_info info;
+	u8 v8 = 0;
+	u16 v16 = 0;
+	u32 v32 = 0;
+	int ret;
+
+	*val = 0;
+	ret = apple_smc_get_key_info(smc, key, &info);
+	if (ret < 0)
+		return ret;
+
+	switch (info.size) {
+	case 1:
+		ret = apple_smc_read_u8(smc, key, &v8);
+		*val = v8;
+		return ret;
+	case 2:
+		ret = apple_smc_read_u16(smc, key, &v16);
+		*val = v16;
+		return ret;
+	case 4:
+		ret = apple_smc_read_u32(smc, key, &v32);
+		*val = v32;
+		return ret;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int macsmc_read_key_bytes(struct apple_smc *smc, smc_key key,
+				 u8 *buf, size_t max_len)
+{
+	struct apple_smc_key_info info;
+	size_t sz;
+	int ret;
+
+	ret = apple_smc_get_key_info(smc, key, &info);
+	if (ret < 0)
+		return ret;
+
+	sz = min_t(size_t, info.size, max_len);
+	if (!sz)
+		return 0;
+
+	memset(buf, 0, sz);
+	ret = apple_smc_read(smc, key, buf, sz);
+	if (ret < 0)
+		return ret;
+
+	return sz;
+}
+
+static int ace_status_show(struct seq_file *m, void *unused)
+{
+	static const char *const keys[] = {
+		/* Dock 1 / ACE / Charger */
+		"D1lg", "D1DI", "D1EC", "D1FV", "D1FS", "D1St",
+		"ACIE", "ACKL", "D1Cw", "DBCF", "MEWE",
+		"CH0C", "CH0I", "CHNC", "CH0R",
+		/* Dock 2 / Orion */
+		"D2AP", "D2PE", "D2PN", "D2PS", "D2PI", "D2AI",
+		"D2NF", "D2VR", "D2AR", "D2IR", "D2OG",
+	};
+	struct macsmc_power *power = m->private;
+	u8 raw[64];
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(keys); i++) {
+		smc_key key = __SMC_KEY(keys[i][0], keys[i][1],
+					keys[i][2], keys[i][3]);
+		int ret = macsmc_read_key_bytes(power->smc, key,
+						raw, sizeof(raw));
+
+		if (ret < 0)
+			seq_printf(m, "%s=err=%d\n", keys[i], ret);
+		else
+			seq_printf(m, "%s=%*phN\n", keys[i], ret, raw);
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ace_status);
+
+static ssize_t kickstart_ace_write(struct file *file,
+				   const char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct macsmc_power *power = file->private_data;
+	struct device *dev = power->dev;
+	u8 mode;
+	int ret;
+
+	ret = kstrtou8_from_user(ubuf, count, 0, &mode);
+	if (ret)
+		return ret;
+
+	switch (mode) {
+	case 0:
+		return count;
+
+	case 1:
+		ret = apple_smc_write_u8(power->smc, SMC_KEY(AC-Q), 1);
+		dev_info(dev, "SMC AC-Q ACE kickstart returned %d\n", ret);
+		break;
+
+	case 2: {
+		u32 d1di = 0, d1ec = 0;
+		int ret_t, ret_r, ret_di, ret_ec;
+
+		ret_t = macsmc_write_scalar_key(power->smc, SMC_KEY(AC-T), 1);
+		msleep(50);
+		ret_r = macsmc_write_scalar_key(power->smc, SMC_KEY(AC-R), 1);
+		ret_di = macsmc_read_scalar_key(power->smc, SMC_KEY(D1DI), &d1di);
+		ret_ec = macsmc_read_scalar_key(power->smc, SMC_KEY(D1EC), &d1ec);
+		dev_info(dev,
+			 "SMC ACE ADFU cold-reset (mode 2): AC-T=%d AC-R=%d D1DI=%#x(%d) D1EC=%#x(%d)\n",
+			 ret_t, ret_r, d1di, ret_di, d1ec, ret_ec);
+		ret = ret_t < 0 ? ret_t : ret_r;
+		break;
+	}
+
+	case 3:
+		ret = macsmc_write_scalar_key(power->smc, SMC_KEY(AC-R), 0);
+		dev_info(dev, "SMC ACE re-init (mode 3): AC-R=0 returned %d\n",
+			 ret);
+		break;
+
+	case 4: {
+		int ret_dbcf, ret_pmhc;
+
+		ret_dbcf = macsmc_write_scalar_key(power->smc, SMC_KEY(DBCF),
+						   0x86);
+		ret_pmhc = macsmc_write_scalar_key(power->smc, SMC_KEY(pmHC),
+						   1);
+		dev_info(dev,
+			 "SMC ACE dock config (mode 4): DBCF=0x86(%d) pmHC=1(%d)\n",
+			 ret_dbcf, ret_pmhc);
+		ret = ret_dbcf < 0 ? ret_dbcf : ret_pmhc;
+		break;
+	}
+
+	case 5: {
+		u32 d1di = 0, d1ec = 0;
+		u8 d1fv[16] = { 0 };
+		int ret_t, ret_r, ret_dbcf, ret_pmhc, ret_di, ret_ec, ret_fv;
+
+		ret_t = macsmc_write_scalar_key(power->smc, SMC_KEY(AC-T), 1);
+		msleep(50);
+		ret_r = macsmc_write_scalar_key(power->smc, SMC_KEY(AC-R), 1);
+		msleep(500);
+		ret_dbcf = macsmc_write_scalar_key(power->smc, SMC_KEY(DBCF),
+						   0x86);
+		ret_pmhc = macsmc_write_scalar_key(power->smc, SMC_KEY(pmHC),
+						   1);
+		ret_di = macsmc_read_scalar_key(power->smc, SMC_KEY(D1DI), &d1di);
+		ret_ec = macsmc_read_scalar_key(power->smc, SMC_KEY(D1EC), &d1ec);
+		ret_fv = macsmc_read_key_bytes(power->smc, SMC_KEY(D1FV),
+					       d1fv, sizeof(d1fv));
+		dev_info(dev,
+			 "SMC ACE full recovery (mode 5): AC-T=%d AC-R=%d DBCF=%d pmHC=%d D1DI=%#x(%d) D1EC=%#x(%d) D1FV=%*phN(%d)\n",
+			 ret_t, ret_r, ret_dbcf, ret_pmhc,
+			 d1di, ret_di, d1ec, ret_ec,
+			 ret_fv > 0 ? ret_fv : 0, d1fv, ret_fv);
+		ret = ret_t < 0 ? ret_t :
+		      (ret_r < 0 ? ret_r :
+		      (ret_dbcf < 0 ? ret_dbcf : ret_pmhc));
+		break;
+	}
+
+	default:
+		return -EINVAL;
+	}
+
+	if (ret < 0)
+		return ret;
+
+	return count;
+}
+
+static const struct file_operations kickstart_ace_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = kickstart_ace_write,
+	.llseek = noop_llseek,
+};
+
+static void macsmc_power_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+static void macsmc_power_debugfs_init(struct macsmc_power *power)
+{
+	struct dentry *dir;
+
+	dir = debugfs_create_dir(dev_name(power->dev), NULL);
+	if (devm_add_action_or_reset(power->dev,
+				     macsmc_power_debugfs_remove, dir))
+		return;
+
+	debugfs_create_file("ace_status", 0400, dir, power, &ace_status_fops);
+	debugfs_create_file("kickstart_ace", 0200, dir, power,
+			    &kickstart_ace_fops);
+}
+#else
+static inline void macsmc_power_debugfs_init(struct macsmc_power *power)
+{
+}
+#endif
+
 static int macsmc_power_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1188,6 +1430,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
 
 	power->nb.notifier_call = macsmc_power_event;
 	blocking_notifier_chain_register(&smc->event_handlers, &power->nb);
+
+	macsmc_power_debugfs_init(power);
 
 	return 0;
 }
