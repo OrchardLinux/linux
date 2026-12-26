@@ -19,12 +19,14 @@ config APPLE_MAILBOX
 config APPLE_PMGR_MISC
 	tristate "Apple SoC PMGR miscellaneous support"
 	depends on PM
+	select MFD_SYSCON
+	select REGMAP
 	help
 	  The PMGR block in Apple SoCs provides high-level power state
 	  controls for SoC devices. This driver manages miscellaneous
 	  power controls.
 
-	  Say 'y' here if you have a Pro/Max/Ultra Apple SoC, an A9 or an A10.
+	  Say 'y' here if you have a Pro/Max/Ultra Apple SoC, an A9, A10, or A12X/Z.
 
 config APPLE_RTKIT
 	tristate "Apple RTKit co-processor IPC protocol"
