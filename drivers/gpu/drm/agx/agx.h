@@ -81,6 +81,10 @@ struct agx_device {
 	/* Firmware structures, see agx_fw.c. */
 	void *buf;
 	dma_addr_t pa;
+	/* Reuse the same coherent allocations across cold firmware starts. */
+	void *init, *table, *heap;
+	dma_addr_t init_pa, table_pa, chunk_pd, heap_pa;
+	bool sleep_enabled;
 	u32 off;
 	bool ready;
 	u32 B, C, stats_cp, gen, gen_fw;
@@ -164,6 +168,7 @@ void agx_kexec_shutdown(void);
 
 /* agx_fw.c */
 int agx_fw_init(struct agx_device *agx, void __iomem *asc);
+int agx_fw_restart(struct agx_device *agx, void __iomem *asc);
 int agx_fw_control(struct agx_device *agx, u32 type);
 bool agx_fw_idle(struct agx_device *agx);
 struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stream);

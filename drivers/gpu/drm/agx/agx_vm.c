@@ -142,6 +142,13 @@ int agx_vm_map_chunk(struct agx_device *agx)
 		return 0;
 	}
 
+	/*
+	 * Only the catalogues are in the cleared chunk. The immutable
+	 * shared PD and PTs remain in their pools for the device lifetime.
+	 */
+	pd_dma = agx->chunk_pd;
+	if (pd_dma)
+		goto publish;
 	pd = dma_pool_zalloc(agx->pd_pool, GFP_KERNEL, &pd_dma);
 	if (!pd)
 		return -ENOMEM;
@@ -153,6 +160,8 @@ int agx_vm_map_chunk(struct agx_device *agx)
 			pt[j] = (agx->pa + i * SZ_2M + j * AGX_PAGE) | AGX_PTE_VALID;
 		pd[(gva >> 21) % PD_ENTRIES + i] = pt_dma | 3;
 	}
+	agx->chunk_pd = pd_dma;
+publish:
 	/* Contexts below AGX_FIRST_CTX too: the parameter manager uses them. */
 	for (i = 0; i < AGX_NR_CTX; i++)
 		put_unaligned_le32((pd_dma >> 12) << 4 | 1,

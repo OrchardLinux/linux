@@ -348,10 +348,10 @@ static void agx_drain(struct agx_device *agx)
 	}
 }
 
-static void agx_doorbell(struct agx_device *agx, u32 ch)
+static int agx_doorbell(struct agx_device *agx, u32 ch)
 {
 	wmb();
-	apple_rtkit_send_message(agx->rtk, EP_INTS, MSG_DOORBELL | ch, NULL, false);
+	return apple_rtkit_send_message(agx->rtk, EP_INTS, MSG_DOORBELL | ch, NULL, false);
 }
 
 /*
@@ -665,8 +665,13 @@ static int agx_render_init(struct agx_device *agx)
 	agx->rn.blocks = RN_BLOCKS;
 
 	/* 8M of heap is too much for the chunk; 1M ran out at 3000 draws */
-	if (!dmam_alloc_coherent(agx->dev, RN_BLOCKS * SZ_128K, &pages, GFP_KERNEL))
-		return -ENOMEM;
+	if (!agx->heap) {
+		agx->heap = dmam_alloc_coherent(agx->dev, RN_BLOCKS * SZ_128K,
+						&agx->heap_pa, GFP_KERNEL);
+		if (!agx->heap)
+			return -ENOMEM;
+	}
+	pages = agx->heap_pa;
 
 	/*
 	 * The firmware expands the block list into the page list: each 0x20
@@ -814,6 +819,7 @@ static void agx_grow_ack(struct agx_device *agx, u32 e, bool grown)
 int agx_fw_control(struct agx_device *agx, u32 type)
 {
 	u32 st = agx->chan_state[CH_DEVCTRL], w, next, msg, v;
+	int ret;
 
 	mutex_lock(&agx->q_lock);
 	w = get32(agx, st + 0x20);
@@ -824,8 +830,10 @@ int agx_fw_control(struct agx_device *agx, u32 type)
 	/* The firmware must not see the new count before the message. */
 	wmb();
 	put32(agx, st + 0x20, next);
-	agx_doorbell(agx, 0x11);
+	ret = agx_doorbell(agx, 0x11);
 	mutex_unlock(&agx->q_lock);
+	if (ret && agx->sleep_enabled)
+		return ret;
 	return readx_poll_timeout(READ_ONCE, *(u32 *)(agx->buf + st), v, v == next,
 				  10000, 1000000);
 }
@@ -1643,7 +1651,7 @@ wedged:
 	}
 }
 
-static int agx_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
+static int agx_shmem_alloc(void *cookie, struct apple_rtkit_shmem *bfr)
 {
 	struct agx_device *agx = cookie;
 	int i;
@@ -1678,6 +1686,49 @@ static int agx_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
 	dev_warn(agx->dev, "refusing buffer of %#zx bytes at %pad\n", bfr->size,
 		 &bfr->iova);
 	return -ENOMEM;
+}
+
+/*
+ * RTKit keeps private across reinit. Retain one mapping per endpoint,
+ * including host DMA buffers, until the device goes away.
+ */
+struct agx_shmem {
+	void *buffer;
+	dma_addr_t request, iova;
+	size_t size;
+};
+
+static int agx_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
+{
+	struct agx_device *agx = cookie;
+	struct agx_shmem *saved = bfr->private;
+	int ret;
+
+	if (!agx->sleep_enabled)
+		return agx_shmem_alloc(cookie, bfr);
+
+	if (saved) {
+		if (saved->size != bfr->size || saved->request != bfr->iova)
+			return -EINVAL;
+		bfr->buffer = saved->buffer;
+		bfr->iova = saved->iova;
+		if (!saved->request)
+			memset(bfr->buffer, 0, bfr->size);
+		return 0;
+	}
+
+	saved = devm_kzalloc(agx->dev, sizeof(*saved), GFP_KERNEL);
+	if (!saved)
+		return -ENOMEM;
+	saved->request = bfr->iova;
+	ret = agx_shmem_alloc(cookie, bfr);
+	if (ret)
+		return ret;
+	saved->buffer = bfr->buffer;
+	saved->size = bfr->size;
+	saved->iova = bfr->iova;
+	bfr->private = saved;
+	return 0;
 }
 
 /*
@@ -1719,27 +1770,10 @@ const struct apple_rtkit_ops agx_rtk_ops = {
 	.shmem_destroy = agx_shmem_destroy,
 };
 
-/*
- * Boot the firmware, hand it the init block and bring the GPU up. The
- * firmware cannot be restarted, so this runs once per boot.
- */
-int agx_fw_init(struct agx_device *agx, void __iomem *asc)
+static int agx_boot(struct agx_device *agx, void __iomem *asc)
 {
 	struct device *dev = agx->dev;
-	dma_addr_t init_pa, table_pa;
-	void *init, *table, *buf;
-	u32 v;
-	int i, ret;
-
-	spin_lock_init(&agx->fence_lock);
-	agx->fence_ctx = dma_fence_context_alloc(1);
-	agx->rtk = devm_apple_rtkit_init(dev, agx, NULL, 0, &agx_rtk_ops);
-	if (IS_ERR(agx->rtk))
-		return dev_err_probe(dev, PTR_ERR(agx->rtk), "RTKit init failed\n");
-	/* After the last thing that may defer the probe: this works only once. */
-	ret = agx_kexec_prepare(agx, asc);
-	if (ret)
-		return ret;
+	int ret;
 
 	writel(ASC_CPU_CONTROL_RUN, asc + ASC_CPU_CONTROL);
 
@@ -1752,6 +1786,121 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	if (ret)
 		return dev_err_probe(dev, ret, "endpoints did not start\n");
 	msleep(500);
+
+	return 0;
+}
+
+static int agx_publish(struct agx_device *agx)
+{
+	struct device *dev = agx->dev;
+	void *buf = agx->buf;
+	int i, ret;
+	u32 v;
+
+	agx_build(agx, agx->init, agx->table, agx->table_pa);
+	ret = agx_vm_map_chunk(agx);
+	if (ret)
+		return ret;
+	wmb();
+	WRITE_ONCE(agx->ready, true);
+
+	ret = apple_rtkit_send_message(agx->rtk, EP_MSGS, MSG_INIT | agx->init_pa,
+				       NULL, false);
+	if (ret && agx->sleep_enabled)
+		return ret;
+	ret = readx_poll_timeout(READ_ONCE, *(u32 *)(buf + agx->C + 0xb198), v, v,
+				 10000, 2000000);
+	if (ret)
+		return dev_err_probe(dev, ret, "firmware did not take the init block\n");
+
+	/*
+	 * Device control type 0x1b only stores its argument, but it also
+	 * brings the GPU up, which sets up the scheduler state jobs need and
+	 * loads every context's page catalogue.
+	 */
+	put32(agx, agx->chan_ring[CH_DEVCTRL], 0x1b);
+	put64(agx, agx->chan_ring[CH_DEVCTRL] + 4, 0x1122334455667788);
+	put32(agx, agx->chan_state[CH_DEVCTRL] + 0x20, 1);
+	ret = agx_doorbell(agx, 0x11);
+	if (ret && agx->sleep_enabled)
+		return ret;
+	ret = readx_poll_timeout(READ_ONCE, *(u32 *)(buf + agx->chan_state[CH_DEVCTRL]), v,
+				 v == 1, 10000, 3000000);
+	if (ret)
+		return dev_err_probe(dev, ret, "device control message not taken\n");
+	msleep(1000);
+
+	agx_queue(agx, &agx->cpq, 1);
+	agx_queue(agx, &agx->taq, 1);
+	agx_queue(agx, &agx->fragq, 0);
+	for (i = 0; i < NR_SLOTS; i++) {
+		agx->slot[i].cmd = agx_alloc(agx, 0x300, 0x100);
+		agx->slot[i].evc = agx_alloc(agx, 0x100, 0x100);
+		agx->slot[i].useq = agx_alloc(agx, 0x200, 0x100);
+		agx->slot[i].scratch = agx_alloc(agx, 0x100, 0x100);
+	}
+	ret = agx_render_init(agx);
+	if (ret)
+		return ret;
+	dev_info(dev, "firmware up, chunk at %pad\n", &agx->pa);
+	return 0;
+}
+
+int agx_fw_restart(struct agx_device *agx, void __iomem *asc)
+{
+	int ret;
+
+	/*
+	 * ASC stopped, mailbox drained, no VM or job references. Keep the
+	 * scheduler, locks and monotonic DMA fence timeline across boots.
+	 */
+	memset(agx->heap, 0, RN_BLOCKS * SZ_128K);
+	memset(agx->init, 0, SZ_16K);
+	memset(agx->table, 0, SZ_16K);
+	memset(agx->buf, 0, AGX_CHUNK_SIZE);
+	agx->off = 0;
+	agx->nr_cmds = 0;
+	agx->cp_pend = agx->cp_pend_fl = 0;
+	agx->ev_seen = 0;
+	agx->cpq.n = agx->taq.n = agx->fragq.n = 0;
+	memset(&agx->rn, 0, sizeof(agx->rn));
+	memset(agx->fl, 0, sizeof(agx->fl));
+	agx->ts_next = NULL;
+
+	ret = apple_rtkit_reinit(agx->rtk);
+	if (ret)
+		return ret;
+	ret = agx_boot(agx, asc);
+	if (ret)
+		return ret;
+	dev_info(agx->dev, "s2idle: RTKit boot and endpoints complete\n");
+	return agx_publish(agx);
+}
+
+/*
+ * Boot the firmware, hand it the init block and bring the GPU up. Once per
+ * boot: only agx_fw_restart() starts it again, after a power cycle.
+ */
+int agx_fw_init(struct agx_device *agx, void __iomem *asc)
+{
+	struct device *dev = agx->dev;
+	dma_addr_t init_pa, table_pa;
+	void *init, *table, *buf;
+	int ret;
+
+	spin_lock_init(&agx->fence_lock);
+	agx->fence_ctx = dma_fence_context_alloc(1);
+	agx->rtk = devm_apple_rtkit_init(dev, agx, NULL, 0, &agx_rtk_ops);
+	if (IS_ERR(agx->rtk))
+		return dev_err_probe(dev, PTR_ERR(agx->rtk), "RTKit init failed\n");
+	/* After the last thing that may defer the probe: this works only once. */
+	ret = agx_kexec_prepare(agx, asc);
+	if (ret)
+		return ret;
+
+	ret = agx_boot(agx, asc);
+	if (ret)
+		return ret;
 
 	/*
 	 * On the G11G not device managed: once its firmware and agx_recv() may
@@ -1787,48 +1936,11 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 		__module_get(THIS_MODULE);
 	}
 	agx->buf = buf;
-	agx_build(agx, init, table, table_pa);
-	ret = agx_vm_map_chunk(agx);
-	if (ret)
-		return ret;
-	wmb();
-	WRITE_ONCE(agx->ready, true);
-
-	apple_rtkit_send_message(agx->rtk, EP_MSGS, MSG_INIT | init_pa, NULL, false);
-	ret = readx_poll_timeout(READ_ONCE, *(u32 *)(buf + agx->C + 0xb198), v, v,
-				 10000, 2000000);
-	if (ret)
-		return dev_err_probe(dev, ret, "firmware did not take the init block\n");
-
-	/*
-	 * Device control type 0x1b only stores its argument, but it also
-	 * brings the GPU up, which sets up the scheduler state jobs need and
-	 * loads every context's page catalogue.
-	 */
-	put32(agx, agx->chan_ring[CH_DEVCTRL], 0x1b);
-	put64(agx, agx->chan_ring[CH_DEVCTRL] + 4, 0x1122334455667788);
-	put32(agx, agx->chan_state[CH_DEVCTRL] + 0x20, 1);
-	agx_doorbell(agx, 0x11);
-	ret = readx_poll_timeout(READ_ONCE, *(u32 *)(buf + agx->chan_state[CH_DEVCTRL]), v,
-				 v == 1, 10000, 3000000);
-	if (ret)
-		return dev_err_probe(dev, ret, "device control message not taken\n");
-	msleep(1000);
-
-	agx_queue(agx, &agx->cpq, 1);
-	agx_queue(agx, &agx->taq, 1);
-	agx_queue(agx, &agx->fragq, 0);
-	for (i = 0; i < NR_SLOTS; i++) {
-		agx->slot[i].cmd = agx_alloc(agx, 0x300, 0x100);
-		agx->slot[i].evc = agx_alloc(agx, 0x100, 0x100);
-		agx->slot[i].useq = agx_alloc(agx, 0x200, 0x100);
-		agx->slot[i].scratch = agx_alloc(agx, 0x100, 0x100);
-	}
-	ret = agx_render_init(agx);
-	if (ret)
-		return ret;
-	dev_info(dev, "firmware up, chunk at %pad\n", &agx->pa);
-	return 0;
+	agx->init = init;
+	agx->init_pa = init_pa;
+	agx->table = table;
+	agx->table_pa = table_pa;
+	return agx_publish(agx);
 }
 
 /*
