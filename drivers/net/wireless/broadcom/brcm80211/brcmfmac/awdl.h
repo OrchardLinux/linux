@@ -37,6 +37,10 @@ struct brcmf_if_event;
  * @if_created: true once firmware confirmed AWDL interface creation.
  * @if_destroying: true while tearing down firmware AWDL interface.
  * @used_if_create: true if interface_create v3 was used instead of awdl_if.
+ * @active: true while awdl0 is open and firmware AWDL sync is active.
+ * @awdl_on_pri: true if awdl=1 was enabled via the primary interface fallback.
+ * @pm_saved: true if @saved_pm holds a valid pre-AWDL PM setting.
+ * @saved_pm: primary interface PM mode saved prior to AWDL activation.
  * @events_registered: bitmask of registered AWDL fweh event handlers.
  */
 struct brcmf_awdl_info {
@@ -56,11 +60,17 @@ struct brcmf_awdl_info {
 	bool if_created;
 	bool if_destroying;
 	bool used_if_create;
+	bool active;
+	bool awdl_on_pri;
+	bool pm_saved;
+	u32 saved_pm;
 	u8 events_registered;
 };
 
 int brcmf_awdl_attach(struct brcmf_pub *drvr);
 void brcmf_awdl_detach(struct brcmf_pub *drvr);
+bool brcmf_awdl_is_active(struct brcmf_pub *drvr);
+bool brcmf_awdl_is_awdl_if(const struct brcmf_if *ifp);
 bool brcmf_awdl_handle_if_event(struct brcmf_pub *drvr,
 				const struct brcmf_event_msg *emsg,
 				const struct brcmf_if_event *ifevent);

@@ -12,8 +12,11 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 
+#include <defs.h>
+
 #include "awdl.h"
 #include "bus.h"
+#include "cfg80211.h"
 #include "common.h"
 #include "core.h"
 #include "debug.h"
@@ -290,7 +293,166 @@ static int brcmf_awdl_notify_event(struct brcmf_if *ifp,
 	return 0;
 }
 
+bool brcmf_awdl_is_active(struct brcmf_pub *drvr)
+{
+	struct brcmf_awdl_info *awdl;
+
+	if (!drvr)
+		return false;
+
+	awdl = READ_ONCE(drvr->awdl);
+	return awdl && READ_ONCE(awdl->active);
+}
+
+bool brcmf_awdl_is_awdl_if(const struct brcmf_if *ifp)
+{
+	struct brcmf_awdl_info *awdl;
+
+	if (!ifp || !ifp->drvr)
+		return false;
+
+	awdl = READ_ONCE(ifp->drvr->awdl);
+	if (!awdl)
+		return false;
+
+	return READ_ONCE(awdl->ifp) == ifp ||
+	       (!ifp->vif && READ_ONCE(awdl->if_created) &&
+		ifp->bsscfgidx == awdl->fw_bsscfgidx &&
+		ifp->ifidx == awdl->fw_ifidx);
+}
+
+static int brcmf_netdev_awdl_open(struct net_device *ndev)
+{
+	struct brcmf_if *ifp = netdev_priv(ndev);
+	struct brcmf_pub *drvr = ifp->drvr;
+	struct brcmf_awdl_info *awdl = drvr->awdl;
+	struct brcmf_if *pri_ifp;
+	int err;
+
+	if (drvr->bus_if->state != BRCMF_BUS_UP) {
+		bphy_err(drvr, "awdl: bus is not ready\n");
+		return -EAGAIN;
+	}
+
+	if (!awdl)
+		return -ENODEV;
+
+	pri_ifp = brcmf_get_ifp(drvr, 0);
+	if (!pri_ifp || !pri_ifp->ndev)
+		return -ENODEV;
+
+	mutex_lock(&awdl->lock);
+
+	WRITE_ONCE(awdl->active, true);
+	awdl->awdl_on_pri = false;
+	awdl->pm_saved = false;
+
+	brcmf_set_mpc(pri_ifp, 0);
+
+	if (!brcmf_fil_cmd_int_get(pri_ifp, BRCMF_C_GET_PM, &awdl->saved_pm))
+		awdl->pm_saved = true;
+
+	err = brcmf_fil_cmd_int_set(pri_ifp, BRCMF_C_SET_PM, PM_OFF);
+	if (err)
+		brcmf_dbg(INFO, "awdl: set PM_OFF failed (%d)\n", err);
+
+	if (!netif_running(pri_ifp->ndev)) {
+		err = brcmf_fil_cmd_int_set(pri_ifp, BRCMF_C_UP, 1);
+		if (err) {
+			bphy_err(drvr, "awdl: BRCMF_C_UP failed (%d)\n", err);
+			goto fail_unlock;
+		}
+	}
+
+	err = brcmf_fweh_activate_events(pri_ifp);
+	if (err) {
+		bphy_err(drvr, "awdl: activate events failed (%d)\n", err);
+		goto fail_unlock;
+	}
+
+	err = brcmf_fil_iovar_int_set(ifp, "awdl_presencemode",
+				      BRCMF_AWDL_PRESENCE_MODE_DEFAULT);
+	if (err)
+		brcmf_dbg(INFO, "awdl: set awdl_presencemode failed (%d)\n",
+			  err);
+
+	err = brcmf_fil_iovar_int_set(ifp, "awdl", 1);
+	if (err) {
+		brcmf_dbg(INFO, "awdl: set awdl=1 on ifidx %d failed (%d), trying primary\n",
+			  ifp->ifidx, err);
+		err = brcmf_fil_iovar_int_set(pri_ifp, "awdl", 1);
+		if (err) {
+			bphy_err(drvr, "awdl: set awdl=1 failed (%d)\n", err);
+			goto fail_unlock;
+		}
+		awdl->awdl_on_pri = true;
+	}
+
+	err = brcmf_fil_iovar_int_set(ifp, "awdl_aftxmode", 0);
+	if (err)
+		brcmf_dbg(INFO, "awdl: set awdl_aftxmode=0 failed (%d)\n", err);
+
+	brcmf_net_setcarrier(ifp, true);
+	mutex_unlock(&awdl->lock);
+	return 0;
+
+fail_unlock:
+	WRITE_ONCE(awdl->active, false);
+	if (awdl->pm_saved) {
+		brcmf_fil_cmd_int_set(pri_ifp, BRCMF_C_SET_PM, awdl->saved_pm);
+		awdl->pm_saved = false;
+	}
+	if (!brcmf_is_apmode_operating(drvr->wiphy))
+		brcmf_set_mpc(pri_ifp, 1);
+	mutex_unlock(&awdl->lock);
+	return err;
+}
+
+static int brcmf_netdev_awdl_stop(struct net_device *ndev)
+{
+	struct brcmf_if *ifp = netdev_priv(ndev);
+	struct brcmf_pub *drvr = ifp->drvr;
+	struct brcmf_awdl_info *awdl = drvr->awdl;
+	struct brcmf_if *pri_ifp = brcmf_get_ifp(drvr, 0);
+	struct brcmf_if *target;
+	int err;
+
+	brcmf_net_setcarrier(ifp, false);
+
+	if (!awdl)
+		return 0;
+
+	mutex_lock(&awdl->lock);
+	if (READ_ONCE(awdl->active)) {
+		if (drvr->bus_if->state == BRCMF_BUS_UP) {
+			target = (awdl->awdl_on_pri && pri_ifp) ? pri_ifp : ifp;
+			err = brcmf_fil_iovar_int_set(target, "awdl", 0);
+			if (err)
+				brcmf_dbg(INFO, "awdl: set awdl=0 failed (%d)\n",
+					  err);
+
+			if (awdl->pm_saved && pri_ifp)
+				brcmf_fil_cmd_int_set(pri_ifp, BRCMF_C_SET_PM,
+						      awdl->saved_pm);
+		}
+
+		WRITE_ONCE(awdl->active, false);
+		awdl->awdl_on_pri = false;
+		awdl->pm_saved = false;
+
+		if (drvr->bus_if->state == BRCMF_BUS_UP && pri_ifp) {
+			if (!brcmf_is_apmode_operating(drvr->wiphy))
+				brcmf_set_mpc(pri_ifp, 1);
+			brcmf_fweh_activate_events(pri_ifp);
+		}
+	}
+	mutex_unlock(&awdl->lock);
+	return 0;
+}
+
 static const struct net_device_ops brcmf_netdev_ops_awdl = {
+	.ndo_open = brcmf_netdev_awdl_open,
+	.ndo_stop = brcmf_netdev_awdl_stop,
 	.ndo_start_xmit = brcmf_netdev_start_xmit,
 	.ndo_set_mac_address = brcmf_netdev_set_mac_address,
 };
@@ -671,7 +833,7 @@ int brcmf_awdl_attach(struct brcmf_pub *drvr)
 		err = PTR_ERR(ifp);
 		goto fail;
 	}
-	awdl->ifp = ifp;
+	WRITE_ONCE(awdl->ifp, ifp);
 
 	brcmf_proto_add_if(drvr, ifp);
 	brcmf_proto_configure_addr_mode(drvr, ifp->ifidx, ADDR_DIRECT);
@@ -721,8 +883,8 @@ void brcmf_awdl_detach(struct brcmf_pub *drvr)
 	brcmf_awdl_unregister_events(awdl);
 
 	if (ifp) {
-		awdl->ifp = NULL;
 		brcmf_remove_interface(ifp, false);
+		WRITE_ONCE(awdl->ifp, NULL);
 	}
 
 	WRITE_ONCE(drvr->awdl, NULL);

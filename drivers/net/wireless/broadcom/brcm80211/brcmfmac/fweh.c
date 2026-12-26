@@ -341,6 +341,16 @@ static void brcmf_fweh_event_worker(struct work_struct *work)
 			     event->code == BRCMF_E_AWDL_ROLE ||
 			     event->code == BRCMF_E_AWDL_EVENT))
 			ifp = drvr->iflist[0];
+		if (ifp && brcmf_awdl_is_awdl_if(ifp) &&
+		    emsg.event_code != BRCMF_E_AWDL_AW &&
+		    emsg.event_code != BRCMF_E_AWDL_ROLE &&
+		    emsg.event_code != BRCMF_E_AWDL_EVENT &&
+		    emsg.event_code != BRCMF_E_IF) {
+			brcmf_dbg(EVENT, "skipping non-AWDL event %s (%u) on awdl ifidx %d\n",
+				  brcmf_fweh_event_name(emsg.event_code),
+				  emsg.event_code, ifp->ifidx);
+			goto event_free;
+		}
 		err = brcmf_fweh_call_event_handler(drvr, ifp, event->code,
 						    &emsg, event->data);
 		if (err) {
