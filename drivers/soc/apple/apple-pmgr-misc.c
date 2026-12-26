@@ -10,9 +10,11 @@
 #include <linux/err.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 
 #define APPLE_CLKGEN_PSTATE 0
 #define APPLE_CLKGEN_PSTATE_DESIRED GENMASK(3, 0)
@@ -30,6 +32,23 @@
 #define S8000_SOC_PSTATE_LOW 0xd
 #define S8000_SOC_PSTATE_HIGH 0xc
 #define S8000_SOC_PSTATE_TIMEOUT_US 8000
+
+/*
+ * T8027 (A12X/Z) Auto-Clock-Gating (ACG) registers verified from J320
+ * ApplePMGR::enableACG(true):
+ *   - MINI_ACG_CLK_CFG (0x23d2dc000) bit 0 = 1
+ *   - MINI_MISC_CFG + 4 (0x23d240304, offset 0x40304 in pmgr_mini) bit 28 = 1
+ *   - MISC_ACG (0x23b0dc000) bit 0 = 1
+ */
+#define T8027_MINI_ACG_CLK_CFG_EN	BIT(0)
+#define T8027_MINI_MISC_CFG1_OFF	0x40304
+#define T8027_MINI_MISC_CFG1_ACG_EN	BIT(28)
+#define T8027_MISC_ACG_EN		BIT(0)
+
+static bool enable_acg = true;
+module_param(enable_acg, bool, 0444);
+MODULE_PARM_DESC(enable_acg,
+		 "Enable PMGR auto-clock-gating (ACG) on supported SoCs (default: true)");
 
 enum sys_device {
 	DEV_FABRIC,
@@ -55,13 +74,55 @@ struct apple_pmgr_misc_hw {
 	u32 dev_min_ps[DEV_MAX];
 	u32 dev_active_ps[DEV_MAX];	/* 0: keep the state the system booted with */
 	bool wait_pending;		/* wait for a state change to complete */
+	bool has_acg;			/* enable T8027 PMGR auto-clock-gating */
 };
 
 struct apple_pmgr_misc {
 	struct device *dev;
 	const struct apple_pmgr_misc_hw *hw;
 	struct apple_pmgr_sys_device devices[DEV_MAX];
+	void __iomem *misc_acg;
+	void __iomem *mini_acg;
+	struct regmap *pmgr_mini;
 };
+
+static int apple_pmgr_t8027_enable_acg(struct apple_pmgr_misc *misc, bool log)
+{
+	u32 mini_acg_pre, mini_acg_post;
+	u32 mini_cfg_pre = 0, mini_cfg_post = 0;
+	u32 misc_acg_pre, misc_acg_post;
+	int ret;
+
+	mini_acg_pre = readl_relaxed(misc->mini_acg);
+	mini_acg_post = mini_acg_pre | T8027_MINI_ACG_CLK_CFG_EN;
+	if (mini_acg_post != mini_acg_pre)
+		writel_relaxed(mini_acg_post, misc->mini_acg);
+
+	ret = regmap_read(misc->pmgr_mini, T8027_MINI_MISC_CFG1_OFF,
+			  &mini_cfg_pre);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(misc->pmgr_mini, T8027_MINI_MISC_CFG1_OFF,
+				 T8027_MINI_MISC_CFG1_ACG_EN,
+				 T8027_MINI_MISC_CFG1_ACG_EN);
+	if (ret)
+		return ret;
+	regmap_read(misc->pmgr_mini, T8027_MINI_MISC_CFG1_OFF, &mini_cfg_post);
+
+	misc_acg_pre = readl_relaxed(misc->misc_acg);
+	misc_acg_post = misc_acg_pre | T8027_MISC_ACG_EN;
+	if (misc_acg_post != misc_acg_pre)
+		writel_relaxed(misc_acg_post, misc->misc_acg);
+
+	if (log)
+		dev_info(misc->dev,
+			 "enabled T8027 PMGR ACG (mini_acg=%#x->%#x mini_cfg1=%#x->%#x misc_acg=%#x->%#x)\n",
+			 mini_acg_pre, readl_relaxed(misc->mini_acg),
+			 mini_cfg_pre, mini_cfg_post,
+			 misc_acg_pre, readl_relaxed(misc->misc_acg));
+
+	return 0;
+}
 
 static void apple_pmgr_sys_dev_set_pstate(struct apple_pmgr_misc *misc,
 					  enum sys_device dev, bool active)
@@ -109,6 +170,9 @@ static int __maybe_unused apple_pmgr_misc_resume_noirq(struct device *dev)
 
 	for (i = 0; i < DEV_MAX; i++)
 		apple_pmgr_sys_dev_set_pstate(misc, i, true);
+
+	if (misc->hw->has_acg && enable_acg)
+		apple_pmgr_t8027_enable_acg(misc, false);
 
 	return 0;
 }
@@ -168,6 +232,32 @@ static int apple_pmgr_misc_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	if (hw->has_acg) {
+		misc->misc_acg = devm_platform_ioremap_resource_byname(pdev,
+								       "misc-acg");
+		if (IS_ERR(misc->misc_acg))
+			return PTR_ERR(misc->misc_acg);
+
+		misc->mini_acg = devm_platform_ioremap_resource_byname(pdev,
+								       "mini-acg");
+		if (IS_ERR(misc->mini_acg))
+			return PTR_ERR(misc->mini_acg);
+
+		misc->pmgr_mini = syscon_regmap_lookup_by_phandle(dev->of_node,
+								  "apple,pmgr-mini");
+		if (IS_ERR(misc->pmgr_mini))
+			return dev_err_probe(dev, PTR_ERR(misc->pmgr_mini),
+					     "failed to look up pmgr_mini syscon\n");
+
+		if (enable_acg) {
+			ret = apple_pmgr_t8027_enable_acg(misc, true);
+			if (ret)
+				return ret;
+		} else {
+			dev_info(dev, "T8027 PMGR ACG disabled via enable_acg=0\n");
+		}
+	}
+
 	platform_set_drvdata(pdev, misc);
 
 	return 0;
@@ -201,11 +291,16 @@ static const struct apple_pmgr_misc_hw apple_pmgr_misc_hw_s8000 = {
 	.wait_pending = true,
 };
 
+static const struct apple_pmgr_misc_hw apple_pmgr_misc_hw_t8027 = {
+	.has_acg = true,
+};
+
 static const struct of_device_id apple_pmgr_misc_of_match[] = {
 	{ .compatible = "apple,s8000-pmgr-misc", .data = &apple_pmgr_misc_hw_s8000 },
 	{ .compatible = "apple,t6000-pmgr-misc", .data = &apple_pmgr_misc_hw_t600x },
 	{ .compatible = "apple,t6020-pmgr-misc", .data = &apple_pmgr_misc_hw_t602x },
 	{ .compatible = "apple,t8010-pmgr-misc", .data = &apple_pmgr_misc_hw_s8000 },
+	{ .compatible = "apple,t8027-pmgr-misc", .data = &apple_pmgr_misc_hw_t8027 },
 	{}
 };
 

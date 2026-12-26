@@ -247,6 +247,7 @@ static struct platform_driver apple_pmp_driver = {
 };
 module_platform_driver(apple_pmp_driver);
 
-MODULE_DESCRIPTION("Apple T8020 PMP");
+MODULE_DESCRIPTION("Apple T8020/T8027 PMP");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_FIRMWARE("apple/pmp-t8020.bin");
+MODULE_FIRMWARE("apple/pmp-t8027.bin");
