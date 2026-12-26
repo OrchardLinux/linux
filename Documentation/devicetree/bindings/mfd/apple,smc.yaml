@@ -57,6 +57,13 @@ properties:
       0x06. Without this property, 0x06 is the combined Touch ID and power
       button of MacBooks.
 
+  apple,smart-cover:
+    type: boolean
+    description:
+      The device has a magnetic Smart Cover Hall sensor reported by the SMC
+      as button event 0x09 (with secondary Hall sensor event 0x08). When set,
+      macsmc-input reports 0x09 as SW_MACHINE_COVER and ignores 0x08.
+
   gpio:
     $ref: /schemas/gpio/apple,smc-gpio.yaml
 

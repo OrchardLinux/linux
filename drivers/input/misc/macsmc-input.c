@@ -24,6 +24,7 @@
  * @wakeup_mode: Set to true when system is suspended and power button events should wake it
  * @force_shutdown: True if force reset should shutdown, false if system should restart
  * @have_home: True if the device has a Home button (apple,home-button), sent as BTN_TOUCHID
+ * @have_smart_cover: True if the device has a Smart Cover Hall sensor (apple,smart-cover)
  */
 struct macsmc_input {
 	struct device *dev;
@@ -33,6 +34,7 @@ struct macsmc_input {
 	bool wakeup_mode;
 	bool force_shutdown;
 	bool have_home;
+	bool have_smart_cover;
 };
 
 #define SMC_EV_BTN 0x7201
@@ -43,6 +45,8 @@ struct macsmc_input {
 #define BTN_VOLUMEDOWN		0x03 /* Volume down */
 #define BTN_MUTE		0x04 /* Mute switch */
 #define BTN_TOUCHID		0x06 /* combined TouchID / power button on MacBooks, Home button on iPads */
+#define BTN_HALL_SECONDARY	0x08 /* secondary Hall / Smart Cover sensor (AWCS) */
+#define BTN_HALL_COVER		0x09 /* primary Smart Cover Hall sensor */
 #define BTN_POWER_HELD_SHORT	0xfe /* power button briefly held down */
 #define BTN_POWER_HELD_LONG	0x00 /* power button held down; sent just before forced poweroff */
 
@@ -107,6 +111,19 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 				kernel_restart("SMC power button triggered restart");
 		}
 		break;
+	case BTN_HALL_COVER:
+		if (smcin->have_smart_cover) {
+			pm_wakeup_dev_event(smcin->dev, 0,
+					    (smcin->wakeup_mode && !state));
+			input_report_switch(smcin->input, SW_MACHINE_COVER, state);
+			input_sync(smcin->input);
+			break;
+		}
+		fallthrough;
+	case BTN_HALL_SECONDARY:
+		if (smcin->have_smart_cover)
+			break;
+		fallthrough;
 	default:
 		dev_warn(smcin->dev, "Unknown SMC button event: %04lx\n", event & 0xffff);
 	}
@@ -143,7 +160,8 @@ static int macsmc_input_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
 	struct macsmc_input *smcin;
-	bool have_lid, have_power, have_volup, have_voldown, have_mute, have_home;
+	bool have_lid, have_smart_cover, have_power;
+	bool have_volup, have_voldown, have_mute, have_home;
 	int error;
 	bool is_t8012;
 
@@ -152,6 +170,8 @@ static int macsmc_input_probe(struct platform_device *pdev)
 
 	/* Bail early if this SMC does not support lid nor any buttons */
 	have_lid = apple_smc_key_exists(smc, SMC_KEY(MSLD));
+	have_smart_cover = of_property_read_bool(pdev->dev.parent->of_node,
+						 "apple,smart-cover");
 
 	/* T2's SMC reports the power button but no corresponding key */
 	have_power = apple_smc_key_exists(smc, SMC_KEY(bHLD)) || is_t8012;
@@ -160,8 +180,8 @@ static int macsmc_input_probe(struct platform_device *pdev)
 	have_mute = apple_smc_key_exists(smc, SMC_KEY(bRIN));
 	have_home = of_property_read_bool(pdev->dev.parent->of_node,
 					  "apple,home-button");
-	if (!have_lid && !have_power && !have_volup && !have_voldown
-	    && !have_mute && !have_home)
+	if (!have_lid && !have_smart_cover && !have_power && !have_volup &&
+	    !have_voldown && !have_mute && !have_home)
 		return -ENODEV;
 
 	smcin = devm_kzalloc(&pdev->dev, sizeof(*smcin), GFP_KERNEL);
@@ -171,6 +191,7 @@ static int macsmc_input_probe(struct platform_device *pdev)
 	smcin->dev = &pdev->dev;
 	smcin->smc = smc;
 	smcin->have_home = have_home;
+	smcin->have_smart_cover = have_smart_cover;
 	platform_set_drvdata(pdev, smcin);
 
 	smcin->input = devm_input_allocate_device(&pdev->dev);
@@ -185,6 +206,8 @@ static int macsmc_input_probe(struct platform_device *pdev)
 
 	if (have_lid)
 		input_set_capability(smcin->input, EV_SW, SW_LID);
+	if (have_smart_cover)
+		input_set_capability(smcin->input, EV_SW, SW_MACHINE_COVER);
 	if (have_power)
 		input_set_capability(smcin->input, EV_KEY, KEY_POWER);
 	if (have_volup)
