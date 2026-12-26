@@ -330,6 +330,11 @@ struct apple_z2_n1_info {
  *			before it reports its surface descriptor
  * @keep_reported_mode:	read report 0xbf and write the firmware's value back
  *			instead of writing the active touch mode
+ * @no_idle_data_phase:	skip the 5-byte SPI data phase after an idle J171a
+ *			result length reply (pending == 0)
+ * @short_handover_drain: drain up to 4 packets with the IRQ still masked at
+ *			the boot handover, stopping once a valid frame or empty
+ *			queue is seen, then unmask the IRQ afterward
  */
 struct apple_z2_chip_info {
 	const char *name;
@@ -345,6 +350,8 @@ struct apple_z2_chip_info {
 	unsigned int hbpp_blob_max; /* most payload bytes per HBPP data packet */
 	unsigned int surface_wait_ms;
 	bool keep_reported_mode;
+	bool no_idle_data_phase;
+	bool short_handover_drain;
 };
 
 #define APPLE_Z2_K1_MAX_PACKET_SIZE 16384
@@ -1359,6 +1366,8 @@ static int apple_z2_j171a_result_length(struct apple_z2 *z2, size_t *wire_len)
 	if (!apple_z2_z2_checksum_valid(reply, APPLE_Z2_CMD_SIZE))
 		return -EBADMSG;
 	pending = get_unaligned_le16(reply + 1);
+	if (z2->info->no_idle_data_phase && !pending)
+		return 0;
 	total = (size_t)pending + 5;
 	if (total > z2->max_packet_size || total > z2->rx_buf_size)
 		return -EMSGSIZE;
@@ -1395,6 +1404,13 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 		if (error)
 			return error;
 	} while (--queries);
+
+	if (!pkt_len) {
+		/* iOS accepts an idle reply and moves on to the other tag. */
+		z2->runtime_queue_empty = true;
+		z2->index_parity = !z2->index_parity;
+		return 0;
+	}
 
 	/*
 	 * An idle reply opens a data phase too. Without it the controller
@@ -5343,18 +5359,27 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		 */
 		z2->runtime_resync = true;
 		z2->booted = true;
-		if (z2->upload_irq_masked) {
-			z2->upload_irq_masked = false;
-			apple_z2_irq_on(z2);
+		if (z2->info->short_handover_drain) {
+			for (i = 0; i < 4; i++) {
+				error = apple_z2_read_packet(z2);
+				if (error || z2->runtime_queue_empty ||
+				    z2->runtime_frame_valid)
+					break;
+			}
+		} else {
+			if (z2->upload_irq_masked) {
+				z2->upload_irq_masked = false;
+				apple_z2_irq_on(z2);
+			}
+			for (i = 0; i < APPLE_Z2_HANDOVER_READS; i++) {
+				error = apple_z2_read_packet(z2);
+				if (error || z2->runtime_queue_empty)
+					break;
+			}
+			if (!error && !z2->runtime_queue_empty)
+				dev_warn(&z2->spidev->dev,
+					 "report queue not empty after %u reads\n", i);
 		}
-		for (i = 0; i < APPLE_Z2_HANDOVER_READS; i++) {
-			error = apple_z2_read_packet(z2);
-			if (error || z2->runtime_queue_empty)
-				break;
-		}
-		if (!error && !z2->runtime_queue_empty)
-			dev_warn(&z2->spidev->dev,
-				 "report queue not empty after %u reads\n", i);
 	}
 	if (!error && z2->upload_irq_masked) {
 		z2->upload_irq_masked = false;
@@ -6558,6 +6583,15 @@ static const struct apple_z2_chip_info apple_z2_j171a_info = {
  * byte, 500 ms normal boot); only its bootloader is HBPP 0x105, which the
  * firmware file carries.
  */
+static const struct apple_z2_chip_info apple_z2_j320_info = {
+	.name = "iPad Pro 3 (12.9-inch) Touchscreen",
+	.variant = APPLE_Z2_VARIANT_J171A,
+	.hbpp_blob_max = 0x3f0,
+	.surface_wait_ms = 600,
+	.no_idle_data_phase = true,
+	.short_handover_drain = true,
+};
+
 static const struct apple_z2_chip_info apple_z2_j417_info = {
 	.name = "iPad Pro (2020) Touchscreen",
 	.variant = APPLE_Z2_VARIANT_J171A,
@@ -7275,6 +7309,7 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,j208-touchscreen", .data = &apple_z2_j208_info },
 	{ .compatible = "apple,j172-touchscreen", .data = &apple_z2_j172_info },
 	{ .compatible = "apple,j171a-touchscreen", .data = &apple_z2_j171a_info },
+	{ .compatible = "apple,j320-touchscreen", .data = &apple_z2_j320_info },
 	{ .compatible = "apple,j417-touchscreen", .data = &apple_z2_j417_info },
 	{ .compatible = "apple,d11-touchscreen", .data = &apple_z2_d11_info },
 	{ .compatible = "apple,d111-touchscreen", .data = &apple_z2_d111_info },
@@ -7312,6 +7347,7 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "j208-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j208_info },
 	{ .name = "j172-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j172_info },
 	{ .name = "j171a-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j171a_info },
+	{ .name = "j320-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j320_info },
 	{ .name = "j417-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j417_info },
 	{ .name = "d11-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d11_info },
 	{ .name = "d111-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d111_info },
