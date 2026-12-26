@@ -390,6 +390,7 @@ struct apple_z2 {
 	bool k1_input_registered;
 	int runtime_error;
 	struct work_struct resume_work;
+	bool fast_wake;
 	bool boot_due;		/* resumed: boot once every device is back */
 	unsigned int rearm_attempts;
 	unsigned int control_reads;
@@ -4762,8 +4763,12 @@ retry:
 		apple_z2_irq_on(z2);
 	}
 
-	/* J71b firmware sends no interrupt per blob; the wait always ran out. */
-	if (!defer_irq_wait && !apple_z2_is_j71b(z2))
+	/*
+	 * J71b sends no per-blob interrupt. J171a has already acknowledged
+	 * the packet over SPI and cannot signal boot_irq while masked.
+	 */
+	if (!defer_irq_wait && !apple_z2_is_j71b(z2) &&
+	    !(apple_z2_is_j171a(z2) && z2->upload_irq_masked && expected_ack))
 		wait_for_completion_timeout(&z2->boot_irq,
 					    msecs_to_jiffies(20));
 
@@ -5351,7 +5356,7 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 	 * wait in the controller instead and are read at the handover below.
 	 * The J71b takes the wake command at once; the J172 sequence waits.
 	 */
-	if (!apple_z2_is_j71b(z2))
+	if (!apple_z2_is_j71b(z2) && !z2->fast_wake)
 		msleep(2260);
 	mutex_lock(&z2->io_lock);
 	error = apple_z2_j172_init_writes_locked(z2);
@@ -7242,7 +7247,10 @@ static void apple_z2_resume_work(struct work_struct *work)
 			apple_z2_reset_protocol(z2);
 			msleep(APPLE_Z2_RESUME_RETRY_MS);
 		}
+		/* Keep the full settling time for cold boots and retries. */
+		z2->fast_wake = apple_z2_is_j171a(z2) && attempt == 1;
 		error = apple_z2_boot(z2);
+		z2->fast_wake = false;
 		if (!error)
 			break;
 		dev_warn(&z2->spidev->dev, "touch start %d/%d after resume failed: %d\n",
