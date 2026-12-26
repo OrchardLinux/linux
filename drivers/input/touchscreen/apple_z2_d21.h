@@ -155,6 +155,7 @@ enum apple_z2_d21_variant {
 	APPLE_Z2_D21_VARIANT_D20,
 	APPLE_Z2_D21_VARIANT_D201,
 	APPLE_Z2_D21_VARIANT_D21,
+	APPLE_Z2_D21_VARIANT_D79,
 };
 
 struct apple_z2_d21_chip_info {
@@ -271,6 +272,17 @@ static bool apple_z2_d21_is_d11(const struct apple_z2_d21 *z2)
 }
 
 /*
+ * The iPhone SE (2nd generation) is an iPhone 8 here except for its
+ * calibrations. It has no 3D Touch: its ADT touch node has MtCl alone, no
+ * OrbG, OFCl or SDAC, and its firmware (C1F5D,5) asks for nothing but MtCl,
+ * of up to 0x708 bytes.
+ */
+static bool apple_z2_d21_is_d79(const struct apple_z2_d21 *z2)
+{
+	return z2->variant == APPLE_Z2_D21_VARIANT_D79;
+}
+
+/*
  * The iPhone 8 (D20 Global, D201 GSM) has one touch controller: both
  * boards' ADTs carry the same touch node and both run the C1F5D firmware
  * of D20.mtprops. It speaks the D111's report protocol: touch reports
@@ -281,7 +293,8 @@ static bool apple_z2_d21_is_d11(const struct apple_z2_d21 *z2)
 static bool apple_z2_d21_is_iphone8(const struct apple_z2_d21 *z2)
 {
 	return z2->variant == APPLE_Z2_D21_VARIANT_D20 ||
-	       z2->variant == APPLE_Z2_D21_VARIANT_D201;
+	       z2->variant == APPLE_Z2_D21_VARIANT_D201 ||
+	       apple_z2_d21_is_d79(z2);
 }
 
 static bool apple_z2_d21_is_d111(const struct apple_z2_d21 *z2)
@@ -5408,6 +5421,11 @@ static const struct apple_z2_d21_chip_info apple_z2_d201_info = {
 	.variant = APPLE_Z2_D21_VARIANT_D201,
 };
 
+static const struct apple_z2_d21_chip_info apple_z2_d21_d79_info = {
+	.name = "iPhone12,8 Touchscreen",
+	.variant = APPLE_Z2_D21_VARIANT_D79,
+};
+
 static int apple_z2_d21_probe(struct spi_device *spi,
 			      enum apple_z2_d21_variant board_variant)
 {
@@ -5425,6 +5443,9 @@ static int apple_z2_d21_probe(struct spi_device *spi,
 		break;
 	case APPLE_Z2_D21_VARIANT_D201:
 		info = &apple_z2_d201_info;
+		break;
+	case APPLE_Z2_D21_VARIANT_D79:
+		info = &apple_z2_d21_d79_info;
 		break;
 	case APPLE_Z2_D21_VARIANT_D21:
 		info = &apple_z2_d21_info;
@@ -5622,11 +5643,15 @@ static int apple_z2_d21_probe(struct spi_device *spi,
 		unsigned int i;
 
 		for (i = 0; i < ARRAY_SIZE(calibration_properties); i++) {
+			if (apple_z2_d21_is_d79(z2) &&
+			    i != APPLE_Z2_D21_CAL_MULTI_TOUCH)
+				continue;
 			cal_size = device_property_count_u8(dev,
 							    calibration_properties[i].name);
 			if (cal_size <= 0 ||
 			    cal_size > calibration_properties[i].max_size ||
 			    (apple_z2_d21_is_d111(z2) &&
+			     !apple_z2_d21_is_d79(z2) &&
 			     i == APPLE_Z2_D21_CAL_MULTI_TOUCH &&
 			     cal_size != APPLE_Z2_D21_D111_CAL_SIZE))
 				return dev_err_probe(dev, -EINVAL,

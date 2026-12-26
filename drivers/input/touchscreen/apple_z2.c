@@ -246,6 +246,7 @@ enum apple_z2_variant {
 	APPLE_Z2_VARIANT_D20,
 	APPLE_Z2_VARIANT_D201,
 	APPLE_Z2_VARIANT_D21,
+	APPLE_Z2_VARIANT_D79,
 	/*
 	 * iPad 8 and iPad Pro 2020: the iPad 7's runtime on the HID-transport
 	 * HBPP bootloader (0x104 and 0x105)
@@ -6612,12 +6613,13 @@ static const struct apple_z2_chip_info apple_z2_iphone8_gsm_info = {
  * (ADT hid-merge-personality C1F5D,5 next to the iPhone 8's C1F5D,3 and ,4;
  * its MTFW speaks Z2) and its supplies: Chestnut function-power_ana and the
  * SMC's rBK3 function-power_ldo with the same code. Its ADT names the SPI
- * transport hid-transport,spi where the iPhone 8's is hid-transport,k1; it
- * runs on the iPhone 8 backend until a device shows what that changes.
+ * transport hid-transport,spi where the iPhone 8's is hid-transport,k1, but
+ * the iPhone 8's firmware upload and report reads work on it unchanged. Only
+ * its calibrations differ, see apple_z2_d21_is_d79().
  */
 static const struct apple_z2_chip_info apple_z2_d79_info = {
 	.name = "iPhone12,8 Touchscreen",
-	.variant = APPLE_Z2_VARIANT_D20,
+	.variant = APPLE_Z2_VARIANT_D79,
 };
 
 static bool apple_z2_spi_uses_d21_backend(struct spi_device *spi)
@@ -6626,7 +6628,8 @@ static bool apple_z2_spi_uses_d21_backend(struct spi_device *spi)
 
 	return info && (info->variant == APPLE_Z2_VARIANT_D21 ||
 			info->variant == APPLE_Z2_VARIANT_D20 ||
-			info->variant == APPLE_Z2_VARIANT_D201);
+			info->variant == APPLE_Z2_VARIANT_D201 ||
+			info->variant == APPLE_Z2_VARIANT_D79);
 }
 
 static const struct apple_z2_chip_info apple_z2_n61_info = {
@@ -6691,12 +6694,15 @@ static int apple_z2_probe(struct spi_device *spi)
 		return -ENODEV;
 	if (info->variant == APPLE_Z2_VARIANT_D20 ||
 	    info->variant == APPLE_Z2_VARIANT_D201 ||
+	    info->variant == APPLE_Z2_VARIANT_D79 ||
 	    info->variant == APPLE_Z2_VARIANT_D21) {
 		enum apple_z2_d21_variant board_variant =
 			info->variant == APPLE_Z2_VARIANT_D20 ?
 			APPLE_Z2_D21_VARIANT_D20 :
 			info->variant == APPLE_Z2_VARIANT_D201 ?
-			APPLE_Z2_D21_VARIANT_D201 : APPLE_Z2_D21_VARIANT_D21;
+			APPLE_Z2_D21_VARIANT_D201 :
+			info->variant == APPLE_Z2_VARIANT_D79 ?
+			APPLE_Z2_D21_VARIANT_D79 : APPLE_Z2_D21_VARIANT_D21;
 
 		return apple_z2_d21_probe(spi, board_variant);
 	}
