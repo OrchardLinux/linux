@@ -18,12 +18,14 @@ properties:
     enum:
       - mediatek,mt8173-vcodec-dec
       - mediatek,mt8183-vcodec-dec
+      - mediatek,mt8365-vcodec-dec
 
   reg:
-    minItems: 11
+    minItems: 1
     maxItems: 11
 
   reg-names:
+    minItems: 1
     items:
       - const: misc
       - const: ld
@@ -74,6 +76,11 @@ properties:
     description:
       Describes point to scp.
 
+  mediatek,vcu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The VCU (mediatek,mt8365-vcu), whose daemon is the decoder's firmware.
+
   mediatek,vdecsys:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Phandle to the vdecsys syscon node.
@@ -88,6 +95,47 @@ required:
   - mediatek,vdecsys
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - mediatek,mt8173-vcodec-dec
+              - mediatek,mt8183-vcodec-dec
+
+    then:
+      properties:
+        reg:
+          minItems: 11
+
+        reg-names:
+          minItems: 11
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - mediatek,mt8365-vcodec-dec
+
+    then:
+      required:
+        - mediatek,vcu
+
+      properties:
+        reg:
+          maxItems: 1
+
+        reg-names:
+          maxItems: 1
+
+        clocks:
+          maxItems: 1
+
+        clock-names:
+          items:
+            - const: vdec
+
   - if:
       properties:
         compatible:

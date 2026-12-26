@@ -24,6 +24,7 @@ properties:
               - mediatek,mt8188-vcodec-enc
               - mediatek,mt8192-vcodec-enc
               - mediatek,mt8195-vcodec-enc
+              - mediatek,mt8365-vcodec-enc
       - items:
           - const: mediatek,mt8186-vcodec-enc
           - const: mediatek,mt8183-vcodec-enc
@@ -57,6 +58,12 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
       Describes point to scp.
+
+  mediatek,vcu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The VCU (the video codec daemon of the SoC's Android BSP, through
+      which the kernel sends the encode requests).
 
   power-domains:
     maxItems: 1
@@ -105,6 +112,17 @@ allOf:
   - if:
       properties:
         compatible:
+          contains:
+            const: mediatek,mt8365-vcodec-enc
+
+    then:
+      required:
+        - mediatek,vcu
+        - power-domains
+
+  - if:
+      properties:
+        compatible:
           enum:
             - mediatek,mt8173-vcodec-enc-vp8
 
@@ -118,14 +136,29 @@ allOf:
           items:
             - const: venc_lt_sel
     else:
-      properties:
-        clock:
-          items:
-            minItems: 1
-            maxItems: 1
-        clock-names:
-          items:
-            - const: venc_sel
+      if:
+        properties:
+          compatible:
+            contains:
+              const: mediatek,mt8365-vcodec-enc
+
+      then:
+        properties:
+          clocks:
+            maxItems: 2
+          clock-names:
+            items:
+              - const: venc
+              - const: jpgenc
+      else:
+        properties:
+          clock:
+            items:
+              minItems: 1
+              maxItems: 1
+          clock-names:
+            items:
+              - const: venc_sel
 
 additionalProperties: false
 

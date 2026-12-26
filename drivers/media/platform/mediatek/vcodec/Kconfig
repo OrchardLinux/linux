@@ -5,22 +5,27 @@ config VIDEO_MEDIATEK_VCODEC_SCP
 config VIDEO_MEDIATEK_VCODEC_VPU
 	bool
 
+config VIDEO_MEDIATEK_VCODEC_VCU
+	bool
+
 config VIDEO_MEDIATEK_VCODEC
 	tristate "Mediatek Video Codec driver"
 	depends on V4L_MEM2MEM_DRIVERS
 	depends on MTK_IOMMU || COMPILE_TEST
 	depends on VIDEO_DEV
 	depends on ARCH_MEDIATEK || COMPILE_TEST
-	depends on VIDEO_MEDIATEK_VPU || MTK_SCP
+	depends on VIDEO_MEDIATEK_VPU || MTK_SCP || VIDEO_MEDIATEK_VCU
 	# The two following lines ensure we have the same state ("m" or "y") as
 	# our dependencies, to avoid missing symbols during link.
 	depends on VIDEO_MEDIATEK_VPU || !VIDEO_MEDIATEK_VPU
 	depends on MTK_SCP || !MTK_SCP
+	depends on VIDEO_MEDIATEK_VCU || !VIDEO_MEDIATEK_VCU
 	depends on MTK_SMI || (COMPILE_TEST && MTK_SMI=n)
 	select VIDEOBUF2_DMA_CONTIG
 	select V4L2_MEM2MEM_DEV
 	select VIDEO_MEDIATEK_VCODEC_VPU if VIDEO_MEDIATEK_VPU
 	select VIDEO_MEDIATEK_VCODEC_SCP if MTK_SCP
+	select VIDEO_MEDIATEK_VCODEC_VCU if VIDEO_MEDIATEK_VCU
 	select V4L2_H264
 	select V4L2_VP9
 	select MEDIA_CONTROLLER
@@ -31,6 +36,8 @@ config VIDEO_MEDIATEK_VCODEC
 
 	  Note that support for MT8173 requires VIDEO_MEDIATEK_VPU to
 	  also be selected. Support for MT8183 depends on MTK_SCP.
+	  Support for MT8167/MT8168/MT8365 (whose codec firmware is the
+	  vpud daemon of their Android BSPs) depends on VIDEO_MEDIATEK_VCU.
 
 	  To compile this driver as modules, choose M here: the
 	  modules will be called mtk-vcodec-dec and mtk-vcodec-enc.

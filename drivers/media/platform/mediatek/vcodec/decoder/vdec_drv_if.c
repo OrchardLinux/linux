@@ -19,6 +19,13 @@ int vdec_if_init(struct mtk_vcodec_dec_ctx *ctx, unsigned int fourcc)
 	enum mtk_vdec_hw_arch hw_arch = ctx->dev->vdec_pdata->hw_arch;
 	int ret = 0;
 
+	/* The VCU daemon decodes every format it lists, with one interface. */
+	if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCU) {
+		ctx->dec_if = &vdec_vcu_if;
+		ctx->hw_id = MTK_VDEC_CORE;
+		goto init;
+	}
+
 	switch (fourcc) {
 	case V4L2_PIX_FMT_H264_SLICE:
 		if (!ctx->dev->vdec_pdata->is_subdev_supported) {
@@ -61,6 +68,7 @@ int vdec_if_init(struct mtk_vcodec_dec_ctx *ctx, unsigned int fourcc)
 		return -EINVAL;
 	}
 
+init:
 	mtk_vcodec_dec_enable_hardware(ctx, ctx->hw_id);
 	ret = ctx->dec_if->init(ctx);
 	mtk_vcodec_dec_disable_hardware(ctx, ctx->hw_id);

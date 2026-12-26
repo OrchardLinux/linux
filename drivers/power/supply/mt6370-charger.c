@@ -7,6 +7,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
@@ -18,6 +19,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/workqueue.h>
@@ -32,6 +34,7 @@
 #define MT6370_REG_CHG_CTRL8		0x118
 #define MT6370_REG_CHG_CTRL9		0x119
 #define MT6370_REG_CHG_CTRL10		0x11A
+#define MT6370_REG_CHG_CTRL12		0x11C
 #define MT6370_REG_DEVICE_TYPE		0x122
 #define MT6370_REG_USB_STATUS1		0x127
 #define MT6370_REG_CHG_STAT		0x14A
@@ -44,13 +47,16 @@
 #define MT6370_OPA_MODE_MASK		BIT(0)
 #define MT6370_OTG_OC_MASK		GENMASK(2, 0)
 
+/* Longest fast charge timer; the reset value 0 is 4 hours */
+#define MT6370_WT_FC_MAX		7
+
 #define MT6370_MIVR_IBUS_TH_100_mA	100000
 #define MT6370_ADC_CHAN_IBUS		5
 #define MT6370_ADC_CHAN_MAX		9
 
 enum mt6370_chg_reg_field {
 	/* MT6370_REG_CHG_CTRL2 */
-	F_IINLMTSEL, F_CFO_EN, F_CHG_EN,
+	F_IINLMTSEL, F_CFO_EN, F_CHG_EN, F_TE_EN,
 	/* MT6370_REG_CHG_CTRL3 */
 	F_IAICR, F_AICR_EN, F_ILIM_EN,
 	/* MT6370_REG_CHG_CTRL4 */
@@ -63,6 +69,8 @@ enum mt6370_chg_reg_field {
 	F_IPREC,
 	/* MT6370_REG_CHG_CTRL9 */
 	F_IEOC,
+	/* MT6370_REG_CHG_CTRL12 */
+	F_WT_FC, F_TMR_EN,
 	/* MT6370_REG_DEVICE_TYPE */
 	F_USBCHGEN,
 	/* MT6370_REG_USB_STATUS1 */
@@ -100,7 +108,20 @@ struct mt6370_priv {
 	int attach;
 	int psy_usb_type;
 	bool pwr_rdy;
+	/* Input current from the sibling Type-C port (TCPC) */
+	struct fwnode_handle *tcpc_node;
+	struct notifier_block psy_nb;
+	struct work_struct aicr_work;
+	int typec_ua;
 };
+
+/*
+ * Input current limits: USB 2.0 for an SDP or no detection, and the vendor
+ * kernel's 1.5 A for a BC1.2 charging port or a Type-C source that offers
+ * 1.5 A or more.
+ */
+#define MT6370_AICR_DEFAULT_UA	500000
+#define MT6370_AICR_MAX_UA	1500000
 
 enum mt6370_usb_status {
 	MT6370_USB_STAT_NO_VBUS = 0,
@@ -155,6 +176,9 @@ static const struct mt6370_chg_field mt6370_chg_fields[F_MAX] = {
 	MT6370_CHG_FIELD(F_IINLMTSEL, MT6370_REG_CHG_CTRL2, 2, 3),
 	MT6370_CHG_FIELD(F_CFO_EN, MT6370_REG_CHG_CTRL2, 1, 1),
 	MT6370_CHG_FIELD(F_CHG_EN, MT6370_REG_CHG_CTRL2, 0, 0),
+	MT6370_CHG_FIELD(F_TE_EN, MT6370_REG_CHG_CTRL2, 4, 4),
+	MT6370_CHG_FIELD(F_WT_FC, MT6370_REG_CHG_CTRL12, 5, 7),
+	MT6370_CHG_FIELD(F_TMR_EN, MT6370_REG_CHG_CTRL12, 1, 1),
 	MT6370_CHG_FIELD_RANGE(F_IAICR, MT6370_REG_CHG_CTRL3, 2, 7),
 	MT6370_CHG_FIELD(F_AICR_EN, MT6370_REG_CHG_CTRL3, 1, 1),
 	MT6370_CHG_FIELD(F_ILIM_EN, MT6370_REG_CHG_CTRL3, 0, 0),
@@ -306,8 +330,10 @@ static void mt6370_chg_bc12_work_func(struct work_struct *work)
 bc12_work_func_out:
 	mutex_unlock(&priv->attach_lock);
 
-	if (rpt_psy)
+	if (rpt_psy) {
+		queue_work(priv->wq, &priv->aicr_work);
 		power_supply_changed(priv->psy);
+	}
 }
 
 static int mt6370_chg_toggle_cfo(struct mt6370_priv *priv)
@@ -727,6 +753,89 @@ static int mt6370_chg_init_setting(struct mt6370_priv *priv)
 	return 0;
 }
 
+/*
+ * As the vendor driver: stop at full (TE) and allow the longest charge. Then
+ * enable charging: on onyx it is disabled (CHG_EN 0) when the kernel starts,
+ * so a tablet booted with the cable in did not charge until it was replugged.
+ */
+static int mt6370_chg_restart(struct mt6370_priv *priv)
+{
+	static const struct {
+		enum mt6370_chg_reg_field fd;
+		unsigned int val;
+	} seq[] = {
+		{ F_CHG_EN, 0 },
+		{ F_TMR_EN, 0 },
+		{ F_WT_FC, MT6370_WT_FC_MAX },
+		{ F_TE_EN, 1 },
+		{ F_TMR_EN, 1 },
+		{ F_CHG_EN, 1 },
+	};
+	unsigned int stat, en;
+	int i, ret;
+
+	ret = mt6370_chg_field_get(priv, F_CHG_STAT, &stat);
+	if (!ret)
+		ret = mt6370_chg_field_get(priv, F_CHG_EN, &en);
+	if (ret)
+		return ret;
+	dev_info(priv->dev, "charging was %s, state %u\n",
+		 en ? "enabled" : "disabled", stat);
+
+	for (i = 0; i < ARRAY_SIZE(seq); i++) {
+		ret = mt6370_chg_field_set(priv, seq[i].fd, seq[i].val);
+		if (ret)
+			return ret;
+		if (seq[i].fd == F_CHG_EN && !seq[i].val)
+			msleep(20);
+	}
+
+	return 0;
+}
+
+/*
+ * Charge with the limits of the battery the charger is connected to
+ * (monitored-battery), if one is described.
+ */
+static int mt6370_chg_init_battery(struct mt6370_priv *priv)
+{
+	struct power_supply_battery_info *info;
+	int ret;
+
+	if (power_supply_get_battery_info(priv->psy, &info))
+		return 0;
+
+	if (info->constant_charge_voltage_max_uv > 0) {
+		ret = mt6370_chg_field_set(priv, F_VOREG,
+					   info->constant_charge_voltage_max_uv);
+		if (ret)
+			return ret;
+	}
+
+	if (info->constant_charge_current_max_ua > 0) {
+		ret = mt6370_chg_field_set(priv, F_ICHG,
+					   info->constant_charge_current_max_ua);
+		if (ret)
+			return ret;
+	}
+
+	if (info->precharge_current_ua > 0) {
+		ret = mt6370_chg_field_set(priv, F_IPREC,
+					   info->precharge_current_ua);
+		if (ret)
+			return ret;
+	}
+
+	if (info->charge_term_current_ua > 0) {
+		ret = mt6370_chg_field_set(priv, F_IEOC,
+					   info->charge_term_current_ua);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 #define MT6370_CHG_DT_PROP_DECL(_name, _type, _field)	\
 {							\
 	.name = "mediatek,chg-" #_name,			\
@@ -759,6 +868,78 @@ static int mt6370_chg_init_psy(struct mt6370_priv *priv)
 					       &cfg);
 
 	return PTR_ERR_OR_ZERO(priv->psy);
+}
+
+static int mt6370_chg_select_aicr(int attach, int usb_type, int typec_ua)
+{
+	int aicr = MT6370_AICR_DEFAULT_UA;
+
+	if (attach == MT6370_ATTACH_STAT_DETACH)
+		return aicr;
+
+	if (usb_type == POWER_SUPPLY_USB_TYPE_DCP ||
+	    usb_type == POWER_SUPPLY_USB_TYPE_CDP)
+		aicr = MT6370_AICR_MAX_UA;
+
+	return min(max(aicr, typec_ua), MT6370_AICR_MAX_UA);
+}
+
+static void mt6370_chg_aicr_work_func(struct work_struct *work)
+{
+	struct mt6370_priv *priv = container_of(work, struct mt6370_priv,
+						aicr_work);
+	int aicr, ret;
+
+	mutex_lock(&priv->attach_lock);
+	aicr = mt6370_chg_select_aicr(priv->attach, priv->psy_usb_type,
+				      READ_ONCE(priv->typec_ua));
+	mutex_unlock(&priv->attach_lock);
+
+	ret = mt6370_chg_field_set(priv, F_IAICR, aicr);
+	if (ret)
+		dev_err(priv->dev, "Failed to set the input current limit\n");
+	else
+		dev_dbg(priv->dev, "Input current limit %d uA\n", aicr);
+}
+
+/*
+ * The TCPC of the same MT6370 registers a power supply (tcpm) with the current
+ * that the Type-C source offers (Rp) or the PD contract. It is looked up here
+ * instead of through "power-supplies", which would defer the charger until the
+ * Type-C driver loads, and recovery has no Type-C driver.
+ */
+static int mt6370_chg_psy_notifier(struct notifier_block *nb,
+				   unsigned long event, void *data)
+{
+	struct mt6370_priv *priv = container_of(nb, struct mt6370_priv, psy_nb);
+	struct power_supply *psy = data;
+	union power_supply_propval online, current_max;
+
+	if (event != PSY_EVENT_PROP_CHANGED || !priv->tcpc_node ||
+	    dev_fwnode(&psy->dev) != priv->tcpc_node)
+		return NOTIFY_DONE;
+
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online) ||
+	    power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_MAX,
+				      &current_max))
+		return NOTIFY_DONE;
+
+	WRITE_ONCE(priv->typec_ua, online.intval ? current_max.intval : 0);
+	queue_work(priv->wq, &priv->aicr_work);
+
+	return NOTIFY_OK;
+}
+
+static void mt6370_chg_unregister_psy_notifier(void *data)
+{
+	struct mt6370_priv *priv = data;
+
+	power_supply_unreg_notifier(&priv->psy_nb);
+}
+
+static void mt6370_chg_put_tcpc_node(void *data)
+{
+	fwnode_handle_put(data);
 }
 
 static irqreturn_t mt6370_attach_i_handler(int irq, void *data)
@@ -896,10 +1077,41 @@ static int mt6370_chg_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to init mivr delayed work\n");
 
+	ret = devm_work_autocancel(dev, &priv->aicr_work, mt6370_chg_aicr_work_func);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to init aicr work\n");
+
+	priv->tcpc_node = device_get_named_child_node(dev->parent, "tcpc");
+	if (priv->tcpc_node) {
+		ret = devm_add_action_or_reset(dev, mt6370_chg_put_tcpc_node,
+					       priv->tcpc_node);
+		if (ret)
+			return ret;
+
+		priv->psy_nb.notifier_call = mt6370_chg_psy_notifier;
+		ret = power_supply_reg_notifier(&priv->psy_nb);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to register psy notifier\n");
+
+		ret = devm_add_action_or_reset(dev, mt6370_chg_unregister_psy_notifier,
+					       priv);
+		if (ret)
+			return ret;
+	}
+
 	ret = mt6370_chg_init_setting(priv);
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "Failed to init mt6370 charger setting\n");
+
+	ret = mt6370_chg_init_battery(priv);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "Failed to apply the battery limits\n");
+
+	ret = mt6370_chg_restart(priv);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to start charging\n");
 
 	ret = mt6370_chg_init_irq(priv);
 	if (ret)

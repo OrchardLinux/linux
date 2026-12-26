@@ -224,6 +224,8 @@ struct mtk_dsi {
 	struct mtk_phy_timing phy_timing;
 	int refcount;
 	bool enabled;
+	bool onyx_kd_hsd;
+	bool onyx_tah_tg_boe;
 	bool lanes_ready;
 	u32 irq_data;
 	wait_queue_head_t irq_wait_queue;
@@ -269,6 +271,29 @@ static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
 	timing->clk_hs_trail = timing->clk_hs_prepare;
 	timing->clk_hs_zero = timing->clk_hs_trail * 4;
 	timing->clk_hs_exit = 2 * timing->clk_hs_trail;
+
+	/* Clock-lane timing in byte clocks for the 468 Mbps panel mode. */
+	if (dsi->onyx_kd_hsd && dsi->data_rate == 468000000) {
+		timing->clk_hs_prepare = 3;
+		timing->clk_hs_trail = 6;
+		timing->clk_hs_post = 8;
+		timing->clk_hs_exit = 6;
+	}
+
+	/* As the bootloader programs it for the 2 GiB model's panel. */
+	if (dsi->onyx_tah_tg_boe && dsi->data_rate == 468000000) {
+		timing->da_hs_prepare = 4;
+		timing->da_hs_zero = 5;
+		timing->da_hs_trail = 5;
+		timing->ta_go = 8;
+		timing->ta_get = 10;
+		timing->da_hs_exit = 10;
+		timing->clk_hs_prepare = 3;
+		timing->clk_hs_zero = 16;
+		timing->clk_hs_trail = 6;
+		timing->clk_hs_post = 8;
+		timing->clk_hs_exit = 6;
+	}
 
 	timcon0 = FIELD_PREP(LPX, timing->lpx) |
 		  FIELD_PREP(HS_PREP, timing->da_hs_prepare) |
@@ -530,6 +555,25 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
 		horizontal_backporch_byte = (vm->hback_porch + vm->hsync_len) *
 					    dsi_tmp_buf_bpp - 10;
 
+	/*
+	 * The onyx KD/HSD panel switches its clock lane to LP on each
+	 * line. Keep HBP intact and fit both clock transitions in HFP,
+	 * as in the MT8168 sync-event mode used by the bootloader.
+	 */
+	if ((dsi->onyx_kd_hsd || dsi->onyx_tah_tg_boe) &&
+	    dsi->data_rate == 468000000) {
+		u32 start = (timing->clk_hs_exit + timing->lpx +
+			     timing->clk_hs_prepare + timing->clk_hs_zero) * dsi->lanes;
+		u32 end = (timing->clk_hs_post + timing->clk_hs_trail) * dsi->lanes;
+
+		horizontal_sync_active_byte = ALIGN(vm->hsync_len * 3 - 4, 4);
+		horizontal_backporch_byte = ALIGN(horizontal_backporch_byte, 4);
+		horizontal_frontporch_byte = start + end + 16;
+		writel(horizontal_backporch_byte + horizontal_frontporch_byte +
+		       vm->hactive * 3 + 26 - start, dsi->regs + DSI_HSTX_CKL_WC);
+		goto write_counts;
+	}
+
 	data_phy_cycles = timing->lpx + timing->da_hs_prepare +
 			  timing->da_hs_zero + timing->da_hs_exit + 3;
 
@@ -564,6 +608,7 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
 			(vm->hactive * dsi_tmp_buf_bpp + 2) % dsi->lanes;
 	}
 
+write_counts:
 	writel(horizontal_sync_active_byte, dsi->regs + DSI_HSA_WC);
 	writel(horizontal_backporch_byte, dsi->regs + DSI_HBP_WC);
 	writel(horizontal_frontporch_byte, dsi->regs + DSI_HFP_WC);
@@ -740,6 +785,12 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
 
 	mtk_dsi_reset_engine(dsi);
+	/*
+	 * The bootloader may have left the DSI in video mode. Commands sent
+	 * before mtk_output_dsi_enable() would then wait for a VM_DONE
+	 * interrupt that never comes, as the engine is stopped.
+	 */
+	mtk_dsi_set_cmd_mode(dsi);
 	mtk_dsi_phy_timconfig(dsi);
 
 	mtk_dsi_ps_control(dsi, true);
@@ -1000,8 +1051,21 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 	struct mtk_dsi *dsi = host_to_dsi(host);
 	struct device *dev = host->dev;
 	struct drm_device *drm = dsi->bridge.dev;
+	bool onyx_lp_line;
 	int ret;
 
+	onyx_lp_line = device->lanes == 4 && device->format == MIPI_DSI_FMT_RGB888 &&
+		       (device->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS) &&
+		       !(device->mode_flags & (MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
+					       MIPI_DSI_MODE_VIDEO_BURST));
+	dsi->onyx_kd_hsd = onyx_lp_line &&
+			   of_device_is_compatible(device->dev.of_node,
+						   "amazon,onyx-ili9881c-kd-hsd");
+	dsi->onyx_tah_tg_boe = onyx_lp_line &&
+			       (of_device_is_compatible(device->dev.of_node,
+							"amazon,onyx-jd9365d-tah-tg-boe") ||
+				of_device_is_compatible(device->dev.of_node,
+							"amazon,onyx-jd9365d-kd-hsd"));
 	dsi->lanes = device->lanes;
 	dsi->format = device->format;
 	dsi->mode_flags = device->mode_flags;

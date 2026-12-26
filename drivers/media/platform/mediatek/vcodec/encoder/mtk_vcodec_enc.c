@@ -176,6 +176,12 @@ static int vidioc_enum_framesizes(struct file *file, void *fh,
 	else
 		fsize->stepwise = mtk_venc_hd_framesizes;
 
+	/* The daemon crops, and 1080 is no multiple of 16. */
+	if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCU) {
+		fsize->stepwise.step_width = 2;
+		fsize->stepwise.step_height = 2;
+	}
+
 	return 0;
 }
 
@@ -213,6 +219,8 @@ static int mtk_vcodec_enc_get_chip_name(struct mtk_vcodec_enc_ctx *ctx)
 		return 8195;
 	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8188-vcodec-enc"))
 		return 8188;
+	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8365-vcodec-enc"))
+		return 8365;
 	else
 		return 8173;
 }
@@ -287,6 +295,19 @@ static void vidioc_try_fmt_cap(struct v4l2_format *f)
 	f->fmt.pix_mp.flags = 0;
 }
 
+/*
+ * Extra bytes behind the luma plane: two rows of macroblocks. MediaTek's
+ * daemon on the VCU needs none, and GStreamer places the planes of a padded
+ * frame wrongly.
+ */
+static unsigned int mtk_venc_frame_padding(struct mtk_vcodec_enc_ctx *ctx,
+					   unsigned int width)
+{
+	if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCU)
+		return 0;
+	return ALIGN(width, 16) * 2 * 16;
+}
+
 /* V4L2 specification suggests the driver corrects the format struct if any of
  * the dimensions is unsupported
  */
@@ -295,7 +316,7 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 {
 	struct v4l2_pix_format_mplane *pix_fmt_mp = &f->fmt.pix_mp;
 	int tmp_w, tmp_h;
-	unsigned int max_width, max_height;
+	unsigned int max_width, max_height, pad;
 
 	pix_fmt_mp->field = V4L2_FIELD_NONE;
 
@@ -306,6 +327,13 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 		max_width = MTK_VENC_HD_MAX_W;
 		max_height = MTK_VENC_HD_MAX_H;
 	}
+
+	/*
+	 * The limits are those of a landscape frame. The hardware also encodes
+	 * portrait frames of the same size, so apply them by orientation.
+	 */
+	if (pix_fmt_mp->height > pix_fmt_mp->width)
+		swap(max_width, max_height);
 
 	pix_fmt_mp->height = clamp(pix_fmt_mp->height, MTK_VENC_MIN_H, max_height);
 	pix_fmt_mp->width = clamp(pix_fmt_mp->width, MTK_VENC_MIN_W, max_width);
@@ -335,15 +363,14 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 			  pix_fmt_mp->plane_fmt[1].sizeimage);
 
 	pix_fmt_mp->num_planes = fmt->num_planes;
+	pad = mtk_venc_frame_padding(ctx, pix_fmt_mp->width);
 	pix_fmt_mp->plane_fmt[0].sizeimage =
-			pix_fmt_mp->width * pix_fmt_mp->height +
-			((ALIGN(pix_fmt_mp->width, 16) * 2) * 16);
+			pix_fmt_mp->width * pix_fmt_mp->height + pad;
 	pix_fmt_mp->plane_fmt[0].bytesperline = pix_fmt_mp->width;
 
 	if (pix_fmt_mp->num_planes == 2) {
 		pix_fmt_mp->plane_fmt[1].sizeimage =
-			(pix_fmt_mp->width * pix_fmt_mp->height) / 2 +
-			(ALIGN(pix_fmt_mp->width, 16) * 16);
+			(pix_fmt_mp->width * pix_fmt_mp->height) / 2 + pad / 2;
 		pix_fmt_mp->plane_fmt[2].sizeimage = 0;
 		pix_fmt_mp->plane_fmt[1].bytesperline =
 						pix_fmt_mp->width;
@@ -351,8 +378,7 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 	} else if (pix_fmt_mp->num_planes == 3) {
 		pix_fmt_mp->plane_fmt[1].sizeimage =
 		pix_fmt_mp->plane_fmt[2].sizeimage =
-			(pix_fmt_mp->width * pix_fmt_mp->height) / 4 +
-			((ALIGN(pix_fmt_mp->width, 16) / 2) * 16);
+			(pix_fmt_mp->width * pix_fmt_mp->height) / 4 + pad / 4;
 		pix_fmt_mp->plane_fmt[1].bytesperline =
 			pix_fmt_mp->plane_fmt[2].bytesperline =
 			pix_fmt_mp->width / 2;
@@ -1276,12 +1302,12 @@ void mtk_vcodec_enc_set_default_params(struct mtk_vcodec_enc_ctx *ctx)
 		q_data->coded_height += 32;
 
 	q_data->sizeimage[0] =
-		q_data->coded_width * q_data->coded_height+
-		((ALIGN(q_data->coded_width, 16) * 2) * 16);
+		q_data->coded_width * q_data->coded_height +
+		mtk_venc_frame_padding(ctx, q_data->coded_width);
 	q_data->bytesperline[0] = q_data->coded_width;
 	q_data->sizeimage[1] =
 		(q_data->coded_width * q_data->coded_height) / 2 +
-		(ALIGN(q_data->coded_width, 16) * 16);
+		mtk_venc_frame_padding(ctx, q_data->coded_width) / 2;
 	q_data->bytesperline[1] = q_data->coded_width;
 
 	q_data = &ctx->q_data[MTK_Q_DATA_DST];
@@ -1302,6 +1328,7 @@ int mtk_vcodec_enc_ctrls_setup(struct mtk_vcodec_enc_ctx *ctx)
 {
 	const struct v4l2_ctrl_ops *ops = &mtk_vcodec_enc_ctrl_ops;
 	struct v4l2_ctrl_handler *handler = &ctx->ctrl_hdl;
+	bool vcu = mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCU;
 	u8 h264_max_level;
 
 	if (ctx->dev->enc_capability & MTK_VENC_4K_CAPABILITY_ENABLE)
@@ -1324,16 +1351,23 @@ int mtk_vcodec_enc_ctrls_setup(struct mtk_vcodec_enc_ctx *ctx)
 			0, 51, 1, 51);
 	v4l2_ctrl_new_std(handler, ops, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD,
 			0, 65535, 1, 0);
+	/* The daemon makes every frame a key frame if the size is 0. */
 	v4l2_ctrl_new_std(handler, ops, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
-			0, 65535, 1, 0);
+			0, 65535, 1, vcu ? 30 : 0);
 	v4l2_ctrl_new_std(handler, ops, V4L2_CID_MPEG_VIDEO_MB_RC_ENABLE,
 			0, 1, 1, 0);
 	v4l2_ctrl_new_std(handler, ops, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
 			0, 0, 0, 0);
+	/*
+	 * GStreamer expects one buffer per frame. It takes a separate header
+	 * for the first frame and drops the frame that follows.
+	 */
 	v4l2_ctrl_new_std_menu(handler, ops,
 			V4L2_CID_MPEG_VIDEO_HEADER_MODE,
 			V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
-			0, V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE);
+			0, vcu ?
+			V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME :
+			V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE);
 	v4l2_ctrl_new_std_menu(handler, ops, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 			V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
 			~((1 << V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE) |

@@ -13,8 +13,11 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
+#include <linux/string.h>
 #include <linux/mfd/mt6397/rtc.h>
 
 static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
@@ -78,7 +81,7 @@ static int __mtk_rtc_read_time(struct mt6397_rtc *rtc,
 	tm->tm_mday = data[RTC_OFFSET_DOM];
 	tm->tm_wday = data[RTC_OFFSET_DOW];
 	tm->tm_mon = data[RTC_OFFSET_MTH] & RTC_TC_MTH_MASK;
-	tm->tm_year = data[RTC_OFFSET_YEAR];
+	tm->tm_year = data[RTC_OFFSET_YEAR] + rtc->year_offset;
 
 	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_TC_SEC, sec);
 exit:
@@ -120,7 +123,7 @@ static int mtk_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	data[RTC_OFFSET_DOM] = tm->tm_mday;
 	data[RTC_OFFSET_DOW] = tm->tm_wday;
 	data[RTC_OFFSET_MTH] = tm->tm_mon;
-	data[RTC_OFFSET_YEAR] = tm->tm_year;
+	data[RTC_OFFSET_YEAR] = tm->tm_year - rtc->year_offset;
 
 	mutex_lock(&rtc->lock);
 	ret = regmap_bulk_write(rtc->regmap, rtc->addr_base + RTC_TC_SEC,
@@ -166,7 +169,8 @@ static int mtk_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	tm->tm_hour = data[RTC_OFFSET_HOUR] & RTC_AL_HOU_MASK;
 	tm->tm_mday = data[RTC_OFFSET_DOM] & RTC_AL_DOM_MASK;
 	tm->tm_mon = data[RTC_OFFSET_MTH] & RTC_AL_MTH_MASK;
-	tm->tm_year = data[RTC_OFFSET_YEAR] & RTC_AL_YEA_MASK;
+	tm->tm_year = (data[RTC_OFFSET_YEAR] & RTC_AL_YEA_MASK) +
+		      rtc->year_offset;
 
 	tm->tm_mon--;
 
@@ -202,7 +206,8 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	data[RTC_OFFSET_MTH] = ((data[RTC_OFFSET_MTH] & ~(RTC_AL_MTH_MASK)) |
 				(tm->tm_mon & RTC_AL_MTH_MASK));
 	data[RTC_OFFSET_YEAR] = ((data[RTC_OFFSET_YEAR] & ~(RTC_AL_YEA_MASK)) |
-				(tm->tm_year & RTC_AL_YEA_MASK));
+				((tm->tm_year - rtc->year_offset) &
+				 RTC_AL_YEA_MASK));
 
 	if (alm->enabled) {
 		ret = regmap_bulk_write(rtc->regmap,
@@ -236,6 +241,36 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
 exit:
 	mutex_unlock(&rtc->lock);
 	return ret;
+}
+
+/*
+ * The MediaTek bootloaders read the reboot reason from the RTC spare
+ * register PDN1, which keeps its value over a reset: bit 13 makes LK start
+ * fastboot. The vendor kernels set it for "reboot bootloader"
+ * (mtk_rtc_common.c rtc_mark_fast). Android init asks for
+ * "bootloader,<reason>" after a fatal error in early boot, so every command
+ * that starts with "bootloader" sets it.
+ */
+#define RTC_PDN1		0x002c
+#define RTC_PDN1_FAST_BOOT	BIT(13)
+
+static int mtk_rtc_reboot_notify(struct notifier_block *nb, unsigned long action,
+				 void *data)
+{
+	struct mt6397_rtc *rtc = container_of(nb, struct mt6397_rtc, reboot_nb);
+	const char *cmd = data;
+
+	if (action != SYS_RESTART || !cmd || !str_has_prefix(cmd, "bootloader"))
+		return NOTIFY_DONE;
+
+	mutex_lock(&rtc->lock);
+	if (regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_PDN1,
+			       RTC_PDN1_FAST_BOOT, RTC_PDN1_FAST_BOOT) < 0 ||
+	    mtk_rtc_write_trigger(rtc) < 0)
+		dev_err(rtc->rtc_dev->dev.parent, "cannot mark the fastboot reboot\n");
+	mutex_unlock(&rtc->lock);
+
+	return NOTIFY_DONE;
 }
 
 static const struct rtc_class_ops mtk_rtc_ops = {
@@ -371,10 +406,28 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	device_init_wakeup(&pdev->dev, true);
 
 	rtc->rtc_dev->ops = &mtk_rtc_ops;
-	rtc->rtc_dev->range_min = RTC_TIMESTAMP_BEGIN_1900;
-	rtc->rtc_dev->range_max = mktime64(2027, 12, 31, 23, 59, 59);
-	rtc->rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
-	rtc->rtc_dev->set_start_time = true;
+	if (device_property_read_bool(&pdev->dev, "mediatek,year-base-1968")) {
+		/*
+		 * The year register counts from 1968, as the MediaTek
+		 * bootloaders and vendor kernels keep it; the RTC treats
+		 * multiples of 4 as leap years, which holds from 1968 to 2095.
+		 */
+		rtc->year_offset = 68;
+		rtc->rtc_dev->range_min = mktime64(1968, 1, 1, 0, 0, 0);
+		rtc->rtc_dev->range_max = mktime64(2095, 12, 31, 23, 59, 59);
+	} else {
+		rtc->rtc_dev->range_min = RTC_TIMESTAMP_BEGIN_1900;
+		rtc->rtc_dev->range_max = mktime64(2027, 12, 31, 23, 59, 59);
+		rtc->rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
+		rtc->rtc_dev->set_start_time = true;
+	}
+
+	if (device_property_read_bool(&pdev->dev, "mediatek,pdn1-reboot-reason")) {
+		rtc->reboot_nb.notifier_call = mtk_rtc_reboot_notify;
+		ret = devm_register_reboot_notifier(&pdev->dev, &rtc->reboot_nb);
+		if (ret)
+			return ret;
+	}
 
 	ret = devm_rtc_register_device(rtc->rtc_dev);
 	if (ret)

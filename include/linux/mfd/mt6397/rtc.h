@@ -10,6 +10,7 @@
 #define _LINUX_MFD_MT6397_RTC_H_
 
 #include <linux/jiffies.h>
+#include <linux/notifier.h>
 #include <linux/mutex.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
@@ -83,6 +84,10 @@ struct mt6397_rtc {
 	int                     irq;
 	u32                     addr_base;
 	const struct mtk_rtc_data *data;
+	/* Added to the year register to give years since 1900 */
+	int                     year_offset;
+	/* Marks "reboot bootloader" for the MediaTek bootloader */
+	struct notifier_block   reboot_nb;
 };
 
 #endif /* _LINUX_MFD_MT6397_RTC_H_ */

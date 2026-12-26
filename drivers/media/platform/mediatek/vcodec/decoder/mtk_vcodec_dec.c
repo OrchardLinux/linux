@@ -866,6 +866,30 @@ int vb2ops_vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 	return 0;
 }
 
+/*
+ * The frames a stateful decoder holds (for reference or display) come back
+ * with the flush, unless the firmware stopped: then they are still here.
+ */
+static void vdec_return_held_buffers(struct mtk_vcodec_dec_ctx *ctx,
+				     struct vb2_queue *q)
+{
+	struct mtk_video_dec_buf *buf;
+	struct vb2_buffer *vb;
+	unsigned int i;
+
+	mutex_lock(&ctx->lock);
+	for (i = 0; i < q->max_num_buffers; i++) {
+		vb = vb2_get_buffer(q, i);
+		if (!vb || vb->state != VB2_BUF_STATE_ACTIVE)
+			continue;
+		buf = container_of(to_vb2_v4l2_buffer(vb),
+				   struct mtk_video_dec_buf, m2m_buf.vb);
+		buf->used = false;
+		v4l2_m2m_buf_done(&buf->m2m_buf.vb, VB2_BUF_STATE_ERROR);
+	}
+	mutex_unlock(&ctx->lock);
+}
+
 void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 {
 	struct vb2_v4l2_buffer *src_buf = NULL, *dst_buf = NULL;
@@ -922,6 +946,8 @@ void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
 	}
 
+	if (!ctx->dev->vdec_pdata->uses_stateless_api)
+		vdec_return_held_buffers(ctx, q);
 }
 
 static void m2mops_vdec_device_run(void *priv)

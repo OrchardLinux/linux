@@ -20,6 +20,12 @@ int venc_if_init(struct mtk_vcodec_enc_ctx *ctx, unsigned int fourcc)
 {
 	int ret = 0;
 
+	/* The VCU daemon encodes every format it knows, with one interface. */
+	if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCU) {
+		ctx->enc_if = &venc_vcu_if;
+		goto init;
+	}
+
 	switch (fourcc) {
 	case V4L2_PIX_FMT_VP8:
 		ctx->enc_if = &venc_vp8_if;
@@ -31,6 +37,7 @@ int venc_if_init(struct mtk_vcodec_enc_ctx *ctx, unsigned int fourcc)
 		return -EINVAL;
 	}
 
+init:
 	mtk_venc_lock(ctx);
 	ret = ctx->enc_if->init(ctx);
 	mtk_venc_unlock(ctx);
