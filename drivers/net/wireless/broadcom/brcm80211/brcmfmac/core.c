@@ -29,6 +29,7 @@
 #include "proto.h"
 #include "pcie.h"
 #include "common.h"
+#include "awdl.h"
 
 #define MAX_WAIT_FOR_8021X_TX			msecs_to_jiffies(950)
 
@@ -235,7 +236,7 @@ static void _brcmf_update_ndtable(struct work_struct *work)
 }
 #endif
 
-static int brcmf_netdev_set_mac_address(struct net_device *ndev, void *addr)
+int brcmf_netdev_set_mac_address(struct net_device *ndev, void *addr)
 {
 	struct brcmf_if *ifp = netdev_priv(ndev);
 	struct sockaddr *sa = (struct sockaddr *)addr;
@@ -290,8 +291,8 @@ static bool brcmf_skb_is_iapp(struct sk_buff *skb)
 #endif
 }
 
-static netdev_tx_t brcmf_netdev_start_xmit(struct sk_buff *skb,
-					   struct net_device *ndev)
+netdev_tx_t brcmf_netdev_start_xmit(struct sk_buff *skb,
+				    struct net_device *ndev)
 {
 	int ret;
 	struct brcmf_if *ifp = netdev_priv(ndev);
@@ -684,6 +685,35 @@ fail:
 	drvr->iflist[ifp->bsscfgidx] = NULL;
 	ndev->netdev_ops = NULL;
 	return -EBADE;
+}
+
+int brcmf_net_awdl_attach(struct brcmf_if *ifp,
+			  const struct net_device_ops *ops)
+{
+	struct brcmf_pub *drvr = ifp->drvr;
+	struct net_device *ndev = ifp->ndev;
+	int err;
+
+	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d mac=%pM\n", ifp->bsscfgidx,
+		  ifp->mac_addr);
+
+	ndev->netdev_ops = ops;
+	ndev->needed_headroom += drvr->hdrlen;
+	ndev->ethtool_ops = &brcmf_ethtool_ops;
+
+	eth_hw_addr_set(ndev, ifp->mac_addr);
+	dev_net_set(ndev, wiphy_net(cfg_to_wiphy(drvr->config)));
+	SET_NETDEV_DEV(ndev, drvr->bus_if->dev);
+
+	err = register_netdev(ndev);
+	if (err) {
+		bphy_err(drvr, "couldn't register AWDL net device (%d)\n", err);
+		ndev->netdev_ops = NULL;
+		return err;
+	}
+
+	netif_carrier_off(ndev);
+	return 0;
 }
 
 void brcmf_net_detach(struct net_device *ndev, bool locked)
@@ -1310,6 +1340,8 @@ static int brcmf_bus_started(struct brcmf_pub *drvr, struct cfg80211_ops *ops)
 	brcmf_proto_debugfs_create(drvr);
 	brcmf_bus_debugfs_create(bus_if);
 
+	brcmf_awdl_attach(drvr);
+
 	return 0;
 
 fail:
@@ -1485,6 +1517,8 @@ void brcmf_detach(struct device *dev)
 #if IS_ENABLED(CONFIG_IPV6)
 	unregister_inet6addr_notifier(&drvr->inet6addr_notifier);
 #endif
+
+	brcmf_awdl_detach(drvr);
 
 	brcmf_bus_change_state(bus_if, BRCMF_BUS_DOWN);
 	/* make sure primary interface removed last */

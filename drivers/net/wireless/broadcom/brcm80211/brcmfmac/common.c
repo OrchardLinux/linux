@@ -68,6 +68,13 @@ static int brcmf_iapp_enable;
 module_param_named(iapp, brcmf_iapp_enable, int, 0);
 MODULE_PARM_DESC(iapp, "Enable partial support for the obsoleted Inter-Access Point Protocol");
 
+/* Temporary Draft-PR experimental gate while awdl=1 activation is stabilized.
+ * Will be removed before Ready so AWDL is purely BRCMF_FEAT_AWDL-driven.
+ */
+static bool brcmf_awdl_enable;
+module_param_named(awdl_enable, brcmf_awdl_enable, bool, 0);
+MODULE_PARM_DESC(awdl_enable, "Enable experimental Apple AWDL interface (temporary gate)");
+
 #ifdef DEBUG
 /* always succeed brcmf_bus_started() */
 static int brcmf_ignore_probe_fail;
@@ -532,6 +539,7 @@ struct brcmf_mp_device *brcmf_get_module_param(struct device *dev,
 	settings->fcmode = brcmf_fcmode;
 	settings->roamoff = !!brcmf_roamoff;
 	settings->iapp = !!brcmf_iapp_enable;
+	settings->awdl_enable = brcmf_awdl_enable;
 #ifdef DEBUG
 	settings->ignore_probe_fail = !!brcmf_ignore_probe_fail;
 #endif

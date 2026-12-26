@@ -16,6 +16,7 @@
 #include "proto.h"
 #include "bus.h"
 #include "fwvid.h"
+#include "awdl.h"
 /**
  * struct brcmf_fweh_queue_item - event item on event queue.
  *
@@ -135,6 +136,15 @@ static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
 	brcmf_dbg(EVENT, "action: %u ifidx: %u bsscfgidx: %u flags: %u role: %u\n",
 		  ifevent->action, ifevent->ifidx, ifevent->bsscfgidx,
 		  ifevent->flags, ifevent->role);
+
+	/* Intercept AWDL virtual interface events when AWDL is active or
+	 * being created/destroyed; never intercept primary interface (0/0).
+	 */
+	if ((ifevent->ifidx != 0 || ifevent->bsscfgidx != 0) &&
+	    ifevent->ifidx < BRCMF_MAX_IFS &&
+	    ifevent->bsscfgidx < BRCMF_MAX_IFS &&
+	    brcmf_awdl_handle_if_event(drvr, emsg, ifevent))
+		return;
 
 	/* The P2P Device interface event must not be ignored contrary to what
 	 * firmware tells us. Older firmware uses p2p noif, with sta role.
@@ -327,6 +337,10 @@ static void brcmf_fweh_event_worker(struct work_struct *work)
 			ifp = drvr->iflist[0];
 		else
 			ifp = drvr->iflist[emsg.bsscfgidx];
+		if (!ifp && (event->code == BRCMF_E_AWDL_AW ||
+			     event->code == BRCMF_E_AWDL_ROLE ||
+			     event->code == BRCMF_E_AWDL_EVENT))
+			ifp = drvr->iflist[0];
 		err = brcmf_fweh_call_event_handler(drvr, ifp, event->code,
 						    &emsg, event->data);
 		if (err) {

@@ -68,6 +68,7 @@ struct brcmf_ampdu_rx_reorder {
 struct brcmf_proto;	/* device communication protocol info */
 struct brcmf_fws_info;	/* firmware signalling info */
 struct brcmf_mp_device;	/* module parameters, device specific */
+struct brcmf_awdl_info;	/* Apple AWDL virtual interface info */
 
 /*
  * struct brcmf_rev_info
@@ -118,6 +119,7 @@ struct brcmf_pub {
 	struct brcmf_if *iflist[BRCMF_MAX_IFS];
 	s32 if2bss[BRCMF_MAX_IFS];
 	struct brcmf_if *mon_if;
+	struct brcmf_awdl_info *awdl;
 
 	struct mutex proto_block;
 	unsigned char proto_buf[BRCMF_DCMD_MAXLEN];
@@ -211,6 +213,11 @@ char *brcmf_ifname(struct brcmf_if *ifp);
 struct brcmf_if *brcmf_get_ifp(struct brcmf_pub *drvr, int ifidx);
 void brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable);
 int brcmf_net_attach(struct brcmf_if *ifp, bool locked);
+int brcmf_net_awdl_attach(struct brcmf_if *ifp,
+			  const struct net_device_ops *ops);
+netdev_tx_t brcmf_netdev_start_xmit(struct sk_buff *skb,
+				    struct net_device *ndev);
+int brcmf_netdev_set_mac_address(struct net_device *ndev, void *addr);
 struct brcmf_if *brcmf_add_if(struct brcmf_pub *drvr, s32 bsscfgidx, s32 ifidx,
 			      bool is_p2pdev, const char *name, u8 *mac_addr);
 void brcmf_remove_interface(struct brcmf_if *ifp, bool locked);
