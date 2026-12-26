@@ -6546,6 +6546,23 @@ static void quirk_intel_xmm_l1_2_ltr(struct pci_dev *pdev)
 }
 DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_INTEL, 0x7480, quirk_intel_xmm_l1_2_ltr);
 DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_INTEL, 0x7560, quirk_intel_xmm_l1_2_ltr);
+
+/*
+ * The Qualcomm modem of the iPhone 7 (Apple "Mav16") resets itself now and
+ * then when its link uses the L1 PM Substates, typically in the first seconds
+ * after traffic moves to it.  L1.1 alone is enough.  With only L1 enabled and
+ * the reference clock kept running it stays up.
+ */
+static void quirk_mav16_l1ss(struct pci_dev *pdev)
+{
+	if (!pci_disable_link_state(pdev, PCIE_LINK_STATE_L1_1 |
+					  PCIE_LINK_STATE_L1_2 |
+					  PCIE_LINK_STATE_L1_1_PCIPM |
+					  PCIE_LINK_STATE_L1_2_PCIPM |
+					  PCIE_LINK_STATE_CLKPM))
+		pci_info(pdev, "ASPM: disabling L1 PM Substates and Clock PM\n");
+}
+DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_QCOM, 0x0301, quirk_mav16_l1ss);
 #endif
 
 #ifdef CONFIG_PCIE_DPC
