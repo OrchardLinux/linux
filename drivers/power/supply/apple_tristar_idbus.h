@@ -16,8 +16,12 @@ struct i2c_client;
 #define TRISTAR_IDBUS_INFO_MAX		32
 /* Longest command: a SystemInfo packet */
 #define TRISTAR_IDBUS_MAX_TX		(TRISTAR_IDBUS_INFO_MAX + 4)
-/* Longest response, opcode to CRC */
-#define TRISTAR_IDBUS_MAX_FRAME		33
+/*
+ * Longest response, opcode to CRC: the receive window from 0x20 up to the
+ * transmit window's end at 0x60. The Apple Pencil's bulk-data reads use it
+ * whole, as iOS does.
+ */
+#define TRISTAR_IDBUS_MAX_FRAME		64
 
 /**
  * struct tristar_idbus - ID-bus master state

@@ -119,6 +119,7 @@ enum tristar_auto_phase {
 	TRISTAR_AUTO_SESSION,	/* host is on; USB 3 adapter's ID-bus session */
 	TRISTAR_AUTO_HOST,	/* host role, owned by this policy */
 	TRISTAR_AUTO_INHIBIT,	/* role taken over or entry failed; wait for unplug */
+	TRISTAR_AUTO_PENCIL,	/* device role; the Apple Pencil's ID-bus session */
 };
 
 enum tristar_auto_action {
@@ -129,6 +130,7 @@ enum tristar_auto_action {
 	TRISTAR_AUTO_TO_DEVICE,
 	TRISTAR_AUTO_SESSION_RUN,	/* the USB 3 adapter's session, until it asks for a host */
 	TRISTAR_AUTO_SERVICE,		/* answer the USB 3 adapter's iAP2 link */
+	TRISTAR_AUTO_PENCIL_RUN,	/* start, then answer the Apple Pencil's iAP2 link */
 };
 
 struct tristar_auto_cfg {
@@ -171,6 +173,7 @@ struct tristar_auto {
 	bool id_valid;
 	bool adapter;			/* id selects host mode */
 	bool usb3;			/* ... the USB 3 adapter's */
+	bool pencil;			/* id is the Apple Pencil's */
 	unsigned int ph_tries;
 	unsigned long ph_deadline;
 	bool ph_ok;
@@ -210,12 +213,13 @@ struct tristar_auto_in {
  * @model_len: its length
  * @iap2_dev: the auxiliary device for the session module, once added
  * @iap2_ops: the session module's operations, while it is bound
- * @iap2: the USB 3 adapter's ID-bus session, or NULL
+ * @iap2: the USB 3 adapter's or the Apple Pencil's ID-bus session, or NULL
  * @iap2_wait: the session waits for its module until this (jiffies)
  * @iap2_waiting: @iap2_wait is set for this attachment
  * @session_started: @iap2 was started for this attachment
  * @service_err: the last iAP2 service error, reported once
  * @power_on_after: no host entry for the USB 3 adapter before this (jiffies)
+ * @pencil_power: the Apple Pencil's session switched the accessory power on
  */
 struct tristar_accessory {
 	struct device *dev;
@@ -248,6 +252,7 @@ struct tristar_accessory {
 	bool session_started;
 	int service_err;
 	unsigned long power_on_after;
+	bool pencil_power;
 };
 
 /* The auxiliary device that loads the session module */
@@ -269,6 +274,12 @@ static bool tristar_auto_due(unsigned long now, unsigned long when)
 static bool tristar_auto_is_usb3_adapter(const u8 *id)
 {
 	return id[0] == 0x18 && id[1] == 0xfe;
+}
+
+/* The Apple Pencil (1st generation), digital ID 00 f2 ..: its session runs in the device role. */
+static bool tristar_auto_is_pencil(const u8 *id)
+{
+	return id[0] == 0x00 && id[1] == 0xf2;
 }
 
 /* The camera adapter, digital ID 11 f0 ..: USB=2 UART=1 PWR=0xf; or the above. */
@@ -328,6 +339,7 @@ static const char *tristar_auto_phase_name(enum tristar_auto_phase phase)
 		[TRISTAR_AUTO_SESSION] = "usb3-session",
 		[TRISTAR_AUTO_HOST] = "host",
 		[TRISTAR_AUTO_INHIBIT] = "inhibit",
+		[TRISTAR_AUTO_PENCIL] = "pencil",
 	};
 
 	return (unsigned int)phase < ARRAY_SIZE(names) ? names[phase] : "?";
@@ -338,6 +350,7 @@ static void tristar_auto_forget(struct tristar_auto *ta)
 	ta->id_valid = false;
 	ta->adapter = false;
 	ta->usb3 = false;
+	ta->pencil = false;
 	ta->ph_ok = false;
 	ta->ph_tries = 0;
 }
@@ -460,6 +473,17 @@ tristar_auto_step(struct tristar_auto *ta, const struct tristar_auto_cfg *cfg,
 			return TRISTAR_AUTO_PROBE;
 		}
 		return TRISTAR_AUTO_NONE;
+	case TRISTAR_AUTO_PENCIL:
+		/* No GetID in the middle of the Pencil's iAP2 link; a replug identifies it anew. */
+		if (!attached || in->host)
+			return TRISTAR_AUTO_NONE;
+		if (edge) {
+			ta->phase = TRISTAR_AUTO_DEVICE;
+			ta->next_probe = in->now + cfg->settle_ms;
+			ta->id_pending = true;
+			return TRISTAR_AUTO_NONE;
+		}
+		return TRISTAR_AUTO_PENCIL_RUN;
 	case TRISTAR_AUTO_INHIBIT:
 		break;
 	}
@@ -495,7 +519,8 @@ tristar_auto_probed(struct tristar_auto *ta, const struct tristar_auto_cfg *cfg,
 	ta->adapter = adapter;
 	ta->usb3 = adapter && tristar_auto_is_usb3_adapter(id);
 	if (!adapter) {
-		ta->phase = TRISTAR_AUTO_OTHER;
+		ta->pencil = tristar_auto_is_pencil(id);
+		ta->phase = ta->pencil ? TRISTAR_AUTO_PENCIL : TRISTAR_AUTO_OTHER;
 		return TRISTAR_AUTO_NONE;
 	}
 	ta->phase = TRISTAR_AUTO_ENTER;
@@ -808,7 +833,7 @@ static int tristar_accessory_iap2_ready(struct tristar_accessory *acc)
 	if (acc->iap2_ops)
 		return 0;
 	if (!IS_ENABLED(CONFIG_APPLE_TRISTAR_IAP2) || !acc->iap2_dev) {
-		dev_warn(acc->dev, "USB 3 camera adapter: no session module\n");
+		dev_warn(acc->dev, "accessory: no session module\n");
 		return -EOPNOTSUPP;
 	}
 	if (!acc->iap2_waiting) {
@@ -817,7 +842,7 @@ static int tristar_accessory_iap2_ready(struct tristar_accessory *acc)
 	}
 	if (time_before(jiffies, acc->iap2_wait))
 		return -EAGAIN;
-	dev_warn(acc->dev, "USB 3 camera adapter: apple_tristar_iap2 did not bind\n");
+	dev_warn(acc->dev, "accessory: apple_tristar_iap2 did not bind\n");
 	return -ENODEV;
 }
 
@@ -844,7 +869,7 @@ static enum tristar_auto_action tristar_accessory_session(struct tristar_accesso
 	}
 	if (!ret && !acc->session_started) {
 		acc->session_started = true;
-		acc->iap2 = acc->iap2_ops->create(acc->dev, &acc->ib);
+		acc->iap2 = acc->iap2_ops->create(&acc->iap2_dev->adev, acc->dev, &acc->ib);
 		ret = acc->iap2 ? acc->iap2_ops->start(acc->iap2, acc->model, acc->model_len,
 					(const u8 *)TRISTAR_ACCESSORY_OSVERSION,
 					strlen(TRISTAR_ACCESSORY_OSVERSION)) : -ENOMEM;
@@ -874,6 +899,59 @@ static enum tristar_auto_action tristar_accessory_session(struct tristar_accesso
 	tristar_accessory_phase(acc, old);
 	mutex_unlock(acc->lock);
 	return action;
+}
+
+/*
+ * The Apple Pencil's session, in the device role: accessory power, bulk data,
+ * then its iAP2 link, answered on every poll while it stays attached. A start
+ * that fails is not tried again until the Pencil is attached anew.
+ */
+static enum tristar_auto_action tristar_accessory_pencil(struct tristar_accessory *acc)
+{
+	bool power, host;
+	int ret;
+
+	tristar_accessory_add_iap2_dev(acc);
+	mutex_lock(acc->lock);
+	if (acc->session_started) {
+		ret = acc->iap2 ? acc->iap2_ops->poll(acc->iap2, TRISTAR_ACCESSORY_SERVICE_MS, 0,
+						      &host) : 0;
+		if (ret && ret != acc->service_err)
+			dev_dbg(acc->dev, "Apple Pencil: iAP2: %d\n", ret);
+		acc->service_err = ret;
+		mutex_unlock(acc->lock);
+		return TRISTAR_AUTO_NONE;
+	}
+	ret = tristar_accessory_iap2_ready(acc);
+	if (ret == -EAGAIN) {
+		mutex_unlock(acc->lock);
+		return TRISTAR_AUTO_NONE;
+	}
+	if (ret) {
+		acc->session_started = true;
+		mutex_unlock(acc->lock);
+		return TRISTAR_AUTO_NONE;
+	}
+	power = !acc->pencil_power;
+	mutex_unlock(acc->lock);
+
+	/* Power first, as iOS does; role-switch calls never with the lock held. */
+	ret = power ? apple_s8000_usb_role_accessory_power(acc->role_sw, true) : 0;
+
+	mutex_lock(acc->lock);
+	if (!ret && power)
+		acc->pencil_power = true;
+	acc->session_started = true;
+	if (!ret) {
+		acc->iap2 = acc->iap2_ops->create(&acc->iap2_dev->adev, acc->dev, &acc->ib);
+		ret = acc->iap2 ? acc->iap2_ops->start_pencil(acc->iap2) : -ENOMEM;
+	}
+	if (ret) {
+		dev_warn(acc->dev, "Apple Pencil: session failed: %d\n", ret);
+		tristar_accessory_end_session(acc);
+	}
+	mutex_unlock(acc->lock);
+	return TRISTAR_AUTO_NONE;
 }
 
 static enum tristar_auto_action
@@ -952,6 +1030,8 @@ tristar_accessory_act(struct tristar_accessory *acc, enum tristar_auto_action ac
 		acc->service_err = ret;
 		mutex_unlock(acc->lock);
 		break;
+	case TRISTAR_AUTO_PENCIL_RUN:
+		return tristar_accessory_pencil(acc);
 	case TRISTAR_AUTO_NONE:
 		break;
 	}
@@ -965,7 +1045,7 @@ static void tristar_accessory_step(struct tristar_accessory *acc)
 	enum tristar_auto_action action;
 	enum tristar_auto_phase old;
 	unsigned int i;
-	bool detach;
+	bool detach, power_off;
 	int ret;
 
 	/* The charger does not wait for the role switch; the policy does. */
@@ -1013,6 +1093,15 @@ static void tristar_accessory_step(struct tristar_accessory *acc)
 	/* A probe can lead to host entry; nothing chains further. */
 	for (i = 0; i < 4 && action != TRISTAR_AUTO_NONE; i++)
 		action = tristar_accessory_act(acc, action);
+
+	/* The Pencil was unplugged or replaced: its accessory power goes off. */
+	mutex_lock(acc->lock);
+	power_off = acc->pencil_power && ta->phase != TRISTAR_AUTO_PENCIL;
+	if (power_off)
+		acc->pencil_power = false;
+	mutex_unlock(acc->lock);
+	if (power_off)
+		apple_s8000_usb_role_accessory_power(acc->role_sw, false);
 }
 
 static void tristar_accessory_work(struct work_struct *work)
