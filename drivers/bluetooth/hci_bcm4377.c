@@ -11,6 +11,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dmi.h>
 #include <linux/firmware.h>
+#include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/msi.h>
 #include <linux/of.h>
@@ -1252,6 +1253,23 @@ static int bcm4377_send_ptb(struct bcm4377_data *bcm4377,
 {
 	struct sk_buff *skb;
 
+	/*
+	 * An HCI command parameter block is length-encoded in a single u8
+	 * (struct hci_command_hdr::plen, max 255 bytes) and hci_h2d_ring only
+	 * accommodates up to 264 bytes. Multi-antenna BCM4377B2 boards such as
+	 * J320 (3-antenna PinocchioA, 378-byte PTB) cannot fit in a single
+	 * 0xfd98 command; passing fw->size > U8_MAX silently truncates plen
+	 * and fails bcm4377_enqueue() with -EINVAL. Since 0xfd98 is best-effort
+	 * and already ignored on failure on recent BCM4377 firmware, skip it
+	 * cleanly when the PTB exceeds the HCI command limit.
+	 */
+	if (fw->size > U8_MAX) {
+		dev_dbg(&bcm4377->pdev->dev,
+			"PTB size %zu exceeds single HCI command limit (%u), skipping 0xfd98\n",
+			fw->size, U8_MAX);
+		return 0;
+	}
+
 	skb = __hci_cmd_sync(bcm4377->hdev, 0xfd98, fw->size, fw->data,
 			     HCI_INIT_TIMEOUT);
 	/*
@@ -2340,20 +2358,48 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (bcm4377->hw->disable_aspm)
 		bcm4377_disable_aspm(bcm4377);
 
-	ret = pci_reset_function_locked(pdev);
-	if (ret)
-		dev_warn(
-			&pdev->dev,
-			"function level reset failed with %d; trying to continue anyway\n",
-			ret);
+	{
+		struct pci_dev *sibling = NULL;
+		bool sibling_locked = false;
 
-	/*
-	 * If this number is too low and we try to access any BAR too
-	 * early the device will crash. Experiments have shown that
-	 * approximately 50 msec is the minimum amount we have to wait.
-	 * Let's double that to be safe.
-	 */
-	msleep(100);
+		if (PCI_FUNC(pdev->devfn) != 0) {
+			sibling = pci_get_slot(pdev->bus,
+					       PCI_DEVFN(PCI_SLOT(pdev->devfn), 0));
+			if (sibling) {
+				int tries;
+
+				for (tries = 0; tries < 500; tries++) {
+					if (device_trylock(&sibling->dev)) {
+						sibling_locked = true;
+						break;
+					}
+					msleep(10);
+				}
+				if (!sibling_locked)
+					dev_warn(&pdev->dev,
+						 "timed out waiting for sibling function 0 lock before FLR\n");
+			}
+		}
+
+		ret = pci_reset_function_locked(pdev);
+		if (ret)
+			dev_warn(
+				&pdev->dev,
+				"function level reset failed with %d; trying to continue anyway\n",
+				ret);
+
+		/*
+		 * If this number is too low and we try to access any BAR too
+		 * early the device will crash. Experiments have shown that
+		 * approximately 50 msec is the minimum amount we have to wait.
+		 * Let's double that to be safe.
+		 */
+		msleep(100);
+
+		if (sibling_locked)
+			device_unlock(&sibling->dev);
+		pci_dev_put(sibling);
+	}
 
 	ret = pcim_enable_device(pdev);
 	if (ret)
