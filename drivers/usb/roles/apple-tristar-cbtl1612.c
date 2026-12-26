@@ -159,6 +159,22 @@ static bool camera_powered(const struct apple_camera *cam)
 	return cam->pins->status & TRI_STATUS_VBUS;
 }
 
+/* The SMC reports the external input some time after the plug. */
+static bool camera_input_online(void)
+{
+	union power_supply_propval val;
+	struct power_supply *psy;
+	bool ok;
+
+	psy = power_supply_get_by_name("macsmc-ac");
+	if (!psy)
+		return false;
+	ok = !power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val) &&
+	     val.intval == 1;
+	power_supply_put(psy);
+	return ok;
+}
+
 /* Wants a cool, healthy battery, and external input if the adapter has VBUS. */
 static bool camera_supply_ok(const struct apple_camera *cam)
 {
@@ -166,16 +182,8 @@ static bool camera_supply_ok(const struct apple_camera *cam)
 	struct power_supply *psy;
 	bool ok;
 
-	if (camera_powered(cam)) {
-		psy = power_supply_get_by_name("macsmc-ac");
-		if (!psy)
-			return false;
-		ok = !power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val) &&
-		     val.intval == 1;
-		power_supply_put(psy);
-		if (!ok)
-			return false;
-	}
+	if (camera_powered(cam) && !camera_input_online())
+		return false;
 
 	psy = power_supply_get_by_name("macsmc-battery");
 	if (!psy)
@@ -258,8 +266,8 @@ static int camera_state(struct apple_camera *cam, bool on)
 	ret = apple_cbtl1612_command(cam->tri, &cmd, 1, state, sizeof(state));
 	if (ret)
 		return ret;
-	/* Without VBUS a camera adapter ACKs the request but its state stays 80. */
-	if (on && !cam->type->ldo_only && !camera_powered(cam) && state[1] == 0x80)
+	/* Some camera adapters ACK the request but their state stays 80. */
+	if (on && !cam->type->ldo_only && state[1] == 0x80)
 		expected[1] = 0x80;
 	return memcmp(state, expected, sizeof(expected)) ? -EPROTO : 0;
 }
@@ -293,7 +301,8 @@ int apple_camera_status(struct apple_camera *cam)
 }
 
 /*
- * Is a known accessory plugged in? 0 if so, -ENODEV for anything else. With
+ * Is a known accessory plugged in? 0 if so, -ENODEV for anything else, and
+ * -EAGAIN while the external input of a powered one is not online yet. With
  * VBUS (a charger, a computer) only the ID the CBTL1612 has cached is read,
  * so an ordinary cable never sees an extra request. The LDO-only lead is
  * refused with VBUS.
@@ -312,7 +321,7 @@ int apple_camera_detect(struct apple_camera *cam, int status)
 		if (val != camera_types[0].id[i])
 			return -ENODEV;
 	}
-	return 0;
+	return camera_input_online() ? 0 : -EAGAIN;
 }
 
 const char *apple_camera_name(struct apple_camera *cam)
