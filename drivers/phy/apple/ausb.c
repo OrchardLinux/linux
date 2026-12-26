@@ -259,6 +259,9 @@ static int ausb_phy_usb2_power_on(struct phy *phy)
 	udelay(1500);
 	if (aphy->hw && aphy->hw->errata)
 		aphy->hw->errata(aphy->base);
+	if (aphy->hw && aphy->hw->sig_host && !aphy->host)
+		clear32(aphy->base + AUSB_SIG,
+			AUSB_SIG_HOST | AUSB_SIG_HOST_OVERRIDES);
 	set32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
 	aphy->powered = true;
 
