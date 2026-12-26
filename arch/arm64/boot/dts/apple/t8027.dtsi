@@ -543,6 +543,20 @@
 			reg = <0x2 0x3b000000 0x0 0x8c000>;
 		};
 
+		/*
+		 * Auto-clock-gating (ACG) controls from ApplePMGR::enableACG(true):
+		 * MISC_ACG (0x23b0dc000), MINI_ACG_CLK_CFG (0x23d2dc000), and
+		 * MINI_MISC_CFG + 4 (0x23d240304 inside pmgr_mini syscon).
+		 */
+		pmgr_misc: power-management@23b0dc000 {
+			compatible = "apple,t8027-pmgr-misc";
+			reg = <0x2 0x3b0dc000 0x0 0x4>,
+			      <0x2 0x3d2dc000 0x0 0x4>;
+			reg-names = "misc-acg", "mini-acg";
+			apple,pmgr-mini = <&pmgr_mini>;
+			status = "disabled";
+		};
+
 		nco: clock-controller@23b044000 {
 			compatible = "apple,t8027-nco", "apple,t8020-nco",
 				     "apple,t8010-nco";
