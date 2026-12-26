@@ -15,6 +15,7 @@
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 /* The firmware's view of the chunk, through the mem-desc table. */
 #define AGX_CHUNK_VA		0xffffffffc0000000ULL
@@ -107,6 +108,11 @@ struct agx_device {
 	/* a compute command that waits for the one in the firmware, and its record */
 	u32 cp_pend, cp_pend_fl;
 	struct mutex q_lock;	/* the queues' rings and run messages */
+	/* 20G81 host-driven idle power-off, protected by q_lock */
+	u32 devctrl_w;
+	bool idle_on;
+	bool idle_susp;
+	struct delayed_work idle_off_dwork;
 
 	/*
 	 * Jobs in the firmware: the render, or up to AGX_CP_FLIGHTS compute
@@ -173,6 +179,10 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 void agx_fw_timeout(struct agx_device *agx);
 unsigned int agx_fw_credits(struct agx_device *agx, bool render);
 void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx);
+void agx_fw_set_instance(struct agx_device *agx);
+struct agx_device *agx_fw_get_device(struct device *dev);
+void agx_fw_suspend(struct agx_device *agx);
+void agx_fw_resume(struct agx_device *agx);
 extern const struct apple_rtkit_ops agx_rtk_ops;
 
 /* agx_vm.c */

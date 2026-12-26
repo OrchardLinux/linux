@@ -34,6 +34,55 @@ static unsigned int max_pstate = 4;
 module_param(max_pstate, uint, 0444);
 MODULE_PARM_DESC(max_pstate, "highest GPU pstate, 1 (316 MHz) to 6 (1098 MHz)");
 
+/*
+ * The firmware powers the GPU down by itself after this many of its 16 ms
+ * background ticks without work. RegionC +0x34 is the switch and +0xb38c the
+ * delay, latched by the firmware at boot (and after a reset); +0x38 stays 0.
+ *
+ * The host drives the switch with device control 0x10: on (the firmware may
+ * power down) once nothing has been in flight for idle_hold_ms, off before
+ * anything is submitted again. Off also powers the GPU up synchronously; the
+ * message counts as taken only after that, and only then the job is kicked.
+ *
+ * 6 (about 100 ms) is the default; 0 keeps the GPU on from the next job. The
+ * delay is latched at boot, so a runtime write only switches the mechanism
+ * on or off.
+ */
+static DEFINE_SPINLOCK(pstate_lock);
+static struct agx_device *pstate_agx;	/* set once probe succeeded */
+static unsigned int idle_off = 6;
+static unsigned int idle_hold_ms = 100;
+module_param(idle_hold_ms, uint, 0644);
+MODULE_PARM_DESC(idle_hold_ms, "Idle time before the firmware may power the GPU down");
+static unsigned int idle_cycles, idle_slow;
+module_param(idle_cycles, uint, 0444);
+MODULE_PARM_DESC(idle_cycles, "statistics: GPU power-ups after an idle power-down");
+module_param(idle_slow, uint, 0444);
+MODULE_PARM_DESC(idle_slow, "statistics: power-ups that took more than 400 polls (20-40 ms)");
+
+static int idle_off_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_uint(val, kp);
+	unsigned long flags;
+
+	/* switched on at runtime: start the idle work (not at boot, before the device) */
+	if (!ret && READ_ONCE(idle_off)) {
+		spin_lock_irqsave(&pstate_lock, flags);
+		if (pstate_agx && READ_ONCE(pstate_agx->ready))
+			mod_delayed_work(system_dfl_wq, &pstate_agx->idle_off_dwork,
+					 msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
+		spin_unlock_irqrestore(&pstate_lock, flags);
+	}
+	return ret;
+}
+
+static const struct kernel_param_ops idle_off_ops = {
+	.set = idle_off_set,
+	.get = param_get_uint,
+};
+module_param_cb(idle_off, &idle_off_ops, &idle_off, 0644);
+MODULE_PARM_DESC(idle_off, "firmware ticks of 16 ms before an idle GPU powers down (6: about 100 ms), 0 never; at runtime only on/off");
+
 #define EP_MSGS			0x20
 #define EP_INTS			0x21
 #define MSG_INIT		(0x81ULL << 48)
@@ -111,6 +160,14 @@ static u32 fw_off(u64 va)
 	return va - AGX_CHUNK_VA;
 }
 
+/* Idle power-off, see idle_off above */
+static void agx_write_idle_off(struct agx_device *agx)
+{
+	/* latched once, at boot: the delay, and the switch off */
+	put32(agx, agx->C + 0xb38c, READ_ONCE(idle_off) ?: 6);
+	put32(agx, agx->C + 0x34, 0);
+}
+
 /*
  * Init block per FUN_00025954. Region layout follows m1n1's G13 InitData
  * where the G11 firmware matches it.
@@ -134,9 +191,13 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 		0x800, 0x820, 0x840, 0x880, 0x8a0, 0x8c0, 0x8e0, 0x900,
 	};
 	const struct agx_soc_data *soc = agx->soc;
-	/* hwdata A power limits, then RegionC ones (offsets above 0x2000) */
+	/*
+	 * hwdata A power limits, then RegionC ones (offsets above 0x2000).
+	 * +0x6d8 overrides +0x6d4 so after an idle power-off the firmware does
+	 * not recompute +0x6d4 to 0 from its zeroed power budget controller.
+	 */
 	static const u16 limits[] = {
-		0x6d4, 0x72c, 0x770, 0x938, 0x897c, 0x8980, 0x898c,
+		0x6d4, 0x6d8, 0x72c, 0x770, 0x938, 0x897c, 0x8980, 0x898c,
 	};
 	/*
 	 * Utilization controller (FUN_000123d8), offset and value. The ADT's
@@ -288,6 +349,11 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	 * agx_drain().
 	 */
 	put32(agx, C, 0x1);
+	/*
+	 * Preemption off for TA jobs, for every reason (bits: 0 TA, 1 3D, 2 CP):
+	 * a preempted TA job is restored with its pointers at 0 and faults.
+	 */
+	put32(agx, C + 0x1c, 1);
 	/* The first power-up installs the job handlers only when set. */
 	put32(agx, C + 0xb1cc, 1);
 	/*
@@ -295,6 +361,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	 * has a new message, unless this is set (FUN_000075fc, FUN_0000e048).
 	 */
 	put32(agx, C + 0x8970, 1);
+	agx_write_idle_off(agx);
 
 	/* Mem-desc table: va, pa >> 12, 0, 16K pages, flags */
 	put_unaligned_le64(AGX_CHUNK_VA, table);
@@ -398,14 +465,104 @@ static void agx_push(struct agx_device *agx, struct agx_fwq *q, u32 cmd)
 }
 
 /*
+ * Device control with one argument, q_lock held. Returns once the firmware
+ * has taken it (its read index moves only after the handler is through).
+ */
+static int agx_devctrl(struct agx_device *agx, u32 type, u32 arg)
+{
+	u32 st = agx->chan_state[CH_DEVCTRL], w = agx->devctrl_w, i;
+	u32 msg = agx->chan_ring[CH_DEVCTRL] + w * 0x30;
+
+	memset(agx->buf + msg, 0, 0x30);
+	put32(agx, msg, type);
+	put32(agx, msg + 4, arg);
+	w = (w + 1) % RING_SIZE;
+	agx->devctrl_w = w;
+	/* The firmware must not see the new count before the message. */
+	wmb();
+	put32(agx, st + 0x20, w);
+	agx_doorbell(agx, 0x11);
+	for (i = 0; i < 4000; i++) {
+		if (READ_ONCE(*(u32 *)(agx->buf + st)) == w)
+			return i;
+		usleep_range(50, 100);
+	}
+	return -ETIMEDOUT;
+}
+
+/* Before anything is kicked, q_lock held: GPU up and the firmware's idle power-off blocked. */
+static void agx_power_hold(struct agx_device *agx)
+{
+	if (agx->idle_on) {
+		int ret = agx_devctrl(agx, 0x10, 0);
+
+		if (ret < 0) {
+			dev_warn_ratelimited(agx->dev,
+					     "GPU power-up message not taken (%d)\n",
+					     ret);
+		} else {
+			agx->idle_on = false;
+			idle_cycles++;
+			if (ret > 400)
+				idle_slow++;
+		}
+	}
+	if (READ_ONCE(idle_off) && !agx->idle_susp)
+		mod_delayed_work(system_dfl_wq, &agx->idle_off_dwork,
+				 msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
+}
+
+/* q_lock held: let the firmware power the GPU down; -EBUSY while something is in flight */
+static int agx_idle_off(struct agx_device *agx)
+{
+	u32 i;
+
+	for (i = 0; i < AGX_FLIGHTS; i++)
+		if (READ_ONCE(agx->fl[i].fence))
+			return -EBUSY;
+	if (get32(agx, agx->fwst + 0x20) || get32(agx, agx->fault_info))
+		return -EBUSY;
+	if (!agx->idle_on) {
+		int ret = agx_devctrl(agx, 0x10, 1);
+
+		if (ret < 0) {
+			dev_warn_ratelimited(agx->dev,
+					     "GPU idle message not taken (%d)\n",
+					     ret);
+			return ret;
+		}
+		agx->idle_on = true;
+	}
+	return 0;
+}
+
+static void agx_idle_off_work(struct work_struct *work)
+{
+	struct agx_device *agx = container_of(to_delayed_work(work),
+					      struct agx_device, idle_off_dwork);
+
+	if (!READ_ONCE(idle_off) || !READ_ONCE(agx->ready) || agx->wedged)
+		return;
+	mutex_lock(&agx->q_lock);
+	if (READ_ONCE(agx->ready) && !agx->idle_susp &&
+	    agx_idle_off(agx) == -EBUSY)
+		mod_delayed_work(system_dfl_wq, &agx->idle_off_dwork,
+				 msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
+	mutex_unlock(&agx->q_lock);
+}
+
+/*
  * The run message is {type, info, head, event, flush} on the queue's
  * channel: FUN_000075fc stores head at info+0x28 and FUN_0001fb60 runs the
  * ring up to it. Both rings hold RING_SIZE entries.
  */
 static void agx_kick(struct agx_device *agx, struct agx_fwq *q, u32 ch, u32 ev)
 {
-	u32 st = agx->chan_state[ch], w = get32(agx, st + 0x20);
-	u32 msg = agx->chan_ring[ch] + w * 0x30;
+	u32 st = agx->chan_state[ch], w, msg;
+
+	agx_power_hold(agx);
+	w = get32(agx, st + 0x20);
+	msg = agx->chan_ring[ch] + w * 0x30;
 
 	memset(agx->buf + msg, 0, 0x30);
 	put32(agx, msg, ch);
@@ -795,7 +952,7 @@ static void agx_grow_ack(struct agx_device *agx, u32 e, bool grown)
 	u32 st = agx->chan_state[CH_DEVCTRL], w, msg;
 
 	mutex_lock(&agx->q_lock);
-	w = get32(agx, st + 0x20);
+	w = agx->devctrl_w;
 	msg = agx->chan_ring[CH_DEVCTRL] + w * 0x30;
 	memset(agx->buf + msg, 0, 0x30);
 	put32(agx, msg, 0xe);
@@ -805,7 +962,8 @@ static void agx_grow_ack(struct agx_device *agx, u32 e, bool grown)
 	put32(agx, msg + 0x10, get32(agx, e + 0xc));
 	put32(agx, msg + 0x14, get32(agx, e + 0x10));
 	put64(agx, msg + 0x18, get_unaligned_le64(agx->buf + e + 0x14));
-	put32(agx, st + 0x20, (w + 1) % RING_SIZE);
+	agx->devctrl_w = (w + 1) % RING_SIZE;
+	put32(agx, st + 0x20, agx->devctrl_w);
 	agx_doorbell(agx, 0x11);
 	mutex_unlock(&agx->q_lock);
 }
@@ -816,13 +974,14 @@ int agx_fw_control(struct agx_device *agx, u32 type)
 	u32 st = agx->chan_state[CH_DEVCTRL], w, next, msg, v;
 
 	mutex_lock(&agx->q_lock);
-	w = get32(agx, st + 0x20);
+	w = agx->devctrl_w;
 	next = (w + 1) % RING_SIZE;
 	msg = agx->chan_ring[CH_DEVCTRL] + w * 0x30;
 	memset(agx->buf + msg, 0, 0x30);
 	put32(agx, msg, type);
 	/* The firmware must not see the new count before the message. */
 	wmb();
+	agx->devctrl_w = next;
 	put32(agx, st + 0x20, next);
 	agx_doorbell(agx, 0x11);
 	mutex_unlock(&agx->q_lock);
@@ -1719,6 +1878,18 @@ const struct apple_rtkit_ops agx_rtk_ops = {
 	.shmem_destroy = agx_shmem_destroy,
 };
 
+static void agx_fw_fini(void *data)
+{
+	struct agx_device *agx = data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pstate_lock, flags);
+	if (pstate_agx == agx)
+		pstate_agx = NULL;
+	spin_unlock_irqrestore(&pstate_lock, flags);
+	cancel_delayed_work_sync(&agx->idle_off_dwork);
+}
+
 /*
  * Boot the firmware, hand it the init block and bring the GPU up. The
  * firmware cannot be restarted, so this runs once per boot.
@@ -1731,6 +1902,7 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	u32 v;
 	int i, ret;
 
+	INIT_DELAYED_WORK(&agx->idle_off_dwork, agx_idle_off_work);
 	spin_lock_init(&agx->fence_lock);
 	agx->fence_ctx = dma_fence_context_alloc(1);
 	agx->rtk = devm_apple_rtkit_init(dev, agx, NULL, 0, &agx_rtk_ops);
@@ -1807,7 +1979,8 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	 */
 	put32(agx, agx->chan_ring[CH_DEVCTRL], 0x1b);
 	put64(agx, agx->chan_ring[CH_DEVCTRL] + 4, 0x1122334455667788);
-	put32(agx, agx->chan_state[CH_DEVCTRL] + 0x20, 1);
+	agx->devctrl_w = 1;
+	put32(agx, agx->chan_state[CH_DEVCTRL] + 0x20, agx->devctrl_w);
 	agx_doorbell(agx, 0x11);
 	ret = readx_poll_timeout(READ_ONCE, *(u32 *)(buf + agx->chan_state[CH_DEVCTRL]), v,
 				 v == 1, 10000, 3000000);
@@ -1825,6 +1998,13 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 		agx->slot[i].scratch = agx_alloc(agx, 0x100, 0x100);
 	}
 	ret = agx_render_init(agx);
+	if (ret)
+		return ret;
+	/*
+	 * Register teardown last so LIFO devm unwind clears pstate_agx and
+	 * cancels idle_off_dwork before freeing agx->buf and agx->rtk.
+	 */
+	ret = devm_add_action_or_reset(dev, agx_fw_fini, agx);
 	if (ret)
 		return ret;
 	dev_info(dev, "firmware up, chunk at %pad\n", &agx->pa);
@@ -1856,4 +2036,71 @@ void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx)
 	wmb();
 	WRITE_ONCE(*(u32 *)(agx->buf + agx->gen + ctx * 4),
 		   READ_ONCE(*(u32 *)(agx->buf + agx->gen_fw + ctx * 4)) + BIT(22));
+}
+
+/* The 20G81 device the module parameter callbacks act on, or NULL */
+void agx_fw_set_instance(struct agx_device *agx)
+{
+	unsigned long flags;
+
+	if (agx && agx->ipad_memory)
+		return;
+	spin_lock_irqsave(&pstate_lock, flags);
+	pstate_agx = agx;
+	spin_unlock_irqrestore(&pstate_lock, flags);
+}
+
+struct agx_device *agx_fw_get_device(struct device *dev)
+{
+	struct agx_device *agx;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pstate_lock, flags);
+	agx = (pstate_agx && pstate_agx->dev == dev) ? pstate_agx : NULL;
+	spin_unlock_irqrestore(&pstate_lock, flags);
+	return agx;
+}
+
+/*
+ * System sleep, with the scheduler stopped: no idle message while the system
+ * sleeps. The firmware may power the GPU down once the jobs still in flight
+ * are done; waits up to 100 ms for that, else the GPU stays on.
+ */
+void agx_fw_suspend(struct agx_device *agx)
+{
+	bool want;
+	int i, ret = -EBUSY;
+
+	if (agx->ipad_memory)
+		return;
+	want = READ_ONCE(idle_off);
+	cancel_delayed_work_sync(&agx->idle_off_dwork);
+	for (i = 0; ; i++) {
+		mutex_lock(&agx->q_lock);
+		agx->idle_susp = true;
+		if (want && !agx->wedged)
+			ret = agx_idle_off(agx);
+		mutex_unlock(&agx->q_lock);
+		if (!want || !ret || ret != -EBUSY || agx->wedged || i == 20)
+			break;
+		msleep(5);
+	}
+	if (want && !ret && !agx->wedged)
+		dev_dbg(agx->dev, "suspend: GPU may power down (%d waits)\n", i);
+	else if (want)
+		dev_info(agx->dev, "suspend: GPU busy, wedged, or idle request failed, it stays on in the sleep\n");
+	/* armed by a kick between the cancel and idle_susp */
+	cancel_delayed_work_sync(&agx->idle_off_dwork);
+}
+
+void agx_fw_resume(struct agx_device *agx)
+{
+	if (agx->ipad_memory)
+		return;
+	mutex_lock(&agx->q_lock);
+	agx->idle_susp = false;
+	mutex_unlock(&agx->q_lock);
+	if (READ_ONCE(idle_off))
+		mod_delayed_work(system_dfl_wq, &agx->idle_off_dwork,
+				 msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
 }

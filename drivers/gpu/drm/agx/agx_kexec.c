@@ -331,6 +331,11 @@ static int handover(struct agx_device *agx)
 	drm_dev_unplug(&agx->drm);
 	drm_sched_wqueue_stop(&agx->sched);
 	cancel_delayed_work_sync(&agx->sched.work_tdr);
+	agx_fw_set_instance(NULL);
+	mutex_lock(&agx->q_lock);
+	agx->idle_susp = true;
+	mutex_unlock(&agx->q_lock);
+	cancel_delayed_work_sync(&agx->idle_off_dwork);
 	for (i = 0; i < 100 && !agx->wedged && !agx_fw_idle(agx); i++)
 		msleep(20);
 	if (agx->wedged || !agx_fw_idle(agx))
