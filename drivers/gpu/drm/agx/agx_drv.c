@@ -84,9 +84,15 @@ static void agx_queue_free(struct agx_queue *q)
 static int agx_open(struct drm_device *drm, struct drm_file *file)
 {
 	struct agx_file *af = kzalloc(sizeof(*af), GFP_KERNEL);
+	int ret;
 
 	if (!af)
 		return -ENOMEM;
+	ret = agx_client_get(to_agx(drm));
+	if (ret) {
+		kfree(af);
+		return ret;
+	}
 	xa_init_flags(&af->vms, XA_FLAGS_ALLOC1);
 	xa_init_flags(&af->queues, XA_FLAGS_ALLOC1);
 	xa_init_flags(&af->objects, XA_FLAGS_ALLOC1);
@@ -112,6 +118,7 @@ static void agx_postclose(struct drm_device *drm, struct drm_file *file)
 	xa_destroy(&af->objects);
 	xa_destroy(&af->queues);
 	xa_destroy(&af->vms);
+	agx_client_put(to_agx(drm));
 	kfree(af);
 }
 
@@ -954,7 +961,7 @@ struct agx_segment_range {
  * recognised by its __TEXT segment, else the board's apple,firmware-build,
  * else 20g81, the build badapple runs on the XS Max.
  */
-static const char *agx_firmware_build(struct device *dev)
+static const char *agx_firmware_build(struct device *dev, bool *verified)
 {
 	const struct agx_segment_range *seg;
 	const char *build;
@@ -977,6 +984,7 @@ static const char *agx_firmware_build(struct device *dev)
 			const char *v = agx_known_firmware[j].rtkit;
 
 			if (agx_text_has(text, v)) {
+				*verified = !strcmp(agx_known_firmware[j].build, "20g81");
 				memunmap(text);
 				dev_info(dev, "GPU firmware %s (%s)\n",
 					 agx_known_firmware[j].build, v);
@@ -998,9 +1006,10 @@ static int agx_probe(struct platform_device *pdev)
 	struct resource *res;
 	void __iomem *asc;
 	const char *build;
+	bool verified = false;
 	int len, ret;
 
-	build = agx_firmware_build(dev);
+	build = agx_firmware_build(dev, &verified);
 	/*
 	 * The firmware build iBoot loaded decides the ABI: badapple's 16.6.1
 	 * (20G81) layout below, or dr1408's 17.1.1 (21B91) backend.
@@ -1023,6 +1032,13 @@ static int agx_probe(struct platform_device *pdev)
 
 	agx->segs = of_get_property(dev->of_node, "apple,segment-ranges", &len);
 	agx->nsegs = agx->segs ? len / 32 : 0;
+	if (agx_sleep_requested() && agx->soc == &agx_t8020_data) {
+		/* A forced or fallback ABI is insufficient for a cold restart. */
+		if (verified && agx->nsegs == 2 && len == 64)
+			agx->sleep_enabled = true;
+		else
+			dev_warn(dev, "s2idle experiment disabled: need detected 20G81 and two segments\n");
+	}
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sgx");
 	if (!res)
 		return dev_err_probe(dev, -EINVAL, "no sgx registers\n");
@@ -1052,9 +1068,10 @@ static int agx_probe(struct platform_device *pdev)
 
 	/*
 	 * platform_probe() already attached and powered on ps_gfx via genpd,
-	 * and ps_gfx stays powered on because 20G81 firmware cannot be
-	 * restarted. Leave runtime PM disabled so sysfs reports "unsupported"
-	 * rather than permanently "active" with no suspend path.
+	 * and ps_gfx stays powered on because 20G81 firmware loses its
+	 * contexts with it (agx.s2idle=1 cycles it, but only without any).
+	 * Leave runtime PM disabled so sysfs reports "unsupported" rather than
+	 * permanently "active" with no suspend path.
 	 */
 	ret = agx_fw_init(agx, asc);
 	if (ret)
@@ -1096,9 +1113,10 @@ static struct platform_driver agx_driver = {
 	.driver = {
 		.name = "agx",
 		.of_match_table = agx_of_match,
-		/* The firmware cannot be restarted. */
+		/* Unbind would free memory the running firmware uses. */
 		.suppress_bind_attrs = true,
 		.dev_groups = agx_kexec_groups,
+		.pm = pm_sleep_ptr(&agx_pm_ops),
 	},
 	.probe = agx_probe,
 	.shutdown = agx_shutdown,

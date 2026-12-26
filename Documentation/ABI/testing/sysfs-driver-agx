@@ -14,7 +14,9 @@ Description:
 			or firmware, or the memory could not be copied
 		ready	the GPU is in use and can be handed over
 		done	the GPU is off and ready for the next kernel
-		failed	a handover failed; do not kexec
+		failed	a handover, or a power cycle in system sleep with
+			agx.s2idle=1, failed; do not kexec
+		asleep	the GPU is off in system sleep (agx.s2idle=1)
 		======	======================================================
 
 		Writing 1 hands the GPU over. It cannot be used again before
@@ -22,9 +24,9 @@ Description:
 
 		===========	=================================================
 		-EBUSY		a program has the GPU open; nothing was changed
-		-EOPNOTSUPP	the state is "off"
-		-EIO		the handover failed, now or earlier; the GPU
-				needs a cold boot
+		-EOPNOTSUPP	the state is "off" or "asleep"
+		-EIO		the handover or a power cycle failed, now or
+				earlier; the GPU needs a cold boot
 		===========	=================================================
 
 		After "done", pass the checksums to the next kernel as

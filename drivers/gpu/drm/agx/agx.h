@@ -85,6 +85,7 @@ struct agx_device {
 	void *init, *table, *heap;
 	dma_addr_t init_pa, table_pa, chunk_pd, heap_pa;
 	bool sleep_enabled;
+	unsigned int clients;	/* DRM files, counted if sleep_enabled */
 	u32 off;
 	bool ready;
 	u32 B, C, stats_cp, gen, gen_fw;
@@ -165,6 +166,10 @@ int agx_kexec_prepare(struct agx_device *agx, void __iomem *asc);
 bool agx_kexec_armed(void);
 void agx_kexec_ready(struct agx_device *agx);
 void agx_kexec_shutdown(void);
+extern const struct dev_pm_ops agx_pm_ops;
+int agx_client_get(struct agx_device *agx);
+void agx_client_put(struct agx_device *agx);
+bool agx_sleep_requested(void);
 
 /* agx_fw.c */
 int agx_fw_init(struct agx_device *agx, void __iomem *asc);

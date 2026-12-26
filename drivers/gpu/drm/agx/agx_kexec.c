@@ -25,8 +25,13 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/regmap.h>
 #include <linux/sizes.h>
+#include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/sysfs.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/unaligned.h>
@@ -71,6 +76,20 @@ struct agx_kexec_segment {
 	__le32 flags;
 } __packed;
 
+/*
+ * Losing power destroys live GPU contexts, which is why ps_gfx is always-on.
+ * Only try this on explicit request, with no clients and a verified cold boot
+ * image.
+ */
+static bool agx_s2idle;
+module_param_named(s2idle, agx_s2idle, bool, 0400);
+MODULE_PARM_DESC(s2idle, "Experimental T8020 20G81 power cycle without DRM clients");
+
+bool agx_sleep_requested(void)
+{
+	return IS_ENABLED(CONFIG_SUSPEND) && agx_s2idle;
+}
+
 static bool agx_kexec;
 module_param_named(kexec, agx_kexec, bool, 0400);
 MODULE_PARM_DESC(kexec, "Experimental: leave the 20G81 GPU ready for the next kernel on a kexec");
@@ -87,9 +106,16 @@ static struct {
 	struct { u64 phys; u32 size, crc; void *copy; } seg[MAX_SEGS];
 } clean;
 
-static enum { HANDOVER_OFF, HANDOVER_READY, HANDOVER_DONE, HANDOVER_FAILED } state;
+static enum { HANDOVER_OFF, HANDOVER_READY, HANDOVER_DONE, HANDOVER_FAILED, HANDOVER_ASLEEP } state;
 static struct agx_device *gpu;		/* set once it is in use */
 static DEFINE_MUTEX(handover_lock);	/* state, and the handover itself */
+
+/*
+ * Opens are counted and refused under a lock of their own: they must neither
+ * fail because another one is under way, nor wait for a whole power cycle.
+ */
+static DEFINE_SPINLOCK(client_lock);
+static int client_block;		/* what an open gets, 0 to let it in */
 
 static bool seg_reserved(struct device *dev, u64 phys, u64 size)
 {
@@ -126,7 +152,7 @@ int agx_kexec_prepare(struct agx_device *agx, void __iomem *asc)
 	bool warm;
 	int i;
 
-	if (!agx_kexec || agx_g11g(agx) || agx->ipad_memory)
+	if ((!agx_kexec && !agx->sleep_enabled) || agx_g11g(agx) || agx->ipad_memory)
 		return 0;
 	/*
 	 * Only kexec_file_load() leaves the property. With kexec_load(), pass
@@ -185,6 +211,9 @@ int agx_kexec_prepare(struct agx_device *agx, void __iomem *asc)
 
 refuse:
 	/* Also after an earlier probe: its register mapping is gone. */
+	if (agx->sleep_enabled)
+		dev_warn(agx->dev, "s2idle experiment disabled: %s\n", why);
+	agx->sleep_enabled = false;
 	clean.asc = NULL;
 	drop_copies();
 	if (warm) {
@@ -208,8 +237,55 @@ void agx_kexec_ready(struct agx_device *agx)
 	if (clean.asc) {
 		gpu = agx;
 		state = HANDOVER_READY;
+		if (agx->sleep_enabled)
+			dev_info(agx->dev, "experimental idle-only s2idle enabled\n");
 	}
 	mutex_unlock(&handover_lock);
+}
+
+static void set_client_block(int err)
+{
+	spin_lock(&client_lock);
+	client_block = err;
+	spin_unlock(&client_lock);
+}
+
+/* Also counts the kernel's own DRM files, which open_count leaves out. */
+int agx_client_get(struct agx_device *agx)
+{
+	int ret;
+
+	if (!agx->sleep_enabled)
+		return 0;
+	spin_lock(&client_lock);
+	ret = client_block;
+	if (!ret)
+		agx->clients++;
+	spin_unlock(&client_lock);
+	return ret;
+}
+
+void agx_client_put(struct agx_device *agx)
+{
+	if (!agx->sleep_enabled)
+		return;
+	spin_lock(&client_lock);
+	agx->clients--;
+	spin_unlock(&client_lock);
+}
+
+/* From here on opens fail, unless there is a client already. */
+static bool block_clients(struct agx_device *agx)
+{
+	bool idle;
+
+	spin_lock(&client_lock);
+	idle = !agx->clients;
+	if (idle)
+		client_block = -EBUSY;
+	spin_unlock(&client_lock);
+	/* An open on its way in is in open_count before it asks. */
+	return idle && !atomic_read(&agx->drm.open_count);
 }
 
 static u32 shared(struct agx_device *agx, u32 off)
@@ -261,11 +337,11 @@ static int stop_firmware(struct agx_device *agx)
  * As apple_pmgr_ps_set(). ps_gfx is always-on, so genpd leaves it alone, and
  * only the GPU and its mailbox, both stopped, are in it.
  */
-static int power_off(struct device *dev)
+static int power_set(struct device *dev, bool on)
 {
 	struct device_node *ps, *parent;
 	struct regmap *map;
-	u32 reg, val;
+	u32 reg, val, target = on ? PS_TARGET : 0;
 	int i, ret;
 
 	ps = of_parse_phandle(dev->of_node, "power-domains", 0);
@@ -284,12 +360,18 @@ static int power_off(struct device *dev)
 		return ret;
 	if (val & (PS_RESET | PS_DEV_DISABLE))
 		return -EIO;
-	ret = regmap_write(map, reg, val & ~(PS_AUTO_ENABLE | PS_FLAGS | PS_TARGET));
+	val &= ~(PS_AUTO_ENABLE | PS_FLAGS | PS_TARGET);
+	ret = regmap_write(map, reg, val | target);
 	for (i = 0; !ret && i < 100; i++) {
 		usleep_range(10, 20);
 		ret = regmap_read(map, reg, &val);
-		if (!ret && !(val & PS_ACTUAL))
-			return 0;
+		if (!ret && (val & PS_ACTUAL) == (target << 4)) {
+			if (!on)
+				return 0;
+			if (val & (PS_RESET | PS_DEV_DISABLE))
+				return -EIO;
+			return regmap_write(map, reg, (val & ~PS_FLAGS) | PS_AUTO_ENABLE);
+		}
 	}
 	return ret ? ret : -ETIMEDOUT;
 }
@@ -322,6 +404,7 @@ static int handover(struct agx_device *agx)
 	int i, ret = -EBUSY;
 
 	lockdep_assert_held(&handover_lock);
+	set_client_block(-ENODEV);
 	/*
 	 * No new ioctls, no queued jobs, and those in the firmware end. Only the
 	 * scheduler's callbacks ring the firmware, and they do nothing once the
@@ -344,7 +427,7 @@ static int handover(struct agx_device *agx)
 	if (ret)
 		goto out;
 	step = "power off";
-	ret = power_off(agx->dev);
+	ret = power_set(agx->dev, false);
 	if (ret)
 		goto out;
 	step = "memory restore";
@@ -367,12 +450,12 @@ out:
 static ssize_t kexec_handover_show(struct device *dev,
 				   struct device_attribute *attr, char *buf)
 {
-	static const char * const names[] = { "off", "ready", "done", "failed" };
+	static const char * const names[] = { "off", "ready", "done", "failed", "asleep" };
 	int i, len;
 
 	mutex_lock(&handover_lock);
-	len = sysfs_emit(buf, "%s", names[state]);
-	for (i = 0; state != HANDOVER_OFF && i < clean.nsegs; i++)
+	len = sysfs_emit(buf, "%s", names[agx_kexec ? state : HANDOVER_OFF]);
+	for (i = 0; agx_kexec && state != HANDOVER_OFF && i < clean.nsegs; i++)
 		len += sysfs_emit_at(buf, len, "%c0x%08x", i ? ',' : ' ', clean.seg[i].crc);
 	len += sysfs_emit_at(buf, len, "\n");
 	mutex_unlock(&handover_lock);
@@ -385,6 +468,8 @@ static ssize_t kexec_handover_store(struct device *dev,
 {
 	int ret;
 
+	if (!agx_kexec)
+		return -EOPNOTSUPP;
 	if (!sysfs_streq(buf, "1"))
 		return -EINVAL;
 	mutex_lock(&handover_lock);
@@ -394,7 +479,7 @@ static ssize_t kexec_handover_store(struct device *dev,
 		ret = -EIO;
 	else if (state != HANDOVER_READY)
 		ret = -EOPNOTSUPP;
-	else if (atomic_read(&gpu->drm.open_count))
+	else if (READ_ONCE(gpu->clients) || atomic_read(&gpu->drm.open_count))
 		ret = -EBUSY;
 	else
 		/* Not its own error, as -EBUSY means that nothing was changed. */
@@ -425,10 +510,220 @@ const struct attribute_group *agx_kexec_groups[] = {
  */
 void agx_kexec_shutdown(void)
 {
-	if (!kexec_is_in_progress())
+	if (!agx_kexec || !kexec_is_in_progress())
 		return;
 	mutex_lock(&handover_lock);
 	if (state == HANDOVER_READY)
 		handover(gpu);
 	mutex_unlock(&handover_lock);
 }
+
+/*
+ * ps_gfx has to stay always-on: genpd must leave this domain alone throughout
+ * the transition, including an abort before noirq. The mailbox supplier link
+ * orders the two devices. Only the t8015 mailbox has been checked here.
+ */
+static bool agx_sleep_domain(struct device *dev)
+{
+	struct device_node *ps, *mb;
+	struct platform_device *pdev;
+	struct generic_pm_domain *pd;
+	bool ok = false;
+
+	ps = of_parse_phandle(dev->of_node, "power-domains", 0);
+	mb = of_parse_phandle(dev->of_node, "mboxes", 0);
+	if (!dev->pm_domain || !of_device_is_compatible(ps, "apple,t8020-pmgr-pwrstate") ||
+	    !of_property_read_bool(ps, "apple,always-on") ||
+	    of_property_read_bool(ps, "apple,no-auto-pm") ||
+	    of_property_read_bool(ps, "apple,manual-pm") ||
+	    !of_device_is_compatible(mb, "apple,t8015-asc-mailbox"))
+		goto out;
+
+	pdev = of_find_device_by_node(mb);
+	if (!pdev)
+		goto out;
+	pd = pd_to_genpd(dev->pm_domain);
+	ok = pdev->dev.pm_domain == dev->pm_domain &&
+	     (pd->flags & GENPD_FLAG_ALWAYS_ON) && pd->device_count == 2 &&
+	     !atomic_read(&pd->sd_count);
+	put_device(&pdev->dev);
+out:
+	of_node_put(mb);
+	of_node_put(ps);
+	return ok;
+}
+
+static int agx_sleep_failed(struct agx_device *agx, const char *step, int ret)
+{
+	/*
+	 * A partial shutdown or boot may leave DMA active. Keep all storage
+	 * pinned and exclude opens, handover and any further restart attempt.
+	 */
+	state = HANDOVER_FAILED;
+	set_client_block(-EIO);
+	WRITE_ONCE(agx->ready, false);
+	agx->wedged = true;
+	dev_err(agx->dev, "s2idle: %s failed (%d), cold boot required\n", step, ret);
+	return ret;
+}
+
+static int sleep_gpu(struct device *dev)
+{
+	struct agx_device *agx;
+	u32 idle, delay;
+	bool busy;
+	int ret = 0;
+
+	mutex_lock(&handover_lock);
+	agx = gpu;
+	if (!agx || agx->dev != dev || !agx->sleep_enabled || state != HANDOVER_READY)
+		goto out;
+
+	/*
+	 * Every scheduler job holds a VM until free_job, even after postclose.
+	 * The last context bit is cleared after the final TLB update. Without
+	 * clients no new VM can appear once this has been checked.
+	 */
+	busy = !block_clients(agx);
+	mutex_lock(&agx->ctx_lock);
+	busy |= !bitmap_empty(agx->ctx_used, AGX_NR_CTX);
+	mutex_unlock(&agx->ctx_lock);
+	if (busy || agx->wedged || !agx_fw_idle(agx) ||
+	    !apple_rtkit_is_running(agx->rtk) || !agx_sleep_domain(dev)) {
+		dev_info(dev, "s2idle: busy or unsupported, keeping GPU powered\n");
+		goto out;
+	}
+
+	drm_sched_wqueue_stop(&agx->sched);
+	cancel_delayed_work_sync(&agx->sched.work_tdr);
+	if (agx->wedged || !agx_fw_idle(agx)) {
+		drm_sched_wqueue_start(&agx->sched);
+		goto out;
+	}
+
+	idle = shared(agx, agx->C + C_IDLE_OFF);
+	delay = shared(agx, agx->C + C_FENDER_DELAY);
+	ret = core_off(agx);
+	if (ret) {
+		WRITE_ONCE(*(u32 *)(agx->buf + agx->C + C_FENDER_DELAY), delay);
+		WRITE_ONCE(*(u32 *)(agx->buf + agx->C + C_IDLE_OFF), idle);
+		if (agx_fw_control(agx, CTRL_SETTINGS) ||
+		    !apple_rtkit_is_running(agx->rtk)) {
+			agx_sleep_failed(agx, "core rollback", ret);
+		} else {
+			/* Nothing is lost: sleep with the GPU powered. */
+			dev_warn(dev, "s2idle: core off failed (%d), keeping GPU powered\n", ret);
+			drm_sched_wqueue_start(&agx->sched);
+			ret = 0;
+		}
+		goto out;
+	}
+	ret = stop_firmware(agx);
+	if (ret) {
+		agx_sleep_failed(agx, "firmware stop", ret);
+		goto out;
+	}
+
+	ret = power_set(dev, false);
+	if (!ret) {
+		dev_info(dev, "s2idle: ps_gfx actual=0, restoring firmware\n");
+		ret = restore_memory();
+	}
+	if (ret) {
+		/*
+		 * No resume callback after our own suspend error. Restore the
+		 * rail if possible, but never boot from unverified memory.
+		 */
+		if (power_set(dev, true))
+			dev_err(dev, "s2idle: ps_gfx rollback failed\n");
+		agx_sleep_failed(agx, "power off or memory restore", ret);
+		goto out;
+	}
+	state = HANDOVER_ASLEEP;
+out:
+	if (state == HANDOVER_READY)
+		set_client_block(0);
+	mutex_unlock(&handover_lock);
+	return ret;
+}
+
+static int wake_gpu(struct device *dev)
+{
+	int ret = 0;
+
+	mutex_lock(&handover_lock);
+	if (state != HANDOVER_ASLEEP || gpu->dev != dev)
+		goto out;
+
+	/*
+	 * Also reached when another device aborts the suspend. No mailbox
+	 * IRQ, RTKit reinit or ASC access before PMGR confirms active.
+	 */
+	ret = power_set(dev, true);
+	if (ret) {
+		agx_sleep_failed(gpu, "power on", ret);
+		goto out;
+	}
+	dev_info(dev, "s2idle: ps_gfx actual=0xf, restarting firmware\n");
+	ret = agx_fw_restart(gpu, clean.asc);
+	if (ret || !apple_rtkit_is_running(gpu->rtk)) {
+		ret = agx_sleep_failed(gpu, "firmware restart", ret ?: -EIO);
+		goto out;
+	}
+	drm_sched_wqueue_start(&gpu->sched);
+	state = HANDOVER_READY;
+	set_client_block(0);
+	dev_info(dev, "s2idle: GPU ready\n");
+out:
+	mutex_unlock(&handover_lock);
+	return ret;
+}
+
+struct agx_pm_work {
+	struct work_struct work;
+	struct device *dev;
+	int (*fn)(struct device *dev);
+	int ret;
+};
+
+static void agx_pm_work_fn(struct work_struct *work)
+{
+	struct agx_pm_work *w = container_of(work, struct agx_pm_work, work);
+
+	w->ret = w->fn(w->dev);
+}
+
+/*
+ * RTKit's waits are interruptible, and these callbacks may run in the task
+ * that wrote to /sys/power/state. A signal to it must not cut a handshake
+ * short, which would cost the GPU: a kworker gets none.
+ */
+static int agx_pm_run(struct device *dev, int (*fn)(struct device *dev))
+{
+	struct agx_pm_work w = { .dev = dev, .fn = fn };
+
+	INIT_WORK_ONSTACK(&w.work, agx_pm_work_fn);
+	queue_work(system_dfl_wq, &w.work);
+	flush_work(&w.work);
+	destroy_work_on_stack(&w.work);
+	return w.ret;
+}
+
+static int agx_suspend(struct device *dev)
+{
+	if (!agx_sleep_requested() || pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return 0;
+	return agx_pm_run(dev, sleep_gpu);
+}
+
+static int agx_resume(struct device *dev)
+{
+	if (!agx_sleep_requested())
+		return 0;
+	return agx_pm_run(dev, wake_gpu);
+}
+
+const struct dev_pm_ops agx_pm_ops = {
+	.suspend = agx_suspend,
+	.resume = agx_resume,
+};
