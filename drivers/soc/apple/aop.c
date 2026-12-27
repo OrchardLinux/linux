@@ -198,6 +198,7 @@
 #define EPIC_SUBTYPE_STD_SERVICE	0xc0
 #define EPIC_SUBTYPE_REPORT_FIRST	0xc1	/* service reports: samples, fake HID */
 #define EPIC_SUBTYPE_REPORT_LAST	0xcf
+#define EPIC_SUBTYPE_AWCS_REPORT	0xe0	/* AWCS AOP->AP report */
 
 #define APPLE_AOP_MAX_CALLS		8
 /* iOS's AppleSPU waits 10 s for a service's reply */
@@ -1224,8 +1225,9 @@ static void apple_aop_handle(struct apple_aop_ep *ep, u32 channel, const void *m
 	case EPIC_CATEGORY_REPORT:
 		if (subtype == EPIC_SUBTYPE_STD_SERVICE)
 			apple_aop_announce(ep, channel, data, len);
-		else if (subtype >= EPIC_SUBTYPE_REPORT_FIRST &&
-			 subtype <= EPIC_SUBTYPE_REPORT_LAST)
+		else if ((subtype >= EPIC_SUBTYPE_REPORT_FIRST &&
+			  subtype <= EPIC_SUBTYPE_REPORT_LAST) ||
+			 subtype == EPIC_SUBTYPE_AWCS_REPORT)
 			apple_aop_report(ep, channel, subtype, data, len);
 		else
 			dev_dbg(ep->aop->dev, "endpoint 0x%02x: report subtype 0x%x\n",
