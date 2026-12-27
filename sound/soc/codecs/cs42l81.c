@@ -1311,13 +1311,22 @@ static bool cs42l81_headset_mic(struct cs42l81 *cs)
 {
 	unsigned int val = CS42L81_HSDET_STATUS2_NO_MIC;
 	bool bias_on = cs->adc_on && cs->capture_headset;
+	bool powered = false;
 
+	/* The Mikey block's bias only works with the codec core powered. */
+	if (!cs->core_on) {
+		if (cs42l81_core_power_up(cs))
+			return false;
+		powered = true;
+	}
 	if (!bias_on)
 		cs42l81_set_mic_bias(cs, true);
 	if (regmap_read(cs->regmap, CS42L81_HSDET_STATUS2, &val))
 		val = CS42L81_HSDET_STATUS2_NO_MIC;
 	if (!bias_on)
 		cs42l81_set_mic_bias(cs, false);
+	if (powered)
+		cs42l81_core_power_down(cs);
 	return !(val & CS42L81_HSDET_STATUS2_NO_MIC);
 }
 
