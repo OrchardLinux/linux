@@ -1319,8 +1319,11 @@ static bool cs42l81_headset_mic(struct cs42l81 *cs)
 			return false;
 		powered = true;
 	}
-	if (!bias_on)
+	if (!bias_on) {
 		cs42l81_set_mic_bias(cs, true);
+		/* The unbiased comparator settles about 100 ms after MicOpen. */
+		msleep(120);
+	}
 	if (regmap_read(cs->regmap, CS42L81_HSDET_STATUS2, &val))
 		val = CS42L81_HSDET_STATUS2_NO_MIC;
 	if (!bias_on)
