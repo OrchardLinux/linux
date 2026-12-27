@@ -20,6 +20,7 @@
 #include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/property.h>
@@ -419,24 +420,35 @@ static unsigned int cs42l81_dmic_ctl(struct cs42l81 *cs)
 
 /*
  * The analog microphone path (mic2-extmic) uses the PGA for gain and the
- * digital ADC volume at 0 dB.  iOS (AppleCS42L81Audio, GetAFECtlVal and
- * enableAudioHW) maps the same 0..128 ADC volume control (0x60 = 0 dB) to
- * the PGA code with this piecewise transformation, including its register
- * ranges; the mapping is copied from the disassembly, and a full Capture
- * Volume sweep is still needed to confirm the acoustic curve on hardware.
+ * digital ADC volume at 0 dB.  The PGA register's low six bits are signed
+ * (the iOS formula's piecewise value wraps at v=84 and then repeats lower
+ * gains at v=116); a raw register sweep on the iPad 4 shows three monotonic
+ * blocks: 0x34..0x3f, 0x00..0x13, 0x40..0x53 and 0x80..0x9f.  Keep that
+ * order and stretch it over the 0..128 control so every step is monotonic.
  */
+static const u8 cs42l81_analog_pga_table[] = {
+	0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b,
+	0x3c, 0x3d, 0x3e, 0x3f,
+	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+	0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+	0x10, 0x11, 0x12, 0x13,
+	0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+	0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+	0x50, 0x51, 0x52, 0x53,
+	0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+	0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+	0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+	0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f,
+};
+
 static u8 cs42l81_analog_pga(unsigned int v)
 {
-	unsigned int top, out;
+	unsigned int last = ARRAY_SIZE(cs42l81_analog_pga_table) - 1;
 
-	if (v < 0x34) {
-		top = v > 0x1f ? 0x40 : 0;
-		out = v > 0x1f ? v - 20 : v;
-	} else {
-		top = 0x80;
-		out = v - 40;
-	}
-	return ((out + 0x34) & 0x3f) | top;
+	if (v >= CS42L81_ADC_VOL_MAX)
+		return cs42l81_analog_pga_table[last];
+	return cs42l81_analog_pga_table[DIV_ROUND_CLOSEST(v * last,
+							 CS42L81_ADC_VOL_MAX)];
 }
 
 /*
