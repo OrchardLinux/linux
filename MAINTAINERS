@@ -2872,6 +2872,7 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/input/touchscreen/apple,z2-multitouch.yaml
 F:	arch/arm64/boot/dts/apple/t8010-ipad7.dtsi
 F:	drivers/input/touchscreen/apple_z2.c
+F:	include/linux/input/apple_z2_pen.h
 
 APPLE SN2400 CHARGER AND HDQ MULTIPLEXER DRIVERS
 M:	Paul Praschl <praschlpaul@g-p.at>

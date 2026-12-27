@@ -15,20 +15,24 @@
 #include <linux/fixp-arith.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
+#include <linux/input/apple_z2_pen.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/jiffies.h>
 #include <linux/kexec.h>
+#include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/property.h>
+#include <linux/rcupdate.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
+#include <linux/spinlock.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -405,8 +409,14 @@ struct apple_z2 {
 	struct input_dev *input_dev;
 	struct input_dev *pen_dev;	/* Apple Pencil, iPad float boards */
 	struct touchscreen_properties pen_props;
+	spinlock_t pen_lock;		/* Serializes Z2 0x77 and BLE pen events */
 	bool pen_registered;
+	bool pen_sink_active;
 	bool pen_in_range;
+	bool pen_touching;
+	bool pen_ble_force_valid;
+	u16 pen_ble_force;
+	ktime_t pen_ble_force_ts;
 	struct completion boot_irq;
 	struct mutex io_lock; /* Serializes command and IRQ transfers. */
 	enum apple_z2_variant variant;
@@ -667,6 +677,7 @@ static void apple_z2_j72_work(struct work_struct *work);
 static void apple_z2_resume_work(struct work_struct *work);
 static void apple_z2_stop(struct apple_z2 *z2);
 static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev);
+static int apple_z2_register_pen(struct apple_z2 *z2);
 static int apple_z2_set_surface(struct apple_z2 *z2, const u8 *descriptor);
 
 static bool apple_z2_float_to_integer(const u8 *raw, s64 *value)
@@ -776,14 +787,153 @@ static bool apple_z2_contact_held(struct input_dev *input, int slot,
 	       !input_mt_is_active(&input->mt->slots[slot]);
 }
 
-static void apple_z2_pen_out_of_range(struct apple_z2 *z2)
+static DEFINE_MUTEX(apple_z2_pen_sink_mutex);
+static struct apple_z2 __rcu *apple_z2_pen_sink;
+
+static void apple_z2_pen_sink_register(struct apple_z2 *z2)
+{
+	mutex_lock(&apple_z2_pen_sink_mutex);
+	if (!rcu_dereference_protected(apple_z2_pen_sink,
+				       lockdep_is_held(&apple_z2_pen_sink_mutex))) {
+		rcu_assign_pointer(apple_z2_pen_sink, z2);
+		z2->pen_sink_active = true;
+	}
+	mutex_unlock(&apple_z2_pen_sink_mutex);
+}
+
+static void apple_z2_pen_sink_unregister(struct apple_z2 *z2)
+{
+	bool was_active = false;
+
+	mutex_lock(&apple_z2_pen_sink_mutex);
+	if (z2->pen_sink_active &&
+	    rcu_dereference_protected(apple_z2_pen_sink,
+				      lockdep_is_held(&apple_z2_pen_sink_mutex)) == z2) {
+		RCU_INIT_POINTER(apple_z2_pen_sink, NULL);
+		z2->pen_sink_active = false;
+		was_active = true;
+	}
+	mutex_unlock(&apple_z2_pen_sink_mutex);
+
+	if (was_active)
+		synchronize_rcu();
+}
+
+static void apple_z2_pen_sink_unregister_action(void *data)
+{
+	apple_z2_pen_sink_unregister(data);
+}
+
+static unsigned int apple_z2_pen_current_pressure_locked(struct apple_z2 *z2,
+							 bool touching)
+{
+	s64 age_ms;
+
+	if (!touching)
+		return 0;
+
+	if (z2->pen_ble_force_valid) {
+		age_ms = ktime_ms_delta(ktime_get(), z2->pen_ble_force_ts);
+		if (age_ms >= 0 && age_ms <= APPLE_Z2_PEN_FORCE_TIMEOUT_MS)
+			return clamp_t(unsigned int, z2->pen_ble_force,
+				       1, APPLE_Z2_PEN_MAX_PRESSURE);
+	}
+
+	return APPLE_Z2_PEN_FALLBACK_PRESSURE;
+}
+
+void apple_z2_pen_report_force(u16 force, ktime_t ts)
+{
+	struct apple_z2 *z2;
+	unsigned long flags;
+	unsigned int pressure;
+
+	rcu_read_lock();
+	z2 = rcu_dereference(apple_z2_pen_sink);
+	if (z2) {
+		spin_lock_irqsave(&z2->pen_lock, flags);
+		z2->pen_ble_force = min_t(u16, force, APPLE_Z2_PEN_MAX_PRESSURE);
+		z2->pen_ble_force_ts = ts;
+		z2->pen_ble_force_valid = true;
+		if (z2->pen_registered && z2->pen_in_range && z2->pen_touching) {
+			pressure = max_t(unsigned int, z2->pen_ble_force, 1);
+			input_report_abs(z2->pen_dev, ABS_PRESSURE, pressure);
+			input_sync(z2->pen_dev);
+		}
+		spin_unlock_irqrestore(&z2->pen_lock, flags);
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(apple_z2_pen_report_force);
+
+void apple_z2_pen_clear_force(void)
+{
+	struct apple_z2 *z2;
+	unsigned long flags;
+
+	rcu_read_lock();
+	z2 = rcu_dereference(apple_z2_pen_sink);
+	if (z2) {
+		spin_lock_irqsave(&z2->pen_lock, flags);
+		z2->pen_ble_force = 0;
+		z2->pen_ble_force_valid = false;
+		if (z2->pen_registered && z2->pen_in_range && !z2->pen_touching) {
+			input_report_abs(z2->pen_dev, ABS_PRESSURE, 0);
+			input_sync(z2->pen_dev);
+		}
+		spin_unlock_irqrestore(&z2->pen_lock, flags);
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(apple_z2_pen_clear_force);
+
+/*
+ * Emit barrel button state on pen_dev. Note that libinput associates
+ * BTN_STYLUS with the active tablet tool while BTN_TOOL_PEN is in range;
+ * live Wayland testing is required to confirm whether out-of-hover double
+ * taps should stay gated or pulse proximity.
+ */
+void apple_z2_pen_report_stylus(bool down)
+{
+	struct apple_z2 *z2;
+	unsigned long flags;
+
+	rcu_read_lock();
+	z2 = rcu_dereference(apple_z2_pen_sink);
+	if (z2) {
+		spin_lock_irqsave(&z2->pen_lock, flags);
+		if (z2->pen_registered) {
+			input_report_key(z2->pen_dev, BTN_STYLUS, down);
+			input_sync(z2->pen_dev);
+		}
+		spin_unlock_irqrestore(&z2->pen_lock, flags);
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(apple_z2_pen_report_stylus);
+
+static void apple_z2_pen_out_of_range_locked(struct apple_z2 *z2)
 {
 	if (!z2->pen_in_range)
 		return;
 	z2->pen_in_range = false;
+	z2->pen_touching = false;
+	input_report_abs(z2->pen_dev, ABS_PRESSURE, 0);
+	input_report_key(z2->pen_dev, BTN_STYLUS, 0);
 	input_report_key(z2->pen_dev, BTN_TOUCH, 0);
 	input_report_key(z2->pen_dev, BTN_TOOL_PEN, 0);
 	input_sync(z2->pen_dev);
+}
+
+static void apple_z2_pen_out_of_range(struct apple_z2 *z2)
+{
+	unsigned long flags;
+
+	if (!z2->pen_dev)
+		return;
+	spin_lock_irqsave(&z2->pen_lock, flags);
+	apple_z2_pen_out_of_range_locked(z2);
+	spin_unlock_irqrestore(&z2->pen_lock, flags);
 }
 
 /* atan(2^-i) in degrees, in 1/65536 degree, for the CORDIC steps below */
@@ -878,10 +1028,12 @@ static void apple_z2_report_pen_tilt(struct apple_z2 *z2, const u8 *contact)
 static void apple_z2_parse_pen(struct apple_z2 *z2, const u8 *msg,
 			       size_t msg_len)
 {
-	unsigned int offset, bytes, count, stride, i, x, y;
+	unsigned int offset, bytes, count, stride, i, x, y, pressure;
 	const u8 *contact = NULL;
+	unsigned long flags;
+	bool touching;
 
-	if (!z2->pen_registered || msg_len < APPLE_Z2_J172_HEADER_SIZE)
+	if (!READ_ONCE(z2->pen_registered) || msg_len < APPLE_Z2_J172_HEADER_SIZE)
 		return;
 
 	offset = msg[2] + msg[14];
@@ -920,16 +1072,22 @@ static void apple_z2_parse_pen(struct apple_z2 *z2, const u8 *msg,
 		return;
 	}
 
+	touching = contact[1] == APPLE_Z2_TOUCH_STARTED ||
+		   contact[1] == APPLE_Z2_TOUCH_MOVED;
+
+	spin_lock_irqsave(&z2->pen_lock, flags);
 	z2->pen_in_range = true;
+	z2->pen_touching = touching;
+	pressure = apple_z2_pen_current_pressure_locked(z2, touching);
 	touchscreen_report_pos(z2->pen_dev, &z2->pen_props, x,
 			       z2->props.max_y - y, false);
 	if (stride >= APPLE_Z2_PEN_TILT_CONTACT_SIZE)
 		apple_z2_report_pen_tilt(z2, contact);
+	input_report_abs(z2->pen_dev, ABS_PRESSURE, pressure);
 	input_report_key(z2->pen_dev, BTN_TOOL_PEN, 1);
-	input_report_key(z2->pen_dev, BTN_TOUCH,
-			 contact[1] == APPLE_Z2_TOUCH_STARTED ||
-			 contact[1] == APPLE_Z2_TOUCH_MOVED);
+	input_report_key(z2->pen_dev, BTN_TOUCH, touching);
 	input_sync(z2->pen_dev);
+	spin_unlock_irqrestore(&z2->pen_lock, flags);
 }
 
 /* Report 0x77 is the Pencil; which interface carries it is not yet known. */
@@ -5229,10 +5387,9 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 			z2->k1_input_registered = true;
 		}
 		if (!z2->pen_registered) {
-			error = input_register_device(z2->pen_dev);
+			error = apple_z2_register_pen(z2);
 			if (error)
 				return error;
-			z2->pen_registered = true;
 		}
 		mutex_lock(&z2->io_lock);
 		/* Stopped while this boot ran (suspend, unbind): stay off. */
@@ -6747,6 +6904,7 @@ static int apple_z2_probe(struct spi_device *spi)
 						    "apple,z2-no-init-ack");
 	init_completion(&z2->boot_irq);
 	mutex_init(&z2->io_lock);
+	spin_lock_init(&z2->pen_lock);
 	INIT_DELAYED_WORK(&z2->rearm_work, info->recover_control_stall ?
 			  apple_z2_control_rearm_work : apple_z2_n1_rearm_work);
 	INIT_DELAYED_WORK(&z2->j72_work, apple_z2_j72_work);
@@ -7072,12 +7230,10 @@ static int apple_z2_probe(struct spi_device *spi)
 	 * now, as the K1 boot does.
 	 */
 	if (z2->pen_dev) {
-		error = input_register_device(z2->pen_dev);
+		error = apple_z2_register_pen(z2);
 		if (error)
 			dev_warn(dev, "unable to register pen device: %d\n",
 				 error);
-		else
-			z2->pen_registered = true;
 	}
 	return 0;
 }
@@ -7106,8 +7262,11 @@ static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev)
 	__set_bit(INPUT_PROP_DIRECT, pen->propbit);
 	input_set_capability(pen, EV_KEY, BTN_TOOL_PEN);
 	input_set_capability(pen, EV_KEY, BTN_TOUCH);
+	input_set_capability(pen, EV_KEY, BTN_STYLUS);
 	input_set_abs_params(pen, ABS_X, 0, 0, 0, 0);
 	input_set_abs_params(pen, ABS_Y, 0, 0, 0, 0);
+	input_set_abs_params(pen, ABS_PRESSURE, 0, APPLE_Z2_PEN_MAX_PRESSURE,
+			     0, 0);
 	/* in degrees: 57 per radian, as Wacom pens report it */
 	input_set_abs_params(pen, ABS_TILT_X, -90, 90, 0, 0);
 	input_set_abs_params(pen, ABS_TILT_Y, -90, 90, 0, 0);
@@ -7116,6 +7275,24 @@ static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev)
 	touchscreen_parse_properties(pen, false, &z2->pen_props);
 	z2->pen_dev = pen;
 	return 0;
+}
+
+static int apple_z2_register_pen(struct apple_z2 *z2)
+{
+	unsigned long flags;
+	int error;
+
+	error = input_register_device(z2->pen_dev);
+	if (error)
+		return error;
+
+	spin_lock_irqsave(&z2->pen_lock, flags);
+	z2->pen_registered = true;
+	spin_unlock_irqrestore(&z2->pen_lock, flags);
+
+	apple_z2_pen_sink_register(z2);
+	return devm_add_action_or_reset(&z2->spidev->dev,
+					apple_z2_pen_sink_unregister_action, z2);
 }
 
 static void apple_z2_stop(struct apple_z2 *z2)
@@ -7159,6 +7336,7 @@ static void apple_z2_stop(struct apple_z2 *z2)
 		apple_z2_reset_protocol(z2);
 		return;
 	}
+	apple_z2_pen_out_of_range(z2);
 	gpiod_direction_output(z2->reset_gpio, 1);
 	z2->booted = false;
 	apple_z2_platform_power_off(z2);
@@ -7173,6 +7351,7 @@ static void apple_z2_remove(struct spi_device *spi)
 		apple_z2_d21_remove(spi);
 		return;
 	}
+	apple_z2_pen_sink_unregister(z2);
 	cancel_work_sync(&z2->resume_work);
 	apple_z2_cancel_runtime_stop(z2);
 	apple_z2_stop(z2);
