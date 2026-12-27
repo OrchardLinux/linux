@@ -146,6 +146,20 @@ config HID_APPLE
 	Say Y here if you want support for keyboards of	Apple iBooks, PowerBooks,
 	MacBooks, MacBook Pros and Apple Aluminum.
 
+config HID_APPLE_PENCIL2
+	tristate "Apple Pencil 2 and USB-C Bluetooth HID force and stylus merge"
+	depends on TOUCHSCREEN_APPLE_Z2 || !TOUCHSCREEN_APPLE_Z2
+	help
+	  Support for the Apple Pencil 2 (A2051 / B332, BT 004C:014C) and
+	  Apple Pencil (USB-C) (A3085, BT 004C:01E2) over Bluetooth LE HOGP.
+	  Connects with HIDRAW only so libinput never sees a competing
+	  Bluetooth tablet device, while merging BLE tip force (0xFF00:0x11
+	  report 0x86) and barrel double-tap events into apple_z2's single
+	  pen_dev.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called hid-apple-pencil2.
+
 config HID_APPLEIR
 	tristate "Apple infrared receiver"
 	depends on (USB_HID)
