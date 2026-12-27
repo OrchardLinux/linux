@@ -19,6 +19,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pm.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <sound/control.h>
 #include <sound/pcm.h>
@@ -27,6 +28,7 @@
 
 #define MAX98728_NUM_AMPS		4
 #define MAX98728_IRQ_STORM_LIMIT	32
+#define MAX98728_AUTOSUSPEND_DELAY_MS	2000
 
 /* Interrupt status (read) and clear (write-1-to-clear) registers */
 #define MAX98728_REG_IRQ_STATUS0	0x0007
@@ -420,10 +422,12 @@ static int max98728_vol_put(struct snd_kcontrol *kcontrol,
 		return -EINVAL;
 
 	guard(mutex)(&bank->lock);
-	if (bank->powered_down)
-		return -ENODEV;
 	if (bank->volume == (unsigned int)val)
 		return 0;
+	if (bank->powered_down) {
+		bank->volume = (unsigned int)val;
+		return 1;
+	}
 
 	atten = MAX98728_VOL_MAX - (unsigned int)val;
 	for (i = 0; i < MAX98728_NUM_AMPS; i++) {
@@ -631,8 +635,25 @@ static int max98728_probe_primary(struct i2c_client *client,
 		}
 	}
 
-	return devm_snd_soc_register_component(dev, &max98728_component,
-					       &max98728_dai, 1);
+	pm_runtime_set_active(dev);
+	pm_runtime_set_autosuspend_delay(dev, MAX98728_AUTOSUSPEND_DELAY_MS);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_get_noresume(dev);
+	pm_runtime_enable(dev);
+
+	ret = devm_snd_soc_register_component(dev, &max98728_component,
+					      &max98728_dai, 1);
+	if (ret) {
+		pm_runtime_disable(dev);
+		pm_runtime_dont_use_autosuspend(dev);
+		pm_runtime_put_noidle(dev);
+		pm_runtime_set_suspended(dev);
+		return ret;
+	}
+
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+	return 0;
 }
 
 static int max98728_probe(struct i2c_client *client)
@@ -661,20 +682,35 @@ static int max98728_probe(struct i2c_client *client)
 	return max98728_probe_primary(client, cdata);
 }
 
+static void max98728_remove(struct i2c_client *client)
+{
+	struct max98728_client_data *cdata = i2c_get_clientdata(client);
+
+	if (!cdata || cdata->role != MAX98728_PRIMARY || !cdata->bank)
+		return;
+
+	pm_runtime_disable(&client->dev);
+	pm_runtime_dont_use_autosuspend(&client->dev);
+	pm_runtime_set_suspended(&client->dev);
+}
+
 static void max98728_shutdown(struct i2c_client *client)
 {
 	struct max98728_client_data *cdata = i2c_get_clientdata(client);
 
 	if (cdata && cdata->role == MAX98728_PRIMARY && cdata->bank) {
+		pm_runtime_disable(&client->dev);
+		pm_runtime_dont_use_autosuspend(&client->dev);
 		if (client->irq > 0 && !cdata->bank->pm_irq_disabled) {
 			disable_irq(client->irq);
 			cdata->bank->pm_irq_disabled = true;
 		}
 		max98728_power_down(cdata->bank);
+		pm_runtime_set_suspended(&client->dev);
 	}
 }
 
-static int max98728_suspend(struct device *dev)
+static int max98728_runtime_suspend(struct device *dev)
 {
 	struct max98728_client_data *cdata = dev_get_drvdata(dev);
 	struct max98728_bank *bank;
@@ -691,7 +727,7 @@ static int max98728_suspend(struct device *dev)
 	return 0;
 }
 
-static int max98728_resume(struct device *dev)
+static int max98728_runtime_resume(struct device *dev)
 {
 	struct max98728_client_data *cdata = dev_get_drvdata(dev);
 	struct max98728_bank *bank;
@@ -731,8 +767,9 @@ static int max98728_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(max98728_pm_ops,
-				max98728_suspend, max98728_resume);
+static DEFINE_RUNTIME_DEV_PM_OPS(max98728_pm_ops,
+				 max98728_runtime_suspend,
+				 max98728_runtime_resume, NULL);
 
 static const struct of_device_id max98728_of_match[] = {
 	{ .compatible = "maxim,max98728", .data = (const void *)(uintptr_t)MAX98728_PRIMARY },
@@ -752,9 +789,10 @@ static struct i2c_driver max98728_i2c_driver = {
 	.driver = {
 		.name = "apple-max98728",
 		.of_match_table = max98728_of_match,
-		.pm = pm_sleep_ptr(&max98728_pm_ops),
+		.pm = pm_ptr(&max98728_pm_ops),
 	},
 	.probe = max98728_probe,
+	.remove = max98728_remove,
 	.shutdown = max98728_shutdown,
 	.id_table = max98728_i2c_id,
 };
