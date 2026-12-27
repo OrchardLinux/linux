@@ -98,4 +98,10 @@
 
 &oscar {
 	firmware-name = "apple/n61-oscar.bin";
+	mount-matrix = "-1", "0", "0",
+		       "0", "-1", "0",
+		       "0", "0", "1";
+	gyro-mount-matrix = "0", "-1", "0",
+			    "1", "0", "0",
+			    "0", "0", "1";
 };
