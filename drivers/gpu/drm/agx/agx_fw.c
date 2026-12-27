@@ -1785,7 +1785,12 @@ static int agx_boot(struct agx_device *agx, void __iomem *asc)
 		ret = apple_rtkit_start_ep(agx->rtk, EP_INTS);
 	if (ret)
 		return dev_err_probe(dev, ret, "endpoints did not start\n");
-	msleep(500);
+	/*
+	 * The A12's 20G81 firmware queues the init message until its first
+	 * thread asks for it (FUN_00025954), so there is nothing to wait for.
+	 */
+	if (!agx->sleep_enabled)
+		msleep(500);
 
 	return 0;
 }
@@ -1822,14 +1827,29 @@ static int agx_publish(struct agx_device *agx)
 	put32(agx, agx->chan_ring[CH_DEVCTRL], 0x1b);
 	put64(agx, agx->chan_ring[CH_DEVCTRL] + 4, 0x1122334455667788);
 	put32(agx, agx->chan_state[CH_DEVCTRL] + 0x20, 1);
-	ret = agx_doorbell(agx, 0x11);
-	if (ret && agx->sleep_enabled)
-		return ret;
-	ret = readx_poll_timeout(READ_ONCE, *(u32 *)(buf + agx->chan_state[CH_DEVCTRL]), v,
-				 v == 1, 10000, 3000000);
+	/*
+	 * The firmware says that it took the init block shortly before it
+	 * listens to doorbells, and a ring in between goes unread: repeat it.
+	 * One too many only has it look at empty channels.
+	 */
+	for (i = 0; i < 30; i++) {
+		ret = agx_doorbell(agx, 0x11);
+		if (ret && agx->sleep_enabled)
+			return ret;
+		ret = readx_poll_timeout(READ_ONCE,
+					 *(u32 *)(buf + agx->chan_state[CH_DEVCTRL]),
+					 v, v == 1, 10000, 100000);
+		if (!ret)
+			break;
+	}
 	if (ret)
 		return dev_err_probe(dev, ret, "device control message not taken\n");
-	msleep(1000);
+	/*
+	 * The A12's 20G81 firmware powers the GPU up before it looks at the
+	 * channels, in the same thread (FUN_0002f818): it is up by now.
+	 */
+	if (!agx->sleep_enabled)
+		msleep(1000);
 
 	agx_queue(agx, &agx->cpq, 1);
 	agx_queue(agx, &agx->taq, 1);
