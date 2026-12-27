@@ -100,6 +100,8 @@
 #define CS42L81_HSDET_CTL6	0x0076
 #define CS42L81_HSDET_STATUS	0x0077
 #define CS42L81_HSDET_STATUS_PLUG	BIT(7)
+#define CS42L81_HSDET_STATUS2	0x0078
+#define CS42L81_HSDET_STATUS2_NO_MIC	BIT(0)	/* open mic contact: 3-pole plug */
 #define CS42L81_JACK_SETTLE_MS		3000	/* after a core power-up */
 #define CS42L81_HSDET_MASK4	0x0079	/* bits 7:5 mask INT_STATUS4 7:5 */
 #define CS42L81_HSDET_MASK5	0x007a
@@ -1300,6 +1302,25 @@ static struct snd_soc_dai_driver cs42l81_dai = {
 	.symmetric_sample_bits = 1,
 };
 
+/*
+ * A 4-pole headset pulls the microphone contact down while the Mikey block
+ * biases it; an open contact (3-pole headphones) reads 0x0078 bit 0 set.
+ * Keep an active capture's bias alone, otherwise bias briefly and restore.
+ */
+static bool cs42l81_headset_mic(struct cs42l81 *cs)
+{
+	unsigned int val = CS42L81_HSDET_STATUS2_NO_MIC;
+	bool bias_on = cs->adc_on && cs->capture_headset;
+
+	if (!bias_on)
+		cs42l81_set_mic_bias(cs, true);
+	if (regmap_read(cs->regmap, CS42L81_HSDET_STATUS2, &val))
+		val = CS42L81_HSDET_STATUS2_NO_MIC;
+	if (!bias_on)
+		cs42l81_set_mic_bias(cs, false);
+	return !(val & CS42L81_HSDET_STATUS2_NO_MIC);
+}
+
 /* iOS AppleCSCodecMikey: headphones are in while 0x0077 bit 7 is set */
 static void cs42l81_jack_report(struct cs42l81 *cs)
 {
@@ -1311,8 +1332,12 @@ static void cs42l81_jack_report(struct cs42l81 *cs)
 
 	dev_dbg(cs->dev, "plug status %#x\n", val);
 
-	if (val & CS42L81_HSDET_STATUS_PLUG)
-		status = cs->extmic ? SND_JACK_HEADSET : SND_JACK_HEADPHONE;
+	if (val & CS42L81_HSDET_STATUS_PLUG) {
+		if (cs->extmic && cs42l81_headset_mic(cs))
+			status = SND_JACK_HEADSET;
+		else
+			status = SND_JACK_HEADPHONE;
+	}
 
 	guard(mutex)(&cs->jack_lock);
 	if (cs->jack)
