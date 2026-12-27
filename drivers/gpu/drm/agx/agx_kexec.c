@@ -77,13 +77,13 @@ struct agx_kexec_segment {
 } __packed;
 
 /*
- * Losing power destroys live GPU contexts, which is why ps_gfx is always-on.
- * Only try this on explicit request, with no clients and a verified cold boot
- * image.
+ * Losing power destroys the firmware's state, which is why ps_gfx is always-on.
+ * It is started again from a verified cold boot image, and the page catalogues
+ * of live VMs are filled in again. Only try this on explicit request.
  */
 static bool agx_s2idle;
 module_param_named(s2idle, agx_s2idle, bool, 0400);
-MODULE_PARM_DESC(s2idle, "Experimental T8020 20G81 power cycle without DRM clients");
+MODULE_PARM_DESC(s2idle, "Experimental T8020 20G81 power cycle in s2idle");
 
 bool agx_sleep_requested(void)
 {
@@ -238,7 +238,7 @@ void agx_kexec_ready(struct agx_device *agx)
 		gpu = agx;
 		state = HANDOVER_READY;
 		if (agx->sleep_enabled)
-			dev_info(agx->dev, "experimental idle-only s2idle enabled\n");
+			dev_info(agx->dev, "experimental s2idle power cycle enabled\n");
 	}
 	mutex_unlock(&handover_lock);
 }
@@ -272,20 +272,6 @@ void agx_client_put(struct agx_device *agx)
 	spin_lock(&client_lock);
 	agx->clients--;
 	spin_unlock(&client_lock);
-}
-
-/* From here on opens fail, unless there is a client already. */
-static bool block_clients(struct agx_device *agx)
-{
-	bool idle;
-
-	spin_lock(&client_lock);
-	idle = !agx->clients;
-	if (idle)
-		client_block = -EBUSY;
-	spin_unlock(&client_lock);
-	/* An open on its way in is in open_count before it asks. */
-	return idle && !atomic_read(&agx->drm.open_count);
 }
 
 static u32 shared(struct agx_device *agx, u32 off)
@@ -556,13 +542,15 @@ out:
 static int agx_sleep_failed(struct agx_device *agx, const char *step, int ret)
 {
 	/*
-	 * A partial shutdown or boot may leave DMA active. Keep all storage
-	 * pinned and exclude opens, handover and any further restart attempt.
+	 * A partial shutdown or boot may leave the firmware running. Keep its
+	 * storage and exclude opens, handover and any further restart attempt.
 	 */
 	state = HANDOVER_FAILED;
 	set_client_block(-EIO);
 	WRITE_ONCE(agx->ready, false);
 	agx->wedged = true;
+	/* No job is in the firmware. Fail the queued ones: clients wait for them. */
+	drm_sched_wqueue_start(&agx->sched);
 	dev_err(agx->dev, "s2idle: %s failed (%d), cold boot required\n", step, ret);
 	return ret;
 }
@@ -571,32 +559,30 @@ static int sleep_gpu(struct device *dev)
 {
 	struct agx_device *agx;
 	u32 idle, delay;
-	bool busy;
-	int ret = 0;
+	int i, ret = 0;
 
 	mutex_lock(&handover_lock);
 	agx = gpu;
 	if (!agx || agx->dev != dev || !agx->sleep_enabled || state != HANDOVER_READY)
 		goto out;
 
-	/*
-	 * Every scheduler job holds a VM until free_job, even after postclose.
-	 * The last context bit is cleared after the final TLB update. Without
-	 * clients no new VM can appear once this has been checked.
-	 */
-	busy = !block_clients(agx);
-	mutex_lock(&agx->ctx_lock);
-	busy |= !bitmap_empty(agx->ctx_used, AGX_NR_CTX);
-	mutex_unlock(&agx->ctx_lock);
-	if (busy || agx->wedged || !agx_fw_idle(agx) ||
-	    !apple_rtkit_is_running(agx->rtk) || !agx_sleep_domain(dev)) {
-		dev_info(dev, "s2idle: busy or unsupported, keeping GPU powered\n");
+	if (agx->wedged || !apple_rtkit_is_running(agx->rtk) || !agx_sleep_domain(dev)) {
+		dev_info(dev, "s2idle: unsupported, keeping GPU powered\n");
 		goto out;
 	}
 
+	/*
+	 * User tasks are frozen: no ioctl is under way. Queued jobs wait in the
+	 * scheduler for the resume, those in the firmware have to end. Their
+	 * timeout stays armed until they have.
+	 */
 	drm_sched_wqueue_stop(&agx->sched);
-	cancel_delayed_work_sync(&agx->sched.work_tdr);
+	for (i = 0; i < 100 && !agx->wedged && !agx_fw_idle(agx); i++)
+		msleep(20);
+	if (!agx->wedged && agx_fw_idle(agx))
+		cancel_delayed_work_sync(&agx->sched.work_tdr);
 	if (agx->wedged || !agx_fw_idle(agx)) {
+		dev_info(dev, "s2idle: busy, keeping GPU powered\n");
 		drm_sched_wqueue_start(&agx->sched);
 		goto out;
 	}
@@ -641,8 +627,6 @@ static int sleep_gpu(struct device *dev)
 	}
 	state = HANDOVER_ASLEEP;
 out:
-	if (state == HANDOVER_READY)
-		set_client_block(0);
 	mutex_unlock(&handover_lock);
 	return ret;
 }
@@ -672,7 +656,6 @@ static int wake_gpu(struct device *dev)
 	}
 	drm_sched_wqueue_start(&gpu->sched);
 	state = HANDOVER_READY;
-	set_client_block(0);
 	dev_info(dev, "s2idle: GPU ready\n");
 out:
 	mutex_unlock(&handover_lock);

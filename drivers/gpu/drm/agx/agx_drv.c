@@ -1069,7 +1069,7 @@ static int agx_probe(struct platform_device *pdev)
 	/*
 	 * platform_probe() already attached and powered on ps_gfx via genpd,
 	 * and ps_gfx stays powered on because 20G81 firmware loses its
-	 * contexts with it (agx.s2idle=1 cycles it, but only without any).
+	 * contexts with it (agx.s2idle=1 cycles it and restores them).
 	 * Leave runtime PM disabled so sysfs reports "unsupported" rather than
 	 * permanently "active" with no suspend path.
 	 */

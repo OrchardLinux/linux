@@ -1801,6 +1801,7 @@ static int agx_publish(struct agx_device *agx)
 	ret = agx_vm_map_chunk(agx);
 	if (ret)
 		return ret;
+	agx_vm_restore(agx);
 	wmb();
 	WRITE_ONCE(agx->ready, true);
 
@@ -1851,8 +1852,9 @@ int agx_fw_restart(struct agx_device *agx, void __iomem *asc)
 	int ret;
 
 	/*
-	 * ASC stopped, mailbox drained, no VM or job references. Keep the
-	 * scheduler, locks and monotonic DMA fence timeline across boots.
+	 * ASC stopped, mailbox drained, no job in the firmware. Keep the
+	 * scheduler with its queued jobs, the VMs, locks and monotonic DMA
+	 * fence timeline across boots.
 	 */
 	memset(agx->heap, 0, RN_BLOCKS * SZ_128K);
 	memset(agx->init, 0, SZ_16K);

@@ -137,6 +137,7 @@ struct agx_device {
 
 	struct mutex ctx_lock;
 	unsigned long ctx_used[BITS_TO_LONGS(AGX_NR_CTX)];
+	struct agx_vm *vms[AGX_NR_CTX];	/* under ctx_lock, see agx_vm_restore() */
 	struct dma_pool *pd_pool, *pt_pool;
 };
 
@@ -187,6 +188,7 @@ extern const struct apple_rtkit_ops agx_rtk_ops;
 
 /* agx_vm.c */
 int agx_vm_map_chunk(struct agx_device *agx);
+void agx_vm_restore(struct agx_device *agx);
 struct agx_vm *agx_vm_create(struct agx_device *agx, u64 kernel_start, u64 kernel_end);
 struct agx_vm *agx_vm_get(struct agx_vm *vm);
 void agx_vm_put(struct agx_vm *vm);

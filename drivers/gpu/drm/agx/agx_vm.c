@@ -169,6 +169,31 @@ publish:
 	return 0;
 }
 
+/*
+ * Fill in the page catalogues of all VMs again after the chunk was cleared for
+ * a new start of the firmware, before it loads them. All else a VM has is in
+ * memory that is kept. User tasks are frozen meanwhile, so nothing adds page
+ * directories; a kworker may still drop the last reference to a VM, which
+ * ctx_lock keeps out.
+ */
+void agx_vm_restore(struct agx_device *agx)
+{
+	u32 ctx, i;
+
+	mutex_lock(&agx->ctx_lock);
+	for (ctx = AGX_FIRST_CTX; ctx < AGX_NR_CTX; ctx++) {
+		struct agx_vm *vm = agx->vms[ctx];
+
+		if (!vm)
+			continue;
+		for (i = 0; i < PC_ENTRIES; i++)
+			if (vm->pd[i])
+				WRITE_ONCE(*pc_entry(vm, i), (vm->pd[i]->dma >> 12) << 4 | 1);
+		agx_fw_flush_tlb(agx, ctx);
+	}
+	mutex_unlock(&agx->ctx_lock);
+}
+
 static void clear_range(struct agx_vm *vm, u64 addr, u64 range)
 {
 	u64 va;
@@ -204,14 +229,16 @@ struct agx_vm *agx_vm_create(struct agx_device *agx, u64 kernel_start, u64 kerne
 
 	mutex_lock(&agx->ctx_lock);
 	ctx = find_next_zero_bit(agx->ctx_used, AGX_NR_CTX, AGX_FIRST_CTX);
-	if (ctx < AGX_NR_CTX)
+	if (ctx < AGX_NR_CTX) {
 		set_bit(ctx, agx->ctx_used);
+		vm->ctx = ctx;
+		agx->vms[ctx] = vm;
+	}
 	mutex_unlock(&agx->ctx_lock);
 	if (ctx >= AGX_NR_CTX) {
 		kfree(vm);
 		return ERR_PTR(-EBUSY);
 	}
-	vm->ctx = ctx;
 
 	vm->scratch = dma_alloc_coherent(agx->dev, AGX_PAGE, &vm->scratch_dma, GFP_KERNEL);
 	ret = vm->scratch ? agx_set_pte(vm, kernel_start, vm->scratch_dma | AGX_PTE_VALID) : -ENOMEM;
@@ -234,12 +261,18 @@ static void agx_vm_release(struct kref *ref)
 		drm_gem_object_put(m->obj);
 		kfree(m);
 	}
+	/* Before the tables go, so that agx_vm_restore() cannot bring them back. */
+	mutex_lock(&agx->ctx_lock);
+	agx->vms[vm->ctx] = NULL;
+	for (i = 0; i < PC_ENTRIES; i++)
+		if (vm->pd[i])
+			WRITE_ONCE(*pc_entry(vm, i), 0);
+	mutex_unlock(&agx->ctx_lock);
 	for (i = 0; i < PC_ENTRIES; i++) {
 		struct agx_pd *pd = vm->pd[i];
 
 		if (!pd)
 			continue;
-		WRITE_ONCE(*pc_entry(vm, i), 0);
 		for (j = 0; j < PD_ENTRIES; j++)
 			if (pd->pt[j].cpu)
 				dma_pool_free(agx->pt_pool, pd->pt[j].cpu, pd->pt[j].dma);
