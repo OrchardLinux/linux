@@ -14,12 +14,10 @@
  * slot SDIO0) can select its parent with "sprd,clk-sel"; its clock config
  * also has a divider in bits 10:8 ("sprd,clk-has-div"), which is then
  * cleared. Pinmux and card power are left as the bootloader set
- * them up, and so are gate and reset unless an "ap-ahb" region is given
- * (EB at +0, RST at +4, bits in "sprd,ahb-eb-bit"/"sprd,ahb-rst-bit"): the
- * bootloader only enables the eMMC host, the WLAN slot SDIO1 stays gated.
- * The gate is the "ahb" clock (an AP AHB gate clock) when the device tree
- * names one; both registers are shared with other blocks, and the two SDIO
- * hosts probe in parallel.
+ * them up. The bootloader only enables the eMMC host. The other hosts name
+ * their gate as the "ahb" clock and their soft reset as bit
+ * "sprd,ahb-rst-bit" of the register in the "ap-ahb" region, which is shared
+ * with other blocks; the two SDIO hosts probe in parallel.
  */
 
 #include <linux/bitfield.h>
@@ -37,9 +35,6 @@
 
 #define SC7730_CLK_SEL_MASK	0x3
 #define SC7730_CLK_DIV_MASK	GENMASK(10, 8)
-
-#define SC7730_AHB_EB		0x0
-#define SC7730_AHB_RST		0x4
 
 /* Data sampling delay lines, used by the vendor only in DDR mode */
 #define SC7730_WRITE_DELAY	0x80
@@ -100,10 +95,10 @@ static const struct sdhci_pltfm_data sc7730_sdhci_pdata = {
 };
 
 /*
- * EB and RST are read-modify-write registers shared by all AP AHB blocks.
- * Unlocked, the parallel probes of SDIO0 and SDIO1 lost each other's bits:
- * one host stayed gated or in reset and read back all zeroes ("Internal
- * clock never stabilised").
+ * RST is a read-modify-write register shared by all AP AHB blocks. Unlocked,
+ * the parallel probes of SDIO0 and SDIO1 lost each other's bits: one host
+ * stayed in reset and read back all zeroes ("Internal clock never
+ * stabilised").
  */
 static DEFINE_SPINLOCK(sc7730_ahb_lock);
 
@@ -120,30 +115,32 @@ static int sc7730_sdhci_ahb_init(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
 	struct resource *res;
-	void __iomem *ahb;
+	void __iomem *rst;
 	struct clk *gate;
-	u32 eb, rst;
+	u32 bit;
+	int ret;
 
-	/* the gate clock shares its lock with every other AP AHB gate user */
 	gate = devm_clk_get_optional_enabled(&pdev->dev, "ahb");
 	if (IS_ERR(gate))
 		return dev_err_probe(&pdev->dev, PTR_ERR(gate),
 				     "failed to enable the ahb gate\n");
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ap-ahb");
-	if (!res || of_property_read_u32(np, "sprd,ahb-rst-bit", &rst))
+	if (!res)
 		return 0;
+	ret = of_property_read_u32(np, "sprd,ahb-rst-bit", &bit);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret,
+				     "missing sprd,ahb-rst-bit\n");
 	/* shared with other blocks, so no request_mem_region */
-	ahb = devm_ioremap(&pdev->dev, res->start, resource_size(res));
-	if (!ahb)
-		return 0;
+	rst = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	if (!rst)
+		return -ENOMEM;
 	/* vendor sequence: gate on, wait, then a reset pulse */
-	if (!gate && !of_property_read_u32(np, "sprd,ahb-eb-bit", &eb))
-		sc7730_ahb_update(ahb + SC7730_AHB_EB, BIT(eb), 0);
 	usleep_range(500, 1000);
-	sc7730_ahb_update(ahb + SC7730_AHB_RST, BIT(rst), 0);
+	sc7730_ahb_update(rst, BIT(bit), 0);
 	usleep_range(200, 400);
-	sc7730_ahb_update(ahb + SC7730_AHB_RST, 0, BIT(rst));
+	sc7730_ahb_update(rst, 0, BIT(bit));
 	return 0;
 }
 
