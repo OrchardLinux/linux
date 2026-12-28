@@ -54,9 +54,6 @@ properties:
 
   regulators:
     type: object
-    oneOf:
-      - $ref: /schemas/regulator/sprd,sc2730-regulator.yaml#
-      - $ref: /schemas/regulator/sprd,sc2731-regulator.yaml#
 
 patternProperties:
   "^adc@[0-9a-f]+$":
@@ -100,6 +97,23 @@ required:
   - '#address-cells'
   - '#interrupt-cells'
   - '#size-cells'
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: sprd,sc2723
+    then:
+      properties:
+        regulators:
+          $ref: /schemas/regulator/sprd,sc2723-regulator.yaml#
+    else:
+      properties:
+        regulators:
+          oneOf:
+            - $ref: /schemas/regulator/sprd,sc2730-regulator.yaml#
+            - $ref: /schemas/regulator/sprd,sc2731-regulator.yaml#
 
 additionalProperties: false
 
@@ -239,6 +253,51 @@ examples:
             regulator-min-microvolt = <1200000>;
             regulator-max-microvolt = <3750000>;
             regulator-enable-ramp-delay = <100>;
+          };
+        };
+      };
+    };
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    spi {
+      #address-cells = <1>;
+      #size-cells = <0>;
+
+      sc2723_pmic: pmic@0 {
+        compatible = "sprd,sc2723";
+        reg = <0>;
+        interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>;
+        interrupt-controller;
+        spi-max-frequency = <26000000>;
+        #address-cells = <1>;
+        #interrupt-cells = <1>;
+        #size-cells = <0>;
+
+        rtc@80 {
+          compatible = "sprd,sc2723-rtc", "sprd,sc2731-rtc";
+          reg = <0x80>;
+          interrupt-parent = <&sc2723_pmic>;
+          interrupts = <2>;
+        };
+
+        gpio@100 {
+          compatible = "sprd,sc2723-eic", "sprd,sc2731-eic";
+          reg = <0x100>;
+          interrupt-parent = <&sc2723_pmic>;
+          interrupts = <5>;
+          gpio-controller;
+          #gpio-cells = <2>;
+          interrupt-controller;
+          #interrupt-cells = <2>;
+        };
+
+        regulators {
+          ldo-vddsdcore {
+            regulator-name = "vddsdcore";
+            regulator-min-microvolt = <3000000>;
+            regulator-max-microvolt = <3000000>;
           };
         };
       };
