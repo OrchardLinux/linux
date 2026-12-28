@@ -1370,7 +1370,15 @@ static int mhi_update_channel_state(struct mhi_controller *mhi_cntrl,
 
 	ret = wait_for_completion_timeout(&mhi_chan->completion,
 				       msecs_to_jiffies(mhi_cntrl->timeout_ms));
-	if (!ret || mhi_chan->ccs != MHI_EV_CC_SUCCESS) {
+	if (!ret) {
+		dev_err(dev,
+			"%d: Failed to receive %s channel command completion\n",
+			mhi_chan->chan, TO_CH_STATE_TYPE_STR(to_state));
+		mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_DEVICE_UNRESPONSIVE);
+		ret = -EIO;
+		goto exit_channel_update;
+	}
+	if (mhi_chan->ccs != MHI_EV_CC_SUCCESS) {
 		dev_err(dev,
 			"%d: Failed to receive %s channel command completion\n",
 			mhi_chan->chan, TO_CH_STATE_TYPE_STR(to_state));

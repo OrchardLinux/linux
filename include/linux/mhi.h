@@ -35,6 +35,8 @@ struct mhi_buf_info;
  * @MHI_CB_SYS_ERROR: MHI device entered error state (may recover)
  * @MHI_CB_FATAL_ERROR: MHI device entered fatal error state
  * @MHI_CB_BW_REQ: Received a bandwidth switch request from device
+ * @MHI_CB_DEVICE_UNRESPONSIVE: MHI device did not complete a command or clear
+ *	a reset; the controller may need to be reset in hardware
  */
 enum mhi_callback {
 	MHI_CB_IDLE,
@@ -46,6 +48,7 @@ enum mhi_callback {
 	MHI_CB_SYS_ERROR,
 	MHI_CB_FATAL_ERROR,
 	MHI_CB_BW_REQ,
+	MHI_CB_DEVICE_UNRESPONSIVE,
 };
 
 /**

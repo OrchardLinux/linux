@@ -179,8 +179,10 @@ static int mhi_reset_device(struct mhi_controller *mhi_cntrl, bool retry_syserr)
 
 	dev_warn(dev, "Device did not clear MHI Reset (EE: %s, state: %s)\n",
 		 TO_MHI_EXEC_STR(ee), mhi_state_str(state));
-	if (!retry_syserr)
+	if (!retry_syserr) {
+		mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_DEVICE_UNRESPONSIVE);
 		return ret;
+	}
 
 	mhi_set_mhi_state(mhi_cntrl, MHI_STATE_SYS_ERR);
 	usleep_range(20000, 30000);
@@ -188,10 +190,12 @@ static int mhi_reset_device(struct mhi_controller *mhi_cntrl, bool retry_syserr)
 	ret = mhi_poll_reg_field(mhi_cntrl, mhi_cntrl->regs, MHICTRL,
 				 MHICTRL_RESET_MASK, 0, 25000,
 				 mhi_cntrl->timeout_ms);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "Device failed to clear MHI Reset (EE: %s, state: %s)\n",
 			TO_MHI_EXEC_STR(mhi_get_exec_env(mhi_cntrl)),
 			mhi_state_str(mhi_get_mhi_state(mhi_cntrl)));
+		mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_DEVICE_UNRESPONSIVE);
+	}
 	return ret;
 }
 
