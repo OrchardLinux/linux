@@ -13,8 +13,8 @@
  * Mali glue (drivers/gpu/mali400/r4p1/platform/sc8830/mali_platform.c):
  * delays 1/1/1, clear FORCE_SHUTDOWN, wait for state 0, 100 us, enable.
  *
- * The GPU's core clock mux lives inside the domain (GPU_APB CLK_CTRL at
- * 0x60100004, SEL bits 2:0, DIV bits 5:4) and loses its setting with it,
+ * The GPU's core clock mux lives inside the domain (GPU_APB CLK_CTRL, SEL
+ * bits 2:0, DIV bits 5:4) and loses its setting with it,
  * so it is programmed here on every power-up: 384 MHz, TDPLL / 2, one of
  * the vendor's own operating points (the reset value is 256 MHz, TDPLL / 3).
  * The vendor's other fast sources hang off the modem PLLs (312 MHz =
@@ -49,7 +49,6 @@
 #define GPU_CLK_GATE_256M	BIT(3)
 #define GPU_CLK_GATE_384M	BIT(5)
 
-#define GPU_APB_PHYS		0x60100000
 #define GPU_APB_CLK_CTRL	0x04
 #define GPU_CLK_SEL		GENMASK(2, 0)
 #define GPU_CLK_DIV		GENMASK(5, 4)
@@ -117,7 +116,7 @@ static int sc7730_pd_power_on(struct generic_pm_domain *genpd)
 		return ret;
 	}
 
-	if (d == &sc7730_pd_data[SC7730_PD_GPU] && pds->gpu_apb)
+	if (d == &sc7730_pd_data[SC7730_PD_GPU])
 		writel(FIELD_PREP(GPU_CLK_SEL, GPU_CLK_SEL_384M) |
 		       FIELD_PREP(GPU_CLK_DIV, 0),
 		       pds->gpu_apb + GPU_APB_CLK_CTRL);
@@ -155,7 +154,9 @@ static int sc7730_pds_probe(struct platform_device *pdev)
 	if (!pds->pmu)
 		return -ENOMEM;
 	/* only touched while the GPU domain is on */
-	pds->gpu_apb = devm_ioremap(dev, GPU_APB_PHYS, 0x10);
+	pds->gpu_apb = devm_platform_ioremap_resource_byname(pdev, "gpu-apb");
+	if (IS_ERR(pds->gpu_apb))
+		return PTR_ERR(pds->gpu_apb);
 
 	for (i = 0; i < SC7730_NR_PDS; i++) {
 		pds->pd[i].bus = devm_clk_get(dev, sc7730_pd_data[i].name);
