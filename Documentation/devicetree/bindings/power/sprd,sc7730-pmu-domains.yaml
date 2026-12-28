@@ -14,8 +14,13 @@ description: |
   configuration register in the PMU block with a forced shutdown bit, an
   automatic shutdown bit and power-up delays, and a 4-bit state in
   PWR_STATUS0_DBG. Behind each domain sits a bus enable bit in the AON APB
-  clock enable register EB0 (offset 0x0), which is shared with other
-  always-on peripherals.
+  clock enable register EB0, which is shared with other always-on
+  peripherals (sprd,sc7730-gates.yaml).
+
+  The core clock of the GPU comes from a mux inside the GPU domain, in the
+  GPU APB registers, which loses its setting with the domain. Each of its
+  sources has a gate towards the GPU in the PMU (offset 0x11c). The power
+  controller sets up both when it switches the domain on.
 
   The power domain specifier is the domain index -
     0 - GPU_TOP, the Mali-400 MP2 GPU (AON APB EB0 bit 27)
@@ -29,12 +34,22 @@ properties:
   reg:
     items:
       - description: PMU registers
-      - description: AON APB clock enable register EB0
+      - description: GPU APB registers, accessible while the GPU domain is on
 
   reg-names:
     items:
       - const: pmu
-      - const: aon-apb
+      - const: gpu-apb
+
+  clocks:
+    items:
+      - description: Bus enable of the GPU domain, AON APB EB0 bit 27
+      - description: Bus enable of the MM domain, AON APB EB0 bit 25
+
+  clock-names:
+    items:
+      - const: gpu
+      - const: mm
 
   '#power-domain-cells':
     const: 1
@@ -43,6 +58,8 @@ required:
   - compatible
   - reg
   - reg-names
+  - clocks
+  - clock-names
   - '#power-domain-cells'
 
 additionalProperties: false
@@ -51,8 +68,10 @@ examples:
   - |
     power-controller@402b0000 {
         compatible = "sprd,sc7730-pmu-domains";
-        reg = <0x402b0000 0x100>, <0x402e0000 0x4>;
-        reg-names = "pmu", "aon-apb";
+        reg = <0x402b0000 0x200>, <0x60100000 0x10>;
+        reg-names = "pmu", "gpu-apb";
+        clocks = <&aon_apb_gates 27>, <&aon_apb_gates 25>;
+        clock-names = "gpu", "mm";
         #power-domain-cells = <1>;
     };
 ...
