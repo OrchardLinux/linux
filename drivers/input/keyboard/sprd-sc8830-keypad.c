@@ -10,11 +10,12 @@
  *
  * Only rows and columns that carry a key in linux,keymap are scanned:
  * the other keypad pads may be muxed to GPIO and would float. Until there
- * is a clock driver for this SoC, the AON APB clock gates and soft reset
- * (optional "aon-apb" region) are handled here.
+ * is a reset driver for this SoC, the soft reset in the AON APB block
+ * (optional "aon-apb" region) is handled here.
  */
 
 #include <linux/bits.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/input.h>
 #include <linux/input/matrix_keypad.h>
@@ -52,12 +53,7 @@
 #define KPD_SLOTS		4
 #define KPD_MAX_LINES		8
 
-#define AON_APB_EB0		0x00
-#define AON_APB_RST0		0x08
-#define AON_APB_RTC_EB		0x10
-#define AON_APB_KPD_EB		BIT(8)
-#define AON_APB_KPD_RST		BIT(8)
-#define AON_APB_KPD_RTC_EB	BIT(1)
+#define AON_APB_KPD_RST		BIT(8)	/* in RST0 */
 
 struct sc8830_kpd {
 	void __iomem *base;
@@ -126,25 +122,23 @@ static int sc8830_kpd_lines(struct device *dev, u32 *rows, u32 *cols)
 	return ret;
 }
 
-static void sc8830_kpd_aon_init(struct platform_device *pdev)
+static int sc8830_kpd_reset(struct platform_device *pdev)
 {
 	struct resource *res;
-	void __iomem *aon;
+	void __iomem *rst;
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "aon-apb");
 	if (!res)
-		return;
+		return 0;
 	/* shared with other blocks, so no request_mem_region */
-	aon = devm_ioremap(&pdev->dev, res->start, resource_size(res));
-	if (!aon)
-		return;
-	writel(readl(aon + AON_APB_EB0) | AON_APB_KPD_EB, aon + AON_APB_EB0);
-	writel(readl(aon + AON_APB_RTC_EB) | AON_APB_KPD_RTC_EB,
-	       aon + AON_APB_RTC_EB);
+	rst = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	if (!rst)
+		return -ENOMEM;
 	/* the bootloader leaves the keypad scanning, start from reset */
-	writel(readl(aon + AON_APB_RST0) | AON_APB_KPD_RST, aon + AON_APB_RST0);
+	writel(readl(rst) | AON_APB_KPD_RST, rst);
 	usleep_range(2000, 3000);
-	writel(readl(aon + AON_APB_RST0) & ~AON_APB_KPD_RST, aon + AON_APB_RST0);
+	writel(readl(rst) & ~AON_APB_KPD_RST, rst);
+	return 0;
 }
 
 static void sc8830_kpd_stop(void *data)
@@ -159,6 +153,7 @@ static int sc8830_kpd_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct sc8830_kpd *kpd;
+	struct clk *clk;
 	u32 row_mask, col_mask;
 	int irq, ret;
 
@@ -202,7 +197,15 @@ static int sc8830_kpd_probe(struct platform_device *pdev)
 	if (device_property_read_bool(dev, "autorepeat"))
 		__set_bit(EV_REP, kpd->input->evbit);
 
-	sc8830_kpd_aon_init(pdev);
+	clk = devm_clk_get_enabled(dev, "enable");
+	if (IS_ERR(clk))
+		return dev_err_probe(dev, PTR_ERR(clk), "no enable clock\n");
+	clk = devm_clk_get_enabled(dev, "rtc");
+	if (IS_ERR(clk))
+		return dev_err_probe(dev, PTR_ERR(clk), "no rtc clock\n");
+	ret = sc8830_kpd_reset(pdev);
+	if (ret)
+		return ret;
 	writel(0, kpd->base + KPD_INT_EN);
 	writel(KPD_INT_ALL, kpd->base + KPD_INT_CLR);
 	writel(0xffff, kpd->base + KPD_POLARITY);
