@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iPad Pro 3 (12.9-inch, Wi-Fi), J320 iPad8,5 (A1876)
+ *
+ * Apple T8027 (A12X, 4 GiB RAM) tablet with:
+ *   - Display: apple-h11p eDP pipe (120 Hz ProMotion, gP12 panel power,
+ *     D2483 SPMI WLED backlight, 96 MiB disp0_pool inside the 4 GiB 0x8 window)
+ *   - USB-C peripheral: dwc3-apple (usb_drd0) on ausb PHY (usb2phy0) with
+ *     CD3217 kept disabled (CD3217 Cortex-M0 stalls in ADFU after DFU boot)
+ *   - Storage: ANS2 NVMe
+ *   - Wi-Fi / Bluetooth: PCIe BCM4377 (PinocchioA) with SMC gp10/gp0f rails
+ *   - Touch: Z2 SPI touchscreen (K1F18,4) on SPI3
+ *   - Sensors & Mic: AOP (aop-ipad8.bin), accel/gyro/compass/pressure,
+ *     dual CT720 ALS (als + als2), and 5-ch AOP LEAP microphones
+ *   - Video decode & GPU: AVD2 and AGX G11G (7-core A12X default)
+ *
+ * target-type: J320
+ *
+ * Copyright (c) 2026, N0mad
+ */
+
+/dts-v1/;
+
+#include "t8027.dtsi"
+#include "t8027-pmic-d2483.dtsi"
+
+/ {
+	compatible = "apple,j320", "apple,t8027", "apple,arm-platform";
+	model = "Apple iPad Pro 3 (12.9-inch, Wi-Fi)";
+	chassis-type = "tablet";
+
+	aliases {
+		aop = &aop;
+		bluetooth0 = &bluetooth0;
+		gfxasc = &gfx_asc;
+		serial0 = &serial0;
+		sio = &sio;
+		smc = &smc;
+		touchscreen0 = &touchscreen;
+		wifi0 = &wifi0;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		stdout-path = "serial0";
+
+		/*
+		 * The loader fills reg and format properties and enables this
+		 * node when a boot framebuffer is available. Keep
+		 * apple,extended-range-linear for accurate early-boot
+		 * simpledrm output before apple-h11p takes over scanout.
+		 */
+		framebuffer0: framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* To be filled by loader */
+			/* Format properties will be added by loader */
+			apple,extended-range-linear;
+			status = "disabled";
+		};
+	};
+
+	memory@800000000 {
+		device_type = "memory";
+		reg = <0x8 0 0 0>; /* To be filled by loader */
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* To be filled by loader */
+
+		/*
+		 * Display pipe scanout buffers for 4 GiB J320 (0x8_0000_0000..
+		 * 0x8_ffff_ffff). iBoot places its framebuffer at 0x8_f39d_4000
+		 * (surface_hi = 0x8); allocate the 96 MiB pool (four 2732x2048
+		 * XRGB8888 buffers at 4 MiB alignment) inside 0x8_8000_0000..
+		 * 0x8_f000_0000, clear of low m1n1/kernel loads and high iBoot
+		 * carveouts.
+		 */
+		disp0_pool: disp0-pool {
+			compatible = "shared-dma-pool";
+			no-map;
+			size = <0x0 0x6000000>;
+			alignment = <0x0 0x400000>;
+			alloc-ranges = <0x8 0x80000000 0x0 0x70000000>;
+		};
+	};
+};
+
+&serial0 {
+	status = "okay";
+};
+
+/*
+ * D2483 SPMI WLED backlight (0x1e00, ADT calibratedMaxCurrent ~13.80 mA ->
+ * DAC 1968).
+ */
+&{/soc/spmi@23d180700/pmic@f/backlight@1e00} {
+	max-brightness = <1968>;
+	status = "okay";
+};
+
+/*
+ * Internal 12.9-inch ProMotion eDP display pipe (apple-h11p): panel power
+ * rail is SMC gP12 (&smc_gpio 18), gated cleanly across blank and s2idle.
+ */
+&disp0 {
+	panel-supply-gpios = <&smc_gpio 18 GPIO_ACTIVE_HIGH>;
+	backlight = <&{/soc/spmi@23d180700/pmic@f/backlight@1e00}>;
+	memory-region = <&disp0_pool>;
+	status = "okay";
+};
+
+&cpufreq_e {
+	status = "okay";
+};
+
+&cpufreq_p {
+	status = "okay";
+};
+
+&tempsensor_pmgr {
+	status = "okay";
+};
+
+&tempsensor_acce {
+	status = "okay";
+};
+
+&tempsensor_acc {
+	status = "okay";
+};
+
+&smc {
+	/*
+	 * Smart Cover / Magic Keyboard Hall sensors: SMC button event 0x09
+	 * (primary halleffect, 1 = closed / 0 = open) reported as
+	 * SW_MACHINE_COVER; 0x08 (secondary AWCS halleffect1) ignored.
+	 */
+	apple,smart-cover;
+
+	regulators {
+		compatible = "apple,t8027-smc-regulator";
+
+		/* ADT /amfm function-reg_on = pKW4('gp10', 0) */
+		wlan_reg_on: wlan-reg-on {
+			regulator-name = "wlan-reg-on";
+		};
+
+		/*
+		 * ADT bluetooth function-power_enable = pKW4('gp0f', 0).
+		 * Owned by pci-pwrctrl-apple-wifi via bt-supply on wifi0 so
+		 * gp0f is enabled before wlan-reg-on (gp10) at PCIe bring-up.
+		 */
+		bt_power: bt-power {
+			regulator-name = "bt-power";
+		};
+
+		/* ADT /arm-io/spi3/multi-touch function-power_ana = pKW4('rLDi', 0) */
+		touch_ana: touch-ana {
+			regulator-name = "touch-ana";
+		};
+
+		/* ADT /arm-io/spi3/multi-touch function-power_ldo = pKW4('rLDd', 0) */
+		touch_ldo: touch-ldo {
+			regulator-name = "touch-ldo";
+		};
+	};
+
+	/* ADT /arm-io/smctempsensor0 temperature keys + input/battery rails */
+	smc_hwmon: hwmon {
+		compatible = "apple,smc-hwmon";
+
+		voltage-VP0u {
+			apple,key-id = "VP0u";
+			label = "USB Input Voltage";
+		};
+
+		current-IQ0u {
+			apple,key-id = "IQ0u";
+			label = "USB Input Current";
+		};
+
+		voltage-VQ0B {
+			apple,key-id = "VQ0B";
+			label = "Battery Voltage";
+		};
+
+		current-IQ0B {
+			apple,key-id = "IQ0B";
+			label = "Battery Current";
+		};
+
+		temperature-TG0B {
+			apple,key-id = "TG0B";
+			label = "TG0B";
+		};
+
+		temperature-TP1d {
+			apple,key-id = "TP1d";
+			label = "TP1d";
+		};
+
+		temperature-TP2d {
+			apple,key-id = "TP2d";
+			label = "TP2d";
+		};
+
+		temperature-TP3d {
+			apple,key-id = "TP3d";
+			label = "TP3d";
+		};
+
+		temperature-TP4d {
+			apple,key-id = "TP4d";
+			label = "TP4d";
+		};
+
+		temperature-TP5d {
+			apple,key-id = "TP5d";
+			label = "TP5d";
+		};
+
+		temperature-TP6d {
+			apple,key-id = "TP6d";
+			label = "TP6d";
+		};
+
+		temperature-TP7d {
+			apple,key-id = "TP7d";
+			label = "TP7d";
+		};
+
+		temperature-TP8d {
+			apple,key-id = "TP8d";
+			label = "TP8d";
+		};
+
+		temperature-TV0s {
+			apple,key-id = "TV0s";
+			label = "TV0s";
+		};
+	};
+
+	smc_reboot: reboot {
+		compatible = "apple,t8015-smc-reboot";
+		nvmem-cells = <&shutdown_flag>, <&boot_stage>,
+			      <&boot_error_count>, <&panic_count>;
+		nvmem-cell-names = "shutdown_flag", "boot_stage",
+				   "boot_error_count", "panic_count";
+	};
+};
+
+&pinctrl_ap {
+	touch_display_sync_active: touch-display-sync-active-pins {
+		pinmux = <APPLE_PINMUX(105, 2)>,
+			 <APPLE_PINMUX(106, 2)>,
+			 <APPLE_PINMUX(107, 2)>;
+	};
+
+	wifi_clkreq: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(92, 1)>;
+	};
+};
+
+/*
+ * USB-C peripheral mode via DMA dwc3-apple (usb_drd0) and ausb PHY (usb2phy0).
+ * CD3217 (i2c0@38) stays disabled because DFU boot leaves its Cortex-M0
+ * stalled in ADFU, where probing 0-0038 locks AP i2c0 SCL LOW. Drop
+ * usb-role-switch and apple,drd on usb2phy0 and set apple,usb2-port-dwc3 so
+ * ausb_usbphy_probe() binds immediately in device mode with the USB2 port
+ * routed to dwc3. Keep dwc2 (usbdev) disabled: dwc2 PIO drops TX IN cdc_ncm
+ * packets, whereas dwc3-apple DMA works cleanly for NCM/ACM and s2idle.
+ */
+&usb2phy0 {
+	/delete-property/ usb-role-switch;
+	/delete-property/ apple,drd;
+	apple,usb2-port-dwc3;
+	status = "okay";
+};
+
+&usbdev {
+	wakeup-source;
+	status = "disabled";
+};
+
+&usb_drd0 {
+	compatible = "apple,t8027-dwc3", "apple,t8103-dwc3";
+	reg = <0x2 0x5d010000 0x0 0xcd00>,
+	      <0x2 0x5d01cd00 0x0 0x3200>;
+	reg-names = "dwc3-core", "dwc3-apple";
+	phys = <&usb2phy0 PHY_TYPE_USB2>;
+	phy-names = "usb2-phy";
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	/delete-property/ snps,dis_u2_susphy_quirk;
+	snps,dis-del-phy-power-chg-quirk;
+	status = "okay";
+};
+
+/*
+ * Wi-Fi and Bluetooth: BCM4377 (module-instance "pinocchioa") on PCIe port 0
+ * (ADT pci-bridge0/wlan + bluetooth-pcie) behind dart-apcie0, PERST# on AP
+ * GPIO 98 (0x62), CLKREQ# on AP GPIO 92 (0x5c), up to 5 GT/s.
+ */
+&pcie0 {
+	iommu-map = <0x100 &dart_apcie0 0 1>;
+	iommu-map-mask = <0xff00>;
+	pinctrl-0 = <&wifi_clkreq>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	port00: pci@0,0 {
+		device_type = "pci";
+		reg = <0x0 0x0 0x0 0x0 0x0>;
+		bus-range = <1 1>;
+		max-link-speed = <2>;
+		reset-gpios = <&pinctrl_ap 98 GPIO_ACTIVE_LOW>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &port00 0 0 0 0>,
+				<0 0 0 2 &port00 0 0 0 1>,
+				<0 0 0 3 &port00 0 0 0 2>,
+				<0 0 0 4 &port00 0 0 0 3>;
+
+		wifi0: wifi@0,0 {
+			compatible = "pci14e4,4488";
+			reg = <0x10000 0x0 0x0 0x0 0x0>;
+			vdd-supply = <&wlan_reg_on>;
+			bt-supply = <&bt_power>;
+			brcm,board-type = "apple,pinocchioa";
+			brcm,ccode-map-trivial;
+			/* To be filled by loader */
+			local-mac-address = [00 00 00 00 00 00];
+		};
+
+		bluetooth0: bluetooth@0,1 {
+			compatible = "pci14e4,5fa0";
+			reg = <0x10100 0x0 0x0 0x0 0x0>;
+			brcm,board-type = "apple,pinocchioa";
+			/* To be filled by loader */
+			local-bd-address = [00 00 00 00 00 00];
+		};
+	};
+};
+
+&dart_apcie0 {
+	status = "okay";
+};
+
+/*
+ * Always-On Processor (ADT /arm-io/aop, firmware ipad8aop): serves accel,
+ * gyro, compass, pressure, dual CT720 ALS, and 5-channel LEAP microphones.
+ */
+&aop {
+	firmware-name = "apple/aop-ipad8.bin";
+	apple,aop-memory-alignment = <0x80>;
+	apple,aop-target = <1>;
+	apple,enable-doppler;
+	status = "okay";
+};
+
+&aop_als {
+	apple,als-placement = <1>;
+	apple,als-orientation = <5>; /* ADT als-2-c3 (device_type = "als") */
+};
+
+&aop_als2 {
+	apple,als-placement = <1>;
+	apple,als-orientation = <6>; /* ADT als-1-c4 (device_type = "als2") */
+};
+
+/*
+ * The 12.9-inch J320 display scans out native landscape (2732x2048); in
+ * upright landscape the AOP accelerometer reads x = -1 g and flat screen-up
+ * z = -1 g. Map upright landscape to (0, -1 g, +z) for iio-sensor-proxy.
+ */
+&aop_accel {
+	mount-matrix = "0", "-1", "0",
+		       "1", "0", "0",
+		       "0", "0", "-1";
+};
+
+&aop_mbox {
+	status = "okay";
+};
+
+&dart_aop {
+	status = "okay";
+};
+
+&pinctrl_aop {
+	status = "okay";
+};
+
+&dart_sio {
+	status = "okay";
+};
+
+&sio_mbox {
+	status = "okay";
+};
+
+/* ADT alc0: five PDM microphones via AOP LEAP + SmartIO 0x8d */
+&aop_mic {
+	compatible = "apple,j320-aop-mic", "apple,t8027-aop-mic";
+	status = "okay";
+};
+
+/*
+ * Touch (ADT /arm-io/spi3/multi-touch, "multi-touch,j320", personality
+ * K1F18,4): CS AP GPIO 72, reset AP GPIO 165, interrupt AOP GPIO 26
+ * edge-falling, display sync AP GPIOs 105/106/107, SMC supplies rLDi/rLDd,
+ * 24 MHz PMGR touchclk, SPI3 TX DMA via SIO endpoint 0x1a.
+ */
+&spi3 {
+	cs-gpios = <&pinctrl_ap 72 GPIO_ACTIVE_LOW>;
+	dmas = <&sio 0x1a>;
+	dma-names = "tx";
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		compatible = "apple,j320-touchscreen";
+		reg = <0>;
+		spi-max-frequency = <2666667>;
+		spi-cpol;
+		spi-cpha;
+		apple,z2-no-init-ack;
+		apple,spi-full-duplex-descriptor;
+		interrupts-extended = <&pinctrl_aop 26 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pinctrl_ap 165 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "display-sync-active";
+		pinctrl-0 = <&touch_display_sync_active>;
+		display-sync-gpios = <&pinctrl_ap 105 GPIO_ACTIVE_HIGH>;
+		display-sync1-gpios = <&pinctrl_ap 106 GPIO_ACTIVE_HIGH>;
+		display-eb-gpios = <&pinctrl_ap 107 GPIO_ACTIVE_HIGH>;
+		ana-supply = <&touch_ana>;
+		core-supply = <&touch_ldo>;
+		clocks = <&touchclk>;
+		firmware-name = "apple/dfrmtfw-j320-k1f18-4.bin";
+		touchscreen-size-x = <2048>;
+		touchscreen-size-y = <2732>;
+		touchscreen-inverted-x;
+		touchscreen-swapped-x-y;
+	};
+};
