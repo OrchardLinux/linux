@@ -168,7 +168,7 @@ config ARCH_SPRD
 	select SPRD_SC8830_TIMER
 	help
 	  Support for the 32-bit Spreadtrum SC7730/SC8830 ("scx35"/"shark")
-	  family, e.g. the Samsung Galaxy Tab E 9.6 (SM-T560, gtelwifi).
+	  family, e.g. the Samsung Galaxy Tab A 7.0 (SM-T280, gtexswifi).
 
 config SPRD_USB_BRINGUP
 	bool "Power up the SC7730 USB PHY for dwc2 (bring-up hack)"

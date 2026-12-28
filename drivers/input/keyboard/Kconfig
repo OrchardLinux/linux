@@ -540,7 +540,7 @@ config KEYBOARD_SPRD_SC8830
 	help
 	  Say Y here to use the keypad matrix controller of the 32-bit
 	  Spreadtrum SC8830/SC7730 ("shark") SoCs, e.g. for the Home and
-	  Volume Up keys of the Samsung Galaxy Tab E 9.6.
+	  Volume Up keys of the Samsung Galaxy Tab A 7.0 (SM-T280).
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called sprd-sc8830-keypad.
