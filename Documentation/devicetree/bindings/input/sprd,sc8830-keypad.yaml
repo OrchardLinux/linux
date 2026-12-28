@@ -17,9 +17,10 @@ description: |
   interrupts. Rows and columns that carry no key in linux,keymap may be
   muxed to other functions and are not scanned.
 
-  The clock gates (AON APB EB0 bit 8 and RTC_EB bit 1) and the soft reset
-  (AON APB RST0 bit 8) are bits in AON APB registers shared with other
-  always-on peripherals; the optional "aon-apb" region points there.
+  Its clocks are gated by a bit in the AON APB clock enable register EB0 and
+  one in RTC_EB (sprd,sc7730-gates.yaml). The soft reset is bit 8 in the AON
+  APB reset register RST0, which is shared with other always-on peripherals;
+  the optional "aon-apb" region points there.
 
 allOf:
   - $ref: input.yaml#
@@ -33,7 +34,7 @@ properties:
     minItems: 1
     items:
       - description: Keypad controller registers
-      - description: AON APB clock enable and reset registers
+      - description: AON APB reset register RST0
 
   reg-names:
     minItems: 1
@@ -43,6 +44,16 @@ properties:
 
   interrupts:
     maxItems: 1
+
+  clocks:
+    items:
+      - description: Gate of the bus clock, AON APB EB0
+      - description: Gate of the 32.768 kHz clock, AON APB RTC_EB
+
+  clock-names:
+    items:
+      - const: enable
+      - const: rtc
 
   keypad,num-rows:
     maximum: 8
@@ -61,6 +72,8 @@ required:
   - reg
   - reg-names
   - interrupts
+  - clocks
+  - clock-names
   - keypad,num-rows
   - keypad,num-columns
   - linux,keymap
@@ -74,9 +87,11 @@ examples:
 
     keypad@40250000 {
         compatible = "sprd,sc8830-keypad";
-        reg = <0x40250000 0x1000>, <0x402e0000 0x14>;
+        reg = <0x40250000 0x1000>, <0x402e0008 0x4>;
         reg-names = "kpd", "aon-apb";
         interrupts = <GIC_SPI 36 IRQ_TYPE_LEVEL_HIGH>;
+        clocks = <&aon_apb_gates 8>, <&aon_rtc_gates 1>;
+        clock-names = "enable", "rtc";
         keypad,num-rows = <1>;
         keypad,num-columns = <3>;
         linux,keymap = <MATRIX_KEY(0, 1, KEY_HOMEPAGE)

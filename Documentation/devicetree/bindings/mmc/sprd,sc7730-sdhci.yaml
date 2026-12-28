@@ -21,10 +21,10 @@ description: |
   of four parent clocks, and for SDIO0 bits 10:8 hold an additional divider
   (divide by n + 1).
 
-  Clock gate and soft reset of the hosts are bits in the AP AHB clock
-  enable register (EB, offset 0x0) and reset register (RST, offset 0x4),
-  for example EB bit 8 / RST bit 11 for SDIO0 and EB bit 9 / RST bit 12
-  for SDIO1. These registers are shared with other AP AHB peripherals; the
+  The clock gates of the hosts are bits in the AP AHB clock enable register
+  (sprd,sc7730-gates.yaml), for example bit 8 for SDIO0 and bit 9 for SDIO1.
+  The soft resets are bits in the AP AHB reset register, 11 for SDIO0 and 12
+  for SDIO1. That register is shared with other AP AHB peripherals; the
   optional "ap-ahb" region points there.
 
   The hosts have programmable delay lines for the data sampling clock,
@@ -39,7 +39,7 @@ properties:
     items:
       - description: SDHCI registers
       - description: Base clock configuration register of this host
-      - description: AP AHB clock enable and reset registers
+      - description: AP AHB reset register
 
   reg-names:
     minItems: 2
@@ -54,10 +54,8 @@ properties:
   clocks:
     maxItems: 1
     description:
-      Gate of this host in the AP AHB clock enable register. When given it
-      is enabled through the clock framework, which serializes the shared
-      register with the other AP AHB blocks, instead of setting
-      sprd,ahb-eb-bit directly.
+      Gate of this host in the AP AHB clock enable register. Without it the
+      host must have been left running by the boot loader.
 
   clock-names:
     const: ahb
@@ -83,11 +81,6 @@ properties:
     description:
       The base clock configuration register of this host has a divider in
       bits 10:8.
-
-  sprd,ahb-eb-bit:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    maximum: 31
-    description: Bit of this host in the AP AHB clock enable register.
 
   sprd,ahb-rst-bit:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -126,11 +119,10 @@ allOf:
             const: ap-ahb
     then:
       required:
-        - sprd,ahb-eb-bit
+        - clocks
         - sprd,ahb-rst-bit
     else:
       properties:
-        sprd,ahb-eb-bit: false
         sprd,ahb-rst-bit: false
 
 unevaluatedProperties: false
@@ -163,13 +155,14 @@ examples:
 
     mmc@20300000 {
         compatible = "sprd,sc7730-sdhci";
-        reg = <0x20300000 0x1000>, <0x71200048 0x4>, <0x20d00000 0x8>;
+        reg = <0x20300000 0x1000>, <0x71200048 0x4>, <0x20d00004 0x4>;
         reg-names = "sdhci", "clk-cfg", "ap-ahb";
         interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>;
+        clocks = <&ap_ahb_gates 8>;
+        clock-names = "ahb";
         sprd,clk-parent-rates = <26000000 256000000 312000000 384000000>;
         sprd,clk-sel = <3>;
         sprd,clk-has-div;
-        sprd,ahb-eb-bit = <8>;
         sprd,ahb-rst-bit = <11>;
         bus-width = <4>;
         no-1-8-v;

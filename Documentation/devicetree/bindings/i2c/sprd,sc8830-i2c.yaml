@@ -16,10 +16,10 @@ description: |
   clock with a divider (rate / (4 * (divider + 1))). Not compatible with
   the FIFO based controller of the SC9860 (sprd,sc9860-i2c).
 
-  Clock gate and soft reset of each controller are one bit in the AP APB
-  clock enable register (EB, offset 0x0) and the same bit in the AP APB
-  reset register (RST, offset 0x4): bits 8 to 12 for I2C0 to I2C4. These
-  registers are shared with other AP APB peripherals; the optional
+  The clock gate of each controller is a bit in the AP APB clock enable
+  register, the "enable" clock (sprd,sc7730-gates.yaml). The soft reset is
+  the same bit in the AP APB reset register, bits 8 to 12 for I2C0 to I2C4.
+  That register is shared with other AP APB peripherals; the optional
   "ap-apb" region points there and sprd,ap-apb-bit names the bit.
 
 properties:
@@ -30,7 +30,7 @@ properties:
     minItems: 1
     items:
       - description: Controller registers
-      - description: AP APB clock enable and reset registers
+      - description: AP APB reset register
 
   reg-names:
     minItems: 1
@@ -42,8 +42,14 @@ properties:
     maxItems: 1
 
   clocks:
-    maxItems: 1
-    description: Source clock of the controller, typically 26 MHz
+    items:
+      - description: Source clock of the controller, typically 26 MHz
+      - description: Gate in the AP APB clock enable register
+
+  clock-names:
+    items:
+      - const: source
+      - const: enable
 
   clock-frequency:
     default: 100000
@@ -52,8 +58,7 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     maximum: 31
     description:
-      Bit of this controller in the AP APB clock enable and reset
-      registers.
+      Bit of this controller in the AP APB reset register.
 
   sprd,pull-up:
     type: boolean
@@ -66,6 +71,7 @@ required:
   - reg
   - reg-names
   - clocks
+  - clock-names
 
 allOf:
   - $ref: /schemas/i2c/i2c-controller.yaml#
@@ -84,10 +90,11 @@ examples:
   - |
     i2c@70600000 {
         compatible = "sprd,sc8830-i2c";
-        reg = <0x70600000 0x1000>, <0x71300000 0x8>;
+        reg = <0x70600000 0x1000>, <0x71300004 0x4>;
         reg-names = "i2c", "ap-apb";
         sprd,ap-apb-bit = <9>;
-        clocks = <&ext_26m>;
+        clocks = <&ext_26m>, <&ap_apb_gates 9>;
+        clock-names = "source", "enable";
         clock-frequency = <100000>;
         #address-cells = <1>;
         #size-cells = <0>;
