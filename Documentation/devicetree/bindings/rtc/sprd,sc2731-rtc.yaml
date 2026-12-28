@@ -16,6 +16,7 @@ properties:
     oneOf:
       - items:
           - enum:
+              - sprd,sc2723-rtc
               - sprd,sc2730-rtc
           - const: sprd,sc2731-rtc
       - const: sprd,sc2731-rtc
