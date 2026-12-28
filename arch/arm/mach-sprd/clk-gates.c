@@ -4,9 +4,10 @@
  * <1>" with the bit number, e.g. the AP APB gates at 0x71300000 for the
  * "enable" clock that mainline sprd_serial wants for UART0 (bit 13).
  *
- * Other drivers in mach-sprd still set their bits in the same registers
- * directly (INTC, I2C1), so every gate is CLK_IGNORE_UNUSED: switching
- * off "unused" gates at late init would cut blocks that are in use.
+ * Every gate is CLK_IGNORE_UNUSED: the bootloader's and the ones that early
+ * boot code opens directly (INTC, timers, USB) have no consumer, and
+ * switching them off at late init would cut blocks that are in use. That
+ * code runs before the first driver probes, so it needs no lock.
  *
  * Bring-up glue until there is a clock driver for this SoC.
  */

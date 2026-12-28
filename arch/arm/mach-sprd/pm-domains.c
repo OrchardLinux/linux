@@ -8,7 +8,8 @@
  * forces it off, bit 24 would let the PMU switch it off on its own in
  * deep sleep (left off), bits 23:0 are power-up delays. Its state is a
  * nibble in PWR_STATUS0_DBG, 0 = on, 7 = off. Behind the domain sits an
- * AXI/AHB enable bit in AON_APB EB0 (0x402e0000). Sequence as in the vendor
+ * AXI/AHB enable bit in AON_APB EB0, a gate clock here because the register
+ * is shared with the keypad and others. Sequence as in the vendor
  * Mali glue (drivers/gpu/mali400/r4p1/platform/sc8830/mali_platform.c):
  * delays 1/1/1, clear FORCE_SHUTDOWN, wait for state 0, 100 us, enable.
  *
@@ -30,6 +31,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -37,7 +39,6 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
-#include <linux/spinlock.h>
 
 #define PD_FORCE_SHUTDOWN	BIT(25)
 #define PD_AUTO_SHUTDOWN	BIT(24)
@@ -47,7 +48,6 @@
 #define GPU_CLK_GATE		0x11c
 #define GPU_CLK_GATE_256M	BIT(3)
 #define GPU_CLK_GATE_384M	BIT(5)
-#define AON_APB_EB0		0x00
 
 #define GPU_APB_PHYS		0x60100000
 #define GPU_APB_CLK_CTRL	0x04
@@ -58,41 +58,35 @@
 enum { SC7730_PD_GPU, SC7730_PD_MM, SC7730_NR_PDS };
 
 struct sc7730_pd_data {
-	const char *name;
+	const char *name;	/* also of its bus enable clock */
 	u32 cfg;		/* PD_*_CFG offset in the PMU */
 	u32 state_shift;	/* nibble in PWR_STATUS0_DBG */
-	u32 eb;			/* enable bit in AON_APB EB0 */
 };
 
 static const struct sc7730_pd_data sc7730_pd_data[SC7730_NR_PDS] = {
-	[SC7730_PD_GPU] = { "gpu", 0x20, 24, BIT(27) },
-	[SC7730_PD_MM]  = { "mm",  0x1c, 28, BIT(25) },
+	[SC7730_PD_GPU] = { "gpu", 0x20, 24 },
+	[SC7730_PD_MM]  = { "mm",  0x1c, 28 },
 };
 
 struct sc7730_pd {
 	struct generic_pm_domain genpd;
 	const struct sc7730_pd_data *data;
 	struct sc7730_pds *pds;
+	struct clk *bus;
 };
 
 struct sc7730_pds {
-	void __iomem *pmu, *aon, *gpu_apb;
+	void __iomem *pmu, *gpu_apb;
 	struct device *dev;
 	struct sc7730_pd pd[SC7730_NR_PDS];
 	struct generic_pm_domain *domains[SC7730_NR_PDS];
 	struct genpd_onecell_data onecell;
 };
 
-/* EB0 is also written directly by other bring-up glue */
-static DEFINE_SPINLOCK(sc7730_pd_lock);
-
+/* No PMU register is shared between domains, and genpd locks each domain */
 static void sc7730_pd_rmw(void __iomem *reg, u32 clr, u32 set)
 {
-	unsigned long flags;
-
-	spin_lock_irqsave(&sc7730_pd_lock, flags);
 	writel((readl(reg) & ~clr) | set, reg);
-	spin_unlock_irqrestore(&sc7730_pd_lock, flags);
 }
 
 static int sc7730_pd_power_on(struct generic_pm_domain *genpd)
@@ -106,19 +100,22 @@ static int sc7730_pd_power_on(struct generic_pm_domain *genpd)
 	sc7730_pd_rmw(pds->pmu + d->cfg,
 		      PD_FORCE_SHUTDOWN | PD_AUTO_SHUTDOWN | PD_DELAYS_MASK,
 		      PD_DELAYS);
-	ret = readl_poll_timeout_atomic(pds->pmu + PWR_STATUS0_DBG, v,
-					!((v >> d->state_shift) & 0xf),
-					50, 100000);
+	ret = readl_poll_timeout(pds->pmu + PWR_STATUS0_DBG, v,
+				 !((v >> d->state_shift) & 0xf), 50, 100000);
 	if (ret) {
 		dev_err(pds->dev, "%s domain does not power up (status %08x)\n",
 			d->name, v);
 		return ret;
 	}
-	udelay(100);
+	usleep_range(100, 200);
 	if (d == &sc7730_pd_data[SC7730_PD_GPU])
 		sc7730_pd_rmw(pds->pmu + GPU_CLK_GATE, 0,
 			      GPU_CLK_GATE_256M | GPU_CLK_GATE_384M);
-	sc7730_pd_rmw(pds->aon + AON_APB_EB0, 0, d->eb);
+	ret = clk_prepare_enable(pd->bus);
+	if (ret) {
+		sc7730_pd_rmw(pds->pmu + d->cfg, 0, PD_FORCE_SHUTDOWN);
+		return ret;
+	}
 
 	if (d == &sc7730_pd_data[SC7730_PD_GPU] && pds->gpu_apb)
 		writel(FIELD_PREP(GPU_CLK_SEL, GPU_CLK_SEL_384M) |
@@ -133,7 +130,7 @@ static int sc7730_pd_power_off(struct generic_pm_domain *genpd)
 	struct sc7730_pds *pds = pd->pds;
 	const struct sc7730_pd_data *d = pd->data;
 
-	sc7730_pd_rmw(pds->aon + AON_APB_EB0, d->eb, 0);
+	clk_disable_unprepare(pd->bus);
 	sc7730_pd_rmw(pds->pmu + d->cfg, 0, PD_FORCE_SHUTDOWN);
 	return 0;
 }
@@ -150,17 +147,23 @@ static int sc7730_pds_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	pds->dev = dev;
 
-	/* both register blocks are shared with other glue: no request */
+	/* the CPU bring-up uses the PMU too: no request */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pmu");
-	if (res)
-		pds->pmu = devm_ioremap(dev, res->start, resource_size(res));
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "aon-apb");
-	if (res)
-		pds->aon = devm_ioremap(dev, res->start, resource_size(res));
-	if (!pds->pmu || !pds->aon)
+	if (!res)
+		return -EINVAL;
+	pds->pmu = devm_ioremap(dev, res->start, resource_size(res));
+	if (!pds->pmu)
 		return -ENOMEM;
 	/* only touched while the GPU domain is on */
 	pds->gpu_apb = devm_ioremap(dev, GPU_APB_PHYS, 0x10);
+
+	for (i = 0; i < SC7730_NR_PDS; i++) {
+		pds->pd[i].bus = devm_clk_get(dev, sc7730_pd_data[i].name);
+		if (IS_ERR(pds->pd[i].bus))
+			return dev_err_probe(dev, PTR_ERR(pds->pd[i].bus),
+					     "no %s bus clock\n",
+					     sc7730_pd_data[i].name);
+	}
 
 	for (i = 0; i < SC7730_NR_PDS; i++) {
 		struct sc7730_pd *pd = &pds->pd[i];
@@ -173,13 +176,19 @@ static int sc7730_pds_probe(struct platform_device *pdev)
 		pd->genpd.power_on = sc7730_pd_power_on;
 		pd->genpd.power_off = sc7730_pd_power_off;
 		/*
-		 * Off unless the bootloader left it on; genpd switches unused
-		 * domains off late in boot.
+		 * Off unless the bootloader left it on. Then its gates and
+		 * clocks may still differ from what power_on() sets up. genpd
+		 * switches unused domains off late in boot.
 		 */
 		off = (st >> pd->data->state_shift) & 0xf;
+		if (!off) {
+			ret = sc7730_pd_power_on(&pd->genpd);
+			if (ret)
+				goto err_remove;
+		}
 		ret = pm_genpd_init(&pd->genpd, NULL, off);
 		if (ret)
-			return ret;
+			goto err_remove;
 		pds->domains[i] = &pd->genpd;
 		dev_info(dev, "%s domain %s at boot\n", pd->data->name,
 			 off ? "off" : "on");
@@ -187,7 +196,15 @@ static int sc7730_pds_probe(struct platform_device *pdev)
 
 	pds->onecell.domains = pds->domains;
 	pds->onecell.num_domains = SC7730_NR_PDS;
-	return of_genpd_add_provider_onecell(dev->of_node, &pds->onecell);
+	ret = of_genpd_add_provider_onecell(dev->of_node, &pds->onecell);
+	if (ret)
+		goto err_remove;
+	return 0;
+
+err_remove:
+	while (i--)
+		pm_genpd_remove(&pds->pd[i].genpd);
+	return ret;
 }
 
 static const struct of_device_id sc7730_pds_of_match[] = {
