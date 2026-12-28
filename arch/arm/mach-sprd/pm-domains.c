@@ -36,6 +36,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mod_devicetable.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -179,7 +180,7 @@ static int sc7730_pds_probe(struct platform_device *pdev)
 		/*
 		 * Off unless the bootloader left it on. Then its gates and
 		 * clocks may still differ from what power_on() sets up. genpd
-		 * switches unused domains off late in boot.
+		 * switches unused domains off later.
 		 */
 		off = (st >> pd->data->state_shift) & 0xf;
 		if (!off) {
@@ -212,6 +213,7 @@ static const struct of_device_id sc7730_pds_of_match[] = {
 	{ .compatible = "sprd,sc7730-pmu-domains" },
 	{ }
 };
+MODULE_DEVICE_TABLE(of, sc7730_pds_of_match);
 
 static struct platform_driver sc7730_pds_driver = {
 	.probe = sc7730_pds_probe,
@@ -221,4 +223,8 @@ static struct platform_driver sc7730_pds_driver = {
 		.suppress_bind_attrs = true,
 	},
 };
+/* no exit: the domains stay in use */
 builtin_platform_driver(sc7730_pds_driver);
+
+MODULE_DESCRIPTION("Spreadtrum SC7730 PMU power domains");
+MODULE_LICENSE("GPL");

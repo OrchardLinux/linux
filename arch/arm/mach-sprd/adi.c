@@ -14,6 +14,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/export.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/of.h>
@@ -75,6 +76,7 @@ int sprd_adi_read(u32 reg, u32 *val)
 	raw_spin_unlock_irqrestore(&adi_lock, flags);
 	return ret;
 }
+EXPORT_SYMBOL_GPL(sprd_adi_read);
 
 int sprd_adi_write(u32 reg, u32 val)
 {
@@ -88,6 +90,7 @@ int sprd_adi_write(u32 reg, u32 val)
 	raw_spin_unlock_irqrestore(&adi_lock, flags);
 	return ret;
 }
+EXPORT_SYMBOL_GPL(sprd_adi_write);
 
 int sprd_adi_update(u32 reg, u32 clr, u32 set)
 {

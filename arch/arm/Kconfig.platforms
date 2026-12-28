@@ -206,7 +206,7 @@ config SPRD_SC2723_LDO
 	  rails.
 
 config SPRD_SC7730_PM_DOMAINS
-	bool "SC7730 PMU power domains (bring-up glue)"
+	tristate "SC7730 PMU power domains (bring-up glue)"
 	depends on ARCH_SPRD && PM && OF
 	select PM_GENERIC_DOMAINS
 	help
@@ -216,7 +216,7 @@ config SPRD_SC7730_PM_DOMAINS
 	  there are power domain and clock drivers for this SoC.
 
 config SPRD_SC2723_PMIC
-	bool "SC2723 PMIC regmap and interrupts (bring-up glue)"
+	tristate "SC2723 PMIC regmap and interrupts (bring-up glue)"
 	depends on ARCH_SPRD && OF
 	select SPRD_ADI
 	select REGMAP

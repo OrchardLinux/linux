@@ -19,6 +19,7 @@
 #include <linux/bits.h>
 #include <linux/interrupt.h>
 #include <linux/mod_devicetable.h>
+#include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
@@ -127,6 +128,7 @@ static const struct of_device_id sc2723_pmic_of_match[] = {
 	{ .compatible = "sprd,sc2723-adi-pmic" },
 	{ }
 };
+MODULE_DEVICE_TABLE(of, sc2723_pmic_of_match);
 
 static struct platform_driver sc2723_pmic_driver = {
 	.probe = sc2723_pmic_probe,
@@ -136,4 +138,7 @@ static struct platform_driver sc2723_pmic_driver = {
 		.pm = pm_sleep_ptr(&sc2723_pmic_pm_ops),
 	},
 };
-builtin_platform_driver(sc2723_pmic_driver);
+module_platform_driver(sc2723_pmic_driver);
+
+MODULE_DESCRIPTION("Spreadtrum SC2723 PMIC regmap and interrupts over ADI");
+MODULE_LICENSE("GPL");
