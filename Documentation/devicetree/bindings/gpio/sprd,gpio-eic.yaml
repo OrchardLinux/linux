@@ -67,6 +67,7 @@ properties:
           - const: sprd,sc9860-eic-sync
       - items:
           - enum:
+              - sprd,sc2723-eic
               - sprd,sc2730-eic
           - const: sprd,sc2731-eic
 
