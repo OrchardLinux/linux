@@ -7,10 +7,12 @@
 #include <linux/etherdevice.h>
 #include <linux/ieee80211.h>
 #include <linux/jiffies.h>
+#include <linux/limits.h>
 #include <linux/netdevice.h>
 #include <linux/rtnetlink.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/unaligned.h>
 
 #include <defs.h>
 
@@ -65,12 +67,41 @@
 
 #define BRCMF_AWDL_AW_FLAG_END			BIT(0)
 
+#define BRCMF_AWDL_TLV_HDR_LEN			3
+#define BRCMF_AWDL_TLV_SERVICE_PARAMS		0x06
+#define BRCMF_AWDL_TLV_DATA_PATH_STATE		0x0c
+#define BRCMF_AWDL_TLV_VERSION			0x15
+
+#define BRCMF_AWDL_VERSION_1_6			0x66
+#define BRCMF_AWDL_DEVCLASS_MACOS		0x01
+#define BRCMF_AWDL_DP_FLAG_SOCIAL_ACTIVE	0x0001
+
+#define BRCMF_AWDL_PEER_OP_VER			0
+#define BRCMF_AWDL_PEER_OP_ADD			0
+#define BRCMF_AWDL_PEER_OP_DEL			1
+#define BRCMF_AWDL_PEER_FLAG_ACTIVE		0x01
+#define BRCMF_AWDL_HT_CAP_IE_LEN		28
+
+#define BRCMF_AWDL_EVT_ACTION_FRAME_RX		1
+#define BRCMF_AWDL_RX_FRAME_HDR_V1_LEN		16
+#define BRCMF_AWDL_RX_FRAME_HDR_V2_LEN		24
+#define BRCMF_AWDL_RX_FRAME_V2_MAGIC		0x0200
+
+#define BRCMF_AWDL_DATA_TYPE			0x03
+#define BRCMF_AWDL_DATA_SUBTYPE			0x04
+#define BRCMF_AWDL_DATA_SEQ_MASK		0x0fff
+#define BRCMF_AWDL_DATA_TLV_CNT_MASK		0x000f
+
 static const u8 brcmf_awdl_bssid[ETH_ALEN] = {
 	0x00, 0x25, 0x00, 0xff, 0x94, 0x73
 };
 
 static const u8 brcmf_awdl_apple_oui[3] = {
 	0x00, 0x17, 0xf2
+};
+
+static const u8 brcmf_awdl_snap_hdr[8] = {
+	0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00
 };
 
 static const u8 brcmf_awdl_default_chan_seq[BRCMF_AWDL_CHAN_SEQ_SLOTS] = {
@@ -193,6 +224,77 @@ struct brcmf_awdl_aw_event_le {
 
 static_assert(sizeof(struct brcmf_awdl_aw_event_le) == 28);
 
+struct brcmf_awdl_tlv_version_le {
+	u8 type;
+	__le16 len;
+	u8 version;
+	u8 dev_class;
+} __packed;
+
+static_assert(sizeof(struct brcmf_awdl_tlv_version_le) == 5);
+
+struct brcmf_awdl_tlv_datapath_le {
+	u8 type;
+	__le16 len;
+	__le16 flags;
+	__le16 rsvd;
+} __packed;
+
+static_assert(sizeof(struct brcmf_awdl_tlv_datapath_le) == 7);
+
+struct brcmf_awdl_tlv_svcparams_le {
+	u8 type;
+	__le16 len;
+	u8 unknown[3];
+	__le16 sui;
+	u8 bitmask;
+} __packed;
+
+static_assert(sizeof(struct brcmf_awdl_tlv_svcparams_le) == 9);
+
+struct brcmf_awdl_payload_le {
+	__le16 len;
+	struct brcmf_awdl_tlv_version_le version;
+	struct brcmf_awdl_tlv_datapath_le datapath;
+	struct brcmf_awdl_tlv_svcparams_le svcparams;
+} __packed;
+
+static_assert(sizeof(struct brcmf_awdl_payload_le) == 23);
+
+struct brcmf_awdl_peer_add_op {
+	u8 ver;
+	u8 op;
+	u8 mac[ETH_ALEN];
+	u8 flags;
+	u8 ht_cap_ie[BRCMF_AWDL_HT_CAP_IE_LEN];
+} __packed;
+
+static_assert(sizeof(struct brcmf_awdl_peer_add_op) == 37);
+
+struct brcmf_awdl_peer_del_op {
+	u8 ver;
+	u8 op;
+	u8 mac[ETH_ALEN];
+	u8 flags;
+} __packed;
+
+static_assert(sizeof(struct brcmf_awdl_peer_del_op) == 9);
+
+struct brcmf_awdl_data_hdr {
+	u8 da[ETH_ALEN];
+	u8 sa[ETH_ALEN];
+	__be16 ieee8023_len;
+	u8 llc_snap[8];
+	u8 awdl_type;
+	u8 awdl_subtype;
+	__le16 seq_ac;
+	__le16 pad_tlv_cnt;
+	__be16 ethertype;
+} __packed;
+
+static_assert(sizeof(struct brcmf_awdl_data_hdr) ==
+	      ETH_HLEN + BRCMF_AWDL_DATA_ENCAP_LEN);
+
 static const char *brcmf_awdl_aw_role_str(u8 role)
 {
 	switch (role) {
@@ -280,17 +382,321 @@ static int brcmf_awdl_notify_role(struct brcmf_if *ifp,
 	return 0;
 }
 
+static int brcmf_awdl_program_payload(struct brcmf_if *ifp)
+{
+	struct brcmf_pub *drvr = ifp->drvr;
+	struct brcmf_awdl_payload_le payload = {};
+	int fwerr;
+	int err;
+
+	payload.len = cpu_to_le16(sizeof(payload) - sizeof(payload.len));
+
+	payload.version.type = BRCMF_AWDL_TLV_VERSION;
+	payload.version.len = cpu_to_le16(sizeof(payload.version) -
+					  BRCMF_AWDL_TLV_HDR_LEN);
+	payload.version.version = BRCMF_AWDL_VERSION_1_6;
+	payload.version.dev_class = BRCMF_AWDL_DEVCLASS_MACOS;
+
+	payload.datapath.type = BRCMF_AWDL_TLV_DATA_PATH_STATE;
+	payload.datapath.len = cpu_to_le16(sizeof(payload.datapath) -
+					   BRCMF_AWDL_TLV_HDR_LEN);
+	payload.datapath.flags = cpu_to_le16(BRCMF_AWDL_DP_FLAG_SOCIAL_ACTIVE);
+
+	payload.svcparams.type = BRCMF_AWDL_TLV_SERVICE_PARAMS;
+	payload.svcparams.len = cpu_to_le16(sizeof(payload.svcparams) -
+					    BRCMF_AWDL_TLV_HDR_LEN);
+
+	ifp->fwil_fwerr = true;
+	fwerr = brcmf_fil_iovar_data_set(ifp, "awdl_payload", &payload,
+					 sizeof(payload));
+	ifp->fwil_fwerr = false;
+
+	if (fwerr) {
+		err = (fwerr == -EIO || fwerr == -EPERM) ? fwerr : -EBADE;
+		dev_info(drvr->bus_if->dev,
+			 "awdl: set awdl_payload failed (err=%d fwerr=%d)\n",
+			 err, fwerr);
+		return err;
+	}
+
+	brcmf_dbg(INFO, "awdl: programmed awdl_payload (%zu B)\n",
+		  sizeof(payload));
+	return 0;
+}
+
+static int brcmf_awdl_peer_add(struct brcmf_if *ifp, const u8 *mac)
+{
+	struct brcmf_pub *drvr = ifp->drvr;
+	struct brcmf_awdl_peer_add_op op = {};
+	struct ieee80211_ht_cap ht_cap = {};
+	int fwerr;
+	int err;
+
+	static_assert(sizeof(ht_cap) + 2 == sizeof(op.ht_cap_ie));
+
+	op.ver = BRCMF_AWDL_PEER_OP_VER;
+	op.op = BRCMF_AWDL_PEER_OP_ADD;
+	memcpy(op.mac, mac, ETH_ALEN);
+	op.flags = BRCMF_AWDL_PEER_FLAG_ACTIVE;
+
+	ht_cap.cap_info = cpu_to_le16(IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
+				      IEEE80211_HT_CAP_SM_PS |
+				      IEEE80211_HT_CAP_SGI_20 |
+				      IEEE80211_HT_CAP_SGI_40);
+	ht_cap.ampdu_params_info =
+		IEEE80211_HT_MAX_AMPDU_64K |
+		(IEEE80211_HT_MPDU_DENSITY_4 <<
+		 IEEE80211_HT_AMPDU_PARM_DENSITY_SHIFT);
+	ht_cap.mcs.rx_mask[0] = 0xff;
+
+	op.ht_cap_ie[0] = WLAN_EID_HT_CAPABILITY;
+	op.ht_cap_ie[1] = sizeof(ht_cap);
+	memcpy(&op.ht_cap_ie[2], &ht_cap, sizeof(ht_cap));
+
+	ifp->fwil_fwerr = true;
+	fwerr = brcmf_fil_iovar_data_set(ifp, "awdl_peer_op", &op, sizeof(op));
+	ifp->fwil_fwerr = false;
+
+	if (fwerr) {
+		err = (fwerr == -EIO || fwerr == -EPERM) ? fwerr : -EBADE;
+		dev_info_ratelimited(drvr->bus_if->dev,
+				     "awdl: peer_add %pM failed (err=%d fwerr=%d)\n",
+				     mac, err, fwerr);
+		return err;
+	}
+
+	dev_info_ratelimited(drvr->bus_if->dev, "awdl: added peer %pM\n", mac);
+	return 0;
+}
+
+static int brcmf_awdl_peer_del(struct brcmf_if *ifp, const u8 *mac)
+{
+	struct brcmf_awdl_peer_del_op op = {};
+	int err;
+
+	op.ver = BRCMF_AWDL_PEER_OP_VER;
+	op.op = BRCMF_AWDL_PEER_OP_DEL;
+	memcpy(op.mac, mac, ETH_ALEN);
+	op.flags = 0;
+
+	err = brcmf_fil_iovar_data_set(ifp, "awdl_peer_op", &op, sizeof(op));
+	if (err)
+		brcmf_dbg(INFO, "awdl: peer_del %pM failed (%d)\n", mac, err);
+	return err;
+}
+
+static void brcmf_awdl_clear_peers(struct brcmf_awdl_info *awdl)
+{
+	struct brcmf_pub *drvr = awdl->drvr;
+	struct brcmf_if *ifp = awdl->ifp;
+	u8 mac[ETH_ALEN];
+	unsigned long flags;
+	bool was_active;
+	int i;
+
+	for (i = 0; i < BRCMF_AWDL_MAX_PEERS; i++) {
+		was_active = false;
+		spin_lock_irqsave(&awdl->peer_lock, flags);
+		if (awdl->peers[i].state == BRCMF_AWDL_PEER_ACTIVE) {
+			memcpy(mac, awdl->peers[i].addr, ETH_ALEN);
+			was_active = true;
+		}
+		awdl->peers[i].state = BRCMF_AWDL_PEER_UNUSED;
+		eth_zero_addr(awdl->peers[i].addr);
+		spin_unlock_irqrestore(&awdl->peer_lock, flags);
+
+		if (was_active && ifp && drvr->bus_if->state == BRCMF_BUS_UP)
+			brcmf_awdl_peer_del(ifp, mac);
+	}
+}
+
+static void brcmf_awdl_peer_work(struct work_struct *work)
+{
+	struct brcmf_awdl_info *awdl = container_of(work,
+						    struct brcmf_awdl_info,
+						    peer_work);
+	struct brcmf_pub *drvr = awdl->drvr;
+	u8 mac[ETH_ALEN];
+	unsigned long flags;
+	bool pending;
+	int err;
+	int i;
+
+	mutex_lock(&awdl->lock);
+	if (!READ_ONCE(awdl->active) || !awdl->ifp ||
+	    drvr->bus_if->state != BRCMF_BUS_UP) {
+		mutex_unlock(&awdl->lock);
+		return;
+	}
+
+	for (i = 0; i < BRCMF_AWDL_MAX_PEERS; i++) {
+		pending = false;
+		spin_lock_irqsave(&awdl->peer_lock, flags);
+		if (awdl->peers[i].state == BRCMF_AWDL_PEER_PENDING_ADD) {
+			memcpy(mac, awdl->peers[i].addr, ETH_ALEN);
+			pending = true;
+		}
+		spin_unlock_irqrestore(&awdl->peer_lock, flags);
+
+		if (!pending)
+			continue;
+
+		err = brcmf_awdl_peer_add(awdl->ifp, mac);
+
+		spin_lock_irqsave(&awdl->peer_lock, flags);
+		if (awdl->peers[i].state == BRCMF_AWDL_PEER_PENDING_ADD &&
+		    ether_addr_equal(awdl->peers[i].addr, mac)) {
+			if (!err) {
+				awdl->peers[i].state = BRCMF_AWDL_PEER_ACTIVE;
+			} else {
+				awdl->peers[i].state = BRCMF_AWDL_PEER_UNUSED;
+				eth_zero_addr(awdl->peers[i].addr);
+			}
+		}
+		spin_unlock_irqrestore(&awdl->peer_lock, flags);
+	}
+	mutex_unlock(&awdl->lock);
+}
+
+static void brcmf_awdl_queue_peer(struct brcmf_awdl_info *awdl, const u8 *mac)
+{
+	unsigned long flags;
+	bool schedule = false;
+	int free_idx = -1;
+	int i;
+
+	if (!READ_ONCE(awdl->active) || !is_valid_ether_addr(mac) ||
+	    ether_addr_equal(mac, awdl->mac_addr))
+		return;
+
+	spin_lock_irqsave(&awdl->peer_lock, flags);
+	for (i = 0; i < BRCMF_AWDL_MAX_PEERS; i++) {
+		if (awdl->peers[i].state == BRCMF_AWDL_PEER_UNUSED) {
+			if (free_idx < 0)
+				free_idx = i;
+			continue;
+		}
+		if (ether_addr_equal(awdl->peers[i].addr, mac)) {
+			spin_unlock_irqrestore(&awdl->peer_lock, flags);
+			return;
+		}
+	}
+
+	if (free_idx >= 0) {
+		memcpy(awdl->peers[free_idx].addr, mac, ETH_ALEN);
+		awdl->peers[free_idx].state = BRCMF_AWDL_PEER_PENDING_ADD;
+		schedule = true;
+	}
+	spin_unlock_irqrestore(&awdl->peer_lock, flags);
+
+	if (schedule)
+		schedule_work(&awdl->peer_work);
+}
+
+static bool brcmf_awdl_extract_peer_mac(const struct brcmf_event_msg *evtmsg,
+					const void *data, u8 *mac)
+{
+	const u8 *buf = data;
+	unsigned int hdr_len;
+
+	if (buf && evtmsg->datalen >= BRCMF_AWDL_RX_FRAME_HDR_V1_LEN) {
+		if (get_unaligned_be16(buf) == BRCMF_AWDL_RX_FRAME_V2_MAGIC)
+			hdr_len = BRCMF_AWDL_RX_FRAME_HDR_V2_LEN;
+		else
+			hdr_len = BRCMF_AWDL_RX_FRAME_HDR_V1_LEN;
+
+		if (evtmsg->datalen >=
+		    hdr_len + sizeof(struct ieee80211_hdr_3addr)) {
+			const struct ieee80211_hdr_3addr *hdr;
+			__le16 fc;
+
+			hdr = (const struct ieee80211_hdr_3addr *)(buf + hdr_len);
+			fc = cpu_to_le16(get_unaligned_le16(&hdr->frame_control));
+			if (ieee80211_is_action(fc) &&
+			    is_valid_ether_addr(hdr->addr2)) {
+				memcpy(mac, hdr->addr2, ETH_ALEN);
+				return true;
+			}
+		}
+	}
+
+	if (is_valid_ether_addr(evtmsg->addr)) {
+		memcpy(mac, evtmsg->addr, ETH_ALEN);
+		return true;
+	}
+
+	return false;
+}
+
 static int brcmf_awdl_notify_event(struct brcmf_if *ifp,
 				   const struct brcmf_event_msg *evtmsg,
 				   void *data)
 {
 	struct brcmf_pub *drvr = ifp->drvr;
+	struct brcmf_awdl_info *awdl = READ_ONCE(drvr->awdl);
+	u8 peer_mac[ETH_ALEN];
 
 	dev_info_ratelimited(drvr->bus_if->dev,
 			     "awdl: event=%s (%u) reason=%u len=%u\n",
 			     brcmf_awdl_event_status_str(evtmsg->status),
 			     evtmsg->status, evtmsg->reason, evtmsg->datalen);
+
+	if (awdl && evtmsg->status == BRCMF_AWDL_EVT_ACTION_FRAME_RX &&
+	    brcmf_awdl_extract_peer_mac(evtmsg, data, peer_mac))
+		brcmf_awdl_queue_peer(awdl, peer_mac);
+
 	return 0;
+}
+
+void brcmf_awdl_rx_decap(struct sk_buff *skb)
+{
+	const struct brcmf_awdl_data_hdr *hdr;
+	u8 addrs[2 * ETH_ALEN];
+	struct ethhdr *eh;
+	unsigned int strip_len;
+	unsigned int off;
+	unsigned int i;
+	u16 tlv_cnt;
+	u16 tlv_len;
+
+	if (skb->len < sizeof(*hdr) || !pskb_may_pull(skb, sizeof(*hdr)))
+		return;
+
+	hdr = (const struct brcmf_awdl_data_hdr *)skb->data;
+	if (memcmp(hdr->llc_snap, brcmf_awdl_snap_hdr, sizeof(hdr->llc_snap)))
+		return;
+
+	tlv_cnt = le16_to_cpu(hdr->pad_tlv_cnt) & BRCMF_AWDL_DATA_TLV_CNT_MASK;
+	off = offsetof(struct brcmf_awdl_data_hdr, ethertype);
+
+	for (i = 0; i < tlv_cnt; i++) {
+		if (off + BRCMF_AWDL_TLV_HDR_LEN > skb->len ||
+		    !pskb_may_pull(skb, off + BRCMF_AWDL_TLV_HDR_LEN))
+			return;
+		tlv_len = get_unaligned_le16(skb->data + off + 1);
+		if (tlv_len > skb->len - off - BRCMF_AWDL_TLV_HDR_LEN)
+			return;
+		off += BRCMF_AWDL_TLV_HDR_LEN + tlv_len;
+	}
+
+	if (off + sizeof(__be16) > skb->len ||
+	    !pskb_may_pull(skb, off + sizeof(__be16)))
+		return;
+
+	if (get_unaligned_be16(skb->data + off) != ETH_P_IPV6)
+		return;
+
+	if (skb_ensure_writable(skb, off + sizeof(__be16)))
+		return;
+
+	strip_len = (off + sizeof(__be16)) - ETH_HLEN;
+	memcpy(addrs, skb->data, sizeof(addrs));
+	skb_pull(skb, strip_len);
+	eh = (struct ethhdr *)skb->data;
+	memcpy(eh->h_dest, addrs, ETH_ALEN);
+	memcpy(eh->h_source, addrs + ETH_ALEN, ETH_ALEN);
+	eh->h_proto = htons(ETH_P_IPV6);
+	skb_reset_mac_header(skb);
 }
 
 bool brcmf_awdl_is_active(struct brcmf_pub *drvr)
@@ -376,6 +782,8 @@ static int brcmf_netdev_awdl_open(struct net_device *ndev)
 		brcmf_dbg(INFO, "awdl: set awdl_presencemode failed (%d)\n",
 			  err);
 
+	brcmf_awdl_program_payload(ifp);
+
 	err = brcmf_fil_iovar_int_set(ifp, "awdl", 1);
 	if (err) {
 		brcmf_dbg(INFO, "awdl: set awdl=1 on ifidx %d failed (%d), trying primary\n",
@@ -415,6 +823,7 @@ static int brcmf_netdev_awdl_stop(struct net_device *ndev)
 	struct brcmf_awdl_info *awdl = drvr->awdl;
 	struct brcmf_if *pri_ifp = brcmf_get_ifp(drvr, 0);
 	struct brcmf_if *target;
+	bool was_active;
 	int err;
 
 	brcmf_net_setcarrier(ifp, false);
@@ -423,7 +832,15 @@ static int brcmf_netdev_awdl_stop(struct net_device *ndev)
 		return 0;
 
 	mutex_lock(&awdl->lock);
-	if (READ_ONCE(awdl->active)) {
+	was_active = READ_ONCE(awdl->active);
+	WRITE_ONCE(awdl->active, false);
+	mutex_unlock(&awdl->lock);
+
+	cancel_work_sync(&awdl->peer_work);
+
+	mutex_lock(&awdl->lock);
+	brcmf_awdl_clear_peers(awdl);
+	if (was_active) {
 		if (drvr->bus_if->state == BRCMF_BUS_UP) {
 			target = (awdl->awdl_on_pri && pri_ifp) ? pri_ifp : ifp;
 			err = brcmf_fil_iovar_int_set(target, "awdl", 0);
@@ -436,7 +853,6 @@ static int brcmf_netdev_awdl_stop(struct net_device *ndev)
 						      awdl->saved_pm);
 		}
 
-		WRITE_ONCE(awdl->active, false);
 		awdl->awdl_on_pri = false;
 		awdl->pm_saved = false;
 
@@ -450,10 +866,60 @@ static int brcmf_netdev_awdl_stop(struct net_device *ndev)
 	return 0;
 }
 
+static netdev_tx_t brcmf_netdev_awdl_start_xmit(struct sk_buff *skb,
+						struct net_device *ndev)
+{
+	struct brcmf_if *ifp = netdev_priv(ndev);
+	struct brcmf_pub *drvr = ifp->drvr;
+	struct brcmf_awdl_info *awdl = READ_ONCE(drvr->awdl);
+	struct brcmf_awdl_data_hdr *hdr;
+	const struct ethhdr *eh;
+	u8 addrs[2 * ETH_ALEN];
+	unsigned int orig_len;
+	u16 seq;
+
+	if (!awdl || skb->len < ETH_HLEN || !pskb_may_pull(skb, ETH_HLEN))
+		return brcmf_netdev_start_xmit(skb, ndev);
+
+	eh = (const struct ethhdr *)skb->data;
+	if (eh->h_proto != htons(ETH_P_IPV6))
+		return brcmf_netdev_start_xmit(skb, ndev);
+
+	orig_len = skb->len;
+	if (orig_len + 2 > U16_MAX) {
+		dev_kfree_skb(skb);
+		ndev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
+
+	if (skb_cow(skb, BRCMF_AWDL_DATA_ENCAP_LEN + drvr->hdrlen)) {
+		dev_kfree_skb(skb);
+		ndev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
+
+	memcpy(addrs, skb->data, sizeof(addrs));
+	hdr = skb_push(skb, BRCMF_AWDL_DATA_ENCAP_LEN);
+	memcpy(hdr->da, addrs, ETH_ALEN);
+	memcpy(hdr->sa, addrs + ETH_ALEN, ETH_ALEN);
+	hdr->ieee8023_len = htons(orig_len + 2);
+	memcpy(hdr->llc_snap, brcmf_awdl_snap_hdr, sizeof(hdr->llc_snap));
+	hdr->awdl_type = BRCMF_AWDL_DATA_TYPE;
+	hdr->awdl_subtype = BRCMF_AWDL_DATA_SUBTYPE;
+	seq = (u16)(atomic_inc_return(&awdl->tx_seqno) &
+		    BRCMF_AWDL_DATA_SEQ_MASK);
+	hdr->seq_ac = cpu_to_le16(seq);
+	hdr->pad_tlv_cnt = cpu_to_le16(0);
+	hdr->ethertype = htons(ETH_P_IPV6);
+	skb_reset_mac_header(skb);
+
+	return brcmf_netdev_start_xmit(skb, ndev);
+}
+
 static const struct net_device_ops brcmf_netdev_ops_awdl = {
 	.ndo_open = brcmf_netdev_awdl_open,
 	.ndo_stop = brcmf_netdev_awdl_stop,
-	.ndo_start_xmit = brcmf_netdev_start_xmit,
+	.ndo_start_xmit = brcmf_netdev_awdl_start_xmit,
 	.ndo_set_mac_address = brcmf_netdev_set_mac_address,
 };
 
@@ -817,8 +1283,11 @@ int brcmf_awdl_attach(struct brcmf_pub *drvr)
 	awdl->drvr = drvr;
 	mutex_init(&awdl->lock);
 	spin_lock_init(&awdl->if_event_lock);
+	spin_lock_init(&awdl->peer_lock);
 	init_completion(&awdl->if_event_comp);
 	init_completion(&awdl->if_del_comp);
+	INIT_WORK(&awdl->peer_work, brcmf_awdl_peer_work);
+	atomic_set(&awdl->tx_seqno, 0);
 	eth_random_addr(awdl->mac_addr);
 
 	WRITE_ONCE(drvr->awdl, awdl);
@@ -879,6 +1348,12 @@ void brcmf_awdl_detach(struct brcmf_pub *drvr)
 		rtnl_unlock();
 	}
 
+	WRITE_ONCE(awdl->active, false);
+	cancel_work_sync(&awdl->peer_work);
+	mutex_lock(&awdl->lock);
+	brcmf_awdl_clear_peers(awdl);
+	mutex_unlock(&awdl->lock);
+
 	brcmf_awdl_destroy_fw_if(awdl);
 	brcmf_awdl_unregister_events(awdl);
 
@@ -890,5 +1365,6 @@ void brcmf_awdl_detach(struct brcmf_pub *drvr)
 	WRITE_ONCE(drvr->awdl, NULL);
 	if (drvr->fweh && drvr->fweh->event_work.func)
 		flush_work(&drvr->fweh->event_work);
+	cancel_work_sync(&awdl->peer_work);
 	kfree(awdl);
 }

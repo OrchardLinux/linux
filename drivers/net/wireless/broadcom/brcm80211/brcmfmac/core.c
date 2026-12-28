@@ -496,6 +496,9 @@ static int brcmf_rx_hdrpull(struct brcmf_pub *drvr, struct sk_buff *skb,
 		return -ENODATA;
 	}
 
+	if (unlikely(brcmf_awdl_is_awdl_if(*ifp)))
+		brcmf_awdl_rx_decap(skb);
+
 	skb->protocol = eth_type_trans(skb, (*ifp)->ndev);
 	return 0;
 }
@@ -698,7 +701,7 @@ int brcmf_net_awdl_attach(struct brcmf_if *ifp,
 		  ifp->mac_addr);
 
 	ndev->netdev_ops = ops;
-	ndev->needed_headroom += drvr->hdrlen;
+	ndev->needed_headroom += drvr->hdrlen + BRCMF_AWDL_DATA_ENCAP_LEN;
 	ndev->ethtool_ops = &brcmf_ethtool_ops;
 
 	eth_hw_addr_set(ndev, ifp->mac_addr);
