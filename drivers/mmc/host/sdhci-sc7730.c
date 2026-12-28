@@ -150,7 +150,7 @@ static int sc7730_sdhci_probe(struct platform_device *pdev)
 	struct sc7730_sdhci *priv;
 	struct sdhci_host *host;
 	void __iomem *clk_cfg;
-	u32 rates[4], sel, cfg, div = 0;
+	u32 rates[4], sel, cfg, div_mask = 0;
 	int ret;
 
 	host = sdhci_pltfm_init(pdev, &sc7730_sdhci_pdata, sizeof(*priv));
@@ -171,16 +171,17 @@ static int sc7730_sdhci_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "missing sprd,clk-parent-rates\n");
 
+	if (of_property_read_bool(dev->of_node, "sprd,clk-has-div"))
+		div_mask = SC7730_CLK_DIV_MASK;
 	cfg = readl(clk_cfg);
 	if (!of_property_read_u32(dev->of_node, "sprd,clk-sel", &sel) &&
 	    sel <= SC7730_CLK_SEL_MASK) {
-		cfg = (cfg & ~(SC7730_CLK_SEL_MASK | SC7730_CLK_DIV_MASK)) | sel;
+		cfg = (cfg & ~(SC7730_CLK_SEL_MASK | div_mask)) | sel;
 		writel(cfg, clk_cfg);
 	}
-	if (of_property_read_bool(dev->of_node, "sprd,clk-has-div"))
-		div = FIELD_GET(SC7730_CLK_DIV_MASK, cfg);
 	sel = cfg & SC7730_CLK_SEL_MASK;
-	priv->base_clk = rates[sel] / (div + 1);
+	priv->base_clk = rates[sel] /
+			 (FIELD_GET(SC7730_CLK_DIV_MASK, cfg & div_mask) + 1);
 
 	of_property_read_u32(dev->of_node, "sprd,write-delay", &priv->write_delay);
 	of_property_read_u32(dev->of_node, "sprd,read-pos-delay",
