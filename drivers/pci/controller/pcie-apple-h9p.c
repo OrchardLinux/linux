@@ -4172,6 +4172,9 @@ static int apple_s8003_setup_ports(struct apple_h9p_pcie *pcie)
 	return 0;
 }
 
+static int apple_h9p_add_slot(struct apple_h9p_pcie *pcie,
+			      unsigned int port);
+
 static void apple_s8003_late_ports_work(struct work_struct *work)
 {
 	struct apple_h9p_pcie *pcie = container_of(to_delayed_work(work),
@@ -4195,6 +4198,10 @@ static void apple_s8003_late_ports_work(struct work_struct *work)
 			continue;
 		}
 		WRITE_ONCE(pcie->enabled_ports, pcie->enabled_ports | BIT(port));
+		ret = apple_h9p_add_slot(pcie, port);
+		if (ret)
+			dev_warn(pcie->dev, "port %u: no hotplug slot: %d\n",
+				 port, ret);
 		rescan = true;
 	}
 
@@ -4669,6 +4676,35 @@ static void apple_h9p_remove_slots(void *data)
 	}
 }
 
+static int apple_h9p_add_slot(struct apple_h9p_pcie *pcie,
+			      unsigned int port)
+{
+	struct apple_h9p_slot *slot;
+	char name[4];
+	int ret;
+
+	if (!apple_h9p_has_slots(pcie) || pcie->slots[port] ||
+	    apple_h9p_storage_port(pcie, port) || !pcie->port_nodes[port])
+		return 0;
+
+	slot = devm_kzalloc(pcie->dev, sizeof(*slot), GFP_KERNEL);
+	if (!slot)
+		return -ENOMEM;
+	slot->hp.ops = &apple_h9p_slot_ops;
+	slot->pcie = pcie;
+	slot->port = port;
+
+	snprintf(name, sizeof(name), "%u", port);
+	ret = pci_hp_register(&slot->hp, pcie->bridge->bus, port, name);
+	if (ret) {
+		dev_warn(pcie->dev, "port %u: no hotplug slot: %d\n",
+			 port, ret);
+		return 0;
+	}
+	pcie->slots[port] = slot;
+	return 0;
+}
+
 /*
  * A slot for every port that is up with an endpoint described in the device
  * tree, storage excepted: the system runs from it. And for every port left
@@ -4684,28 +4720,11 @@ static int apple_h9p_add_slots(struct apple_h9p_pcie *pcie)
 		return 0;
 
 	for (port = 0; port < pcie->num_ports; port++) {
-		struct apple_h9p_slot *slot;
-		char name[4];
-
-		if (!(ports & BIT(port)) || apple_h9p_storage_port(pcie, port) ||
-		    !pcie->port_nodes[port])
+		if (!(ports & BIT(port)))
 			continue;
-
-		slot = devm_kzalloc(pcie->dev, sizeof(*slot), GFP_KERNEL);
-		if (!slot)
-			return -ENOMEM;
-		slot->hp.ops = &apple_h9p_slot_ops;
-		slot->pcie = pcie;
-		slot->port = port;
-
-		snprintf(name, sizeof(name), "%u", port);
-		ret = pci_hp_register(&slot->hp, pcie->bridge->bus, port, name);
-		if (ret) {
-			dev_warn(pcie->dev, "port %u: no hotplug slot: %d\n",
-				 port, ret);
-			continue;
-		}
-		pcie->slots[port] = slot;
+		ret = apple_h9p_add_slot(pcie, port);
+		if (ret)
+			return ret;
 	}
 
 	return devm_add_action_or_reset(pcie->dev, apple_h9p_remove_slots, pcie);
