@@ -8,10 +8,10 @@
  * with the FIFO based controller that mainline i2c-sprd.c handles (SC9860
  * and later).
  *
- * Until there is a clock/reset driver for this SoC, the controller's AP APB
- * clock gate and soft reset (same bit in EB at +0 and RST at +4 of the
- * optional "ap-apb" region, bit number in "sprd,ap-apb-bit") are handled
- * here. The bootloader leaves the bus unused, so both must be set up.
+ * The bootloader leaves the bus unused: its AP APB clock gate is the
+ * "enable" clock, and until there is a reset driver for this SoC the soft
+ * reset (bit "sprd,ap-apb-bit" of the register in the optional "ap-apb"
+ * region) is handled here.
  */
 
 #include <linux/bits.h>
@@ -23,6 +23,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/spinlock.h>
 
 #define I2C_CTL			0x00
 #define I2C_CTL_INT		BIT(0)
@@ -41,9 +42,6 @@
 #define I2C_CMD_DATA(x)		((x) << 8)
 #define I2C_CLKD0		0x08
 #define I2C_CLKD1		0x0c
-
-#define AP_APB_EB		0x00
-#define AP_APB_RST		0x04
 
 #define SC8830_I2C_TIMEOUT_US	5000
 
@@ -155,24 +153,30 @@ static const struct i2c_adapter_quirks sc8830_i2c_quirks = {
 	.flags = I2C_AQ_NO_ZERO_LEN,
 };
 
-static void sc8830_i2c_ap_apb_init(struct platform_device *pdev)
+/* the reset register is shared by all controllers */
+static DEFINE_SPINLOCK(sc8830_i2c_rst_lock);
+
+static int sc8830_i2c_reset(struct platform_device *pdev)
 {
 	struct resource *res;
-	void __iomem *apb;
+	void __iomem *rst;
+	unsigned long flags;
 	u32 bit;
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ap-apb");
 	if (!res || of_property_read_u32(pdev->dev.of_node, "sprd,ap-apb-bit",
 					 &bit))
-		return;
+		return 0;
 	/* shared with other blocks, so no request_mem_region */
-	apb = devm_ioremap(&pdev->dev, res->start, resource_size(res));
-	if (!apb)
-		return;
-	writel(readl(apb + AP_APB_EB) | BIT(bit), apb + AP_APB_EB);
-	writel(readl(apb + AP_APB_RST) | BIT(bit), apb + AP_APB_RST);
+	rst = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	if (!rst)
+		return -ENOMEM;
+	spin_lock_irqsave(&sc8830_i2c_rst_lock, flags);
+	writel(readl(rst) | BIT(bit), rst);
 	udelay(10);
-	writel(readl(apb + AP_APB_RST) & ~BIT(bit), apb + AP_APB_RST);
+	writel(readl(rst) & ~BIT(bit), rst);
+	spin_unlock_irqrestore(&sc8830_i2c_rst_lock, flags);
+	return 0;
 }
 
 static int sc8830_i2c_probe(struct platform_device *pdev)
@@ -180,6 +184,7 @@ static int sc8830_i2c_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct sc8830_i2c *i2c;
 	struct clk *clk;
+	int ret;
 
 	i2c = devm_kzalloc(dev, sizeof(*i2c), GFP_KERNEL);
 	if (!i2c)
@@ -189,7 +194,7 @@ static int sc8830_i2c_probe(struct platform_device *pdev)
 	if (IS_ERR(i2c->base))
 		return PTR_ERR(i2c->base);
 
-	clk = devm_clk_get_enabled(dev, NULL);
+	clk = devm_clk_get_enabled(dev, "source");
 	if (IS_ERR(clk))
 		return dev_err_probe(dev, PTR_ERR(clk), "no source clock\n");
 	i2c->src_rate = clk_get_rate(clk);
@@ -200,7 +205,12 @@ static int sc8830_i2c_probe(struct platform_device *pdev)
 	    i2c->src_rate < 4 * i2c->bus_rate)
 		return dev_err_probe(dev, -EINVAL, "bad clock rates\n");
 
-	sc8830_i2c_ap_apb_init(pdev);
+	clk = devm_clk_get_enabled(dev, "enable");
+	if (IS_ERR(clk))
+		return dev_err_probe(dev, PTR_ERR(clk), "no enable clock\n");
+	ret = sc8830_i2c_reset(pdev);
+	if (ret)
+		return ret;
 	/* boards without resistors on the bus (vendor: "pull_up_mode") */
 	if (of_property_read_bool(dev->of_node, "sprd,pull-up"))
 		writel(readl(i2c->base + I2C_CTL) | I2C_CTL_PULLUP,
