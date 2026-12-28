@@ -12,6 +12,14 @@
 #include <linux/regmap.h>
 #include <linux/syscore_ops.h>
 
+#define SC2723_LDO_DCDC_PD	0x810
+#define SC2723_LDO_DCDC_PD_ALL	GENMASK(14, 0)
+#define SC2723_LDO_PD_CTRL	0x814
+#define SC2723_LDO_PD_ALL	GENMASK(11, 0)
+#define SC2723_PWR_WR_PROT	0x950
+#define SC2723_PWR_WR_UNLOCK	0x6e7f
+#define SC2723_PWR_WR_UNLOCKED	BIT(15)
+
 #define SC27XX_PWR_PD_HW	0xc2c
 #define SC27XX_PWR_OFF_EN	BIT(0)
 #define SC27XX_SLP_CTRL		0xdf0
@@ -48,6 +56,23 @@ static struct syscore poweroff_syscore = {
 	.ops = &poweroff_syscore_ops,
 };
 
+static void sc2723_poweroff_do_poweroff(void)
+{
+	unsigned int val;
+
+	/* The vendor kernel sets the undocumented bit 12 in the first write */
+	regmap_write(regmap, SC2723_LDO_PD_CTRL, SC2723_LDO_PD_ALL | BIT(12));
+
+	regmap_write(regmap, SC2723_PWR_WR_PROT, SC2723_PWR_WR_UNLOCK);
+	if (regmap_read_poll_timeout_atomic(regmap, SC2723_PWR_WR_PROT, val,
+					    val & SC2723_PWR_WR_UNLOCKED,
+					    1, 100000))
+		pr_emerg("sc27xx-poweroff: the power-down register stays locked\n");
+
+	regmap_write(regmap, SC2723_LDO_PD_CTRL, SC2723_LDO_PD_ALL);
+	regmap_write(regmap, SC2723_LDO_DCDC_PD, SC2723_LDO_DCDC_PD_ALL);
+}
+
 static void sc27xx_poweroff_do_poweroff(void)
 {
 	/* Disable the external subsys connection's power firstly */
@@ -58,6 +83,11 @@ static void sc27xx_poweroff_do_poweroff(void)
 
 static int sc27xx_poweroff_probe(struct platform_device *pdev)
 {
+	const struct platform_device_id *id = platform_get_device_id(pdev);
+
+	if (!id)
+		return -ENODEV;
+
 	if (regmap)
 		return -EINVAL;
 
@@ -65,13 +95,14 @@ static int sc27xx_poweroff_probe(struct platform_device *pdev)
 	if (!regmap)
 		return -ENODEV;
 
-	pm_power_off = sc27xx_poweroff_do_poweroff;
+	pm_power_off = (void (*)(void))id->driver_data;
 	register_syscore(&poweroff_syscore);
 	return 0;
 }
 
 static const struct platform_device_id sc27xx_poweroff_id_table[] = {
-	{ "sc2731-poweroff" },
+	{ "sc2723-poweroff", (kernel_ulong_t)sc2723_poweroff_do_poweroff },
+	{ "sc2731-poweroff", (kernel_ulong_t)sc27xx_poweroff_do_poweroff },
 	{ }
 };
 MODULE_DEVICE_TABLE(platform, sc27xx_poweroff_id_table);
