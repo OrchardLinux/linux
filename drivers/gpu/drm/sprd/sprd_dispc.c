@@ -612,8 +612,9 @@ static int sprd_dispc_probe(struct platform_device *pdev)
 	if (IS_ERR(d->backlight))
 		return PTR_ERR(d->backlight);
 
-	d->black = dmam_alloc_coherent(dev, d->fb_size, &d->black_dma,
-				       GFP_KERNEL);
+	/* not devm: DISPC keeps scanning it out after the driver is gone */
+	d->black = dma_alloc_coherent(dev, d->fb_size, &d->black_dma,
+				      GFP_KERNEL);
 	if (!d->black)
 		return -ENOMEM;
 	d->pending_addr = d->black_dma;
