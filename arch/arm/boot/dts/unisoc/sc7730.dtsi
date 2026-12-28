@@ -8,6 +8,9 @@
  *
  * Clock sources, pin muxing and most supplies are not described: they stay
  * as the bootloader set them up.
+ *
+ * A node is only disabled when it needs something from the board, named next
+ * to its status.
  */
 
 #include <dt-bindings/interrupt-controller/arm-gic.h>
@@ -85,6 +88,34 @@
 	};
 
 	/*
+	 * LDOs of the SC2723. The kernel switches off a regulator without a
+	 * consumer, so the board enables the ones whose consumers it describes.
+	 */
+	vddsim2: regulator-vddsim2 {
+		compatible = "sprd,sc2723-ldo";
+		regulator-name = "vddsim2";
+		sprd,pd-reg = <0x814 3>;
+		sprd,vsel-reg = <0x82c 0xff00>;
+		status = "disabled";	/* consumer and voltage */
+	};
+
+	vddsdcore: regulator-vddsdcore {
+		compatible = "sprd,sc2723-ldo";
+		regulator-name = "vddsdcore";
+		sprd,pd-reg = <0x814 10>;
+		sprd,vsel-reg = <0x830 0xff00>;
+		status = "disabled";	/* consumer and voltage */
+	};
+
+	vddsdio: regulator-vddsdio {
+		compatible = "sprd,sc2723-ldo";
+		regulator-name = "vddsdio";
+		sprd,pd-reg = <0x814 0>;
+		sprd,vsel-reg = <0x828 0xff>;
+		status = "disabled";	/* consumer and voltage */
+	};
+
+	/*
 	 * Counts the CoreSight timestamp generator TS1 at 26 MHz, which
 	 * mach-sprd/sc7730.c starts (and sets CNTFRQ for). The kernel runs in
 	 * the Secure world with a random CNTVOFF: secure physical timer, and
@@ -134,9 +165,27 @@
 		/* GPU_TOP and MM_TOP power domains (mach-sprd/pm-domains.c) */
 		pmu_domains: power-controller@402b0000 {
 			compatible = "sprd,sc7730-pmu-domains";
-			reg = <0x402b0000 0x200>, <0x402e0000 0x4>;
-			reg-names = "pmu", "aon-apb";
+			reg = <0x402b0000 0x200>, <0x60100000 0x10>;
+			reg-names = "pmu", "gpu-apb";
+			clocks = <&aon_apb_gates 27>, <&aon_apb_gates 25>;
+			clock-names = "gpu", "mm";
 			#power-domain-cells = <1>;
+		};
+
+		/* AON APB enable bits EB0 as gate clocks */
+		aon_apb_gates: clock-controller@402e0000 {
+			compatible = "sprd,sc7730-gates";
+			reg = <0x402e0000 0x4>;
+			clocks = <&ext_26m>;
+			#clock-cells = <1>;
+		};
+
+		/* AON APB enable bits RTC_EB, the 32.768 kHz clocks */
+		aon_rtc_gates: clock-controller@402e0010 {
+			compatible = "sprd,sc7730-gates";
+			reg = <0x402e0010 0x4>;
+			clocks = <&ext_32k>;
+			#clock-cells = <1>;
 		};
 
 		/* AP AHB enable bits as gate clocks (mach-sprd/clk-gates.c) */
@@ -160,7 +209,7 @@
 			reg-names = "dispc", "ap-ahb", "aon-apb", "ap-apb",
 				    "ap-clk";
 			interrupts = <GIC_SPI 46 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
+			status = "disabled";	/* panel, backlight */
 		};
 
 		/*
@@ -181,7 +230,6 @@
 			clocks = <&gpu_clk>, <&gpu_clk>;
 			clock-names = "bus", "core";
 			power-domains = <&pmu_domains 0>;
-			status = "disabled";
 		};
 
 		gic: interrupt-controller@12001000 {
@@ -240,7 +288,7 @@
 			g-np-tx-fifo-size = <0x10>;
 			g-tx-fifo-size = <0x40 0x40 0x100 0x100 0x100 0x100 0x100
 					  0x80 0x80 0x80 0x80 0x80 0x80 0x80 0x100>;
-			status = "disabled";
+			status = "disabled";	/* connector, PHY tune value */
 		};
 
 		/*
@@ -255,7 +303,7 @@
 			reg-names = "sdhci", "clk-cfg";
 			interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
 			sprd,clk-parent-rates = <26000000 256000000 312000000 384000000>;
-			status = "disabled";
+			status = "disabled";	/* bus width, speed */
 		};
 
 		/*
@@ -266,15 +314,14 @@
 		sdio1: mmc@20400000 {
 			compatible = "sprd,sc7730-sdhci";
 			reg = <0x20400000 0x1000>, <0x7120004c 0x4>,
-			      <0x20d00000 0x8>;
+			      <0x20d00004 0x4>;
 			reg-names = "sdhci", "clk-cfg", "ap-ahb";
 			interrupts = <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&ap_ahb_gates 9>;
 			clock-names = "ahb";
 			sprd,clk-parent-rates = <48000000 76800000 96000000 128000000>;
-			sprd,ahb-eb-bit = <9>;
 			sprd,ahb-rst-bit = <12>;
-			status = "disabled";
+			status = "disabled";	/* WLAN chip and its power */
 		};
 
 		/*
@@ -285,7 +332,7 @@
 		sdio0: mmc@20300000 {
 			compatible = "sprd,sc7730-sdhci";
 			reg = <0x20300000 0x1000>, <0x71200048 0x4>,
-			      <0x20d00000 0x8>;
+			      <0x20d00004 0x4>;
 			reg-names = "sdhci", "clk-cfg", "ap-ahb";
 			interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&ap_ahb_gates 8>;
@@ -293,9 +340,8 @@
 			sprd,clk-parent-rates = <26000000 256000000 312000000 384000000>;
 			sprd,clk-sel = <3>;	/* 384 MHz like the vendor */
 			sprd,clk-has-div;
-			sprd,ahb-eb-bit = <8>;
 			sprd,ahb-rst-bit = <11>;
-			status = "disabled";
+			status = "disabled";	/* card supply and detection */
 		};
 
 		/* AP APB enable bits as gate clocks (mach-sprd/clk-gates.c) */
@@ -320,14 +366,15 @@
 		/* I2C0, the camera sensors. Gate and reset: bit 8 in AP_APB. */
 		i2c0: i2c@70500000 {
 			compatible = "sprd,sc8830-i2c";
-			reg = <0x70500000 0x1000>, <0x71300000 0x8>;
+			reg = <0x70500000 0x1000>, <0x71300004 0x4>;
 			reg-names = "i2c", "ap-apb";
 			sprd,ap-apb-bit = <8>;
-			clocks = <&ext_26m>;
+			clocks = <&ext_26m>, <&ap_apb_gates 8>;
+			clock-names = "source", "enable";
 			clock-frequency = <100000>;
 			#address-cells = <1>;
 			#size-cells = <0>;
-			status = "disabled";
+			status = "disabled";	/* devices on the bus */
 		};
 
 		/*
@@ -336,50 +383,53 @@
 		 */
 		i2c1: i2c@70600000 {
 			compatible = "sprd,sc8830-i2c";
-			reg = <0x70600000 0x1000>, <0x71300000 0x8>;
+			reg = <0x70600000 0x1000>, <0x71300004 0x4>;
 			reg-names = "i2c", "ap-apb";
 			sprd,ap-apb-bit = <9>;
-			clocks = <&ext_26m>;
+			clocks = <&ext_26m>, <&ap_apb_gates 9>;
+			clock-names = "source", "enable";
 			clock-frequency = <100000>;
 			#address-cells = <1>;
 			#size-cells = <0>;
-			status = "disabled";
+			status = "disabled";	/* devices on the bus */
 		};
 
-		/* I2C2, sensors on the gtelwifi. Gate and reset: bit 10. */
+		/* I2C2. Gate and reset: bit 10. */
 		i2c2: i2c@70700000 {
 			compatible = "sprd,sc8830-i2c";
-			reg = <0x70700000 0x1000>, <0x71300000 0x8>;
+			reg = <0x70700000 0x1000>, <0x71300004 0x4>;
 			reg-names = "i2c", "ap-apb";
 			sprd,ap-apb-bit = <10>;
-			clocks = <&ext_26m>;
+			clocks = <&ext_26m>, <&ap_apb_gates 10>;
+			clock-names = "source", "enable";
 			clock-frequency = <100000>;
 			#address-cells = <1>;
 			#size-cells = <0>;
-			status = "disabled";
+			status = "disabled";	/* devices on the bus */
 		};
 
 		/*
-		 * Keypad matrix (vendor: sprd,sci-keypad). Clock gates (AON_APB
-		 * EB0 bit 8, RTC_EB bit 1) and soft reset (RST0 bit 8) are set
-		 * up by the driver through "aon-apb".
+		 * Keypad matrix (vendor: sprd,sci-keypad). The soft reset (AON_APB
+		 * RST0 bit 8) is done by the driver through "aon-apb".
 		 */
 		keypad: keypad@40250000 {
 			compatible = "sprd,sc8830-keypad";
-			reg = <0x40250000 0x1000>, <0x402e0000 0x14>;
+			reg = <0x40250000 0x1000>, <0x402e0008 0x4>;
 			reg-names = "kpd", "aon-apb";
 			interrupts = <GIC_SPI 36 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
+			clocks = <&aon_apb_gates 8>, <&aon_rtc_gates 1>;
+			clock-names = "enable", "rtc";
+			status = "disabled";	/* keymap */
 		};
 
-		/* Bluetooth on the gtelwifi; 26 MHz (vendor: 48 MHz) */
+		/* 26 MHz (vendor: 48 MHz) */
 		uart0: serial@70000000 {
 			compatible = "sprd,sc9836-uart";
 			reg = <0x70000000 0x100>;
 			interrupts = <GIC_SPI 2 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&ap_apb_gates 13>, <&ext_26m>;
 			clock-names = "enable", "uart";
-			status = "disabled";
+			status = "disabled";	/* wiring */
 		};
 
 		uart1: serial@70100000 {
@@ -388,7 +438,7 @@
 			interrupts = <GIC_SPI 3 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&ap_apb_gates 14>, <&ext_26m>;
 			clock-names = "enable", "uart";
-			status = "disabled";
+			status = "disabled";	/* wiring */
 		};
 	};
 };
