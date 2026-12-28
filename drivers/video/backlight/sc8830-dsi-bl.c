@@ -2,9 +2,8 @@
 /*
  * Backlight of the Galaxy Tab A 7.0 (SM-T280): the S6D7AA0X11 panel dims itself on the DCS command
  * "write display brightness" (0x51) sent over MIPI DSI. The bootloader leaves the SC7730's DSI host
- * (Synopsys DesignWare 1.21a at 0x21800000) running in video mode and simpledrm scans out its
- * framebuffer; this only queues DCS short writes through the host's generic interface, which the
- * host sends in the blanking periods.
+ * (Synopsys DesignWare 1.21a at 0x21800000) running in video mode; this only queues DCS short
+ * writes through the host's generic interface, which the host sends in the blanking periods.
  *
  * From the vendor 3.10 kernel: sprd-dsi-panel-dsi_s6d7aa0x11_gtexswifi_video.dtsi
  * (backlight-on 53 2C, set-brightness 51 xx), the board's gen-panel-backlight curve, and
@@ -122,7 +121,7 @@ static int sc8830_bl_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id sc8830_bl_of_match[] = {
-	{ .compatible = "sprd,sc8830-dsi-backlight" },
+	{ .compatible = "samsung,s6d7aa0x11-dsi-backlight" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, sc8830_bl_of_match);
