@@ -18,12 +18,39 @@ description: |
   second port. That DSP runs firmware the driver loads, which Apple ships in the
   IPSW (Firmware/N841_CallanFirmware.im4p).
 
+  The CS42L77 of the iPhone 11 Pro sits behind the same SPI bridge. The
+  Always-On Processor's firmware reaches it over its control I2C port, which
+  the driver turns on; and while the speakers play, the codec clocks their
+  bus from the serial port that cirrus,asp-drive-strength names, as an
+  auxiliary device of the speaker card with a "Speaker Bus" supply widget.
+
 allOf:
   - $ref: /schemas/spi/spi-peripheral-props.yaml#
+  - if:
+      properties:
+        compatible:
+          const: cirrus,cs42l75
+    then:
+      properties:
+        clocks:
+          minItems: 2
+        clock-names:
+          minItems: 2
+        cirrus,asp-drive-strength: false
+    else:
+      properties:
+        clocks:
+          maxItems: 1
+        clock-names:
+          maxItems: 1
+      required:
+        - cirrus,asp-drive-strength
 
 properties:
   compatible:
-    const: cirrus,cs42l75
+    enum:
+      - cirrus,cs42l75
+      - cirrus,cs42l77
 
   reg:
     maxItems: 1
@@ -32,18 +59,29 @@ properties:
     maxItems: 1
 
   clocks:
+    minItems: 1
     items:
       - description: MCLK1, the master clock the codec runs on
       - description: MCLK2, the clock of the speaker protection DSP's
           clock doubler
 
   clock-names:
+    minItems: 1
     items:
       - const: mclk
       - const: mclk2
 
   '#sound-dai-cells':
     const: 0
+
+  cirrus,asp-drive-strength:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      CS42L77 only. A serial port (1 to 4) and the drive strength (0 to 7) of
+      its frame sync, bit clock and data out pads, for a port whose clocks
+      the codec drives on a board's bus.
+    minItems: 4
+    maxItems: 4
 
 required:
   - compatible
