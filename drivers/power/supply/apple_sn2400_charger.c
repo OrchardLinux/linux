@@ -20,6 +20,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/usb/role.h>
 #include <linux/workqueue.h>
 
 #include "apple_tristar_accessory.h"
@@ -177,6 +178,13 @@ struct sn2400_charger {
 	 */
 	struct tristar_accessory *acc;
 	struct mutex acc_lock;
+	/*
+	 * The USB device controller's data role, linked by the graph port: on
+	 * while VBUS is present (see sn2400_set_usb_data()). NULL without the
+	 * link. usb_data is the role last set: -1 none yet, else 0 or 1.
+	 */
+	struct usb_role_switch *usb_role;
+	int usb_data;
 	enum sn2400_foldback_state state;
 	unsigned int max_input_ua;
 	unsigned int session_max_input_ua;
@@ -494,6 +502,39 @@ static void sn2400_accessory_report(struct sn2400_charger *charger)
 	tristar_accessory_report(charger->acc,
 				 READ_ONCE(charger->usb_grant_ua) / 1000, false);
 	mutex_unlock(&charger->acc_lock);
+}
+
+/*
+ * The USB device controller cannot see VBUS: its PHY forces VBUS detection
+ * valid (drivers/phy/apple/ausb.c), so the controller never gets a session
+ * end. After an unplug it can stay in high speed with its D+ pull-up off,
+ * and no host sees it until it is reconnected. The charger sees VBUS: hold
+ * USB data off while VBUS is absent and give it back when VBUS returns, which
+ * restarts the controller's session with a fresh pull-up (drivers/usb/dwc2/
+ * drd.c, the soft role). An unreadable status turns USB data on: USB serial
+ * and SSH must never depend on the charger. Called from the work, or once it
+ * is stopped.
+ */
+static void sn2400_set_usb_data(struct sn2400_charger *charger, bool on)
+{
+	int ret;
+
+	if (!charger->usb_role || charger->usb_data == on)
+		return;
+	ret = usb_role_switch_set_role(charger->usb_role,
+				       on ? USB_ROLE_DEVICE : USB_ROLE_NONE);
+	if (ret) {
+		/* The next poll tries again. */
+		dev_err_ratelimited(charger->dev, "cannot turn USB data %s: %d\n",
+				    on ? "on" : "off", ret);
+		return;
+	}
+	charger->usb_data = on;
+}
+
+static void sn2400_put_usb_role(void *data)
+{
+	usb_role_switch_put(data);
 }
 
 static void sn2400_put_tristar(void *data)
@@ -1083,6 +1124,7 @@ static void sn2400_charger_work(struct work_struct *work)
 	sn2400_accessory_report(charger);
 
 	ret = regmap_read(charger->regmap, SN2400_REG_STATUS, &status);
+	sn2400_set_usb_data(charger, ret || (status & SN2400_STATUS_VBUS));
 	if (ret)
 		goto fail_safe;
 
@@ -1324,6 +1366,7 @@ static void sn2400_charger_monitor_work(struct work_struct *work)
 	sn2400_accessory_report(charger);
 
 	ret = regmap_read(charger->regmap, SN2400_REG_STATUS, &status);
+	sn2400_set_usb_data(charger, ret || (status & SN2400_STATUS_VBUS));
 	if (!ret)
 		ret = regmap_read(charger->regmap, SN2400_REG_INPUT_LIMIT,
 				  &input_reg);
@@ -1523,6 +1566,8 @@ static int sn2400_charger_stop(struct sn2400_charger *charger)
 	charger->stopped = true;
 	mutex_unlock(&charger->lock);
 	cancel_delayed_work_sync(&charger->work);
+	/* Without the charger, USB data stays on. */
+	sn2400_set_usb_data(charger, true);
 
 	if (!charger->control)
 		return 0;
@@ -1705,6 +1750,18 @@ static int sn2400_charger_probe(struct platform_device *pdev)
 	charger->vbus_since = jiffies;
 	charger->usb_host_logged = -1;
 	charger->charge_reg = -1;
+	charger->usb_data = -1;
+
+	charger->usb_role = usb_role_switch_get(&pdev->dev);
+	if (IS_ERR(charger->usb_role))
+		return dev_err_probe(&pdev->dev, PTR_ERR(charger->usb_role),
+				     "USB device controller role switch not ready\n");
+	if (charger->usb_role) {
+		ret = devm_add_action_or_reset(&pdev->dev, sn2400_put_usb_role,
+					       charger->usb_role);
+		if (ret)
+			return ret;
+	}
 
 	ret = devm_mutex_init(&pdev->dev, &charger->adc_lock);
 	if (ret)

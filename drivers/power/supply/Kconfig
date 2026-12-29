@@ -362,6 +362,7 @@ config CHARGER_APPLE_SN2400
 	tristate "Apple SN2400 USB charger"
 	depends on MUX_SN2400
 	depends on HWMON
+	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
 	help
 	  Say Y here to enable charging and USB input-current foldback for the
 	  Apple SN2400 charger used in devices such as the iPhone 7.
@@ -374,6 +375,10 @@ config CHARGER_APPLE_SN2400
 	  it is brought up: the driver then reports cable presence, the charging
 	  state and the input limit the bootloader left, and writes no charger
 	  register. The control module parameter overrides the DT.
+
+	  With a graph link to the USB device controller's role switch, the
+	  driver holds USB data off while VBUS is absent, so that the
+	  controller, which cannot see VBUS, ends its session on an unplug.
 
 	  Userspace can lower the battery charge current (constant_charge_current,
 	  never above the monitored battery's limit), stop charging while the
