@@ -40,6 +40,15 @@ properties:
   '#sound-dai-cells':
     const: 0
 
+  cirrus,volume-limit-db:
+    minimum: -102
+    maximum: 0
+    description:
+      Highest setting of the amplifier's volume control, in dB, for a
+      speaker nothing else protects (no speaker protection runs on the
+      amplifier's sense data). The amplifier then starts at -30 dB or this
+      limit, whichever is lower. Without it the control goes up to 0 dB.
+
   port:
     $ref: audio-graph-port.yaml#
     unevaluatedProperties: false
