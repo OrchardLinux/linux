@@ -1489,7 +1489,7 @@ err_try_reset:
 		}
 	}
 
-	err = pci_reset_function(pdev);
+	err = pci_try_reset_function(pdev);
 	if (err)
 		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
 	clear_bit(MHI_PCI_DEV_RECOVERING, &mhi_pdev->status);
