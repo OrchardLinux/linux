@@ -26,6 +26,7 @@
 		framebuffer0: framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
 			reg = <0 0 0 0>; /* To be filled by loader */
+			memory-region = <&framebuffer_mem>;
 			/* Format properties will be added by loader */
 			status = "disabled";
 		};
@@ -47,6 +48,16 @@
 			/* Filled in by the loader. */
 			reg = <0 0 0 0>;
 			no-map;
+		};
+
+		/*
+		 * The display driver gives this back to the system. The loader
+		 * fills it in, enables it and adds it to the memory node; one
+		 * that does not leaves the framebuffer outside of RAM.
+		 */
+		framebuffer_mem: framebuffer {
+			reg = <0 0 0 0>;
+			status = "disabled";
 		};
 	};
 };
