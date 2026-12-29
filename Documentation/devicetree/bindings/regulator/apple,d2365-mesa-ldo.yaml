@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/regulator/apple,d2365-mesa-ldo.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple D2365 PMIC Touch ID sensor supply switches
+
+maintainers:
+  - Berkay Kösebay <brkosebay@users.noreply.github.com>
+
+description:
+  The two LDOs of the D2365 (Angel) PMIC that supply the Touch ID (Mesa)
+  sensor on the A9 iPads, used as on/off switches. The voltage is left as
+  the boot firmware set it. The node's address is the LDO's enable
+  register; bit 0 of that register switches the supply. Only the enable
+  registers of the two Mesa supplies are accepted.
+
+allOf:
+  - $ref: regulator.yaml#
+
+properties:
+  compatible:
+    const: apple,d2365-mesa-ldo
+
+  reg:
+    description:
+      The LDO's one-byte enable register in the PMIC register space, 0x312
+      for the 3 V supply or 0x319 for the 1.8 V supply.
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    pmic {
+        #address-cells = <1>;
+        #size-cells = <1>;
+
+        regulator@312 {
+            compatible = "apple,d2365-mesa-ldo";
+            reg = <0x312 0x1>;
+            regulator-name = "mesa-3v0";
+        };
+
+        regulator@319 {
+            compatible = "apple,d2365-mesa-ldo";
+            reg = <0x319 0x1>;
+            regulator-name = "mesa-1v8";
+        };
+    };
+
+...

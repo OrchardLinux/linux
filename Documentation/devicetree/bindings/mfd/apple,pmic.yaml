@@ -108,6 +108,9 @@ patternProperties:
   "^regulator-(touch-(analog|core|hv|id(-1v8)?)|oscar-(core|io|sensors)|cam-(avdd[23]?|focus|sphere)|cam[01]|lcd)$":
     $ref: /schemas/regulator/apple,pmic-touch-regulator.yaml
 
+  "^regulator@[0-9a-f]+$":
+    $ref: /schemas/regulator/apple,d2365-mesa-ldo.yaml
+
 required:
   - compatible
   - reg

@@ -14,6 +14,51 @@ config BLK_DEV_NVME
 	  To compile this driver as a module, choose M here: the
 	  module will be called nvme.
 
+config NVME_APPLE_ANS_KEYED_READ
+	bool "Apple ANS reads decrypted by the NVMMU (EXPERIMENTAL)"
+	depends on BLK_DEV_NVME && PCIE_APPLE_H9P
+	help
+	  The NVMMU in front of the ANS storage controller of Apple A9 SoCs
+	  decrypts what a read returns when the request carries a key. This
+	  adds the misc device apple-ans-crypt, through which root reads a
+	  few blocks of a namespace with a key and an IV, as needed to read
+	  files of an iOS installation on the same disk. Keyed writes are
+	  an option of their own.
+
+	  The device answers only once the nvme module parameter
+	  apple_ans_keyed_read is set.
+
+	  This is experimental. It was tested on one model, the iPad 5
+	  (j71t) with iPadOS 16.7 installed, where Touch ID reads the
+	  fingerprint files of iPadOS through it. It reads only.
+
+	  If unsure, say N.
+
+config NVME_APPLE_ANS_KEYED_WRITE
+	bool "Apple ANS writes encrypted by the NVMMU (EXPERIMENTAL)"
+	depends on NVME_APPLE_ANS_KEYED_READ
+	help
+	  The NVMMU also encrypts what a write carries when the request has
+	  a key. This adds a compare-and-rewrite to the misc device
+	  apple-ans-crypt: root replaces a few blocks of a partition that it
+	  named before, when they still hold the ciphertext it expects. It
+	  is how a file of an iOS installation on the same disk is changed
+	  in place. A wrong key, IV or block destroys what was there.
+
+	  The device rewrites only once the nvme module parameter
+	  apple_ans_keyed_write is set. The blocks that a growing file of
+	  APFS needs, which include metadata of the volume, also wait for
+	  apple_ans_keyed_meta.
+
+	  This is experimental. It was tested on one model, the iPad 5
+	  (j71t) with iPadOS 16.7 installed, where enrolling and deleting a
+	  Touch ID finger under Linux rewrites the two fingerprint files of
+	  iPadOS and lets them grow. These are writes to the data volume of
+	  the installed iOS: a fault here can cost the fingerprints or the
+	  volume.
+
+	  If unsure, say N.
+
 config NVME_MULTIPATH
 	bool "NVMe multipath support"
 	depends on NVME_CORE
