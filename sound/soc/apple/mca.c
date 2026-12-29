@@ -1786,6 +1786,19 @@ static const struct mca_hw mca_t8015_hw = {
 	.mck_nco = true,
 };
 
+/*
+ * The A13 (T8030): the A11's register spacing (ADT /arm-io/mca0..5 reg, 0x4000
+ * apart), otherwise the A12's. iOS's AppleMCA2-T8030 writes the same fixed
+ * 12 MHz word (0x8a101000) to a PMGR MCLK generator (ADT mca-switch reg[2]),
+ * and its samples move through the same SmartIO firmware.
+ */
+static const struct mca_hw mca_t8030_hw = {
+	.stride = CLUSTER_STRIDE,
+	.t8020 = true,
+	.max_periods = 32,
+	.tx_zero_fill = true,
+};
+
 static int apple_mca_probe(struct platform_device *pdev)
 {
 	struct mca_data *mca;
@@ -1968,6 +1981,7 @@ static void apple_mca_remove(struct platform_device *pdev)
 static const struct of_device_id apple_mca_of_match[] = {
 	{ .compatible = "apple,t8020-mca", .data = &mca_t8020_hw },
 	{ .compatible = "apple,t8015-mca", .data = &mca_t8015_hw },
+	{ .compatible = "apple,t8030-mca", .data = &mca_t8030_hw },
 	{ .compatible = "apple,t8103-mca", },
 	{ .compatible = "apple,mca", },
 	{}
