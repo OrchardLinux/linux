@@ -1039,8 +1039,8 @@ struct apple_h9p_pcie {
 	u32 sleep_ports;
 	/* Ports kept up during system sleep because a child is on the awake path */
 	u32 awake_ports;
-	/* Endpoint ports that need their endpoint power cycled after resume */
-	u32 lost_ports;
+	/* Endpoint ports that need their endpoint power cycled */
+	unsigned long lost_ports;
 	struct work_struct recover_work;
 	/* Endpoint ports userspace can power off and on (PCI hotplug slots) */
 	struct apple_h9p_slot *slots[H9P_MAX_PORTS];
@@ -4384,7 +4384,7 @@ static void apple_h9p_port_lost(struct apple_h9p_pcie *pcie, unsigned int port,
 		dev_warn(pcie->dev,
 			 "port %u: no link after sleep (%d), power cycling its endpoint\n",
 			 port, err);
-		pcie->lost_ports |= BIT(port);
+		set_bit(port, &pcie->lost_ports);
 		return;
 	}
 
@@ -4498,15 +4498,15 @@ static void apple_h9p_recover_ports_work(struct work_struct *work)
 {
 	struct apple_h9p_pcie *pcie = container_of(work, struct apple_h9p_pcie,
 						   recover_work);
-	unsigned long ports;
 	unsigned int port;
 
 	guard(mutex)(&pcie->slot_lock);
-	ports = pcie->lost_ports;
-	pcie->lost_ports = 0;
-	for_each_set_bit(port, &ports, pcie->num_ports) {
+	for (port = 0; port < pcie->num_ports; port++) {
 		struct pci_dev *rp, *child;
 		int ret;
+
+		if (!test_and_clear_bit(port, &pcie->lost_ports))
+			continue;
 
 		ret = pcie->hw->recover_port(pcie, port);
 		if (ret) {
@@ -4595,6 +4595,7 @@ static int apple_h9p_enable_slot(struct hotplug_slot *hp)
 	guard(mutex)(&pcie->slot_lock);
 	if (READ_ONCE(pcie->enabled_ports) & BIT(port))
 		return 0;
+	clear_bit(port, &pcie->lost_ports);
 
 	ret = pcie->hw->recover_port(pcie, port);
 	if (ret) {
@@ -4642,6 +4643,7 @@ static int apple_h9p_disable_slot(struct hotplug_slot *hp)
 	}
 	pci_unlock_rescan_remove();
 
+	clear_bit(port, &pcie->lost_ports);
 	WRITE_ONCE(pcie->enabled_ports, pcie->enabled_ports & ~BIT(port));
 	pcie->hw->port_down(pcie, port);
 	apple_h9p_endpoint_power_off(pcie, port);
@@ -4657,9 +4659,44 @@ static int apple_h9p_get_power_status(struct hotplug_slot *hp, u8 *value)
 	return 0;
 }
 
+static int apple_h9p_reset_slot(struct hotplug_slot *hp, bool probe)
+{
+	struct apple_h9p_slot *slot = to_apple_h9p_slot(hp);
+	struct apple_h9p_pcie *pcie = slot->pcie;
+	unsigned int port = slot->port;
+	int ret;
+
+	if (probe)
+		return 0;
+
+	guard(mutex)(&pcie->slot_lock);
+	if (!(READ_ONCE(pcie->enabled_ports) & BIT(port)))
+		return -ENODEV;
+
+	clear_bit(port, &pcie->lost_ports);
+	pcie->hw->port_down(pcie, port);
+	apple_h9p_endpoint_power_off(pcie, port);
+	msleep(S8003_ENDPOINT_OFF_MS);
+
+	ret = pcie->hw->recover_port(pcie, port);
+	if (ret) {
+		dev_err(pcie->dev, "port %u: endpoint did not come back: %d\n",
+			port, ret);
+		pcie->hw->port_down(pcie, port);
+		apple_h9p_endpoint_power_off(pcie, port);
+		return ret;
+	}
+
+	/* PCIe r6.0 sec 6.6.1: 100 ms after link-up before configuration */
+	msleep(PCIE_RESET_CONFIG_WAIT_MS);
+	dev_info(pcie->dev, "port %u: endpoint reset\n", port);
+	return 0;
+}
+
 static const struct hotplug_slot_ops apple_h9p_slot_ops = {
 	.enable_slot = apple_h9p_enable_slot,
 	.disable_slot = apple_h9p_disable_slot,
+	.reset_slot = apple_h9p_reset_slot,
 	.get_power_status = apple_h9p_get_power_status,
 };
 
