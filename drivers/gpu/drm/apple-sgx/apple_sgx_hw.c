@@ -300,9 +300,6 @@ struct sgx_variant {
 	u32 slc_ctrl;
 	u32 reg_804, reg_a74;
 	bool reg_ab8;			/* 0xab8 written 0 */
-	/* No microkernel, nothing iOS's: the GPU is identified at probe and
-	 * initialised only when asked (a6x_init, debugfs a6x) */
-	bool bringup;
 };
 
 /* SGXDriver543: loader 0x80bf9754, setup 0x80bfa080, fill 0x80bfa884. */
@@ -403,8 +400,8 @@ static const struct sgx_variant sgx_a6 = {
 };
 
 /*
- * The A6X (S5L8955X): an SGX554MP4, run by iOS 10.2.1's SGXDriver554 on the
- * iPad 4 (P103).  Its initSGX (0x80e5503c, mode 1 at the first start from
+ * The A6X (S5L8955X): an SGX554MP4, run by iOS's SGXDriver554 on the iPad 4.
+ * Its 10.2.1 initSGX (0x80e5503c, mode 1 at the first start from
  * 0x80e55012, 2 or 3 on the way back from a power state from 0x80e55ec4)
  * writes what the A5's does, in the same order, but for:
  *
@@ -420,9 +417,8 @@ static const struct sgx_variant sgx_a6 = {
  *  - 0x804 = 0xc00, 0xa74 = 0x11a08200 (0x80e55684), and 0xab8 = 0;
  *  - no BIF_MMU_CTRL, in the master's bank or the cores'.
  *
- * Its CORE_ID is not known, and there is no microkernel for it here: this
- * variant names what initSGX writes, and the driver goes no further than
- * initialising the GPU and reading every core back when asked.
+ * Its CORE_ID is 0x011a and the 14G60 microkernel layout is below; the
+ * driver boots it and registers KMS and the render node like the A5/A6.
  */
 /* SGXDriver554 (S5L8955X) 14G60: initSGX 0x80e58200, loader 0x80e5df04,
  * setup 0x80e5e5e0 (handlers table 0x80e5eb30), fill 0x80e5ec40.
@@ -474,7 +470,6 @@ static const struct sgx_variant sgx_a6x = {
 	.reg_804	= 0xc00,
 	.reg_a74	= 0x11a08200,
 	.reg_ab8	= true,
-	.bringup	= true,
 };
 
 /* POWER's Data[1], and what the microkernel sets in the power status when
@@ -2800,260 +2795,6 @@ static const struct file_operations sgx_cmd_fops = {
 	.llseek = noop_llseek,
 };
 
-/* ---- the A6X's SGX554MP4: identified, initialised on request ------------- */
-
-/*
- * The S5L8955X's GPU is not one this driver can run: no microkernel, and
- * its CORE_ID never seen.  At probe it is powered and identified from the
- * master's bank alone -- the one bank that answers before anything is
- * written -- and the driver stays bound with no core bank open, debugfs
- * apple-sgx/regs showing the master.  Going further is asked for, a step
- * at a time, so that each step's log can be read before the next is
- * tried (a read of a bank that does not answer hangs the bus):
- *
- *   echo init > apple-sgx/a6x        initSGX's clocks, reset and system-
- *                                    level cache (iOS's first start), then
- *                                    each core's ID and revision
- *   echo init-again > apple-sgx/a6x  the same as iOS's way back from a
- *                                    power state: the cores reset too
- *   echo screen > apple-sgx/a6x      the render node and KMS (no 2D
- *                                    engine: a screen only where the
- *                                    display controller can be pointed)
- *
- * a6x_init=1 runs "init" then "screen" at probe.
- */
-static bool a6x_uk;
-module_param(a6x_uk, bool, 0444);
-MODULE_PARM_DESC(a6x_uk,
-		 "S5L8955X (A6X): run the full microkernel and DRM probe path (default off)");
-
-static bool a6x_init;
-module_param(a6x_init, bool, 0444);
-MODULE_PARM_DESC(a6x_init,
-		 "S5L8955X (A6X): at probe, after identifying the SGX554, initialise it, read every core and register the screen (default off: identify only; debugfs apple-sgx/a6x by steps)");
-
-static unsigned int a6x_cores;
-module_param(a6x_cores, uint, 0444);
-MODULE_PARM_DESC(a6x_cores,
-		 "S5L8955X: cores to initialise and read (default 0: MASTER_CORE_ID's count, used only if it is 4)");
-
-/* (no console line is sure to get out over USB if the next read hangs
- * the bus: a moment for it) */
-static void sgx_a6x_say(void)
-{
-	msleep(50);
-}
-
-/* The master's bank, as found: no write before.  -ENODEV: no answer. */
-static int sgx_a6x_identify(struct apple_sgx *sgx, struct resource *res)
-{
-	struct device *dev = sgx->dev;
-	u32 id, rev, field;
-
-	dev_dbg(dev, "%s: powered (GFX_SYS, GFX); reading MASTER_CORE_ID at %pa + 0x%x\n",
-		sgx->var->gpu, &res->start, SGX_MASTER_CORE_ID);
-	id = sgx_read(sgx, SGX_MASTER_CORE_ID);
-	if (!id || id == ~0u) {
-		dev_err(dev, "MASTER_CORE_ID 0x%08x: the master does not answer -- not powered?\n",
-			id);
-		return -ENODEV;
-	}
-	rev = sgx_read(sgx, SGX_MASTER_CORE_REVISION);
-	field = SGX_CORE_ID_CORES(id);
-	sgx->core_id = id;
-	sgx->core_rev = rev;
-	dev_info(dev, "MASTER_CORE_ID 0x%08x: ID 0x%04x, cores field %u (%u core(s) as SGXDriver554 counts, %u as SGXDriver543 does); MASTER_CORE_REVISION 0x%08x (%u.%u.%u)\n",
-		 id, SGX_CORE_ID_ID(id), field, field + 1, field, rev,
-		 (rev >> 16) & 0xff, (rev >> 8) & 0xff, rev & 0xff);
-	dev_info(dev, "as left: MASTER_CORE 0x%08x CLKGATECTL 0x%08x CLKGATESTATUS 0x%08x CLKGATECTL2 0x%08x CLKGATESTATUS2 0x%08x SOFT_RESET 0x%08x\n",
-		 sgx_read(sgx, SGX_MASTER_CORE), sgx_read(sgx, SGX_MASTER_CLKGATECTL),
-		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS), sgx_read(sgx, SGX_MASTER_CLKGATECTL2),
-		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS2), sgx_read(sgx, SGX_MASTER_SOFT_RESET));
-	if (SGX_CORE_ID_ID(id) == SGX_ID_543)
-		dev_warn(dev, "an SGX543's ID: not the SGX554 iOS 10 runs here\n");
-	return 0;
-}
-
-/* initSGX's register part (sgx_a6x), then every core read back.  Under
- * sgx->lock. */
-static int sgx_a6x_init(struct apple_sgx *sgx, bool again)
-{
-	struct device *dev = sgx->dev;
-	u32 id = sgx->core_id, rev = sgx->core_rev, cid, crev, cst;
-	unsigned int n;
-	unsigned int cores = SGX_CORE_ID_CORES(id) + (sgx->var->cores_less_one ? 1 : 0);
-
-	if (clock_mode != 1) {
-		dev_err(dev, "the %s is brought up with clock_mode=1 only\n", sgx->var->gpu);
-		return -EINVAL;
-	}
-	if (a6x_cores) {
-		cores = a6x_cores;
-	} else if (cores != 4) {
-		dev_err(dev, "MASTER_CORE_ID 0x%08x counts %u core(s), not the four SGXDriver554 sets up: not initialised (a6x_cores=N to go on)\n",
-			id, cores);
-		return -ENODEV;
-	}
-	if (cores > SGX_MAX_CORES || SGX_CORE(cores) > sgx->size) {
-		dev_err(dev, "%u cores do not fit the register window (0x%llx)\n",
-			cores, (unsigned long long)sgx->size);
-		return -EINVAL;
-	}
-
-	sgx->ncores = cores;
-	dev_info(dev, "initialising the %s as SGXDriver554's initSGX does%s: %u cores, MASTER_CORE 0x%02x, SLC_CTRL 0x%08x\n",
-		 sgx->var->gpu, again ? " on its way back from a power state (cores reset)" : "",
-		 cores, (cores - 1) | (cores - 1) << 4, sgx->var->slc_ctrl);
-	sgx_a6x_say();
-	sgx_init(sgx, again);
-	dev_info(dev, "master: CORE 0x%08x CLKGATECTL 0x%08x CLKGATESTATUS 0x%08x CLKGATECTL2 0x%08x CLKGATESTATUS2 0x%08x SOFT_RESET 0x%08x SLC_CTRL 0x%08x BYPASS 0x%08x\n",
-		 sgx_read(sgx, SGX_MASTER_CORE), sgx_read(sgx, SGX_MASTER_CLKGATECTL),
-		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS), sgx_read(sgx, SGX_MASTER_CLKGATECTL2),
-		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS2), sgx_read(sgx, SGX_MASTER_SOFT_RESET),
-		 sgx_read(sgx, SGX_MASTER_SLC_CTRL), sgx_read(sgx, SGX_MASTER_SLC_CTRL_BYPASS));
-
-	/* The cores' banks, one at a time, each announced first.  One that
-	 * does not answer as the master does stops it there: the banks after
-	 * it are not read, and only those before it stay open (regs). */
-	for (n = 0; n < cores; n++) {
-		dev_info(dev, "core %u: reading its bank at +0x%05x\n", n, SGX_CORE(n));
-		sgx_a6x_say();
-		cid = sgx_read(sgx, SGX_CORE(n) + SGX_CORE_ID);
-		crev = sgx_read(sgx, SGX_CORE(n) + SGX_CORE_REVISION);
-		cst = sgx_read(sgx, SGX_CORE(n) + SGX_CLKGATESTATUS);
-		dev_info(dev, "core %u: CORE_ID 0x%08x CORE_REVISION 0x%08x CLKGATESTATUS 0x%08x%s\n",
-			 n, cid, crev, cst, cid == id && crev == rev ? "" : " -- not the master's");
-		if (cid != id || crev != rev) {
-			dev_err(dev, "core %u does not answer as the master does: stopped there, %u core bank(s) open\n",
-				n, n);
-			sgx->ncores = n;
-			return -EIO;
-		}
-	}
-	dev_info(dev, "%sMP%u rev %u.%u.%u: %u cores up, clocks on; no microkernel\n",
-		 sgx->var->gpu, cores, (rev >> 16) & 0xff, (rev >> 8) & 0xff, rev & 0xff, cores);
-	return 0;
-}
-
-/* The render node and KMS, once the cores answer.  Under sgx->lock. */
-static int sgx_a6x_screen(struct apple_sgx *sgx)
-{
-	int ret;
-
-	if (!sgx->ncores)
-		return -EAGAIN;		/* "init" first */
-	if (sgx->drm)
-		return 0;
-	ret = apple_sgx_drm_init(sgx);
-	if (ret)
-		dev_err(sgx->dev, "render node and screen: %d\n", ret);
-	return ret;
-}
-
-static int sgx_a6x_show(struct seq_file *s, void *unused)
-{
-	struct apple_sgx *sgx = s->private;
-	u32 id = sgx->core_id;
-
-	mutex_lock(&sgx->lock);
-	seq_printf(s, "gpu %s\nMASTER_CORE_ID 0x%08x (ID 0x%04x, cores field %u)\nMASTER_CORE_REVISION 0x%08x\n",
-		   sgx->var->gpu, id, SGX_CORE_ID_ID(id), SGX_CORE_ID_CORES(id), sgx->core_rev);
-	seq_printf(s, "cores initialised %u\nscreen %s\n", sgx->ncores,
-		   sgx->drm ? (sgx->kms ? "registered" : "render node only") : "no");
-	mutex_unlock(&sgx->lock);
-	return 0;
-}
-
-static int sgx_a6x_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, sgx_a6x_show, inode->i_private);
-}
-
-static ssize_t sgx_a6x_write(struct file *file, const char __user *ubuf,
-			     size_t len, loff_t *ppos)
-{
-	struct apple_sgx *sgx = ((struct seq_file *)file->private_data)->private;
-	char buf[16], *cmd;
-	int ret;
-
-	if (len >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, len))
-		return -EFAULT;
-	buf[len] = 0;
-	cmd = strim(buf);
-
-	mutex_lock(&sgx->lock);
-	if (!strcmp(cmd, "init"))
-		ret = sgx->drm ? -EBUSY : sgx_a6x_init(sgx, false);
-	else if (!strcmp(cmd, "init-again"))
-		ret = sgx->drm ? -EBUSY : sgx_a6x_init(sgx, true);
-	else if (!strcmp(cmd, "boot")) {
-		if (apple_sgx_drm_busy(sgx)) {
-			ret = -EBUSY;
-		} else {
-			ret = sgx->ncores ? 0 : sgx_a6x_init(sgx, false);
-			if (!ret)
-				ret = sgx_boot(sgx);
-		}
-	} else if (!strcmp(cmd, "screen"))
-		ret = sgx_a6x_screen(sgx);
-	else
-		ret = -EINVAL;
-	mutex_unlock(&sgx->lock);
-	return ret ? ret : len;
-}
-
-static const struct file_operations sgx_a6x_fops = {
-	.owner = THIS_MODULE,
-	.open = sgx_a6x_open,
-	.read = seq_read,
-	.llseek = seq_lseek,
-	.release = single_release,
-	.write = sgx_a6x_write,
-};
-
-/* The rest of the probe for the S5L8955X: identified, then bound with only
- * the master's bank open, unless a6x_init asks for more. */
-static int sgx_a6x_probe(struct apple_sgx *sgx, struct resource *res)
-{
-	int ret;
-
-	ret = sgx_a6x_identify(sgx, res);
-	if (ret)
-		return ret;
-
-	sgx->irq = platform_get_irq_optional(to_platform_device(sgx->dev), 0);
-	if (sgx->irq > 0) {
-		ret = devm_request_irq(sgx->dev, sgx->irq, sgx_irq_handler,
-				       IRQF_NO_AUTOEN, dev_name(sgx->dev), sgx);
-		if (ret)
-			return dev_err_probe(sgx->dev, ret, "interrupt %d\n", sgx->irq);
-	}
-
-	sgx->debugfs = debugfs_create_dir("apple-sgx", NULL);
-	debugfs_create_file("regs", 0400, sgx->debugfs, sgx, &sgx_regs_fops);
-	debugfs_create_file("boot", 0200, sgx->debugfs, sgx, &sgx_boot_fops);
-	debugfs_create_file("cmd", 0200, sgx->debugfs, sgx, &sgx_cmd_fops);
-	debugfs_create_file("mem", 0600, sgx->debugfs, sgx, &sgx_mem_fops);
-	debugfs_create_file("a6x", 0600, sgx->debugfs, sgx, &sgx_a6x_fops);
-	platform_set_drvdata(to_platform_device(sgx->dev), sgx);
-
-	if (!a6x_init) {
-		dev_info(sgx->dev, "identified only; a6x_init=1 or debugfs apple-sgx/a6x to go further\n");
-		return 0;
-	}
-	mutex_lock(&sgx->lock);
-	ret = sgx_a6x_init(sgx, false);
-	if (!ret)
-		ret = sgx_a6x_screen(sgx);
-	mutex_unlock(&sgx->lock);
-	/* (bound all the same: regs and a6x say what happened) */
-	if (ret)
-		dev_err(sgx->dev, "a6x_init stopped: %d\n", ret);
-	return 0;
-}
-
 /* ---- the device ----------------------------------------------------------- */
 
 static int apple_sgx_probe(struct platform_device *pdev)
@@ -3113,10 +2854,6 @@ static int apple_sgx_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, sgx_power_off, sgx);
 	if (ret)
 		return ret;
-
-	/* (the A6X: identified only, unless asked) */
-	if (sgx->var->bringup && !a6x_uk)
-		return sgx_a6x_probe(sgx, res);
 
 	/* The master answers as soon as it has power.  ncores is still 0, so
 	 * only master reads get through. */
@@ -3278,7 +3015,7 @@ static struct platform_driver apple_sgx_driver = {
 };
 module_platform_driver(apple_sgx_driver);
 
-MODULE_DESCRIPTION("Apple S5L8940X SGX543MP2 and S5L8950X SGX543MP3: microkernel, queues, render node; S5L8955X SGX554MP4: identification");
+MODULE_DESCRIPTION("Apple S5L8940X SGX543MP2, S5L8950X SGX543MP3 and S5L8955X SGX554MP4: microkernel, queues, render node");
 MODULE_FIRMWARE("apple/sgx543.fw");
 MODULE_FIRMWARE("apple/sgx543-s5l8950x.fw");
 MODULE_FIRMWARE("apple/sgx554-s5l8955x.fw");
