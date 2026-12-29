@@ -2,10 +2,10 @@
 /*
  * Apple iPhone 5 (N41 / iPhone5,1 and N42 / iPhone5,2, S5L8950X / Apple A6):
  * what the two models share.  Apple sells them as one phone that differs in
- * its cellular bands, which Linux does not drive, and the N42's ADT names
- * its touch controller "multi-touch,n41".  Everything below was read from
- * the N42: the iPhone5,2 iOS 8.4.1 (12H321) ADT as iBoot passes it, and the
- * iPhone5,2 10.3.4 (14G61) ADT and kernelcache.  N41 is untested.
+ * its cellular bands, and the N42's ADT names its touch controller
+ * "multi-touch,n41".  Everything below but the modem was read from the N42:
+ * the iPhone5,2 iOS 8.4.1 (12H321) ADT as iBoot passes it, and the iPhone5,2
+ * 10.3.4 (14G61) ADT and kernelcache.
  */
 
 #include "s5l8950x.dtsi"
@@ -94,6 +94,29 @@
 			linux,code = <113>;	/* KEY_MUTE */
 			debounce-interval = <50>;
 		};
+	};
+
+	/*
+	 * The modem, a Qualcomm MDM9615M.  Read from the N41's ADT (12H321
+	 * /baseband, "baseband,n41", and usb-ehci/hsic-baseband), not from the
+	 * N42's.  ADT GPIOs are port << 8 | pin; flag 0x100 is active high,
+	 * 0x1 an output.  Those with neither idle as inputs and are only ever
+	 * pulled low.
+	 */
+	baseband {
+		compatible = "apple,n41-baseband";
+		apple,usb-host = <&ehci>;
+		apple,usb-port = <2>;
+		hsic-supply = <&bb_ldo>;
+		bb-on-gpios = <&pmu 2 GPIO_ACTIVE_HIGH>;
+		pmu-reset-gpios = <&gpio 8 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+		reset-gpios = <&gpio 204 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+		radio-on-gpios = <&gpio 224 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+		reset-detect-gpios = <&gpio 45 GPIO_ACTIVE_LOW>;
+		hsic-ready-gpios = <&gpio 227 GPIO_ACTIVE_HIGH>;
+		host-ready-gpios = <&gpio 17 GPIO_ACTIVE_HIGH>;
+		device-ready-gpios = <&gpio 211 GPIO_ACTIVE_HIGH>;
+		uart-rts-gpios = <&gpio 26 GPIO_ACTIVE_HIGH>;
 	};
 
 	pmu-hwmon {
@@ -334,6 +357,14 @@
 			enable = <0x02>;
 		};
 
+		/* The modem's HSIC supply: function-bb_ldo = LDO 14, 0x22 bit 0x10. */
+		bb_ldo: bb_ldo@22 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x22>;
+			mask = <0x10>;
+			enable = <0x10>;
+		};
+
 		/* the PMU's temperature ADC */
 		pmu_adc: adc@48 {
 			compatible = "apple,d1972-adc";
@@ -512,15 +543,15 @@
 /* The Wi-Fi chip's WL_REG_ON powers the HSIC device on the PHY. */
 &otgphy {
 	hsic-supply = <&wlan_reg_on>;
+	apple,hsic-port2-clock;
 };
 
 /*
  * EHCI: the BCM4334 Wi-Fi (Murata, 0a5c:bd1a, centennial.trx and
- * heineken-m-ms.txt) on HSIC port 4.  Port 2, the cellular baseband,
- * stays masked out.
+ * heineken-m-ms.txt) on HSIC port 4, and the modem on port 2.
  */
 &ehci {
-	apple,hsic-ports = <0x8>;
+	apple,hsic-ports = <0xa>;
 	status = "okay";
 
 	/*
