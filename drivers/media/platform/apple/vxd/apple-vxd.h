@@ -281,8 +281,8 @@ struct apple_vxd_fence {
 #define APPLE_VXD_PKTLIST_SIZE		SZ_32K	/* 128 x (12 + 0x78) bytes */
 
 struct apple_vxd_cmdbuf_pool {
-	struct apple_vxd_dma_buf mem;		/* NUM x SIZE, 64 KiB aligned */
-	struct apple_vxd_mapping map;
+	struct apple_vxd_dma_buf mem[APPLE_VXD_NUM_CMDBUFS]; /* 64 KiB aligned */
+	struct apple_vxd_mapping map[APPLE_VXD_NUM_CMDBUFS];
 	u8 *pkt_mem;
 	struct apple_vxd_cmdbuf bufs[APPLE_VXD_NUM_CMDBUFS];
 	bool ready;

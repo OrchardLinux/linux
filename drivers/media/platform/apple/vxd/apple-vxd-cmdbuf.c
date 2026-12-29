@@ -214,67 +214,76 @@ void apple_vxd_cmdbufs_reclaim(struct apple_vxd_dev *vxd)
 	spin_unlock_irqrestore(&vxd->mbox_lock, flags);
 }
 
+static void apple_vxd_cmdbufs_free(struct apple_vxd_dev *vxd)
+{
+	struct apple_vxd_cmdbuf_pool *pool = &vxd->cmdbufs;
+	unsigned int i;
+
+	for (i = 0; i < APPLE_VXD_NUM_CMDBUFS; i++) {
+		apple_vxd_gart_unmap(vxd, &pool->map[i]);
+		apple_vxd_dma_free_aligned(vxd, &pool->mem[i]);
+	}
+	kvfree(pool->pkt_mem);
+	memset(pool, 0, sizeof(*pool));
+}
+
 /*
  * Boot path, before the MTX starts: allocate and GART-map the eight
  * buffers once, so the core's MMU never sees them change under it.
+ *
+ * Each buffer is an allocation of its own: this runs at every power-up of
+ * the core, when 2 MiB in one piece may no longer be available.
  */
 int apple_vxd_cmdbufs_init(struct apple_vxd_dev *vxd)
 {
 	struct apple_vxd_cmdbuf_pool *pool = &vxd->cmdbufs;
-	size_t total = (size_t)APPLE_VXD_NUM_CMDBUFS * APPLE_VXD_CMDBUF_SIZE;
 	unsigned int i;
 	int ret;
 
-	ret = apple_vxd_dma_alloc_aligned(vxd, total, APPLE_VXD_CMDBUF_ALIGN,
-					  &pool->mem);
-	if (ret)
-		return ret;
-
-	ret = apple_vxd_gart_map(vxd, pool->mem.dma, total, &pool->map);
-	if (ret)
-		goto err_free;
-	if (!IS_ALIGNED(pool->map.va, APPLE_VXD_CMDBUF_ALIGN)) {
-		dev_err(vxd->dev,
-			"command buffers at device VA %#x are not 64 KiB aligned\n",
-			pool->map.va);
-		ret = -EINVAL;
-		goto err_unmap;
-	}
-
 	pool->pkt_mem = kvcalloc(APPLE_VXD_NUM_CMDBUFS, APPLE_VXD_PKTLIST_SIZE,
 				 GFP_KERNEL);
-	if (!pool->pkt_mem) {
-		ret = -ENOMEM;
-		goto err_unmap;
-	}
+	if (!pool->pkt_mem)
+		return -ENOMEM;
 
 	for (i = 0; i < APPLE_VXD_NUM_CMDBUFS; i++) {
 		struct apple_vxd_cmdbuf *cb = &pool->bufs[i];
-		size_t off = (size_t)i * APPLE_VXD_CMDBUF_SIZE;
+
+		ret = apple_vxd_dma_alloc_aligned(vxd, APPLE_VXD_CMDBUF_SIZE,
+						  APPLE_VXD_CMDBUF_ALIGN,
+						  &pool->mem[i]);
+		if (ret)
+			goto err_free;
+
+		ret = apple_vxd_gart_map(vxd, pool->mem[i].dma,
+					 APPLE_VXD_CMDBUF_SIZE, &pool->map[i]);
+		if (ret)
+			goto err_free;
+		if (!IS_ALIGNED(pool->map[i].va, APPLE_VXD_CMDBUF_ALIGN)) {
+			dev_err(vxd->dev,
+				"command buffer %u at device VA %#x is not 64 KiB aligned\n",
+				i, pool->map[i].va);
+			ret = -EINVAL;
+			goto err_free;
+		}
 
 		cb->index = i;
 		cb->state = APPLE_VXD_CMDBUF_FREE;
-		cb->vaddr = pool->mem.vaddr + off;
-		cb->dma = pool->mem.dma + off;
-		cb->va = pool->map.va + off;
+		cb->vaddr = pool->mem[i].vaddr;
+		cb->dma = pool->mem[i].dma;
+		cb->va = pool->map[i].va;
 		cb->size = APPLE_VXD_CMDBUF_SIZE;
 		cb->pkt = pool->pkt_mem + (size_t)i * APPLE_VXD_PKTLIST_SIZE;
 		cb->pkt_size = APPLE_VXD_PKTLIST_SIZE;
 		apple_vxd_cmdbuf_reset(cb);
+
+		dev_dbg(vxd->dev, "command buffer %u: %u KiB at %pad, device VA %#x\n",
+			i, APPLE_VXD_CMDBUF_SIZE / SZ_1K, &cb->dma, cb->va);
 	}
 	pool->ready = true;
-
-	dev_dbg(vxd->dev,
-		"command buffers: %u x %u KiB at %pad, device VA %#x..%#x\n",
-		APPLE_VXD_NUM_CMDBUFS, APPLE_VXD_CMDBUF_SIZE / SZ_1K,
-		&pool->mem.dma, pool->map.va, pool->map.va + (u32)total - 1);
 	return 0;
 
-err_unmap:
-	apple_vxd_gart_unmap(vxd, &pool->map);
 err_free:
-	apple_vxd_dma_free_aligned(vxd, &pool->mem);
-	memset(pool, 0, sizeof(*pool));
+	apple_vxd_cmdbufs_free(vxd);
 	return ret;
 }
 
@@ -285,7 +294,7 @@ void apple_vxd_cmdbufs_fini(struct apple_vxd_dev *vxd)
 	unsigned long flags;
 	unsigned int i;
 
-	if (!pool->mem.raw_vaddr)
+	if (!pool->pkt_mem)
 		return;
 
 	apple_vxd_cmdbufs_reclaim(vxd);
@@ -295,8 +304,5 @@ void apple_vxd_cmdbufs_fini(struct apple_vxd_dev *vxd)
 		WARN_ON(pool->bufs[i].state != APPLE_VXD_CMDBUF_FREE);
 	spin_unlock_irqrestore(&vxd->mbox_lock, flags);
 
-	apple_vxd_gart_unmap(vxd, &pool->map);
-	kvfree(pool->pkt_mem);
-	apple_vxd_dma_free_aligned(vxd, &pool->mem);
-	memset(pool, 0, sizeof(*pool));
+	apple_vxd_cmdbufs_free(vxd);
 }
