@@ -47,6 +47,8 @@
  * @sideband_wake: Devices using dedicated sideband GPIO for wakeup instead
  *		   of inband wake support (such as sdx24)
  * @no_m3: M3 not supported
+ * @reset_on_suspend: Host bridge resets the endpoint over system sleep
+ * @userspace_fw: Userspace loads the firmware after the SBL
  * @reset_on_remove: Set true for devices that require SoC during driver removal
  */
 struct mhi_pci_dev_info {
@@ -68,6 +70,8 @@ struct mhi_pci_dev_info {
 	u64 mhi_window;
 	bool sideband_wake;
 	bool no_m3;
+	bool reset_on_suspend;
+	bool userspace_fw;
 	bool reset_on_remove;
 };
 
@@ -1024,6 +1028,8 @@ static const struct mhi_pci_dev_info mhi_apple_mav13_info = {
 	.mhi_window = SZ_16M,
 	.sideband_wake = false,
 	.no_m3 = true,
+	.reset_on_suspend = true,
+	.userspace_fw = true,
 };
 
 /*
@@ -1040,6 +1046,8 @@ static const struct mhi_pci_dev_info mhi_apple_mav16_info = {
 	.mhi_window = SZ_16M,
 	.sideband_wake = false,
 	.no_m3 = true,
+	.reset_on_suspend = true,
+	.userspace_fw = true,
 };
 
 /*
@@ -1223,6 +1231,8 @@ struct mhi_pci_device {
 	struct timer_list health_check_timer;
 	unsigned long status;
 	bool no_m3;
+	bool reset_on_suspend;
+	bool userspace_fw;
 	bool reset_on_remove;
 };
 
@@ -1264,6 +1274,7 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 		 * being torn down.
 		 */
 		if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
+		    test_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status) ||
 		    test_and_set_bit(MHI_PCI_DEV_RECOVERING, &mhi_pdev->status))
 			break;
 		dev_err(&pdev->dev, "resetting device\n");
@@ -1400,6 +1411,26 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
 	pm_runtime_put(mhi_cntrl->cntrl_dev);
 }
 
+static int mhi_pci_power_up(struct mhi_pci_device *mhi_pdev)
+{
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	int err;
+
+	err = mhi_prepare_for_power_up(mhi_cntrl);
+	if (err)
+		return err;
+
+	if (mhi_pdev->userspace_fw)
+		err = mhi_async_power_up(mhi_cntrl);
+	else
+		err = mhi_sync_power_up(mhi_cntrl);
+
+	if (err)
+		mhi_unprepare_after_power_down(mhi_cntrl);
+
+	return err;
+}
+
 static void mhi_pci_recovery_work(struct work_struct *work)
 {
 	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
@@ -1431,13 +1462,9 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	if (!mhi_pci_is_alive(mhi_cntrl))
 		goto err_try_reset;
 
-	err = mhi_prepare_for_power_up(mhi_cntrl);
+	err = mhi_pci_power_up(mhi_pdev);
 	if (err)
 		goto err_try_reset;
-
-	err = mhi_sync_power_up(mhi_cntrl);
-	if (err)
-		goto err_unprepare;
 
 	dev_dbg(&pdev->dev, "Recovery completed\n");
 
@@ -1449,13 +1476,30 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	clear_bit(MHI_PCI_DEV_RECOVERING, &mhi_pdev->status);
 	return;
 
-err_unprepare:
-	mhi_unprepare_after_power_down(mhi_cntrl);
 err_try_reset:
+	if (!pci_is_enabled(pdev)) {
+		err = pci_enable_device(pdev);
+		if (err)
+			dev_err(&pdev->dev,
+				"failed to enable PCI device for reset: %d\n",
+				err);
+		else {
+			pci_set_master(pdev);
+			pci_wake_from_d3(pdev, false);
+		}
+	}
+
 	err = pci_reset_function(pdev);
 	if (err)
 		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
 	clear_bit(MHI_PCI_DEV_RECOVERING, &mhi_pdev->status);
+}
+
+static void mhi_pci_schedule_reset(struct mhi_pci_device *mhi_pdev)
+{
+	set_bit(MHI_PCI_DEV_FORCE_RESET, &mhi_pdev->status);
+	set_bit(MHI_PCI_DEV_RECOVERING, &mhi_pdev->status);
+	queue_work(system_long_wq, &mhi_pdev->recovery_work);
 }
 
 static void health_check(struct timer_list *t)
@@ -1573,9 +1617,12 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_cntrl->name = info->name;
 
 	mhi_pdev->no_m3 = info->no_m3;
+	mhi_pdev->userspace_fw = info->userspace_fw;
 
-	if (!pdev->is_virtfn)
+	if (!pdev->is_virtfn) {
 		mhi_pdev->reset_on_remove = info->reset_on_remove;
+		mhi_pdev->reset_on_suspend = info->reset_on_suspend;
+	}
 
 	if (info->edl_trigger)
 		mhi_cntrl->edl_trigger = mhi_pci_generic_edl_trigger;
@@ -1716,16 +1763,9 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
 		return;
 	}
 
-	err = mhi_prepare_for_power_up(mhi_cntrl);
-	if (err) {
-		dev_err(&pdev->dev, "failed to prepare MHI controller\n");
-		return;
-	}
-
-	err = mhi_sync_power_up(mhi_cntrl);
+	err = mhi_pci_power_up(mhi_pdev);
 	if (err) {
 		dev_err(&pdev->dev, "failed to power up MHI controller\n");
-		mhi_unprepare_after_power_down(mhi_cntrl);
 		return;
 	}
 
@@ -1810,6 +1850,9 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 	if (err) {
 		dev_err(&pdev->dev, "failed to suspend device: %d\n", err);
 		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
+		if (!pdev->is_virtfn)
+			mod_timer(&mhi_pdev->health_check_timer,
+				  jiffies + HEALTH_CHECK_PERIOD);
 		return -EBUSY;
 	}
 
@@ -1869,20 +1912,134 @@ err_recovery:
 	return 0;
 }
 
+static int __maybe_unused mhi_pci_reset_suspend(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+
+	if (test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
+		return 0;
+
+	if (!pdev->is_virtfn)
+		timer_delete_sync(&mhi_pdev->health_check_timer);
+
+	cancel_work_sync(&mhi_pdev->recovery_work);
+
+	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+		mhi_power_down(mhi_cntrl, false);
+		mhi_unprepare_after_power_down(mhi_cntrl);
+	}
+
+	pci_disable_device(pdev);
+	pci_wake_from_d3(pdev, true);
+
+	return 0;
+}
+
+static int __maybe_unused mhi_pci_reset_resume(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	enum mhi_ee_type ee;
+	int err;
+
+	if (!test_and_clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
+		return 0;
+
+	err = pci_enable_device(pdev);
+	if (err) {
+		dev_err(&pdev->dev, "failed to enable PCI device on resume: %d\n",
+			err);
+		goto err_reset;
+	}
+
+	pci_set_master(pdev);
+	pci_wake_from_d3(pdev, false);
+
+	if (!mhi_pci_is_alive(mhi_cntrl)) {
+		dev_err(&pdev->dev, "device not present after resume\n");
+		goto err_reset;
+	}
+
+	err = mhi_prepare_for_power_up(mhi_cntrl);
+	if (err) {
+		dev_err(&pdev->dev, "failed to prepare MHI after resume: %d\n",
+			err);
+		goto err_reset;
+	}
+
+	ee = mhi_get_exec_env(mhi_cntrl);
+	if (ee != MHI_EE_PBL && ee != MHI_EE_PTHRU && ee != MHI_EE_EDL &&
+	    ee != MHI_EE_SBL) {
+		/*
+		 * The endpoint was not reset by the bridge, so suspend was
+		 * aborted after MHI was torn down. Reset the endpoint to boot
+		 * the baseband afresh as on a normal resume.
+		 */
+		mhi_unprepare_after_power_down(mhi_cntrl);
+		dev_info(&pdev->dev,
+			 "baseband still in EE %d after sleep, resetting\n",
+			 ee);
+		goto err_reset;
+	}
+
+	if (mhi_pdev->userspace_fw)
+		err = mhi_async_power_up(mhi_cntrl);
+	else
+		err = mhi_sync_power_up(mhi_cntrl);
+	if (err) {
+		dev_err(&pdev->dev, "failed to power up MHI after resume: %d\n",
+			err);
+		mhi_unprepare_after_power_down(mhi_cntrl);
+		goto err_reset;
+	}
+
+	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
+	if (!pdev->is_virtfn)
+		mod_timer(&mhi_pdev->health_check_timer,
+			  jiffies + HEALTH_CHECK_PERIOD);
+
+	return 0;
+
+err_reset:
+	dev_warn(&pdev->dev, "queueing device reset after resume failure\n");
+	mhi_pci_schedule_reset(mhi_pdev);
+	return 0;
+}
+
 static int  __maybe_unused mhi_pci_suspend(struct device *dev)
 {
+	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+	int ret;
+
 	pm_runtime_disable(dev);
-	return mhi_pci_runtime_suspend(dev);
+
+	if (mhi_pdev->reset_on_suspend)
+		return mhi_pci_reset_suspend(dev);
+
+	ret = mhi_pci_runtime_suspend(dev);
+	if (ret)
+		pm_runtime_enable(dev);
+
+	return ret;
 }
 
 static int __maybe_unused mhi_pci_resume(struct device *dev)
 {
+	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
 	int ret;
 
-	/* Depending the platform, device may have lost power (d3cold), we need
+	/*
+	 * Depending the platform, device may have lost power (d3cold), we need
 	 * to resume it now to check its state and recover when necessary.
 	 */
-	ret = mhi_pci_runtime_resume(dev);
+	if (mhi_pdev->reset_on_suspend)
+		ret = mhi_pci_reset_resume(dev);
+	else
+		ret = mhi_pci_runtime_resume(dev);
+
 	pm_runtime_enable(dev);
 
 	return ret;
