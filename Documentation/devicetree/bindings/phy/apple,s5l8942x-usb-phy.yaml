@@ -78,6 +78,13 @@ properties:
   lpo-supply:
     description: Supply controlling the HSIC peripheral's low-power clock
 
+  apple,hsic-port2-clock:
+    type: boolean
+    description:
+      The clock of the host controller's HSIC port 2 is switched on with the
+      HSIC PHY. For boards with a peripheral there, such as the iPhone 5's
+      modem.
+
   apple,uotgtune1-device:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:

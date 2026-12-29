@@ -121,6 +121,12 @@
  * sits behind I2C and may come later, and the OTG PHY -- the gadget, the
  * console, the network -- must not wait for it. */
 #define USBCPLX_HSIC_EN		BIT(2)
+/*
+ * The clock of HSIC port 2, the iPhone 5's modem, is off while this is set.
+ * iOS sets it (usb_ctl 0x24 in that device tree) and clears it for the port's
+ * client (AppleS5L8930XUSBArbitrator::enableDeviceClock, 12H321 0x80b88546).
+ */
+#define USBCPLX_HSIC2_CLK_OFF	BIT(5)
 
 struct s5l_usbphy_soc_data {
 	bool cold_init;
@@ -743,6 +749,8 @@ static int s5l_hostphy_power_on(struct phy *phy)
 		goto err_disable_hsic;
 	if (p->usbcplx)
 		writel(readl(p->usbcplx) | USBCPLX_HSIC_EN, p->usbcplx);
+	if (p->usbcplx && of_property_read_bool(p->dev->of_node, "apple,hsic-port2-clock"))
+		writel(readl(p->usbcplx) & ~USBCPLX_HSIC2_CLK_OFF, p->usbcplx);
 
 	dev_dbg(p->dev, "host PHY on: EHCI=0x%08x OHCI0=0x%08x usb-complex=0x%08x\n",
 		readl(p->pmgr + p->data->pmgr_usb_ehci),
