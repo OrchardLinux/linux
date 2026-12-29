@@ -64,6 +64,7 @@ enum qmi_wwan_flags {
 
 enum qmi_wwan_quirks {
 	QMI_WWAN_QUIRK_DTR = 1 << 0,	/* needs "set DTR" request */
+	QMI_WWAN_QUIRK_SPLIT_DATA = 1 << 1,	/* may have data on the next interface */
 };
 
 struct qmimux_hdr {
@@ -804,6 +805,23 @@ static int qmi_wwan_bind(struct usbnet *dev, struct usb_interface *intf)
 		}
 	}
 
+	/*
+	 * Some modems give each QMI port as two interfaces without a union
+	 * descriptor: a vendor one with only the interrupt endpoint, and the
+	 * CDC data interface after it.  Those need DTR.  Others with the same
+	 * ID have all endpoints on one interface and stay as they are.
+	 */
+	if (dev->driver_info->data & QMI_WWAN_QUIRK_SPLIT_DATA &&
+	    !cdc_union && desc->bNumEndpoints == 1) {
+		struct usb_interface *next =
+			usb_ifnum_to_if(dev->udev, desc->bInterfaceNumber + 1);
+
+		if (next && next->cur_altsetting->desc.bInterfaceClass == USB_CLASS_CDC_DATA) {
+			info->data = next;
+			info->flags |= QMI_WWAN_FLAG_DTR;
+		}
+	}
+
 	/* errors aren't fatal - we can live with the dynamic address */
 	if (cdc_ether && cdc_ether->wMaxSegmentSize) {
 		dev->hard_mtu = le16_to_cpu(cdc_ether->wMaxSegmentSize);
@@ -969,6 +987,16 @@ static const struct driver_info	qmi_wwan_info_quirk_dtr = {
 	.data           = QMI_WWAN_QUIRK_DTR,
 };
 
+static const struct driver_info	qmi_wwan_info_quirk_split_data = {
+	.description	= "WWAN/QMI device",
+	.flags		= FLAG_WWAN | FLAG_NOMAXMTU | FLAG_SEND_ZLP,
+	.bind		= qmi_wwan_bind,
+	.unbind		= qmi_wwan_unbind,
+	.manage_power	= qmi_wwan_manage_power,
+	.rx_fixup       = qmi_wwan_rx_fixup,
+	.data           = QMI_WWAN_QUIRK_SPLIT_DATA,
+};
+
 #define HUAWEI_VENDOR_ID	0x12D1
 
 /* map QMI/wwan function by a fixed interface number */
@@ -980,6 +1008,11 @@ static const struct driver_info	qmi_wwan_info_quirk_dtr = {
 #define QMI_QUIRK_SET_DTR(vend, prod, num) \
 	USB_DEVICE_INTERFACE_NUMBER(vend, prod, num), \
 	.driver_info = (unsigned long)&qmi_wwan_info_quirk_dtr
+
+/* devices that may have the data endpoints on the next interface */
+#define QMI_QUIRK_SPLIT_DATA(vend, prod, num) \
+	USB_DEVICE_INTERFACE_NUMBER(vend, prod, num), \
+	.driver_info = (unsigned long)&qmi_wwan_info_quirk_split_data
 
 /* Gobi 1000 QMI/wwan interface number is 3 according to qcserial */
 #define QMI_GOBI1K_DEVICE(vend, prod) \
@@ -1160,11 +1193,11 @@ static const struct usb_device_id products[] = {
 	{QMI_FIXED_INTF(0x05c6, 0x9033, 4)},
 	{QMI_FIXED_INTF(0x05c6, 0x9033, 5)},
 	{QMI_FIXED_INTF(0x05c6, 0x9033, 6)},
-	{QMI_FIXED_INTF(0x05c6, 0x9034, 3)},
-	{QMI_FIXED_INTF(0x05c6, 0x9034, 4)},
-	{QMI_FIXED_INTF(0x05c6, 0x9034, 5)},
-	{QMI_FIXED_INTF(0x05c6, 0x9034, 6)},
-	{QMI_FIXED_INTF(0x05c6, 0x9034, 7)},
+	{QMI_QUIRK_SPLIT_DATA(0x05c6, 0x9034, 3)},	/* iPhone 5 (MDM9615M) */
+	{QMI_QUIRK_SPLIT_DATA(0x05c6, 0x9034, 4)},
+	{QMI_QUIRK_SPLIT_DATA(0x05c6, 0x9034, 5)},
+	{QMI_QUIRK_SPLIT_DATA(0x05c6, 0x9034, 6)},
+	{QMI_QUIRK_SPLIT_DATA(0x05c6, 0x9034, 7)},
 	{QMI_FIXED_INTF(0x05c6, 0x9035, 4)},
 	{QMI_FIXED_INTF(0x05c6, 0x9036, 3)},
 	{QMI_FIXED_INTF(0x05c6, 0x9037, 5)},
