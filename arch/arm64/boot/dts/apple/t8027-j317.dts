@@ -142,6 +142,11 @@
 	status = "okay";
 };
 
+&aop_mic {
+	compatible = "apple,j317-aop-mic";
+	status = "okay";
+};
+
 /* ADT i2c2 audio-speaker-cn-left: speaker-config and bde-config, a record each */
 &speaker_cn_left {
 	apple,speaker-config = /bits/ 8 <
