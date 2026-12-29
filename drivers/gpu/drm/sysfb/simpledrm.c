@@ -185,7 +185,7 @@ simplefb_get_format_of(struct drm_device *dev, struct device_node *of_node)
 static struct resource *
 simplefb_get_memory_of(struct drm_device *dev, struct device_node *of_node)
 {
-	struct resource r, *res;
+	struct resource r, reg, *res;
 	int err;
 
 	err = of_reserved_mem_region_to_resource(of_node, 0, &r);
@@ -196,7 +196,9 @@ simplefb_get_memory_of(struct drm_device *dev, struct device_node *of_node)
 	if (!res)
 		return ERR_PTR(-ENOMEM);
 
-	if (of_property_present(of_node, "reg"))
+	/* A loader may give both, "reg" for kernels that know no region. */
+	if (of_property_present(of_node, "reg") &&
+	    (of_address_to_resource(of_node, 0, &reg) || !resource_contains(&r, &reg)))
 		drm_warn(dev, "preferring \"memory-region\" over \"reg\" property\n");
 
 	return res;
