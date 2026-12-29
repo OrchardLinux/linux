@@ -508,6 +508,7 @@ struct t8010_isp {
 	struct notifier_block bus_nb;
 	struct completion bus_off;
 	u32 platform_id;
+	u32 rotation;			/* apple,sensor-rotation */
 	const struct isp_board *board;	/* by the platform id, or none */
 	const char *fw_default;
 	struct isp_boot_seq boot_seq[MAX_CAM_CHANS];
@@ -4205,7 +4206,8 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 	 * upright after 270 degrees (front unmirrored). Not only where the 3A
 	 * controls are known: userspace needs it to turn the picture.
 	 */
-	v4l2_ctrl_new_std(&v->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION, 270, 270, 1, 270);
+	v4l2_ctrl_new_std(&v->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION,
+			  isp->rotation, isp->rotation, 1, isp->rotation);
 	if (isp->soc->controls) {
 		ret = isp_video_ctrls(v);
 	} else {
@@ -4799,6 +4801,11 @@ static int isp_probe(struct platform_device *pdev)
 
 	/* the board, by its camera platform */
 	of_property_read_u32(dev->of_node, "apple,platform-id", &isp->platform_id);
+	isp->rotation = 270;
+	of_property_read_u32(dev->of_node, "apple,sensor-rotation", &isp->rotation);
+	if (isp->rotation % 90 || isp->rotation > 270)
+		return dev_err_probe(dev, -EINVAL, "bad apple,sensor-rotation %u\n",
+				     isp->rotation);
 	for (i = 0; i < isp->soc->n_boards; i++)
 		if (isp->soc->boards[i].platform_id == isp->platform_id)
 			isp->board = &isp->soc->boards[i];
