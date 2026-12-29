@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/soc/apple/apple,t8010-aop.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple S8000 to T8020 Always-On Processor
+title: Apple S8000 to T8030 Always-On Processor
 
 maintainers:
   - Dalton Alexandre <alley.nightly_0b@icloud.com>
@@ -29,6 +29,7 @@ properties:
           - apple,t8015-aop
           - apple,t8020-aop
           - apple,t8027-aop
+          - apple,t8030-aop
       - items:
           - const: apple,d10-aop
           - const: apple,t8010-aop
@@ -115,8 +116,9 @@ properties:
   memory-region:
     maxItems: 1
     description:
-      T8027 only. IOVAs below 1 GiB kept from the DMA allocator, where the
-      loader maps the firmware's DRAM segments and register windows.
+      T8027 and T8030. IOVAs kept from the DMA allocator (below 1 GiB on
+      the T8027, 2 GiB on the T8030), where the loader maps the firmware's
+      DRAM segments and register windows.
 
   apple,enable-doppler:
     type: boolean
@@ -144,6 +146,13 @@ properties:
       From the Apple device tree's AOP nub, as iBoot passes it to the A12's
       firmware (boot argument "pARC"). With it, the firmware's speaker
       amplifier code asks the SMC for a PMU setting at startup.
+
+  apple,pmu-bottom-speaker-reset:
+    type: boolean
+    description:
+      A13 only. The bottom speaker amplifier's reset line is a PMU GPIO that
+      the firmware has the SMC drive (boot argument "pBSP"), not one of the
+      AOP's own GPIOs.
 
   smc-control:
     type: object
@@ -205,7 +214,8 @@ properties:
       clock of the PDM microphones, which the application processor's PDM
       controller records from. On the A11 and A12 it generates the audio
       codec's 24 MHz second master clock and, where the firmware runs a speaker
-      amplifier, switches that amplifier.
+      amplifier, switches that amplifier. On the A13 it has the audio codec
+      clock the speakers' bus and switches the bottom speaker's amplifier.
     properties:
       compatible:
         oneOf:
@@ -217,15 +227,26 @@ properties:
               - apple,t8015-aop-audio
               - apple,t8020-aop-audio
               - apple,t8027-aop-audio
+              - apple,t8030-aop-audio
 
       "#clock-cells":
         const: 0
+        description:
+          The PDM clock (A10, A10X), the codec's second MCLK (A11, A12), or
+          on the A13 the codec's MCLK (the firmware's manager 'acmm').
 
       "#sound-dai-cells":
         const: 0
         description:
-          A12 only. The amplifiers the firmware runs, the bottom speaker's
-          and the Taptic Engine's, as a DAI.
+          A12 and A13. The amplifiers the firmware runs, the bottom speaker's
+          and on the A12 the Taptic Engine's, as a DAI. On the A13 the DAI
+          also stands for the clocks of the speakers' bus.
+
+      sound-name-prefix:
+        $ref: /schemas/types.yaml#/definitions/string
+        description:
+          A12 and A13. Prefix for the amplifier's widget and control names,
+          as for the codecs on the same card.
 
       microphones:
         type: object
@@ -270,7 +291,9 @@ properties:
             compatible:
               not:
                 contains:
-                  const: apple,t8027-aop-audio
+                  enum:
+                    - apple,t8027-aop-audio
+                    - apple,t8030-aop-audio
           not:
             required:
               - microphones
@@ -493,6 +516,7 @@ allOf:
           enum:
             - apple,t8020-aop
             - apple,t8027-aop
+            - apple,t8030-aop
     then:
       properties:
         firmware-name:
