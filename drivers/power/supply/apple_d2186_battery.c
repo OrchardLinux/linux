@@ -38,6 +38,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/usb/role.h>
 #include <linux/workqueue.h>
 
 /* D2186 status block registers (0x60..0x6d), read-only */
@@ -188,6 +189,9 @@ struct apple_d2186_battery {
 	bool fault;
 	bool sleeping;
 	bool stopping;
+	/* The USB device controller's data role, by the graph port; or NULL */
+	struct usb_role_switch *usb_role;
+	int usb_data;			/* the role last set: -1 none yet, else 0 or 1 */
 	u64 step_ns;
 	u64 step_wait_ns;
 	u64 guard_ns;
@@ -1086,6 +1090,32 @@ static void d2186_guard(struct apple_d2186_battery *bat, u64 now)
 	}
 }
 
+/*
+ * The USB device controller cannot see VBUS: its PHY forces VBUS detection
+ * valid (drivers/phy/apple/ausb.c), so it never gets a session end and can
+ * stay in high speed, its D+ pull-up off, after an unplug. Hold USB data off
+ * while no input is present and give it back when one is, which restarts
+ * the controller's session with a fresh pull-up (drivers/usb/dwc2/drd.c).
+ * An unreadable status turns it on: USB serial and SSH never depend on the
+ * PMIC. Caller holds grant_lock.
+ */
+static void d2186_set_usb_data(struct apple_d2186_battery *bat, bool on)
+{
+	int ret;
+
+	if (!bat->usb_role || bat->usb_data == on)
+		return;
+	ret = usb_role_switch_set_role(bat->usb_role,
+				       on ? USB_ROLE_DEVICE : USB_ROLE_NONE);
+	if (ret) {
+		/* The next poll tries again. */
+		dev_err_ratelimited(bat->dev, "cannot turn USB data %s: %d\n",
+				    on ? "on" : "off", ret);
+		return;
+	}
+	bat->usb_data = on;
+}
+
 /* Caller holds grant_lock. Returns true when the supply changed. */
 static bool d2186_grant_poll(struct apple_d2186_battery *bat, u64 now)
 {
@@ -1094,11 +1124,13 @@ static bool d2186_grant_poll(struct apple_d2186_battery *bat, u64 now)
 
 	if (regmap_read(bat->regmap, D2186_STATUS_A, &status_a)) {
 		dev_err_ratelimited(bat->dev, "PMIC status unreadable; holding the fallback\n");
+		d2186_set_usb_data(bat, true);
 		bat->ramping = false;
 		d2186_withdraw(bat, D2186_ILIM_FALLBACK_CODE);
 		return bat->code != old_code;
 	}
 	present = !!(status_a & D2186_STATUS_A_USB_PRESENT);
+	d2186_set_usb_data(bat, present);
 
 	if (present && !was_present) {
 		/* A new attachment: the fallback, until the host reports. */
@@ -1222,6 +1254,8 @@ static void apple_d2186_grant_stop(struct apple_d2186_battery *bat)
 	cancel_delayed_work_sync(&bat->grant_work);
 
 	mutex_lock(&bat->grant_lock);
+	/* Without the grant, USB data stays on. */
+	d2186_set_usb_data(bat, true);
 	if (bat->code != bat->boot_code &&
 	    d2186_set_code(bat, bat->boot_code))
 		dev_err(bat->dev, "cannot restore the boot input limit\n");
@@ -1231,6 +1265,11 @@ static void apple_d2186_grant_stop(struct apple_d2186_battery *bat)
 static void apple_d2186_grant_stop_action(void *data)
 {
 	apple_d2186_grant_stop(data);
+}
+
+static void apple_d2186_put_usb_role(void *data)
+{
+	usb_role_switch_put(data);
 }
 
 /* Before the supply registers: set_property may run as soon as it does. */
@@ -1248,6 +1287,18 @@ static int apple_d2186_grant_init(struct apple_d2186_battery *bat)
 
 	if (device_property_read_u32(dev, "input-current-limit-microamp", &max_ua))
 		return 0;
+
+	bat->usb_data = -1;
+	bat->usb_role = usb_role_switch_get(dev);
+	if (IS_ERR(bat->usb_role))
+		return dev_err_probe(dev, PTR_ERR(bat->usb_role),
+				     "USB device controller role switch not ready\n");
+	if (bat->usb_role) {
+		ret = devm_add_action_or_reset(dev, apple_d2186_put_usb_role,
+					       bat->usb_role);
+		if (ret)
+			return ret;
+	}
 
 	ret = regmap_read(bat->regmap, D2186_CHG_INPUT_LIMIT, &code);
 	if (!ret)
