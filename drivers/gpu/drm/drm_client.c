@@ -193,7 +193,11 @@ void drm_client_buffer_delete(struct drm_client_buffer *buffer)
 	gem = buffer->fb->obj[0];
 	drm_gem_vunmap(gem, &buffer->map);
 
-	ret = drm_mode_rmfb(buffer->client->dev, buffer->fb->base.id, buffer->client->file);
+	if (buffer->client->keep_fb)
+		ret = drm_mode_closefb(buffer->fb, buffer->client->file);
+	else
+		ret = drm_mode_rmfb(buffer->client->dev, buffer->fb->base.id,
+				    buffer->client->file);
 	if (ret)
 		drm_err(buffer->client->dev,
 			"Error removing FB:%u (%d)\n", buffer->fb->base.id, ret);

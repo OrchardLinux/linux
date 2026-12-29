@@ -41,6 +41,7 @@
 #include <linux/slab.h>
 #include <linux/vga_switcheroo.h>
 
+#include <drm/drm_auth.h>
 #include <drm/drm_client_event.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
@@ -350,6 +351,9 @@ int drm_open_helper(struct file *filp, struct drm_minor *minor)
 	mutex_lock(&dev->filelist_mutex);
 	list_add(&priv->lhead, &dev->filelist);
 	mutex_unlock(&dev->filelist_mutex);
+
+	if (drm_is_current_master(priv))
+		drm_client_dev_master_set(dev);
 
 	return 0;
 }

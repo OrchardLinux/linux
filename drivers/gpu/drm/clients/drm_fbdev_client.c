@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
 
+#include <linux/suspend.h>
+
 #include <drm/clients/drm_fbdev_helper.h>
 #include <drm/drm_client.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_file.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_print.h>
 
 #include "drm_client_internal.h"
+#include "drm_crtc_helper_internal.h"
 
 /*
  * struct drm_client_funcs
@@ -63,6 +68,35 @@ static void drm_fbdev_client_acquire_outputs(struct drm_client_dev *client)
 		fb_switch_outputs(fb_helper->info);
 }
 
+static void drm_fbdev_client_vt_switch_unregister(struct drm_device *dev, void *kdev)
+{
+	pm_vt_switch_unregister(kdev);
+}
+
+/*
+ * With fbdev emulation turned off at runtime the console is not restored any
+ * more, so nobody sees it again once userspace has the display.
+ */
+static bool drm_fbdev_client_master_set(struct drm_client_dev *client)
+{
+	struct drm_fb_helper *fb_helper = drm_fb_helper_from_client(client);
+	struct drm_device *dev = client->dev;
+	struct device *kdev = dev->primary->kdev;
+
+	if (drm_fbdev_emulation || !fb_helper->info)
+		return false;
+
+	/*
+	 * The console also told the PM core that system sleep needs no VT
+	 * switch. That still holds, so say it for the DRM device from now on.
+	 */
+	if (fb_helper->info->skip_vt_switch &&
+	    !drmm_add_action(dev, drm_fbdev_client_vt_switch_unregister, kdev))
+		pm_vt_switch_required(kdev, false);
+
+	return true;
+}
+
 static int drm_fbdev_client_hotplug(struct drm_client_dev *client)
 {
 	struct drm_fb_helper *fb_helper = drm_fb_helper_from_client(client);
@@ -116,6 +150,7 @@ static const struct drm_client_funcs drm_fbdev_client_funcs = {
 	.unregister	 = drm_fbdev_client_unregister,
 	.restore	 = drm_fbdev_client_restore,
 	.acquire_outputs = drm_fbdev_client_acquire_outputs,
+	.master_set	 = drm_fbdev_client_master_set,
 	.hotplug	 = drm_fbdev_client_hotplug,
 	.suspend	 = drm_fbdev_client_suspend,
 	.resume		 = drm_fbdev_client_resume,
@@ -135,7 +170,9 @@ static const struct drm_client_funcs drm_fbdev_client_funcs = {
  * This function is safe to call even when there are no connectors present.
  * Setup will be retried on the next hotplug event.
  *
- * The fbdev client is destroyed by drm_dev_unregister().
+ * The fbdev client is destroyed by drm_dev_unregister(), or when userspace
+ * becomes DRM master after fbdev emulation has been turned off at runtime with
+ * drm_kms_helper.fbdev_emulation. Turning it on again does not bring it back.
  *
  * Returns:
  * 0 on success, or a negative errno code otherwise.
