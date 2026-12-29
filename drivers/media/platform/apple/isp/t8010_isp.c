@@ -495,7 +495,7 @@ struct t8010_isp {
 	struct device *dev;
 	const struct isp_soc *soc;
 	void __iomem *lo, *hi, *refclk;
-	struct regulator_bulk_data rails[6];
+	struct regulator_bulk_data rails[8];
 	unsigned int n_rails;
 	struct gpio_desc *shutdown[3];		/* rear, tele, front */
 	struct gpio_desc *strobe;
@@ -5815,6 +5815,23 @@ static const struct isp_reg_val isp_j171a_power_on[] = {
 	{ 0x1aa8004, 0x41 },
 };
 
+/*
+ * The iPad Pro 11-inch of 2018 (platform 0xa7): the SMC switches the
+ * sensors' supplies, and both sensors need PLL1 / 5 as their clock.
+ */
+static const char * const isp_j317_rails[] = {
+	"cam-avdd", "cam-avdd2", "cam-avdd3", "cam-avdd4", "cam0", "cam1", "cam2",
+	"rcam-enable",
+};
+
+static const struct isp_cam isp_j317_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
+	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
+	  .boot_file = "apple/isp-t8027-yonkers.dat",
+	  .modes = isp_t8020_front_modes, .n_modes = ARRAY_SIZE(isp_t8020_front_modes) },
+};
+
 static const struct isp_board isp_t8020_boards[] = {
 	{ 0x2c, isp_j171a_cams, ARRAY_SIZE(isp_j171a_cams),	/* J171a, iPad 8 */
 	  .refclk = { 0x8200001e, 0x8200001e, 0x83000001 },
@@ -5822,6 +5839,9 @@ static const struct isp_board isp_t8020_boards[] = {
 	  .pad_off = 0x1aa8004,
 	  .rails = isp_j171a_rails, .n_rails = ARRAY_SIZE(isp_j171a_rails),
 	  .fabric_drain = true },
+	{ 0xa7, isp_j317_cams, ARRAY_SIZE(isp_j317_cams),	/* J317 */
+	  .refclk = { 0x8200001e, 0x8200001e, 0x8200001e },
+	  .rails = isp_j317_rails, .n_rails = ARRAY_SIZE(isp_j317_rails) },
 };
 
 static const struct isp_soc isp_t8020 = {
