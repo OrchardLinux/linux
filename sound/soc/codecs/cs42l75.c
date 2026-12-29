@@ -42,6 +42,11 @@
 #define ST_READ_OK	0x50
 
 #define CTRL_AUTOINC	0x40
+#define CTRL_PLL	0x20
+#define CTRL_I2C	0x04
+
+#define ST_PLL_LOCKED	0x08
+#define PLL_POLLS	51
 
 #define POLLS		10
 /*
@@ -59,6 +64,10 @@ struct cs42l75 {
 	u8 ctrl;
 	u8 tx[64], rx[64];
 	bool mclk2_on;
+	bool bridge_only;	/* the CS42L77: its bridge, and its speaker bus clock */
+	bool bus_on;		/* the CS42L77 clocks the speakers' bus */
+	u32 bus_port;		/* the CS42L77's serial port on that bus */
+	u32 pad_drive;		/* the CS42L77's 0x5000c before the bus was on */
 };
 
 static int cs42l75_xfer(struct cs42l75 *cs, size_t len)
@@ -815,6 +824,445 @@ static int cs42l75_start(struct cs42l75 *cs)
 }
 
 /*
+ * The CS42L77's registers are 32 bits wide and the bridge moves them as
+ * words, as iOS does for this codec: "c4" reads and "b2" writes where the
+ * CS42L75 has "c6" and "b5", and the count is in words. A byte read returns
+ * only a register's low byte, at any of its four addresses.
+ */
+#define CMD_WRITE_W	0xb2
+#define CMD_READ_W	0xc4
+
+static int cs42l77_read32(struct cs42l75 *cs, u32 reg, u32 *val)
+{
+	static const u8 head[] = { CMD_ADDR, 0, 0, 0, CMD_COUNT, 1, 0, CMD_READ_W, 0,
+				   0, 0, 0, 0, 0, 0, 0, 0, CMD_READ_W, 0 };
+	static const u8 repoll[] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, CMD_READ_W, 0 };
+	struct spi_transfer t[2] = {};
+	int ret, polls, k;
+	size_t n;
+
+	guard(mutex)(&cs->lock);
+	for (polls = 0; polls <= 3; polls++) {
+		memcpy(cs->tx, head, sizeof(head));
+		cs->tx[1] = reg;
+		cs->tx[2] = reg >> 8;
+		cs->tx[3] = reg >> 16;
+		n = sizeof(head);
+		for (k = 0; k < polls; k++) {
+			memcpy(cs->tx + n, repoll, sizeof(repoll));
+			n += sizeof(repoll);
+		}
+		memset(cs->tx + n, 0, 6);
+		t[0].tx_buf = cs->tx;
+		t[0].rx_buf = cs->rx;
+		t[0].len = n;
+		t[1].tx_buf = cs->tx + n;
+		t[1].rx_buf = cs->rx + n;
+		t[1].len = 6;
+		ret = spi_sync_transfer(cs->spi, t, 2);
+		if (ret)
+			return ret;
+		if ((cs->rx[n - 1] & ST_READ_OK) == ST_READ_OK) {
+			*val = get_unaligned_le32(cs->rx + n);
+			return 0;
+		}
+	}
+	dev_warn(&cs->spi->dev, "read %#08x: not ready (%#x)\n", reg, cs->rx[n - 1]);
+	return -EIO;
+}
+
+static int cs42l77_write32(struct cs42l75 *cs, u32 reg, u32 val)
+{
+	struct spi_transfer t[2] = {};
+	size_t n = 0, d;
+	int ret;
+
+	guard(mutex)(&cs->lock);
+	cs->tx[n++] = CMD_ADDR;
+	cs->tx[n++] = reg;
+	cs->tx[n++] = reg >> 8;
+	cs->tx[n++] = reg >> 16;
+	cs->tx[n++] = CMD_COUNT;
+	cs->tx[n++] = 1;
+	cs->tx[n++] = 0;
+	n = cs42l75_put_polls(cs, n, POLLS);
+	d = n;
+	cs->tx[n++] = CMD_WRITE_W;
+	put_unaligned_le32(val, cs->tx + n);
+	n += 4;
+	n = cs42l75_put_polls(cs, n, POLLS);
+
+	t[0].tx_buf = cs->tx;
+	t[0].rx_buf = cs->rx;
+	t[0].len = d;
+	t[1].tx_buf = cs->tx + d;
+	t[1].rx_buf = cs->rx + d;
+	t[1].len = n - d;
+	ret = spi_sync_transfer(cs->spi, t, 2);
+	if (ret)
+		return ret;
+	if (!cs42l75_status_ok(cs, 7, d, ST_WRITE_OK) ||
+	    !cs42l75_status_ok(cs, d + 5, n, ST_WRITE_OK))
+		return -EIO;
+	return 0;
+}
+
+/*
+ * The serial ports' pads: three bits of drive strength each for the frame
+ * sync, the bit clock and the data out, as iOS's setASPDriveStrength() puts
+ * them (ports 1 and 2 in register 0x50004, 3 and 4 in 0x50008). iOS sets
+ * them from the routes in Apple's device tree before anything uses a port;
+ * on the iPhone 11 Pro only the "AOP" route (port 2, the speakers' bus) has
+ * any: 3, 3, 3. The driver reads the register back and says what it finds.
+ */
+static const struct {
+	u32 reg;
+	u8 fsync, bclk, dout;
+} cs42l77_asp_drive[] = {
+	{ 0x50004, 6, 9, 15 },
+	{ 0x50004, 18, 21, 27 },
+	{ 0x50008, 3, 6, 12 },
+	{ 0x50008, 15, 18, 24 },
+};
+
+static int cs42l77_asp_drive_set(struct cs42l75 *cs)
+{
+	struct device *dev = &cs->spi->dev;
+	u32 v[4], old, new, back = 0, mask;
+	int ret;
+
+	if (of_property_read_u32_array(dev->of_node, "cirrus,asp-drive-strength", v, 4))
+		return 0;
+	if (v[0] < 1 || v[0] > 4 || v[1] > 7 || v[2] > 7 || v[3] > 7)
+		return -EINVAL;
+	mask = 7 << cs42l77_asp_drive[v[0] - 1].fsync | 7 << cs42l77_asp_drive[v[0] - 1].bclk |
+	       7 << cs42l77_asp_drive[v[0] - 1].dout;
+	ret = cs42l77_read32(cs, cs42l77_asp_drive[v[0] - 1].reg, &old);
+	if (ret)
+		return ret;
+	new = (old & ~mask) | v[1] << cs42l77_asp_drive[v[0] - 1].fsync |
+	      v[2] << cs42l77_asp_drive[v[0] - 1].bclk | v[3] << cs42l77_asp_drive[v[0] - 1].dout;
+	ret = cs42l77_write32(cs, cs42l77_asp_drive[v[0] - 1].reg, new);
+	/* the read back counts, whatever the bridge said of the write */
+	if (cs42l77_read32(cs, cs42l77_asp_drive[v[0] - 1].reg, &back))
+		back = ~new;
+	dev_dbg(dev, "ASP%u pad drive: %#010x -> %#010x, reads %#010x (write %d)\n", v[0], old,
+		new, back, ret);
+	return back == new ? 0 : -EIO;
+}
+
+/*
+ * The CS42L77 (iPhone 11 Pro) behind the same SPI bridge. Of the codec
+ * itself only the clock of the speakers' bus is driven (below). What the
+ * Always-On Processor needs first is the codec's second control port: its
+ * firmware reaches the codec over I2C, to have it clock the speakers' bus,
+ * and that port is off after reset. iOS (AppleCSSPIv2Audio, from the codec
+ * driver's enableAudioHW) turns it on through the bridge control register
+ * for codecs that use the bridge's PLL, which the CS42L77 does: "a1" with
+ * the PLL bit, status polls 1 ms apart for up to 51 ms until bit 3 says the
+ * PLL locked, then "a1" with the I2C bit added.
+ */
+static int cs42l77_bridge_start(struct cs42l75 *cs)
+{
+	struct device *dev = &cs->spi->dev;
+	int ret;
+
+	if (cs->reset) {
+		gpiod_set_value_cansleep(cs->reset, 1);
+		usleep_range(10000, 11000);
+		gpiod_set_value_cansleep(cs->reset, 0);
+		usleep_range(5000, 6000);
+	}
+
+	ret = cs42l75_held(cs, CTRL_PLL, ST_PLL_LOCKED, PLL_POLLS, -1);
+	if (ret == -ETIMEDOUT)
+		dev_warn(dev, "the bridge PLL did not report lock\n");
+	else if (ret)
+		return ret;
+
+	scoped_guard(mutex, &cs->lock) {
+		cs->tx[0] = CMD_CTRL_WR;
+		cs->tx[1] = CTRL_PLL | CTRL_I2C;
+		ret = cs42l75_xfer(cs, 2);
+		if (ret)
+			return ret;
+		cs->tx[0] = CMD_CTRL_RD;
+		cs->tx[1] = 0;
+		cs->tx[2] = 0;
+		ret = cs42l75_xfer(cs, 3);
+		if (ret)
+			return ret;
+		dev_dbg(dev, "CS42L77 bridge control %02x %02x (PLL and control I2C asked for)\n",
+			cs->rx[1], cs->rx[2]);
+	}
+	cs->ctrl = CTRL_PLL | CTRL_I2C;
+
+	/* A failure here leaves the control port as it is: say so and go on */
+	ret = cs42l77_asp_drive_set(cs);
+	if (ret)
+		dev_warn(dev, "serial port pad drive: %d\n", ret);
+	return 0;
+}
+
+/*
+ * The CS42L77 as the clock of the iPhone 11 Pro's speaker bus. iOS turns the
+ * codec on in this order when its Always-On Processor needs the bus (codec
+ * driver enableAudioHW, then the route of the AOP's port, _setupAudioRouteKessel
+ * and _setupASP):
+ *
+ *  - the codec's MCLK, which the AOP starts for its manager 'acmm', then
+ *    register 0x8 bit 1 (run on that MCLK) and 5 ms;
+ *  - the bridge init with the bridge's PLL off: iOS never keeps the PLL bit
+ *    in its cached control byte, so "a1 54", status polls, "a1 44". With
+ *    the PLL on, only the control registers (pages 0-8) answer;
+ *  - INIT_OTP (0x9004c) and its status (0x40048 bit 4), the pad drive of the
+ *    control ports (0x5000c), and PDN_ALL on: 0x10000 and 0x1000c bit 0 set.
+ *    Only from here on do the pages from 0x09 up, the serial ports among
+ *    them, take writes;
+ *  - the PCM bus (0x10000 bit 1) and the mixer (0x10004 bit 4, the rate code
+ *    in 0x400008), as for every codec path of iOS;
+ *  - the serial port as bus clock master: the AOP's own setup of that port
+ *    (48 kHz, frames of 250 bit clocks, the bit clock at MCLK's 12 MHz) goes
+ *    out once per AOP boot, while PDN_ALL is still off, and leaves out the
+ *    port's rate code in 0x4400a0; so the driver writes the whole port as
+ *    _setupASP does.
+ *
+ * Then the AOP's speaker manager 'apac' may go to 'pwrd' (the AOP's
+ * component on the card). Off is the other way round, with the bridge PLL
+ * back on before the codec powers down.
+ */
+#define CS42L77_MCLK_CTRL	0x000008	/* bit 1: run on the external MCLK */
+#define CS42L77_GLOBAL_EN1	0x010000	/* bit 0 PDN_ALL (1: up), bit 1 PCM bus */
+#define CS42L77_GLOBAL_EN2	0x010004	/* bit 4: the mixer */
+#define CS42L77_GLOBAL_EN4	0x01000c	/* bit 0: with PDN_ALL */
+#define CS42L77_ASP_SRDIV(n)	(0x020004 + 8 * ((n) - 1))
+#define CS42L77_ASP_MODE(n)	(0x020008 + 8 * ((n) - 1))	/* 6: clock master */
+#define CS42L77_OTP_STATUS	0x040048	/* bit 4 done, 3 ECC, 1 header */
+#define CS42L77_PAD_DRIVE	0x05000c	/* the control ports' pads */
+#define  CS42L77_PAD_DRIVE_MASK	0x0cfff038
+#define  CS42L77_PAD_DRIVE_IOS	0x086db010
+#define CS42L77_OTP_REV		0x09002c
+#define CS42L77_OTP_INIT	0x09004c
+#define CS42L77_MIXER_RATE	0x400008
+#define CS42L77_ASP_RATE	0x4400a0	/* bits 4(n-1)..: port n's rate code */
+
+#define CS42L77_RATE_48K	4
+#define CS42L77_BUS_FRAME	250		/* bit clocks a frame */
+#define CS42L77_BUS_SRDIV	0x00010001	/* bit clock = MCLK */
+
+static const u32 cs42l77_asp_base[] = { 0x060000, 0x4b0000, 0x4c0000, 0x4d0000 };
+
+/*
+ * Read, change, write. Not every register reads back what was written, so a
+ * different read back is reported, not failed; a bridge that does not answer
+ * fails.
+ */
+static int cs42l77_update(struct cs42l75 *cs, u32 reg, u32 mask, u32 val)
+{
+	u32 old, back;
+	int ret;
+
+	ret = cs42l77_read32(cs, reg, &old);
+	if (ret)
+		return ret;
+	if ((old & mask) == (val & mask))
+		return 0;
+	cs42l77_write32(cs, reg, (old & ~mask) | (val & mask));
+	ret = cs42l77_read32(cs, reg, &back);
+	if (ret)
+		return ret;
+	if ((back & mask) != (val & mask))
+		dev_warn(&cs->spi->dev, "register %#08x: wrote %#x under %#x, reads %#x\n", reg,
+			 val, mask, back);
+	return 0;
+}
+
+static int cs42l77_bridge_pll(struct cs42l75 *cs)
+{
+	int ret = cs42l75_held(cs, cs->ctrl | CTRL_PLL, ST_PLL_LOCKED, PLL_POLLS, -1);
+
+	if (ret && ret != -ETIMEDOUT)
+		return ret;
+	if (ret)
+		dev_warn(&cs->spi->dev, "the bridge PLL did not report lock\n");
+	cs->ctrl |= CTRL_PLL;
+	return 0;
+}
+
+/* "a1 50", polls, "a1 40" (with the control I2C bit kept): the PLL goes off */
+static int cs42l77_bridge_init(struct cs42l75 *cs)
+{
+	u8 c = cs->ctrl & CTRL_I2C;
+	int ret = cs42l75_held(cs, c | 0x50, ST_WRITE_OK, 49, c | CTRL_AUTOINC);
+
+	if (ret && ret != -ETIMEDOUT)
+		return ret;
+	if (ret)
+		dev_warn(&cs->spi->dev, "bridge init: no write status\n");
+	cs->ctrl = c | CTRL_AUTOINC;
+	return 0;
+}
+
+/* A failed OTP load is reported; the ports may still come up without it */
+static void cs42l77_otp_init(struct cs42l75 *cs)
+{
+	u32 st = 0, rev = 0;
+	int i;
+
+	/*
+	 * The OTP load the write starts can keep the bridge from reporting
+	 * the write done in time; the OTP status tells.
+	 */
+	cs42l77_write32(cs, CS42L77_OTP_INIT, 1);
+	for (i = 0; i < 20; i++) {
+		if (i)
+			usleep_range(1000, 1200);
+		if (!cs42l77_read32(cs, CS42L77_OTP_STATUS, &st) && (st & BIT(4)))
+			break;
+	}
+	cs42l77_read32(cs, CS42L77_OTP_REV, &rev);
+	if (!(st & BIT(4)) || (st & (BIT(3) | BIT(1))))
+		dev_warn(&cs->spi->dev, "OTP load: status %#x, revision %#x\n", st, rev);
+	else
+		dev_dbg(&cs->spi->dev, "OTP loaded, revision %#x\n", rev);
+}
+
+static int cs42l77_asp_master(struct cs42l75 *cs, u32 n)
+{
+	u32 b = cs42l77_asp_base[n - 1], sh = 4 * (n - 1);
+
+	return cs42l77_update(cs, CS42L77_ASP_SRDIV(n), 0x3fff3fff, CS42L77_BUS_SRDIV) ?:
+	       cs42l77_update(cs, b + 0x04, 0x7ffff, CS42L77_BUS_FRAME) ?:
+	       cs42l77_update(cs, b + 0x08, 0xfff, 1) ?:
+	       cs42l77_update(cs, b + 0x10, 0x7fe, CS42L77_BUS_FRAME << 1) ?:
+	       cs42l77_update(cs, b + 0x18, 0xf, 0xb) ?:
+	       cs42l77_update(cs, CS42L77_ASP_RATE, 7 << sh, CS42L77_RATE_48K << sh) ?:
+	       cs42l77_update(cs, CS42L77_ASP_MODE(n), 0x7, 6) ?:
+	       cs42l77_update(cs, b, 0x1, 0x1) ?:
+	       cs42l77_update(cs, b, 0x2, 0x2);
+}
+
+static void cs42l77_bus_stop(struct cs42l75 *cs)
+{
+	/* each step on its own: get as far down as the codec lets us */
+	cs42l77_update(cs, cs42l77_asp_base[cs->bus_port - 1], 0x3, 0);
+	cs42l77_update(cs, CS42L77_GLOBAL_EN2, BIT(4), 0);
+	cs42l77_update(cs, CS42L77_GLOBAL_EN1, BIT(1), 0);
+	cs42l77_bridge_pll(cs);
+	cs42l77_update(cs, CS42L77_GLOBAL_EN4, BIT(0), 0);
+	cs42l77_update(cs, CS42L77_GLOBAL_EN1, BIT(0), 0);
+	cs42l77_update(cs, CS42L77_PAD_DRIVE, CS42L77_PAD_DRIVE_MASK, cs->pad_drive);
+	cs42l77_update(cs, CS42L77_MCLK_CTRL, BIT(1), 0);
+	clk_disable_unprepare(cs->mclk);
+	cs->bus_on = false;
+}
+
+static int cs42l77_bus_start(struct cs42l75 *cs)
+{
+	struct device *dev = &cs->spi->dev;
+	int ret;
+
+	if (cs->bus_on)
+		return 0;
+	ret = clk_prepare_enable(cs->mclk);
+	if (ret)
+		return dev_err_probe(dev, ret, "codec MCLK\n");
+	cs->bus_on = true;
+
+	ret = cs42l77_read32(cs, CS42L77_PAD_DRIVE, &cs->pad_drive) ?:
+	      cs42l77_update(cs, CS42L77_MCLK_CTRL, BIT(1), BIT(1));
+	if (!ret) {
+		usleep_range(5000, 6000);
+		ret = cs42l77_bridge_init(cs);
+	}
+	if (!ret) {
+		cs42l77_otp_init(cs);
+		ret = cs42l77_update(cs, CS42L77_PAD_DRIVE, CS42L77_PAD_DRIVE_MASK,
+				     CS42L77_PAD_DRIVE_IOS) ?:
+		      cs42l77_update(cs, CS42L77_GLOBAL_EN1, BIT(0), BIT(0)) ?:
+		      cs42l77_update(cs, CS42L77_GLOBAL_EN4, BIT(0), BIT(0));
+	}
+	if (!ret) {
+		usleep_range(1000, 1200);
+		ret = cs42l77_update(cs, CS42L77_GLOBAL_EN1, BIT(1), BIT(1)) ?:
+		      cs42l77_update(cs, CS42L77_MIXER_RATE, 0x7, CS42L77_RATE_48K) ?:
+		      cs42l77_update(cs, CS42L77_GLOBAL_EN2, BIT(4), BIT(4)) ?:
+		      cs42l77_asp_master(cs, cs->bus_port);
+	}
+	if (ret) {
+		dev_err(dev, "speaker bus clock: %d\n", ret);
+		cs42l77_bus_stop(cs);
+		return ret;
+	}
+	dev_dbg(dev, "ASP%u clocks the speaker bus\n", cs->bus_port);
+	return 0;
+}
+
+static int cs42l77_bus_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
+			     int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct cs42l75 *cs = snd_soc_component_get_drvdata(component);
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		return cs42l77_bus_start(cs);
+	case SND_SOC_DAPM_POST_PMD:
+		if (cs->bus_on)
+			cs42l77_bus_stop(cs);
+		return 0;
+	}
+	return 0;
+}
+
+/*
+ * The speaker card takes the codec as an auxiliary device and routes the
+ * AOP's amplifier widget to this supply, so DAPM starts the bus clock
+ * before it asks 'apac' for power and stops it after.
+ */
+static const struct snd_soc_dapm_widget cs42l77_widgets[] = {
+	SND_SOC_DAPM_SUPPLY("Speaker Bus", SND_SOC_NOPM, 0, 0, cs42l77_bus_event,
+			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+};
+
+static const struct snd_soc_component_driver cs42l77_component = {
+	.dapm_widgets = cs42l77_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(cs42l77_widgets),
+};
+
+static int cs42l77_probe(struct spi_device *spi, struct cs42l75 *cs)
+{
+	struct device *dev = &spi->dev;
+	int ret;
+
+	cs->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(cs->reset))
+		return dev_err_probe(dev, PTR_ERR(cs->reset), "reset GPIO\n");
+	if (spi->max_speed_hz > CS42L75_MAX_SPI_HZ) {
+		spi->max_speed_hz = CS42L75_MAX_SPI_HZ;
+		ret = spi_setup(spi);
+		if (ret)
+			return dev_err_probe(dev, ret, "SPI setup\n");
+	}
+	/* the codec's MCLK, from the AOP's manager 'acmm' */
+	cs->mclk = devm_clk_get(dev, "mclk");
+	if (IS_ERR(cs->mclk))
+		return dev_err_probe(dev, PTR_ERR(cs->mclk), "MCLK\n");
+	/* the speaker bus's port: the one whose pads the board drives */
+	if (of_property_read_u32_index(dev->of_node, "cirrus,asp-drive-strength", 0,
+				       &cs->bus_port) || cs->bus_port < 1 || cs->bus_port > 4)
+		return dev_err_probe(dev, -EINVAL, "no speaker bus port\n");
+
+	ret = cs42l77_bridge_start(cs);
+	if (ret)
+		return dev_err_probe(dev, ret, "bridge start\n");
+	ret = devm_snd_soc_register_component(dev, &cs42l77_component, NULL, 0);
+	if (ret)
+		return dev_err_probe(dev, ret, "component\n");
+	return 0;
+}
+
+/*
  * System sleep takes the MCA's power, and with it MCLK, which the codec and
  * its SPI bridge run on once they leave the oscillator: afterwards no read
  * completes ("not ready"), no port clocks, neither playback nor recording.
@@ -825,6 +1273,17 @@ static int cs42l75_suspend(struct device *dev)
 {
 	struct cs42l75 *cs = dev_get_drvdata(dev);
 
+	/*
+	 * The CS42L77 holds its MCLK only while it clocks the speakers' bus;
+	 * the card stops its streams first, so this is for a bus left on.
+	 */
+	if (cs->bridge_only) {
+		if (cs->bus_on)
+			cs42l77_bus_stop(cs);
+		if (cs->reset)
+			gpiod_set_value_cansleep(cs->reset, 1);
+		return 0;
+	}
 	if (cs->reset)
 		gpiod_set_value_cansleep(cs->reset, 1);
 	if (cs->mclk2_on) {
@@ -840,6 +1299,12 @@ static int cs42l75_resume(struct device *dev)
 	struct cs42l75 *cs = dev_get_drvdata(dev);
 	int ret;
 
+	if (cs->bridge_only) {
+		ret = cs42l77_bridge_start(cs);
+		if (ret)
+			dev_err(dev, "bridge start after resume: %d\n", ret);
+		return 0;
+	}
 	ret = clk_prepare_enable(cs->mclk);
 	if (ret) {
 		dev_err(dev, "MCLK after resume: %d\n", ret);
@@ -865,6 +1330,11 @@ static int cs42l75_probe(struct spi_device *spi)
 	cs->spi = spi;
 	mutex_init(&cs->lock);
 	spi_set_drvdata(spi, cs);
+
+	if (of_device_is_compatible(dev->of_node, "cirrus,cs42l77")) {
+		cs->bridge_only = true;
+		return cs42l77_probe(spi, cs);
+	}
 
 	cs->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(cs->reset))
@@ -907,12 +1377,14 @@ static int cs42l75_probe(struct spi_device *spi)
 
 static const struct of_device_id cs42l75_of_match[] = {
 	{ .compatible = "cirrus,cs42l75" },
+	{ .compatible = "cirrus,cs42l77" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, cs42l75_of_match);
 
 static const struct spi_device_id cs42l75_id[] = {
 	{ "cs42l75" },
+	{ "cs42l77" },
 	{}
 };
 MODULE_DEVICE_TABLE(spi, cs42l75_id);
