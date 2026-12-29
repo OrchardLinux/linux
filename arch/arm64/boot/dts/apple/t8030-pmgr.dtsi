@@ -101,6 +101,17 @@
 		power-domains = <&ps_sio_busif>;
 	};
 
+	/* ADT /arm-io/pmgr device 0x3f ("SIO_CPU") */
+	ps_sio_cpu: power-controller@80190 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80190 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "sio_cpu";
+		power-domains = <&ps_sio>;
+	};
+
 	ps_i2c0: power-controller@801a0 {
 		compatible = "apple,t8030-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";
@@ -182,6 +193,83 @@
 		#reset-cells = <0>;
 		label = "uart0";
 		power-domains = <&ps_uart_p>;
+	};
+
+	/* ADT /arm-io/pmgr device 0x57 ("AUDIO") */
+	ps_audio: power-controller@801e8 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x801e8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "audio";
+		power-domains = <&ps_sio>;
+	};
+
+	/* ADT /arm-io/pmgr device 0x58 ("MCA0") */
+	ps_mca0: power-controller@80260 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80260 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "mca0";
+		power-domains = <&ps_audio>;
+	};
+
+	/* ADT /arm-io/pmgr device 0x59 ("MCA1") */
+	ps_mca1: power-controller@80268 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80268 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "mca1";
+		power-domains = <&ps_audio>;
+	};
+
+	/* ADT /arm-io/pmgr device 0x5a ("MCA2") */
+	ps_mca2: power-controller@80270 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80270 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "mca2";
+		power-domains = <&ps_audio>;
+	};
+
+	/* ADT /arm-io/pmgr device 0x5b ("MCA3") */
+	ps_mca3: power-controller@80278 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80278 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "mca3";
+		power-domains = <&ps_audio>;
+	};
+
+	/* ADT /arm-io/pmgr device 0x5c ("MCA4") */
+	ps_mca4: power-controller@80280 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80280 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "mca4";
+		power-domains = <&ps_audio>;
+	};
+
+	/* ADT /arm-io/pmgr device 0x5d ("MCA5") */
+	ps_mca5: power-controller@80288 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80288 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "mca5";
+		power-domains = <&ps_audio>;
 	};
 
 	ps_rmx: power-controller@802d8 {

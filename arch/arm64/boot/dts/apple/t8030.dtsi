@@ -21,12 +21,25 @@
 
 	aliases {
 		serial0 = &uart0;
+		/* m1n1 hands SmartIO's resident firmware over through this node */
+		sio = &sio;
 	};
 
 	clkref: clock-ref {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <24000000>;
+	};
+
+	/*
+	 * The NCOs' input. The ADT leaves its rate to iBoot; 900 MHz is the A12's
+	 * and the M1's, whose NCO block ("nco,s5l8960x") this one matches.
+	 */
+	nco_clkref: clock-ref-nco {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <900000000>;
+		clock-output-names = "nco_ref";
 	};
 
 	memory@800000000 {
@@ -204,6 +217,16 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
+
+		/*
+		 * The AOP's IOVAs below 2 GiB: the loader maps the firmware's
+		 * DRAM segments at 0 and 0x20000 and its register windows at the
+		 * low 32 bits of their addresses, one of which (0x24a85c000)
+		 * lies above 1 GiB.
+		 */
+		aop_iova: aop-iova {
+			iommu-addresses = <&aop 0x0 0x0 0x0 0x80000000>;
+		};
 	};
 
 	soc {
@@ -401,6 +424,105 @@
 			status = "disabled";
 		};
 
+		/*
+		 * SmartIO's DART (ADT dart-sio, mapper-sio is stream 0). The
+		 * coprocessor reaches its firmware, the boot loader's data and
+		 * the DMA buffers only through it.
+		 */
+		dart_sio: iommu@235004000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x35004000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 482 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_sio_cpu>;
+			/* ADT "bypass" 0x8000, "bypass-address" byte 15 = 2 */
+			apple,bypass-address = <15 0x2>;
+		};
+
+		/*
+		 * The ADT lists SmartIO's interrupts as 485, 484, 487, 486, the
+		 * order the A12's lists its 430, 429, 432, 431 in.
+		 */
+		sio_mbox: mbox@236408000 {
+			compatible = "apple,t8030-asc-mailbox",
+				     "apple,t8015-asc-mailbox";
+			reg = <0x2 0x36408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 484 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 485 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 486 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 487 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_sio_cpu>;
+		};
+
+		/*
+		 * SmartIO (ADT /arm-io/sio), the RTKit coprocessor that moves
+		 * the samples and bytes of the MCA, SPI and UART blocks. iOS
+		 * 18.6.2 gives the A13 the A12's firmware
+		 * (SmartIOFirmware_ASCv2.im4p, the same file). The channel
+		 * number is the firmware endpoint of the ADT's dma-channels
+		 * entries.
+		 */
+		sio: dma-controller@236400000 {
+			compatible = "apple,t8030-sio", "apple,sio";
+			reg = <0x2 0x36400000 0x0 0x8000>;
+			mboxes = <&sio_mbox>;
+			iommus = <&dart_sio 0>;
+			power-domains = <&ps_sio_cpu>, <&ps_spi_p>, <&ps_uart_p>,
+					<&ps_audio>;
+			power-domain-names = "cpu", "spi", "uart", "audio";
+			dma-channels = <128>;
+			#dma-cells = <1>;
+			/*
+			 * Off until m1n1 finds the firmware iBoot loaded and
+			 * started (it then fills in the firmware's memory and
+			 * parameters and enables the node).
+			 */
+			status = "disabled";
+		};
+
+		/* The NCO block, at the A12's PMGR offset (ADT /arm-io/nco) */
+		nco: clock-controller@23b044000 {
+			compatible = "apple,t8030-nco", "apple,t8020-nco",
+				     "apple,t8010-nco";
+			reg = <0x2 0x3b044000 0x0 0x14000>;
+			clocks = <&nco_clkref>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * ADT /arm-io/mca0..5 and mca-switch: six clusters 0x4000
+		 * apart (as on the A11), the DMA adapters 0x8000 apart, and
+		 * PMGR's MCLK generator words (MCK0-5, mca-switch reg[2]).
+		 * Cluster n's sync generator takes NCO channel n; cluster 5
+		 * lists channel 4 only to fill its place.
+		 */
+		mca: i2s@238400000 {
+			compatible = "apple,t8030-mca";
+			reg = <0x2 0x38400000 0x0 0x18000>,
+			      <0x2 0x38300000 0x0 0x30000>,
+			      <0x2 0x3b0400b4 0x0 0x18>;
+			#clock-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 448 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 449 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 450 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 451 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 452 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 453 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&nco 0>, <&nco 1>, <&nco 2>, <&nco 3>,
+				 <&nco 4>, <&nco 4>;
+			power-domains = <&ps_audio>, <&ps_mca0>, <&ps_mca1>,
+					<&ps_mca2>, <&ps_mca3>, <&ps_mca4>,
+					<&ps_mca5>;
+			#sound-dai-cells = <1>;
+			status = "disabled";
+		};
+
 		pinctrl_aop: pinctrl@24a820000 {
 			compatible = "apple,t8030-pinctrl",
 				     "apple,t8103-pinctrl";
@@ -421,6 +543,90 @@
 				     <AIC_IRQ 200 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 201 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 202 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		/*
+		 * The Always-On Processor (ADT aop, iop,ascwrap-v2), its DART
+		 * (dart-aop, stream 0 for mapper-aop) and its mailbox, at the
+		 * A12's addresses. The ADT lists the AOP's interrupts as 210,
+		 * 209, 212, 211, in the order it lists the A12's 190, 189, 192,
+		 * 191. Its SRAM is the ADT aop reg[2], 0x1e0000 bytes. The
+		 * firmware is board-specific; boards name it and enable the AOP.
+		 * The A12's "ps" register is left out: iBoot leaves the AOP's
+		 * own blocks on, and the A13 firmware's register list does not
+		 * hold the A12's.
+		 */
+		dart_aop: iommu@24ac00000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x4ac00000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 224 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			/*
+			 * The AOP's own accesses (stream 15) pass through to
+			 * 0x2_xxxx_xxxx: ADT "bypass" 0x8000, "bypass-address"
+			 * byte 15 = 2, as on the A12.
+			 */
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		aop_mbox: mbox@24a408000 {
+			compatible = "apple,t8030-asc-mailbox",
+				     "apple,t8015-asc-mailbox";
+			reg = <0x2 0x4a408000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 209 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 210 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 211 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 212 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		aop: aop@24a400000 {
+			compatible = "apple,t8030-aop";
+			reg = <0x2 0x4a400000 0x0 0x4000>,
+			      <0x2 0x4a050000 0x0 0x4000>,
+			      <0x2 0x4ae00000 0x0 0x1e0000>;
+			reg-names = "akf", "control", "sram";
+			mboxes = <&aop_mbox>;
+			mbox-names = "mbox";
+			iommus = <&dart_aop 0>;
+			memory-region = <&aop_iova>;
+			status = "disabled";
+
+			aop_accel: accel {
+				compatible = "apple,t8010-aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t8010-aop-gyro";
+			};
+
+			aop_compass: compass {
+				compatible = "apple,t8020-aop-compass", "apple,t8015-aop-compass";
+			};
+
+			aop_pressure: pressure {
+				compatible = "apple,t8020-aop-pressure", "apple,t8010-aop-pressure";
+			};
+
+			/*
+			 * The link to the SMC, as on the A12: the doorbells are
+			 * the ADT's smc-aop link-tx_config and smc-control
+			 * smc-aop-charge-config, byte for byte the A12's. iBoot
+			 * keeps the rings in the last 8 KiB of the AOP's SRAM;
+			 * here that is 0x24afde000 (the A12's rule, applied to
+			 * the A13's larger SRAM).
+			 */
+			aop_smc: smc-control {
+				compatible = "apple,t8020-aop-smc-control";
+				apple,smc = <&smc>;
+				apple,shared-region = /bits/ 64 <0x24afde000 0x2000>;
+				apple,smc-doorbell = <0x2 0x3e430000 0x20 0x2d>;
+				apple,aop-doorbell = <0x2 0x4a430000 0x80 0x2f>;
+			};
 		};
 
 		spmi: spmi@23d180700 {
