@@ -1671,6 +1671,12 @@ static int h4_probe(struct platform_device *pdev)
 	}
 	h4->kms = true;
 
+	/*
+	 * System sleep keeps the picture by itself. A console says so for its
+	 * device; without one, sleep would switch the compositor's VT away.
+	 */
+	pm_vt_switch_required(h4->drm.primary->kdev, false);
+
 	drm_client_setup(&h4->drm, NULL);
 
 	return 0;
