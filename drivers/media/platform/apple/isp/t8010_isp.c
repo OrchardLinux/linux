@@ -4809,14 +4809,14 @@ static int isp_probe(struct platform_device *pdev)
 
 	isp->lo = devm_platform_ioremap_resource_byname(pdev, "isp");
 	if (IS_ERR(isp->lo))
-		return PTR_ERR(isp->lo);
+		return dev_err_probe(dev, PTR_ERR(isp->lo), "cannot map \"isp\"\n");
 	isp->hi = devm_platform_ioremap_resource_byname(pdev, "isp-hi");
 	if (IS_ERR(isp->hi))
-		return PTR_ERR(isp->hi);
+		return dev_err_probe(dev, PTR_ERR(isp->hi), "cannot map \"isp-hi\"\n");
 	/* in the PMGR's range, which the power-state driver shares */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pmgr-refclk");
 	if (!res)
-		return -EINVAL;
+		return dev_err_probe(dev, -EINVAL, "no \"pmgr-refclk\" register\n");
 	/* not requested, so map it as the bus asks (nonposted-mmio) ourselves */
 	if (res->flags & IORESOURCE_MEM_NONPOSTED) {
 		isp->refclk = ioremap_np(res->start, resource_size(res));
@@ -4852,17 +4852,18 @@ static int isp_probe(struct platform_device *pdev)
 	for (i = 0; i < ARRAY_SIZE(gpios); i++) {
 		isp->shutdown[i] = devm_gpiod_get_optional(dev, gpios[i], GPIOD_OUT_LOW);
 		if (IS_ERR(isp->shutdown[i]))
-			return PTR_ERR(isp->shutdown[i]);
+			return dev_err_probe(dev, PTR_ERR(isp->shutdown[i]),
+					     "no %s gpio\n", gpios[i]);
 	}
 	isp->strobe = devm_gpiod_get_optional(dev, "strobe", GPIOD_OUT_LOW);
 	if (IS_ERR(isp->strobe))
-		return PTR_ERR(isp->strobe);
+		return dev_err_probe(dev, PTR_ERR(isp->strobe), "no strobe gpio\n");
 	isp->pmu_reset = devm_gpiod_get_optional(dev, "pmu-reset", GPIOD_OUT_LOW);
 	if (IS_ERR(isp->pmu_reset))
-		return PTR_ERR(isp->pmu_reset);
+		return dev_err_probe(dev, PTR_ERR(isp->pmu_reset), "no pmu-reset gpio\n");
 	isp->pinctrl = devm_pinctrl_get(dev);
 	if (IS_ERR(isp->pinctrl))
-		return PTR_ERR(isp->pinctrl);
+		return dev_err_probe(dev, PTR_ERR(isp->pinctrl), "no pinctrl\n");
 	for (i = 0; i < ARRAY_SIZE(pin_states); i++)
 		isp->pins[i] = pinctrl_lookup_state(isp->pinctrl, pin_states[i]);
 
@@ -4874,16 +4875,25 @@ static int isp_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "cannot monitor the ISP bus domain\n");
 	if (of_property_read_string(dev->of_node, "firmware-name", &isp->fw_default))
 		isp->fw_default = isp->soc->fw_name;
+	/*
+	 * Without its DARTs the ISP would get the DMA API's direct mapping,
+	 * which cannot give it addresses below 2 GB or 4 GB on these SoCs
+	 * (memory starts at 0x800000000), and the mask below fails with -EIO.
+	 */
+	if (!device_iommu_mapped(dev))
+		return dev_err_probe(dev, -ENODEV,
+				     "not behind its DARTs: did all of them probe?\n");
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(isp->soc->dma_bits ?: 32));
 	if (ret)
-		return ret;
+		return dev_err_probe(dev, ret, "no %u-bit DMA mask\n",
+				     isp->soc->dma_bits ?: 32);
 	ret = devm_pm_runtime_enable(dev);	/* suspended: ISP_SYS off until used */
 	if (ret)
-		return ret;
+		return dev_err_probe(dev, ret, "cannot enable runtime PM\n");
 
 	isp->irq = platform_get_irq(pdev, 0);
 	if (isp->irq < 0)
-		return isp->irq;
+		return isp->irq;	/* platform_get_irq() says why */
 
 	cams = isp->board ? isp->board->cams : isp->soc->cams;
 	n_cams = isp->board ? isp->board->n_cams : isp->soc->n_cams;
@@ -4894,7 +4904,7 @@ static int isp_probe(struct platform_device *pdev)
 		if (!cam->boot_file)
 			continue;
 		if (WARN_ON(cam->ch >= ARRAY_SIZE(isp->boot_seq)))
-			return -EINVAL;
+			return -EINVAL;	/* the WARN says where */
 		ret = isp_request_boot_seq(isp, cam);
 		if (ret)
 			dev_info(dev, "%s unavailable: %s: %pe\n",
