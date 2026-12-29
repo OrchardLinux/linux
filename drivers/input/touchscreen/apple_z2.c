@@ -13,24 +13,36 @@
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/fixp-arith.h>
+#include <linux/fs.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
+#include <linux/input/apple_z2_pen.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/jiffies.h>
 #include <linux/kexec.h>
+#include <linux/kref.h>
+#include <linux/ktime.h>
 #include <linux/math64.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/poll.h>
 #include <linux/property.h>
+#include <linux/rcupdate.h>
 #include <linux/regulator/consumer.h>
+#include <linux/rwsem.h>
 #include <linux/spi/spi.h>
+#include <linux/spinlock.h>
+#include <linux/uaccess.h>
 #include <linux/unaligned.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <uapi/linux/apple_z2_firefly.h>
 
 /*
  * Apple's touch firmware comes in variants ("personalities"), and each
@@ -88,6 +100,7 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_REPLY_INTERRUPT_DATA    0xE1
 #define APPLE_Z2_FRAME_INPUT_REPORT      0x90
 #define APPLE_Z2_INTERFACE_GRAPE         BIT(1)
+#define APPLE_Z2_INTERFACE_FIREFLY       BIT(2)
 #define APPLE_Z2_HID_REPORT_ID           0x76
 #define APPLE_Z2_D111_TOUCH_REPORT       0x44
 #define APPLE_Z2_D11_STATUS_REPORT       0x50
@@ -124,10 +137,19 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_CMD_DEVICE_INFO         0xE2
 #define APPLE_Z2_CMD_REPORT_INFO         0xE3
 #define APPLE_Z2_CMD_CTRL_WRITE_SHORT    0xE4
+#define APPLE_Z2_CMD_CTRL_WRITE_LONG     0xE5
 #define APPLE_Z2_CMD_CTRL_READ_SHORT     0xE6
 #define APPLE_Z2_CMD_CTRL_READ_LONG      0xE7
 #define APPLE_Z2_CMD_LAST                0xE1
 #define APPLE_Z2_CMD_WAKE                0xEE
+/* J171A/J320 K1F18,4 Firefly runtime wire framing (reports 0x60, 0x62, 0x53). */
+#define APPLE_Z2_FIREFLY_HEADER_MAGIC0   0x53
+#define APPLE_Z2_FIREFLY_HEADER_MAGIC1   0x02
+#define APPLE_Z2_FIREFLY_MSG_CONNECT     0x0003
+#define APPLE_Z2_FIREFLY_MSG_DISCONNECT  0x0004
+#define APPLE_Z2_FIREFLY_CONN_REPORT_LEN 512
+#define APPLE_Z2_FIREFLY_MIN_REPORT_LEN  6
+#define APPLE_Z2_FIREFLY_RING_SLOTS      16
 /* A bounded run of control replies is not normal input inactivity. */
 #define APPLE_Z2_CONTROL_STALL_MS        2000
 #define APPLE_Z2_CONTROL_STALL_READS     64
@@ -351,6 +373,8 @@ struct apple_z2_chip_info {
 
 #define APPLE_Z2_K1_MAX_PACKET_SIZE 16384
 
+struct apple_z2_firefly;
+
 struct apple_z2 {
 	struct spi_device *spidev;
 	const struct apple_z2_chip_info *info;
@@ -405,8 +429,14 @@ struct apple_z2 {
 	struct input_dev *input_dev;
 	struct input_dev *pen_dev;	/* Apple Pencil, iPad float boards */
 	struct touchscreen_properties pen_props;
+	spinlock_t pen_lock;		/* Serializes Z2 0x77 and BLE pen events */
 	bool pen_registered;
+	bool pen_sink_active;
 	bool pen_in_range;
+	bool pen_touching;
+	bool pen_ble_force_valid;
+	u16 pen_ble_force;
+	ktime_t pen_ble_force_ts;
 	struct completion boot_irq;
 	struct mutex io_lock; /* Serializes command and IRQ transfers. */
 	enum apple_z2_variant variant;
@@ -445,6 +475,7 @@ struct apple_z2 {
 	size_t rx_buf_size;
 	u16 max_packet_size;	/* DeviceInfo's runtime window, J171a */
 	bool runtime_resync;	/* J171a: query the result length twice */
+	struct apple_z2_firefly *firefly;
 };
 
 static bool apple_z2_uses_ipad_protocol(const struct apple_z2 *z2)
@@ -667,7 +698,14 @@ static void apple_z2_j72_work(struct work_struct *work);
 static void apple_z2_resume_work(struct work_struct *work);
 static void apple_z2_stop(struct apple_z2 *z2);
 static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev);
+static int apple_z2_register_pen(struct apple_z2 *z2);
 static int apple_z2_set_surface(struct apple_z2 *z2, const u8 *descriptor);
+static bool apple_z2_report_firefly(struct apple_z2 *z2, u8 interface,
+				    const u8 *report, size_t report_len);
+static int apple_z2_firefly_register(struct apple_z2 *z2);
+static void apple_z2_firefly_unregister(struct apple_z2 *z2);
+static void apple_z2_firefly_suspend(struct apple_z2 *z2);
+static void apple_z2_firefly_resume_locked(struct apple_z2 *z2);
 
 static bool apple_z2_float_to_integer(const u8 *raw, s64 *value)
 {
@@ -776,14 +814,153 @@ static bool apple_z2_contact_held(struct input_dev *input, int slot,
 	       !input_mt_is_active(&input->mt->slots[slot]);
 }
 
-static void apple_z2_pen_out_of_range(struct apple_z2 *z2)
+static DEFINE_MUTEX(apple_z2_pen_sink_mutex);
+static struct apple_z2 __rcu *apple_z2_pen_sink;
+
+static void apple_z2_pen_sink_register(struct apple_z2 *z2)
+{
+	mutex_lock(&apple_z2_pen_sink_mutex);
+	if (!rcu_dereference_protected(apple_z2_pen_sink,
+				       lockdep_is_held(&apple_z2_pen_sink_mutex))) {
+		rcu_assign_pointer(apple_z2_pen_sink, z2);
+		z2->pen_sink_active = true;
+	}
+	mutex_unlock(&apple_z2_pen_sink_mutex);
+}
+
+static void apple_z2_pen_sink_unregister(struct apple_z2 *z2)
+{
+	bool was_active = false;
+
+	mutex_lock(&apple_z2_pen_sink_mutex);
+	if (z2->pen_sink_active &&
+	    rcu_dereference_protected(apple_z2_pen_sink,
+				      lockdep_is_held(&apple_z2_pen_sink_mutex)) == z2) {
+		RCU_INIT_POINTER(apple_z2_pen_sink, NULL);
+		z2->pen_sink_active = false;
+		was_active = true;
+	}
+	mutex_unlock(&apple_z2_pen_sink_mutex);
+
+	if (was_active)
+		synchronize_rcu();
+}
+
+static void apple_z2_pen_sink_unregister_action(void *data)
+{
+	apple_z2_pen_sink_unregister(data);
+}
+
+static unsigned int apple_z2_pen_current_pressure_locked(struct apple_z2 *z2,
+							 bool touching)
+{
+	s64 age_ms;
+
+	if (!touching)
+		return 0;
+
+	if (z2->pen_ble_force_valid) {
+		age_ms = ktime_ms_delta(ktime_get(), z2->pen_ble_force_ts);
+		if (age_ms >= 0 && age_ms <= APPLE_Z2_PEN_FORCE_TIMEOUT_MS)
+			return clamp_t(unsigned int, z2->pen_ble_force,
+				       1, APPLE_Z2_PEN_MAX_PRESSURE);
+	}
+
+	return APPLE_Z2_PEN_FALLBACK_PRESSURE;
+}
+
+void apple_z2_pen_report_force(u16 force, ktime_t ts)
+{
+	struct apple_z2 *z2;
+	unsigned long flags;
+	unsigned int pressure;
+
+	rcu_read_lock();
+	z2 = rcu_dereference(apple_z2_pen_sink);
+	if (z2) {
+		spin_lock_irqsave(&z2->pen_lock, flags);
+		z2->pen_ble_force = min_t(u16, force, APPLE_Z2_PEN_MAX_PRESSURE);
+		z2->pen_ble_force_ts = ts;
+		z2->pen_ble_force_valid = true;
+		if (z2->pen_registered && z2->pen_in_range && z2->pen_touching) {
+			pressure = max_t(unsigned int, z2->pen_ble_force, 1);
+			input_report_abs(z2->pen_dev, ABS_PRESSURE, pressure);
+			input_sync(z2->pen_dev);
+		}
+		spin_unlock_irqrestore(&z2->pen_lock, flags);
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(apple_z2_pen_report_force);
+
+void apple_z2_pen_clear_force(void)
+{
+	struct apple_z2 *z2;
+	unsigned long flags;
+
+	rcu_read_lock();
+	z2 = rcu_dereference(apple_z2_pen_sink);
+	if (z2) {
+		spin_lock_irqsave(&z2->pen_lock, flags);
+		z2->pen_ble_force = 0;
+		z2->pen_ble_force_valid = false;
+		if (z2->pen_registered && z2->pen_in_range && !z2->pen_touching) {
+			input_report_abs(z2->pen_dev, ABS_PRESSURE, 0);
+			input_sync(z2->pen_dev);
+		}
+		spin_unlock_irqrestore(&z2->pen_lock, flags);
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(apple_z2_pen_clear_force);
+
+/*
+ * Emit barrel button state on pen_dev. Note that libinput associates
+ * BTN_STYLUS with the active tablet tool while BTN_TOOL_PEN is in range;
+ * live Wayland testing is required to confirm whether out-of-hover double
+ * taps should stay gated or pulse proximity.
+ */
+void apple_z2_pen_report_stylus(bool down)
+{
+	struct apple_z2 *z2;
+	unsigned long flags;
+
+	rcu_read_lock();
+	z2 = rcu_dereference(apple_z2_pen_sink);
+	if (z2) {
+		spin_lock_irqsave(&z2->pen_lock, flags);
+		if (z2->pen_registered) {
+			input_report_key(z2->pen_dev, BTN_STYLUS, down);
+			input_sync(z2->pen_dev);
+		}
+		spin_unlock_irqrestore(&z2->pen_lock, flags);
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(apple_z2_pen_report_stylus);
+
+static void apple_z2_pen_out_of_range_locked(struct apple_z2 *z2)
 {
 	if (!z2->pen_in_range)
 		return;
 	z2->pen_in_range = false;
+	z2->pen_touching = false;
+	input_report_abs(z2->pen_dev, ABS_PRESSURE, 0);
+	input_report_key(z2->pen_dev, BTN_STYLUS, 0);
 	input_report_key(z2->pen_dev, BTN_TOUCH, 0);
 	input_report_key(z2->pen_dev, BTN_TOOL_PEN, 0);
 	input_sync(z2->pen_dev);
+}
+
+static void apple_z2_pen_out_of_range(struct apple_z2 *z2)
+{
+	unsigned long flags;
+
+	if (!z2->pen_dev)
+		return;
+	spin_lock_irqsave(&z2->pen_lock, flags);
+	apple_z2_pen_out_of_range_locked(z2);
+	spin_unlock_irqrestore(&z2->pen_lock, flags);
 }
 
 /* atan(2^-i) in degrees, in 1/65536 degree, for the CORDIC steps below */
@@ -878,10 +1055,12 @@ static void apple_z2_report_pen_tilt(struct apple_z2 *z2, const u8 *contact)
 static void apple_z2_parse_pen(struct apple_z2 *z2, const u8 *msg,
 			       size_t msg_len)
 {
-	unsigned int offset, bytes, count, stride, i, x, y;
+	unsigned int offset, bytes, count, stride, i, x, y, pressure;
 	const u8 *contact = NULL;
+	unsigned long flags;
+	bool touching;
 
-	if (!z2->pen_registered || msg_len < APPLE_Z2_J172_HEADER_SIZE)
+	if (!READ_ONCE(z2->pen_registered) || msg_len < APPLE_Z2_J172_HEADER_SIZE)
 		return;
 
 	offset = msg[2] + msg[14];
@@ -920,16 +1099,22 @@ static void apple_z2_parse_pen(struct apple_z2 *z2, const u8 *msg,
 		return;
 	}
 
+	touching = contact[1] == APPLE_Z2_TOUCH_STARTED ||
+		   contact[1] == APPLE_Z2_TOUCH_MOVED;
+
+	spin_lock_irqsave(&z2->pen_lock, flags);
 	z2->pen_in_range = true;
+	z2->pen_touching = touching;
+	pressure = apple_z2_pen_current_pressure_locked(z2, touching);
 	touchscreen_report_pos(z2->pen_dev, &z2->pen_props, x,
 			       z2->props.max_y - y, false);
 	if (stride >= APPLE_Z2_PEN_TILT_CONTACT_SIZE)
 		apple_z2_report_pen_tilt(z2, contact);
+	input_report_abs(z2->pen_dev, ABS_PRESSURE, pressure);
 	input_report_key(z2->pen_dev, BTN_TOOL_PEN, 1);
-	input_report_key(z2->pen_dev, BTN_TOUCH,
-			 contact[1] == APPLE_Z2_TOUCH_STARTED ||
-			 contact[1] == APPLE_Z2_TOUCH_MOVED);
+	input_report_key(z2->pen_dev, BTN_TOUCH, touching);
 	input_sync(z2->pen_dev);
+	spin_unlock_irqrestore(&z2->pen_lock, flags);
 }
 
 /* Report 0x77 is the Pencil; which interface carries it is not yet known. */
@@ -1283,6 +1468,8 @@ static void apple_z2_dispatch_frame(struct apple_z2 *z2, const u8 *payload,
 			report = payload + 4;
 			if (!apple_z2_report_pen(z2, payload[1], report,
 						 report_len) &&
+			    !apple_z2_report_firefly(z2, payload[1], report,
+						     report_len) &&
 			    (payload[1] & APPLE_Z2_INTERFACE_GRAPE) && report_len &&
 			    report[0] == APPLE_Z2_HID_REPORT_ID)
 				apple_z2_parse_touches(z2, report, report_len);
@@ -2103,6 +2290,872 @@ static int apple_z2_write_report_locked(struct apple_z2 *z2, u8 report,
 	}
 
 	return 0;
+}
+
+static int apple_z2_write_report_long_locked(struct apple_z2 *z2, u8 report,
+					     const u8 *data, u16 len,
+					     const char *tag)
+{
+	u8 *tx_buf __free(kfree) = NULL;
+	struct spi_transfer xfer = { };
+	char last_tag[32];
+	size_t data_len = (size_t)len + 5;
+	int error;
+
+	if (!apple_z2_is_j171a(z2))
+		return -EOPNOTSUPP;
+	if (!len || len > APPLE_Z2_FIREFLY_MAX_REPORT_LEN)
+		return -EINVAL;
+	if (data_len > z2->rx_buf_size ||
+	    (z2->max_packet_size && data_len > z2->max_packet_size))
+		return -EMSGSIZE;
+
+	tx_buf = kzalloc(data_len, GFP_KERNEL);
+	if (!tx_buf)
+		return -ENOMEM;
+
+	/* Stage 1: 16-byte Long Write header (phase 0) */
+	memset(z2->tx_buf, 0, APPLE_Z2_CMD_SIZE);
+	memset(z2->rx_buf, 0, APPLE_Z2_CMD_SIZE);
+	z2->tx_buf[0] = APPLE_Z2_CMD_CTRL_WRITE_LONG;
+	z2->tx_buf[1] = report;
+	z2->tx_buf[2] = 0x00;
+	put_unaligned_le16(len, z2->tx_buf + 3);
+	error = apple_z2_z2_xfer_locked(z2, tag);
+	if (error)
+		return error;
+
+	/* Stage 2: (len + 5)-byte Long Write data phase (phase 1) */
+	tx_buf[0] = APPLE_Z2_CMD_CTRL_WRITE_LONG;
+	tx_buf[1] = report;
+	tx_buf[2] = 0x01;
+	memcpy(tx_buf + 3, data, len);
+	apple_z2_z2_checksum(tx_buf, data_len);
+
+	memset(z2->rx_buf, 0, data_len);
+	apple_z2_apply_z2_delays(z2);
+	xfer.tx_buf = tx_buf;
+	xfer.rx_buf = z2->rx_buf;
+	xfer.len = data_len;
+	error = apple_z2_spi_transfer(z2, &xfer, 1);
+	if (error) {
+		dev_err(&z2->spidev->dev, "%s-data transfer failed: %d\n",
+			tag, error);
+		return error;
+	}
+	apple_z2_post_z2_xfer_delay(z2);
+
+	/* Stage 3: 16-byte LAST (0xE1) status verification */
+	memset(z2->tx_buf, 0, APPLE_Z2_CMD_SIZE);
+	memset(z2->rx_buf, 0, APPLE_Z2_CMD_SIZE);
+	z2->tx_buf[0] = APPLE_Z2_CMD_LAST;
+	snprintf(last_tag, sizeof(last_tag), "%s-last", tag);
+	error = apple_z2_z2_xfer_locked(z2, last_tag);
+	if (error)
+		return error;
+
+	if (z2->rx_buf[0] != APPLE_Z2_CMD_LAST) {
+		dev_err(&z2->spidev->dev,
+			"%s report=0x%02x len=%u bad LAST header: rx[0]=0x%02x rx[6..8]=%02x %02x %02x\n",
+			tag, report, len, z2->rx_buf[0],
+			z2->rx_buf[6], z2->rx_buf[7], z2->rx_buf[8]);
+		return -EPROTO;
+	}
+	if (!apple_z2_z2_checksum_valid(z2->rx_buf, APPLE_Z2_CMD_SIZE)) {
+		dev_err(&z2->spidev->dev,
+			"%s report=0x%02x len=%u bad LAST checksum: rx[0]=0x%02x rx[6..8]=%02x %02x %02x\n",
+			tag, report, len, z2->rx_buf[0],
+			z2->rx_buf[6], z2->rx_buf[7], z2->rx_buf[8]);
+		return -EBADMSG;
+	}
+	if (z2->rx_buf[8]) {
+		dev_err(&z2->spidev->dev,
+			"%s report=0x%02x len=%u LAST error: rx[0]=0x%02x rx[6..8]=%02x %02x %02x\n",
+			tag, report, len, z2->rx_buf[0],
+			z2->rx_buf[6], z2->rx_buf[7], z2->rx_buf[8]);
+		return -EIO;
+	}
+	if (z2->rx_buf[6] != APPLE_Z2_CMD_CTRL_WRITE_LONG ||
+	    z2->rx_buf[7] != report) {
+		dev_err(&z2->spidev->dev,
+			"%s report=0x%02x len=%u LAST mismatch: rx[0]=0x%02x rx[6..8]=%02x %02x %02x\n",
+			tag, report, len, z2->rx_buf[0],
+			z2->rx_buf[6], z2->rx_buf[7], z2->rx_buf[8]);
+		return -EPROTO;
+	}
+
+	return 0;
+}
+
+struct apple_z2_firefly_slot {
+	u16 len;
+	u8 data[APPLE_Z2_FIREFLY_MAX_REPORT_LEN];
+};
+
+struct apple_z2_firefly {
+	struct kref kref;
+	struct miscdevice miscdev;
+	struct rw_semaphore dev_sem;	/* Detaches z2 safely on remove */
+	struct apple_z2 *z2;
+	spinlock_t rx_lock;		/* Protects RX ring and session flags */
+	wait_queue_head_t rx_wait;
+	struct apple_z2_firefly_slot rx_ring[APPLE_Z2_FIREFLY_RING_SLOTS];
+	unsigned int rx_head;
+	unsigned int rx_tail;
+	unsigned int rx_count;
+	u32 rx_dropped;
+	u32 stop_seq;
+	u32 session_seq;
+	bool opened;
+	bool removed;
+	bool suspended;
+	bool armed;
+	u8 mode;
+};
+
+static void apple_z2_firefly_free(struct kref *kref)
+{
+	struct apple_z2_firefly *ff =
+		container_of(kref, struct apple_z2_firefly, kref);
+
+	kfree(ff);
+}
+
+static bool apple_z2_firefly_mode_valid(u8 mode)
+{
+	return mode == APPLE_Z2_FIREFLY_MODE_OFF ||
+	       mode == APPLE_Z2_FIREFLY_MODE_ON ||
+	       mode == APPLE_Z2_FIREFLY_MODE_ON_V2 ||
+	       mode == APPLE_Z2_FIREFLY_MODE_RESEND;
+}
+
+static int apple_z2_firefly_check_ready_locked(struct apple_z2 *z2,
+					       struct apple_z2_firefly *ff)
+{
+	if (ff->removed || ff->suspended || z2->stopping ||
+	    !z2->booted || z2->protocol_state != APPLE_Z2_STATE_REPORTS_READY)
+		return -ENODEV;
+	return 0;
+}
+
+static int apple_z2_firefly_send_conn_locked(struct apple_z2 *z2,
+					     const u8 *payload,
+					     const char *tag)
+{
+	return apple_z2_write_report_long_locked(z2,
+						 APPLE_Z2_FIREFLY_REPORT_CONNECT,
+						 payload,
+						 APPLE_Z2_FIREFLY_CONN_REPORT_LEN,
+						 tag);
+}
+
+static void apple_z2_firefly_disarm_locked(struct apple_z2 *z2,
+					   struct apple_z2_firefly *ff)
+{
+	u8 *payload __free(kfree) = NULL;
+	u8 mode = APPLE_Z2_FIREFLY_MODE_OFF;
+	int error;
+
+	if (z2->booted && z2->protocol_state == APPLE_Z2_STATE_REPORTS_READY) {
+		if (ff->mode) {
+			error = apple_z2_write_report_locked(z2,
+							     APPLE_Z2_FIREFLY_REPORT_MODE,
+							     &mode,
+							     sizeof(mode),
+							     "firefly-off");
+			if (error) {
+				dev_err(&z2->spidev->dev,
+					"firefly disarm 0x60 mode=0x%02x failed: %d\n",
+					mode, error);
+				z2->runtime_resync = true;
+			}
+		}
+		if (ff->armed) {
+			payload = kzalloc(APPLE_Z2_FIREFLY_CONN_REPORT_LEN,
+					  GFP_KERNEL);
+			if (payload) {
+				payload[0] = APPLE_Z2_FIREFLY_HEADER_MAGIC0;
+				payload[1] = APPLE_Z2_FIREFLY_HEADER_MAGIC1;
+				put_unaligned_le16(0, payload + 2);
+				put_unaligned_le16(APPLE_Z2_FIREFLY_MSG_DISCONNECT,
+						   payload + 4);
+				error = apple_z2_firefly_send_conn_locked(z2,
+									  payload,
+									  "firefly-disconn");
+				if (error) {
+					dev_err(&z2->spidev->dev,
+						"firefly disarm 0x62 msg_type=0x%04x failed: %d\n",
+						APPLE_Z2_FIREFLY_MSG_DISCONNECT,
+						error);
+					z2->runtime_resync = true;
+				}
+			}
+		}
+	}
+
+	ff->armed = false;
+	ff->mode = APPLE_Z2_FIREFLY_MODE_OFF;
+}
+
+static int apple_z2_firefly_connect(struct apple_z2_firefly *ff,
+				    const u8 *descriptor)
+{
+	u8 *payload __free(kfree) = NULL;
+	struct apple_z2 *z2;
+	unsigned long flags;
+	int error;
+
+	payload = kzalloc(APPLE_Z2_FIREFLY_CONN_REPORT_LEN, GFP_KERNEL);
+	if (!payload)
+		return -ENOMEM;
+
+	payload[0] = APPLE_Z2_FIREFLY_HEADER_MAGIC0;
+	payload[1] = APPLE_Z2_FIREFLY_HEADER_MAGIC1;
+	put_unaligned_le16(APPLE_Z2_FIREFLY_DESCRIPTOR_LEN, payload + 2);
+	put_unaligned_le16(APPLE_Z2_FIREFLY_MSG_CONNECT, payload + 4);
+	memcpy(payload + 6, descriptor, APPLE_Z2_FIREFLY_DESCRIPTOR_LEN);
+
+	down_read(&ff->dev_sem);
+	z2 = ff->z2;
+	if (!z2) {
+		up_read(&ff->dev_sem);
+		return -ENODEV;
+	}
+
+	mutex_lock(&z2->io_lock);
+	error = apple_z2_firefly_check_ready_locked(z2, ff);
+	if (!error) {
+		error = apple_z2_firefly_send_conn_locked(z2, payload,
+							  "firefly-connect");
+		if (error) {
+			dev_err(&z2->spidev->dev,
+				"firefly 0x62 msg_type=0x%04x failed: %d\n",
+				APPLE_Z2_FIREFLY_MSG_CONNECT, error);
+			z2->runtime_resync = true;
+		} else {
+			ff->armed = true;
+			if (!ff->mode)
+				ff->mode = APPLE_Z2_FIREFLY_MODE_ON_V2;
+			spin_lock_irqsave(&ff->rx_lock, flags);
+			ff->session_seq = ff->stop_seq;
+			spin_unlock_irqrestore(&ff->rx_lock, flags);
+		}
+	}
+	mutex_unlock(&z2->io_lock);
+	up_read(&ff->dev_sem);
+
+	return error;
+}
+
+static int apple_z2_firefly_disconnect(struct apple_z2_firefly *ff)
+{
+	u8 *payload __free(kfree) = NULL;
+	struct apple_z2 *z2;
+	unsigned long flags;
+	int error;
+
+	payload = kzalloc(APPLE_Z2_FIREFLY_CONN_REPORT_LEN, GFP_KERNEL);
+	if (!payload)
+		return -ENOMEM;
+
+	payload[0] = APPLE_Z2_FIREFLY_HEADER_MAGIC0;
+	payload[1] = APPLE_Z2_FIREFLY_HEADER_MAGIC1;
+	put_unaligned_le16(0, payload + 2);
+	put_unaligned_le16(APPLE_Z2_FIREFLY_MSG_DISCONNECT, payload + 4);
+
+	down_read(&ff->dev_sem);
+	z2 = ff->z2;
+	if (!z2) {
+		up_read(&ff->dev_sem);
+		return -ENODEV;
+	}
+
+	mutex_lock(&z2->io_lock);
+	error = apple_z2_firefly_check_ready_locked(z2, ff);
+	if (!error && ff->mode == APPLE_Z2_FIREFLY_MODE_ON) {
+		u8 mode_off = APPLE_Z2_FIREFLY_MODE_OFF;
+
+		error = apple_z2_write_report_locked(z2,
+						     APPLE_Z2_FIREFLY_REPORT_MODE,
+						     &mode_off,
+						     sizeof(mode_off),
+						     "firefly-off");
+		if (error) {
+			dev_err(&z2->spidev->dev,
+				"firefly disconnect 0x60 mode=0x%02x failed: %d\n",
+				mode_off, error);
+			z2->runtime_resync = true;
+		}
+	}
+	if (!error) {
+		error = apple_z2_firefly_send_conn_locked(z2, payload,
+							  "firefly-disconn");
+		if (error) {
+			dev_err(&z2->spidev->dev,
+				"firefly 0x62 msg_type=0x%04x failed: %d\n",
+				APPLE_Z2_FIREFLY_MSG_DISCONNECT, error);
+			z2->runtime_resync = true;
+		} else {
+			ff->armed = false;
+			ff->mode = APPLE_Z2_FIREFLY_MODE_OFF;
+			spin_lock_irqsave(&ff->rx_lock, flags);
+			ff->session_seq = ff->stop_seq;
+			ff->rx_head = 0;
+			ff->rx_tail = 0;
+			ff->rx_count = 0;
+			spin_unlock_irqrestore(&ff->rx_lock, flags);
+		}
+	}
+	mutex_unlock(&z2->io_lock);
+	up_read(&ff->dev_sem);
+
+	return error;
+}
+
+static int apple_z2_firefly_set_mode(struct apple_z2_firefly *ff, u8 mode)
+{
+	struct apple_z2 *z2;
+	unsigned long flags;
+	int error;
+
+	if (!apple_z2_firefly_mode_valid(mode))
+		return -EINVAL;
+
+	down_read(&ff->dev_sem);
+	z2 = ff->z2;
+	if (!z2) {
+		up_read(&ff->dev_sem);
+		return -ENODEV;
+	}
+
+	mutex_lock(&z2->io_lock);
+	error = apple_z2_firefly_check_ready_locked(z2, ff);
+	if (!error) {
+		error = apple_z2_write_report_locked(z2,
+						     APPLE_Z2_FIREFLY_REPORT_MODE,
+						     &mode, sizeof(mode),
+						     "firefly-60");
+		if (error) {
+			dev_err(&z2->spidev->dev,
+				"firefly 0x60 mode=0x%02x failed: %d\n",
+				mode, error);
+			z2->runtime_resync = true;
+		} else {
+			if (mode != APPLE_Z2_FIREFLY_MODE_RESEND)
+				ff->mode = mode;
+			spin_lock_irqsave(&ff->rx_lock, flags);
+			ff->session_seq = ff->stop_seq;
+			spin_unlock_irqrestore(&ff->rx_lock, flags);
+		}
+	}
+	mutex_unlock(&z2->io_lock);
+	up_read(&ff->dev_sem);
+
+	return error;
+}
+
+static int apple_z2_firefly_get_status(struct apple_z2_firefly *ff,
+				       struct apple_z2_firefly_status *status)
+{
+	struct apple_z2 *z2;
+	unsigned long flags;
+	int error;
+
+	memset(status, 0, sizeof(*status));
+
+	down_read(&ff->dev_sem);
+	z2 = ff->z2;
+	if (!z2) {
+		up_read(&ff->dev_sem);
+		return -ENODEV;
+	}
+
+	mutex_lock(&z2->io_lock);
+	error = apple_z2_firefly_check_ready_locked(z2, ff);
+	if (!error) {
+		status->armed = ff->armed;
+		status->mode = ff->mode;
+		spin_lock_irqsave(&ff->rx_lock, flags);
+		status->queued = ff->rx_count;
+		status->dropped = ff->rx_dropped;
+		spin_unlock_irqrestore(&ff->rx_lock, flags);
+	}
+	mutex_unlock(&z2->io_lock);
+	up_read(&ff->dev_sem);
+
+	return error;
+}
+
+static bool apple_z2_report_firefly(struct apple_z2 *z2, u8 interface,
+				    const u8 *report, size_t report_len)
+{
+	struct apple_z2_firefly *ff = z2->firefly;
+	struct apple_z2_firefly_slot *slot;
+	unsigned long flags;
+	bool wake = false;
+	bool dropped = false;
+	u32 rx_dropped = 0;
+	u16 msg_type;
+
+	if (interface != APPLE_Z2_INTERFACE_FIREFLY)
+		return false;
+
+	if (!report_len || report[0] != APPLE_Z2_FIREFLY_REPORT_INPUT) {
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "firefly if=0x%02x non-0x53 header: len=%zu hdr=0x%02x\n",
+				     interface, report_len,
+				     report_len ? report[0] : 0);
+		return false;
+	}
+
+	if (report_len < APPLE_Z2_FIREFLY_MIN_REPORT_LEN ||
+	    report_len > APPLE_Z2_FIREFLY_MAX_REPORT_LEN) {
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "invalid firefly report len=%zu\n",
+				     report_len);
+		return true;
+	}
+
+	msg_type = get_unaligned_le16(report + 4);
+	dev_info_ratelimited(&z2->spidev->dev,
+			     "firefly if=0x%02x 0x53 msg_type=0x%04x len=%zu\n",
+			     interface, msg_type, report_len);
+
+	if (!ff)
+		return true;
+
+	spin_lock_irqsave(&ff->rx_lock, flags);
+	if (ff->opened && !ff->removed && !ff->suspended) {
+		if (ff->rx_count == APPLE_Z2_FIREFLY_RING_SLOTS) {
+			ff->rx_tail = (ff->rx_tail + 1) %
+				      APPLE_Z2_FIREFLY_RING_SLOTS;
+			ff->rx_count--;
+			ff->rx_dropped++;
+			dropped = true;
+			rx_dropped = ff->rx_dropped;
+		}
+		slot = &ff->rx_ring[ff->rx_head];
+		slot->len = report_len;
+		memcpy(slot->data, report, report_len);
+		ff->rx_head = (ff->rx_head + 1) % APPLE_Z2_FIREFLY_RING_SLOTS;
+		ff->rx_count++;
+		wake = true;
+	}
+	spin_unlock_irqrestore(&ff->rx_lock, flags);
+
+	if (dropped)
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "firefly rx ring drop (total=%u)\n",
+				     rx_dropped);
+
+	if (wake)
+		wake_up_interruptible(&ff->rx_wait);
+
+	return true;
+}
+
+static bool apple_z2_firefly_read_ready(struct apple_z2_firefly *ff)
+{
+	unsigned long flags;
+	bool ready;
+
+	spin_lock_irqsave(&ff->rx_lock, flags);
+	ready = ff->rx_count || ff->removed || ff->suspended ||
+		ff->stop_seq != ff->session_seq;
+	spin_unlock_irqrestore(&ff->rx_lock, flags);
+
+	return ready;
+}
+
+static int apple_z2_firefly_open(struct inode *inode, struct file *file)
+{
+	struct miscdevice *misc = file->private_data;
+	struct apple_z2_firefly *ff =
+		container_of(misc, struct apple_z2_firefly, miscdev);
+	unsigned long flags;
+	int error = 0;
+
+	spin_lock_irqsave(&ff->rx_lock, flags);
+	if (ff->removed) {
+		error = -ENODEV;
+	} else if (ff->opened) {
+		error = -EBUSY;
+	} else {
+		ff->opened = true;
+		ff->rx_head = 0;
+		ff->rx_tail = 0;
+		ff->rx_count = 0;
+		ff->session_seq = ff->stop_seq;
+		kref_get(&ff->kref);
+	}
+	spin_unlock_irqrestore(&ff->rx_lock, flags);
+	if (error)
+		return error;
+
+	file->private_data = ff;
+	return stream_open(inode, file);
+}
+
+static int apple_z2_firefly_release(struct inode *inode, struct file *file)
+{
+	struct apple_z2_firefly *ff = file->private_data;
+	struct apple_z2 *z2;
+	unsigned long flags;
+
+	down_read(&ff->dev_sem);
+	z2 = ff->z2;
+	if (z2) {
+		mutex_lock(&z2->io_lock);
+		apple_z2_firefly_disarm_locked(z2, ff);
+		mutex_unlock(&z2->io_lock);
+	}
+	up_read(&ff->dev_sem);
+
+	spin_lock_irqsave(&ff->rx_lock, flags);
+	ff->opened = false;
+	ff->rx_head = 0;
+	ff->rx_tail = 0;
+	ff->rx_count = 0;
+	spin_unlock_irqrestore(&ff->rx_lock, flags);
+
+	kref_put(&ff->kref, apple_z2_firefly_free);
+	return 0;
+}
+
+static ssize_t apple_z2_firefly_read(struct file *file, char __user *buf,
+				     size_t count, loff_t *ppos)
+{
+	u8 *frame __free(kfree) = NULL;
+	struct apple_z2_firefly *ff = file->private_data;
+	size_t frame_max = sizeof(struct apple_z2_firefly_frame_hdr) +
+			   APPLE_Z2_FIREFLY_MAX_REPORT_LEN;
+	unsigned long flags;
+	size_t total_len;
+	u16 payload_len;
+	int error;
+
+	if (count < sizeof(struct apple_z2_firefly_frame_hdr))
+		return -EINVAL;
+
+	frame = kmalloc(frame_max, GFP_KERNEL);
+	if (!frame)
+		return -ENOMEM;
+
+	for (;;) {
+		spin_lock_irqsave(&ff->rx_lock, flags);
+		if (ff->removed) {
+			spin_unlock_irqrestore(&ff->rx_lock, flags);
+			return 0;
+		}
+		if (ff->suspended) {
+			spin_unlock_irqrestore(&ff->rx_lock, flags);
+			return -ENODEV;
+		}
+		if (ff->stop_seq != ff->session_seq) {
+			ff->session_seq = ff->stop_seq;
+			spin_unlock_irqrestore(&ff->rx_lock, flags);
+			return -ENODEV;
+		}
+		if (ff->rx_count) {
+			struct apple_z2_firefly_slot *slot =
+				&ff->rx_ring[ff->rx_tail];
+
+			payload_len = slot->len;
+			total_len = sizeof(struct apple_z2_firefly_frame_hdr) +
+				    payload_len;
+			if (count < total_len) {
+				spin_unlock_irqrestore(&ff->rx_lock, flags);
+				return -EMSGSIZE;
+			}
+			put_unaligned_le16(payload_len, frame);
+			memcpy(frame + sizeof(struct apple_z2_firefly_frame_hdr),
+			       slot->data, payload_len);
+			ff->rx_tail = (ff->rx_tail + 1) %
+				      APPLE_Z2_FIREFLY_RING_SLOTS;
+			ff->rx_count--;
+			spin_unlock_irqrestore(&ff->rx_lock, flags);
+			break;
+		}
+		spin_unlock_irqrestore(&ff->rx_lock, flags);
+
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+
+		error = wait_event_interruptible(ff->rx_wait,
+						 apple_z2_firefly_read_ready(ff));
+		if (error)
+			return error;
+	}
+
+	if (copy_to_user(buf, frame, total_len))
+		return -EFAULT;
+
+	return total_len;
+}
+
+static ssize_t apple_z2_firefly_write(struct file *file,
+				      const char __user *buf,
+				      size_t count, loff_t *ppos)
+{
+	static const u8 connect_hdr[6] = {
+		APPLE_Z2_FIREFLY_HEADER_MAGIC0,
+		APPLE_Z2_FIREFLY_HEADER_MAGIC1,
+		APPLE_Z2_FIREFLY_DESCRIPTOR_LEN & 0xff,
+		(APPLE_Z2_FIREFLY_DESCRIPTOR_LEN >> 8) & 0xff,
+		APPLE_Z2_FIREFLY_MSG_CONNECT & 0xff,
+		(APPLE_Z2_FIREFLY_MSG_CONNECT >> 8) & 0xff,
+	};
+	static const u8 disconnect_hdr[6] = {
+		APPLE_Z2_FIREFLY_HEADER_MAGIC0,
+		APPLE_Z2_FIREFLY_HEADER_MAGIC1,
+		0x00, 0x00,
+		APPLE_Z2_FIREFLY_MSG_DISCONNECT & 0xff,
+		(APPLE_Z2_FIREFLY_MSG_DISCONNECT >> 8) & 0xff,
+	};
+	struct apple_z2_firefly *ff = file->private_data;
+	u8 kbuf[APPLE_Z2_FIREFLY_CONNECT_FRAME_LEN];
+	int error;
+
+	if (count != APPLE_Z2_FIREFLY_MODE_FRAME_LEN &&
+	    count != APPLE_Z2_FIREFLY_DISCONNECT_LEN &&
+	    count != APPLE_Z2_FIREFLY_DESCRIPTOR_LEN &&
+	    count != APPLE_Z2_FIREFLY_CONNECT_FRAME_LEN)
+		return -EINVAL;
+
+	if (copy_from_user(kbuf, buf, count))
+		return -EFAULT;
+
+	switch (count) {
+	case APPLE_Z2_FIREFLY_MODE_FRAME_LEN:
+		if (kbuf[0] != APPLE_Z2_FIREFLY_REPORT_MODE)
+			return -EINVAL;
+		error = apple_z2_firefly_set_mode(ff, kbuf[1]);
+		break;
+	case APPLE_Z2_FIREFLY_DISCONNECT_LEN:
+		if (memcmp(kbuf, disconnect_hdr, sizeof(disconnect_hdr)))
+			return -EINVAL;
+		error = apple_z2_firefly_disconnect(ff);
+		break;
+	case APPLE_Z2_FIREFLY_DESCRIPTOR_LEN:
+		error = apple_z2_firefly_connect(ff, kbuf);
+		break;
+	case APPLE_Z2_FIREFLY_CONNECT_FRAME_LEN:
+		if (memcmp(kbuf, connect_hdr, sizeof(connect_hdr)))
+			return -EINVAL;
+		error = apple_z2_firefly_connect(ff, kbuf + sizeof(connect_hdr));
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return error ? error : count;
+}
+
+static __poll_t apple_z2_firefly_poll(struct file *file, poll_table *wait)
+{
+	struct apple_z2_firefly *ff = file->private_data;
+	__poll_t mask = 0;
+	unsigned long flags;
+
+	poll_wait(file, &ff->rx_wait, wait);
+
+	spin_lock_irqsave(&ff->rx_lock, flags);
+	if (ff->removed || ff->suspended || ff->stop_seq != ff->session_seq) {
+		mask |= EPOLLHUP | EPOLLERR;
+	} else {
+		mask |= EPOLLOUT | EPOLLWRNORM;
+		if (ff->rx_count)
+			mask |= EPOLLIN | EPOLLRDNORM;
+	}
+	spin_unlock_irqrestore(&ff->rx_lock, flags);
+
+	return mask;
+}
+
+static long apple_z2_firefly_ioctl(struct file *file, unsigned int cmd,
+				   unsigned long arg)
+{
+	struct apple_z2_firefly *ff = file->private_data;
+	void __user *argp = (void __user *)arg;
+
+	switch (cmd) {
+	case APPLE_Z2_FIREFLY_IOC_CONNECT: {
+		struct apple_z2_firefly_connect req;
+
+		if (copy_from_user(&req, argp, sizeof(req)))
+			return -EFAULT;
+		return apple_z2_firefly_connect(ff, req.descriptor);
+	}
+	case APPLE_Z2_FIREFLY_IOC_DISCONNECT:
+		return apple_z2_firefly_disconnect(ff);
+	case APPLE_Z2_FIREFLY_IOC_SET_MODE: {
+		struct apple_z2_firefly_mode req;
+
+		if (copy_from_user(&req, argp, sizeof(req)))
+			return -EFAULT;
+		if (memchr_inv(req.reserved, 0, sizeof(req.reserved)))
+			return -EINVAL;
+		return apple_z2_firefly_set_mode(ff, req.mode);
+	}
+	case APPLE_Z2_FIREFLY_IOC_RESEND:
+		return apple_z2_firefly_set_mode(ff,
+						 APPLE_Z2_FIREFLY_MODE_RESEND);
+	case APPLE_Z2_FIREFLY_IOC_GET_STATUS: {
+		struct apple_z2_firefly_status status;
+		int error;
+
+		error = apple_z2_firefly_get_status(ff, &status);
+		if (error)
+			return error;
+		if (copy_to_user(argp, &status, sizeof(status)))
+			return -EFAULT;
+		return 0;
+	}
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations apple_z2_firefly_fops = {
+	.owner		= THIS_MODULE,
+	.open		= apple_z2_firefly_open,
+	.release	= apple_z2_firefly_release,
+	.read		= apple_z2_firefly_read,
+	.write		= apple_z2_firefly_write,
+	.poll		= apple_z2_firefly_poll,
+	.unlocked_ioctl	= apple_z2_firefly_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
+};
+
+static void apple_z2_firefly_unregister_action(void *data)
+{
+	apple_z2_firefly_unregister(data);
+}
+
+static int apple_z2_firefly_register(struct apple_z2 *z2)
+{
+	struct apple_z2_firefly *ff;
+	int error;
+
+	if (!apple_z2_is_j171a(z2))
+		return 0;
+
+	ff = kzalloc_obj(*ff);
+	if (!ff)
+		return -ENOMEM;
+
+	kref_init(&ff->kref);
+	init_rwsem(&ff->dev_sem);
+	spin_lock_init(&ff->rx_lock);
+	init_waitqueue_head(&ff->rx_wait);
+	ff->z2 = z2;
+	ff->miscdev.minor = MISC_DYNAMIC_MINOR;
+	ff->miscdev.name = "apple-z2-firefly";
+	ff->miscdev.fops = &apple_z2_firefly_fops;
+	ff->miscdev.parent = &z2->spidev->dev;
+	ff->miscdev.mode = 0600;
+
+	mutex_lock(&z2->io_lock);
+	z2->firefly = ff;
+	mutex_unlock(&z2->io_lock);
+
+	error = misc_register(&ff->miscdev);
+	if (error) {
+		mutex_lock(&z2->io_lock);
+		z2->firefly = NULL;
+		mutex_unlock(&z2->io_lock);
+		kref_put(&ff->kref, apple_z2_firefly_free);
+		return error;
+	}
+
+	return devm_add_action_or_reset(&z2->spidev->dev,
+					apple_z2_firefly_unregister_action, z2);
+}
+
+static void apple_z2_firefly_unregister(struct apple_z2 *z2)
+{
+	struct apple_z2_firefly *ff;
+	unsigned long flags;
+
+	mutex_lock(&z2->io_lock);
+	ff = z2->firefly;
+	if (!ff) {
+		mutex_unlock(&z2->io_lock);
+		return;
+	}
+	spin_lock_irqsave(&ff->rx_lock, flags);
+	ff->removed = true;
+	ff->rx_head = 0;
+	ff->rx_tail = 0;
+	ff->rx_count = 0;
+	spin_unlock_irqrestore(&ff->rx_lock, flags);
+	wake_up_interruptible_all(&ff->rx_wait);
+	mutex_unlock(&z2->io_lock);
+
+	misc_deregister(&ff->miscdev);
+
+	down_write(&ff->dev_sem);
+	mutex_lock(&z2->io_lock);
+	apple_z2_firefly_disarm_locked(z2, ff);
+	z2->firefly = NULL;
+	ff->z2 = NULL;
+	spin_lock_irqsave(&ff->rx_lock, flags);
+	ff->removed = true;
+	ff->rx_head = 0;
+	ff->rx_tail = 0;
+	ff->rx_count = 0;
+	spin_unlock_irqrestore(&ff->rx_lock, flags);
+	wake_up_interruptible_all(&ff->rx_wait);
+	mutex_unlock(&z2->io_lock);
+	up_write(&ff->dev_sem);
+
+	kref_put(&ff->kref, apple_z2_firefly_free);
+}
+
+static void apple_z2_firefly_suspend(struct apple_z2 *z2)
+{
+	struct apple_z2_firefly *ff;
+	unsigned long flags;
+
+	mutex_lock(&z2->io_lock);
+	ff = z2->firefly;
+	if (ff) {
+		apple_z2_firefly_disarm_locked(z2, ff);
+		spin_lock_irqsave(&ff->rx_lock, flags);
+		ff->suspended = true;
+		ff->stop_seq++;
+		ff->rx_head = 0;
+		ff->rx_tail = 0;
+		ff->rx_count = 0;
+		spin_unlock_irqrestore(&ff->rx_lock, flags);
+		wake_up_interruptible_all(&ff->rx_wait);
+	}
+	z2->booted = false;
+	mutex_unlock(&z2->io_lock);
+}
+
+static void apple_z2_firefly_resume_locked(struct apple_z2 *z2)
+{
+	struct apple_z2_firefly *ff = z2->firefly;
+	unsigned long flags;
+	bool was_active;
+
+	if (!ff)
+		return;
+
+	was_active = ff->armed || ff->mode != APPLE_Z2_FIREFLY_MODE_OFF;
+	ff->armed = false;
+	ff->mode = APPLE_Z2_FIREFLY_MODE_OFF;
+	spin_lock_irqsave(&ff->rx_lock, flags);
+	ff->suspended = false;
+	if (was_active) {
+		ff->stop_seq++;
+		ff->rx_head = 0;
+		ff->rx_tail = 0;
+		ff->rx_count = 0;
+	}
+	spin_unlock_irqrestore(&ff->rx_lock, flags);
+	wake_up_interruptible_all(&ff->rx_wait);
 }
 
 static int apple_z2_enable_d11_reports_locked(struct apple_z2 *z2)
@@ -3276,8 +4329,9 @@ static irqreturn_t apple_z2_irq(int irq, void *data)
 		mutex_unlock(&z2->io_lock);
 	} else {
 		mutex_lock(&z2->io_lock);
-		if (z2->info->recover_control_stall &&
-		    (z2->stopping || !z2->irq_on)) {
+		if ((z2->info->recover_control_stall &&
+		     (z2->stopping || !z2->irq_on)) ||
+		    (apple_z2_is_j171a(z2) && !z2->booted)) {
 			mutex_unlock(&z2->io_lock);
 			return IRQ_HANDLED;
 		}
@@ -5229,10 +6283,9 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 			z2->k1_input_registered = true;
 		}
 		if (!z2->pen_registered) {
-			error = input_register_device(z2->pen_dev);
+			error = apple_z2_register_pen(z2);
 			if (error)
 				return error;
-			z2->pen_registered = true;
 		}
 		mutex_lock(&z2->io_lock);
 		/* Stopped while this boot ran (suspend, unbind): stay off. */
@@ -5368,6 +6421,8 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		z2->upload_irq_masked = false;
 		apple_z2_irq_on(z2);
 	}
+	if (!error && apple_z2_is_j171a(z2))
+		apple_z2_firefly_resume_locked(z2);
 	mutex_unlock(&z2->io_lock);
 	return error;
 }
@@ -6747,6 +7802,7 @@ static int apple_z2_probe(struct spi_device *spi)
 						    "apple,z2-no-init-ack");
 	init_completion(&z2->boot_irq);
 	mutex_init(&z2->io_lock);
+	spin_lock_init(&z2->pen_lock);
 	INIT_DELAYED_WORK(&z2->rearm_work, info->recover_control_stall ?
 			  apple_z2_control_rearm_work : apple_z2_n1_rearm_work);
 	INIT_DELAYED_WORK(&z2->j72_work, apple_z2_j72_work);
@@ -7072,12 +8128,16 @@ static int apple_z2_probe(struct spi_device *spi)
 	 * now, as the K1 boot does.
 	 */
 	if (z2->pen_dev) {
-		error = input_register_device(z2->pen_dev);
+		error = apple_z2_register_pen(z2);
 		if (error)
 			dev_warn(dev, "unable to register pen device: %d\n",
 				 error);
-		else
-			z2->pen_registered = true;
+	}
+	if (apple_z2_is_j171a(z2)) {
+		error = apple_z2_firefly_register(z2);
+		if (error)
+			dev_warn(dev, "unable to register firefly device: %d\n",
+				 error);
 	}
 	return 0;
 }
@@ -7106,8 +8166,11 @@ static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev)
 	__set_bit(INPUT_PROP_DIRECT, pen->propbit);
 	input_set_capability(pen, EV_KEY, BTN_TOOL_PEN);
 	input_set_capability(pen, EV_KEY, BTN_TOUCH);
+	input_set_capability(pen, EV_KEY, BTN_STYLUS);
 	input_set_abs_params(pen, ABS_X, 0, 0, 0, 0);
 	input_set_abs_params(pen, ABS_Y, 0, 0, 0, 0);
+	input_set_abs_params(pen, ABS_PRESSURE, 0, APPLE_Z2_PEN_MAX_PRESSURE,
+			     0, 0);
 	/* in degrees: 57 per radian, as Wacom pens report it */
 	input_set_abs_params(pen, ABS_TILT_X, -90, 90, 0, 0);
 	input_set_abs_params(pen, ABS_TILT_Y, -90, 90, 0, 0);
@@ -7116,6 +8179,24 @@ static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev)
 	touchscreen_parse_properties(pen, false, &z2->pen_props);
 	z2->pen_dev = pen;
 	return 0;
+}
+
+static int apple_z2_register_pen(struct apple_z2 *z2)
+{
+	unsigned long flags;
+	int error;
+
+	error = input_register_device(z2->pen_dev);
+	if (error)
+		return error;
+
+	spin_lock_irqsave(&z2->pen_lock, flags);
+	z2->pen_registered = true;
+	spin_unlock_irqrestore(&z2->pen_lock, flags);
+
+	apple_z2_pen_sink_register(z2);
+	return devm_add_action_or_reset(&z2->spidev->dev,
+					apple_z2_pen_sink_unregister_action, z2);
 }
 
 static void apple_z2_stop(struct apple_z2 *z2)
@@ -7134,6 +8215,9 @@ static void apple_z2_stop(struct apple_z2 *z2)
 			cancel_delayed_work_sync(&z2->j72_work);
 		}
 	}
+
+	if (apple_z2_is_j171a(z2))
+		apple_z2_firefly_suspend(z2);
 
 	if (apple_z2_is_k1(z2)) {
 		apple_z2_k1_quiesce_irq(z2);
@@ -7159,6 +8243,7 @@ static void apple_z2_stop(struct apple_z2 *z2)
 		apple_z2_reset_protocol(z2);
 		return;
 	}
+	apple_z2_pen_out_of_range(z2);
 	gpiod_direction_output(z2->reset_gpio, 1);
 	z2->booted = false;
 	apple_z2_platform_power_off(z2);
@@ -7173,8 +8258,10 @@ static void apple_z2_remove(struct spi_device *spi)
 		apple_z2_d21_remove(spi);
 		return;
 	}
+	apple_z2_pen_sink_unregister(z2);
 	cancel_work_sync(&z2->resume_work);
 	apple_z2_cancel_runtime_stop(z2);
+	apple_z2_firefly_unregister(z2);
 	apple_z2_stop(z2);
 	apple_z2_j171a_disable_supplies(z2);
 }
