@@ -92,3 +92,4 @@ obj-$(CONFIG_USB_XEN_HCD)	+= xen-hcd.o
 
 obj-$(CONFIG_APPLE_A7_WLAN) += apple-a7-wlan.o
 obj-$(CONFIG_USB_APPLE_HSIC_BASEBAND) += apple-hsic-baseband.o
+obj-$(CONFIG_USB_APPLE_S5L_BASEBAND) += apple-s5l-baseband.o

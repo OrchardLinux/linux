@@ -1,0 +1,20 @@
+What:		/sys/bus/platform/drivers/apple-s5l-baseband/.../modem_power
+Date:		December 2026
+KernelVersion:	7.4
+Contact:	vgs499p <342574562+vgs499p@users.noreply.github.com>
+Description:
+		(RW) Power of the iPhone 5's modem. Writing 1 takes it through
+		its power-up sequence, off first if it was on, and returns once
+		it is on USB in its boot ROM's download mode (05c6:9008), ready
+		for its firmware. Writing 0 switches it off. Reading tells which
+		was done last. Off until written.
+
+What:		/sys/bus/platform/drivers/apple-s5l-baseband/.../reenumerate
+Date:		December 2026
+KernelVersion:	7.4
+Contact:	vgs499p <342574562+vgs499p@users.noreply.github.com>
+Description:
+		(WO) Writing 1 has the modem's USB port looked at again, and
+		returns once a device is there. Nothing on an HSIC link shows
+		that the device changed, which it does each time the modem
+		starts its next program. -ENODEV while the modem is off.

@@ -768,3 +768,14 @@ config USB_APPLE_HSIC_BASEBAND
 	  Owns the S8000/S8003 EHCI1 controller, its USB_CTL block, the
 	  HSIC0 PHY, and the baseband power, reset, 1.2V HSIC LDO, and
 	  HOST_READY/DEVICE_READY handshake lines.
+
+config USB_APPLE_S5L_BASEBAND
+	tristate "Apple iPhone 5 internal modem (HSIC)"
+	depends on ARCH_APPLE_S5L && USB_EHCI_HCD_PLATFORM && GPIOLIB && REGULATOR
+	help
+	  Power, reset and handshake lines of the iPhone 5's Qualcomm modem,
+	  a USB device on the port next to the Wi-Fi chip's. The modem stays
+	  off until userspace writes 1 to the device's modem_power attribute.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called apple-s5l-baseband.
