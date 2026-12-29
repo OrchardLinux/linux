@@ -3949,9 +3949,23 @@ static void s8003_jobs_reset(struct pvr_apple_s8003 *s)
 	bitmap_zero(s->parked, S8003_SLOTS);
 	if (!++s->gen)
 		s->gen = 1;
-	xa_for_each(&s->vms, index, vm)
-		for (i = 0; i < ARRAY_SIZE(vm->pm); i++)
+	/* The new start knows no scene: the last scene pointers and the VM
+	 * state a scene left behind must not be read by the first jobs. */
+	s->t7000_geom_vm = NULL;
+	s->t7000_frag_vm = NULL;
+	s->pm_last = NULL;
+	s->pm_prev = NULL;
+	WRITE_ONCE(s->wb_sets, 0);
+	xa_for_each(&s->vms, index, vm) {
+		for (i = 0; i < ARRAY_SIZE(vm->pm); i++) {
 			vm->pm[i].rec_seq = 0;
+			vm->pm[i].built = 0;
+		}
+		vm->t7000.open = false;
+		vm->t7000.ta_seq = 0;
+		vm->t7000.hwrt = NULL;
+		vm->t7000.built = 0;
+	}
 	WRITE_ONCE(s->failed, false);
 	WRITE_ONCE(s->apple->fault, false);
 	memset(s->set_geom, 0, sizeof(s->set_geom));
