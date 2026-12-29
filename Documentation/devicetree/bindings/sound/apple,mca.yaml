@@ -23,8 +23,9 @@ allOf:
             enum:
               - apple,t8015-mca
               - apple,t8020-mca
+              - apple,t8030-mca
     then:
-      # The A12's clusters are 0x800 apart, the A11's 0x4000. Their samples
+      # The A12's clusters are 0x800 apart, the A11's and A13's 0x4000. Their samples
       # move through SmartIO DMA, which has endpoints only for the SERDES units the device uses,
       # so only those are listed.
       properties:
@@ -78,6 +79,7 @@ properties:
       - enum:
           - apple,t8015-mca
           - apple,t8020-mca
+          - apple,t8030-mca
       - items:
           - const: apple,t8027-mca
           - const: apple,t8020-mca
@@ -98,19 +100,19 @@ properties:
       - description: Register region of the MCA clusters proper
       - description: Register region of the DMA glue and its FIFOs
       - description:
-          A11 and A12 only, the MCLK generators' control words in the power
+          A11 to A13 only, the MCLK generators' control words in the power
           manager (ADT mca-switch reg[2]), one per generator.
 
   '#clock-cells':
     const: 1
     description:
-      A11 and A12 only. The MCLK a switch port's MCLK pin puts out, by port number,
+      A11 to A13 only. The MCLK a switch port's MCLK pin puts out, by port number,
       for a codec or amplifier that needs it whether a stream runs or not.
 
   apple,mclk-outputs:
     $ref: /schemas/types.yaml#/definitions/uint32-matrix
     description:
-      A11 and A12 only. The board's MCLK pins, as pairs of switch port and the MCLK
+      A11 to A13 only. The board's MCLK pins, as pairs of switch port and the MCLK
       generator that drives it (the ADT's mclk-config).
     items:
       items:
