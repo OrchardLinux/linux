@@ -124,6 +124,15 @@ static const struct macsmc_rail macsmc_t8027_rails[] = {
 	  .on = 0x00000001, .off = 0x00000000 },
 	{ .name = "touch-ana", .key = SMC_KEY(rLDi), .on = 1 },
 	{ .name = "touch-ldo", .key = SMC_KEY(rLDd), .on = 1 },
+	/* the 2018 boards' camera supplies and rear camera enable (ADT isp) */
+	{ .name = "cam-avdd", .key = SMC_KEY(rldh), .on = 1, .described = true },
+	{ .name = "cam-avdd2", .key = SMC_KEY(rldl), .on = 1, .described = true },
+	{ .name = "cam-avdd3", .key = SMC_KEY(rldn), .on = 1, .described = true },
+	{ .name = "cam-avdd4", .key = SMC_KEY(rldo), .on = 1, .described = true },
+	{ .name = "cam0", .key = SMC_KEY(rldi), .on = 1, .described = true },
+	{ .name = "cam1", .key = SMC_KEY(rld9), .on = 1, .described = true },
+	{ .name = "cam2", .key = SMC_KEY(rldm), .on = 1, .described = true },
+	{ .name = "rcam-enable", .key = SMC_KEY(gp0b), .on = 1, .described = true },
 	{ }
 };
 
