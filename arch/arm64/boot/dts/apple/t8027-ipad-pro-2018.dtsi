@@ -420,3 +420,24 @@
 &usb_drd0 {
 	status = "okay";
 };
+
+&i2c0 {
+	status = "okay";
+
+	hpm0: usb-pd@38 {
+		compatible = "apple,cd321x";
+		reg = <0x38>;
+		interrupt-parent = <&pinctrl_ap>;
+		interrupts = <211 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "irq";
+		apple,keep-s0;
+
+		typec0: connector {
+			compatible = "usb-c-connector";
+			label = "USB-C";
+			power-role = "dual";
+			data-role = "dual";
+			usb-role-switch = <&usb2phy0>;
+		};
+	};
+};
