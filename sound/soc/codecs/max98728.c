@@ -9,6 +9,8 @@
  * speaker-config) and "apple,bde-config" (one record of its bde-config).
  *
  * Several amplifiers share the bus, the reset line and the fault interrupt.
+ * An amplifier without a stream sits in reset: the line goes low once none of
+ * them asks for it, and each sets itself up again when it comes back.
  *
  * No volume control: on a J317 no register write was heard to change the
  * level (0x003a, which iOS's driver sets, among them).
@@ -23,7 +25,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/pm.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <sound/pcm.h>
@@ -31,6 +33,7 @@
 #include <sound/soc-dapm.h>
 
 #define MAX98728_IRQ_STORM_LIMIT	32
+#define MAX98728_AUTOSUSPEND_MS		2000
 
 #define MAX98728_REG_IRQ_STATUS0	0x0007
 #define MAX98728_REG_IRQ_CLEAR0		0x000d
@@ -98,6 +101,7 @@ struct max98728 {
 	u8 bde[MAX98728_BDE_LEN];
 	int irq;
 	bool irq_off;
+	bool asleep;
 	unsigned int irq_count;
 	unsigned long irq_window;
 };
@@ -216,6 +220,28 @@ static int max98728_off(struct max98728 *amp)
 	return ret ?: err;
 }
 
+static void max98728_power_off(struct max98728 *amp)
+{
+	max98728_off(amp);
+	amp->asleep = true;
+	gpiod_set_value_cansleep(amp->reset, 1);
+}
+
+static int max98728_power_on(struct max98728 *amp)
+{
+	int ret;
+
+	gpiod_set_value_cansleep(amp->reset, 0);
+	usleep_range(5000, 6000);
+	ret = max98728_setup(amp);
+	if (ret) {
+		gpiod_set_value_cansleep(amp->reset, 1);
+		return ret;
+	}
+	amp->asleep = false;
+	return 0;
+}
+
 static int max98728_mute(struct snd_soc_dai *dai, int mute, int direction)
 {
 	struct max98728 *amp = snd_soc_component_get_drvdata(dai->component);
@@ -288,7 +314,7 @@ static irqreturn_t max98728_irq(int irq, void *data)
 	unsigned int st[3] = { };
 
 	guard(mutex)(&amp->lock);
-	if (max98728_clear_irqs(amp, st) || !(st[0] | st[1] | st[2]))
+	if (amp->asleep || max98728_clear_irqs(amp, st) || !(st[0] | st[1] | st[2]))
 		return IRQ_NONE;
 
 	dev_warn_ratelimited(amp->dev, "fault status %02x %02x %02x\n",
@@ -344,16 +370,15 @@ static int max98728_i2c_probe(struct i2c_client *client)
 		return PTR_ERR(amp->regmap);
 
 	/*
-	 * One reset line for all the amplifiers on the board: taken out of
-	 * reset by whichever probes first and left there.
+	 * One reset line for all the amplifiers on the board. In reset is
+	 * its resting state, so that it is left only while one of them asks.
 	 */
-	amp->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW |
+	amp->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH |
 					     GPIOD_FLAGS_BIT_NONEXCLUSIVE);
 	if (IS_ERR(amp->reset))
 		return dev_err_probe(dev, PTR_ERR(amp->reset), "reset GPIO\n");
-	usleep_range(5000, 6000);
 
-	ret = max98728_setup(amp);
+	ret = max98728_power_on(amp);
 	if (ret)
 		return dev_err_probe(dev, ret, "no answer\n");
 
@@ -366,6 +391,15 @@ static int max98728_i2c_probe(struct i2c_client *client)
 			return dev_err_probe(dev, ret, "fault interrupt\n");
 	}
 
+	pm_runtime_set_autosuspend_delay(dev, MAX98728_AUTOSUSPEND_MS);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_set_active(dev);
+	ret = devm_pm_runtime_enable(dev);
+	if (ret) {
+		max98728_power_off(amp);
+		return ret;
+	}
+
 	return devm_snd_soc_register_component(dev, &max98728_component,
 					       &max98728_dai, 1);
 }
@@ -375,27 +409,29 @@ static void max98728_i2c_shutdown(struct i2c_client *client)
 	struct max98728 *amp = i2c_get_clientdata(client);
 
 	guard(mutex)(&amp->lock);
-	max98728_off(amp);
+	if (!amp->asleep)
+		max98728_power_off(amp);
 }
 
-static int max98728_suspend(struct device *dev)
+static int max98728_runtime_suspend(struct device *dev)
 {
 	struct max98728 *amp = dev_get_drvdata(dev);
 
 	guard(mutex)(&amp->lock);
-	return max98728_off(amp);
+	max98728_power_off(amp);
+	return 0;
 }
 
-/* Whatever the sleep did to the amplifier, it starts from its setup again */
-static int max98728_resume(struct device *dev)
+static int max98728_runtime_resume(struct device *dev)
 {
 	struct max98728 *amp = dev_get_drvdata(dev);
 
 	guard(mutex)(&amp->lock);
-	return max98728_setup(amp);
+	return max98728_power_on(amp);
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(max98728_pm_ops, max98728_suspend, max98728_resume);
+static DEFINE_RUNTIME_DEV_PM_OPS(max98728_pm_ops, max98728_runtime_suspend,
+				 max98728_runtime_resume, NULL);
 
 static const struct of_device_id max98728_of_match[] = {
 	{ .compatible = "maxim,max98728" },
@@ -413,7 +449,7 @@ static struct i2c_driver max98728_i2c_driver = {
 	.driver = {
 		.name = "max98728",
 		.of_match_table = max98728_of_match,
-		.pm = pm_sleep_ptr(&max98728_pm_ops),
+		.pm = pm_ptr(&max98728_pm_ops),
 	},
 	.probe = max98728_i2c_probe,
 	.shutdown = max98728_i2c_shutdown,
