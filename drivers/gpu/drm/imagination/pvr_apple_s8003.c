@@ -782,6 +782,8 @@ struct pvr_apple_s8003 {
 	atomic_t vms_live, pm_objs_live;
 	atomic64_t doorbells, doorbell_wakes, doorbell_pll_unlocked, doorbell_refused;
 	atomic64_t refused[S8003_REFUSALS];	/* jobs refused, by reason */
+	atomic64_t vm_slot_parks;	/* live VMs whose slot was parked for another */
+	atomic64_t vm_slot_yields;	/* submits that had to wait for a slot (or one to park) */
 	bool bif_read;			/* t7000_report_fault() read the fault registers */
 };
 
@@ -1703,6 +1705,7 @@ static bool s8003_core_ready(struct pvr_apple *apple)
 #define S8003_DC_SLOT			3	/* (re)load a slot's page-table root */
 
 #define S8003_JOB_TIMEOUT_US		5000000
+#define S8003_SLOT_WAIT_TRIES		250	/* submit retries while every slot is in use */
 #define S8003_RING_TIMEOUT_US		1000000
 
 static u32 get32(const u8 *p)
@@ -2051,6 +2054,99 @@ static int s8003_slots_load(struct pvr_apple *apple, const u32 *slot, u64 root, 
 	return err;
 }
 
+static bool s8003_pm_idle(struct pvr_apple *apple, const struct s8003_pm *pm);
+
+/*
+ * Park a live VM's slot on the park VM's tables and give its slot number
+ * back, as pvr_apple_s8003_vm_fini() does for a VM that goes.  The VM stays
+ * (its PM sets and state); attached = 0 makes its next submit reattach it.
+ * submit_lock held.
+ */
+static int s8003_vm_park_slot(struct pvr_apple *apple, struct s8003_vm *vm)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	const struct s8003_variant *v = s->v;
+	unsigned int e;
+	int err;
+
+	lockdep_assert_held(&apple->submit_lock);
+	if (!apple->booted || vm->attached != s->gen || !s->park_vm ||
+	    vm->vm_ctx == s->park_vm || !vm->slot[0])
+		return -EINVAL;
+
+	err = pvr_apple_wait_idle(apple, S8003_JOB_TIMEOUT_US);
+	if (err)
+		return err;
+
+	err = s8003_slots_load(apple, vm->slot,
+			       pvr_vm_get_page_table_root_addr(s->park_vm),
+			       S8003_TAG_PARK);
+	if (err)
+		return err;
+
+	for (e = 0; e < v->vm_slots; e++)
+		__set_bit(vm->slot[e], s->parked);
+	if (s->pm_last == vm)
+		s->pm_last = NULL;
+	if (s->pm_prev == vm)
+		s->pm_prev = NULL;
+	if (s->t7000_geom_vm == vm)
+		s->t7000_geom_vm = NULL;
+	if (s->t7000_frag_vm == vm)
+		s->t7000_frag_vm = NULL;
+	s8003_wb_sets_update(s);
+	for (e = 0; e < v->vm_slots; e++) {
+		__clear_bit(vm->slot[e], s->slots);
+		vm->slot[e] = 0;	/* reattach allocates: the number is somebody's now */
+	}
+	vm->attached = 0;
+	vm->t7000.built = 0;	/* its PM set was built at the old slot's address */
+	atomic64_inc(&s->vm_slot_parks);
+	return 0;
+}
+
+/*
+ * A VM whose slot may be parked for another: it has a slot in this firmware
+ * start, holds no open scene, and no pending scene or job reads it.
+ * submit_lock held.
+ */
+static struct s8003_vm *s8003_vm_park_candidate(struct pvr_apple *apple,
+						struct s8003_vm *cur,
+						unsigned long *pos)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	struct s8003_vm *vm;
+	unsigned long index;
+	unsigned int i;
+
+	lockdep_assert_held(&apple->submit_lock);
+	/* @pos walks the xarray across calls: a candidate whose park failed is
+	 * not looked at again, the next one is tried. */
+	index = *pos;
+	xa_for_each(&s->vms, index, vm) {
+		if (vm == cur || vm->vm_ctx == s->park_vm)
+			continue;
+		if (vm->attached != s->gen || !vm->slot[0])
+			continue;
+		if (vm == s->pm_last || vm == s->pm_prev ||
+		    vm == s->t7000_geom_vm || vm == s->t7000_frag_vm)
+			continue;
+		if (vm->t7000.open)
+			continue;
+		for (i = 0; i < s->v->vm_slots; i++)
+			if (test_bit(vm->slot[i], s->loading))
+				goto skip;
+		for (i = 0; i < ARRAY_SIZE(vm->pm); i++)
+			if (vm->pm[i].set >= 0 && !s8003_pm_idle(apple, &vm->pm[i]))
+				goto skip;
+		*pos = index + 1;
+		return vm;
+skip:
+		;
+	}
+	return NULL;
+}
+
 /*
  * The slots of a VM for this start of the firmware. Slots are handed out
  * in turn, so that one a VM gave back is used again as late as possible; if
@@ -2064,6 +2160,7 @@ static int s8003_vm_attach(struct pvr_apple *apple, struct s8003_vm *vm)
 	bool parked = false;
 	unsigned int e;
 	int err = 0;
+	bool parked_one = false;
 
 	lockdep_assert_held(&apple->submit_lock);
 	if (vm->attached == s->gen)
@@ -2073,11 +2170,29 @@ static int s8003_vm_attach(struct pvr_apple *apple, struct s8003_vm *vm)
 
 		if (slot >= v->slots)
 			slot = find_next_zero_bit(s->slots, v->slots, v->slot_first);
+		if (slot >= v->slots && !parked_one) {
+			struct s8003_vm *cand;
+			unsigned long pos = 0;
+
+			parked_one = true;
+			while ((cand = s8003_vm_park_candidate(apple, vm, &pos))) {
+				if (s8003_vm_park_slot(apple, cand))
+					continue;	/* try the next candidate */
+				slot = find_next_zero_bit(s->slots, v->slots,
+							  s->next_slot);
+				if (slot >= v->slots)
+					slot = find_next_zero_bit(s->slots, v->slots,
+								  v->slot_first);
+				break;
+			}
+		}
 		if (slot >= v->slots) {
 			if (vm->slot[1])
 				__clear_bit(vm->slot[1], s->slots);
 			vm->slot[1] = 0;
-			return -EBUSY;
+			/* Every VM that holds a slot is in use (or being parked):
+			 * the caller lets them finish and comes back. */
+			return -EAGAIN;
 		}
 		__set_bit(slot, s->slots);
 		s->next_slot = slot + 1 < v->slots ? slot + 1 : v->slot_first;
@@ -3826,6 +3941,7 @@ static int pvr_apple_s8003_submit(struct pvr_apple *apple, struct pvr_job *job)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	struct s8003_vm *vm;
+	unsigned int slot_tries = 0;
 	int err;
 
 	for (;;) {
@@ -3860,6 +3976,18 @@ static int pvr_apple_s8003_submit(struct pvr_apple *apple, struct pvr_job *job)
 			memset(&s->fw_deps, 0, sizeof(s->fw_deps));
 		}
 		err = s8003_vm_attach(apple, vm);
+		if (err == -EAGAIN) {
+			/* Every slot is held by a VM that cannot be parked yet:
+			 * other jobs (or its own fragment) have to run first, so
+			 * let the lock go, give them a moment and try again. */
+			if (slot_tries++ < S8003_SLOT_WAIT_TRIES) {
+				atomic64_inc(&s->vm_slot_yields);
+				mutex_unlock(&apple->submit_lock);
+				usleep_range(200, 400);
+				continue;
+			}
+			err = -EBUSY;
+		}
 		if (err) {
 err_attach:
 			/* the chip's own refusals say why below; these said nothing */
@@ -8270,6 +8398,10 @@ static void t7000_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 	/* the park VM is a VM context with a VM state of its own: the idle baseline */
 	seq_printf(m, "a8 live vm_states %d pm_objs %d (park VM %d)\n", atomic_read(&s->vms_live),
 		   atomic_read(&s->pm_objs_live), s->park_vm ? 1 : 0);
+	seq_printf(m, "a8 slots=%*pb parked=%*pb parks=%llu yields=%llu\n", (int)s->v->slots, s->slots,
+		   (int)s->v->slots, s->parked,
+		   (long long)atomic64_read(&s->vm_slot_parks),
+		   (long long)atomic64_read(&s->vm_slot_yields));
 	seq_printf(m, "a8 pm_blocks new VMs %u (a8_pm_blocks %u, SoC start %u, stall floor %u, max %u)\n",
 		   t7000_new_pool_blocks(s), READ_ONCE(a8_pm_blocks),
 		   s->v->soc ? s->v->soc->pm_blocks : 0, READ_ONCE(s->t7000_pm_floor),
