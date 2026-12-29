@@ -614,6 +614,82 @@
 			status = "disabled";
 		};
 
+		/*
+		 * The camera ISP's three DARTs (ADT dart-isp LLT, BLK and RT at
+		 * 0x22bac8000, 0x22bad0000 and 0x22bad8000; the SMMUs between
+		 * them are left alone), behind ISP_SYS as on the A12. The block
+		 * below them, at 0x22bac0000, is not a DART: it is the ISP's
+		 * own, with the register that turns its clocks on. Disabled
+		 * until a board enables its ISP.
+		 */
+		dart_isp0: iommu@22bac8000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2bac8000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 178 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		dart_isp1: iommu@22bad0000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2bad0000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 178 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		dart_isp2: iommu@22bad8000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2bad8000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 178 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		/*
+		 * The camera ISP (ADT isp, isp,t8030; ISP version 10): its
+		 * registers split around the DARTs as on the A12, and the
+		 * PMGR's ISP_REF0..2_CLK_CFG. The ISP hangs off the last of
+		 * its own power states and shares ISP_SYS with the DARTs. The
+		 * board gives its camera platform (ADT isp sensor-type), the
+		 * camera PMU's reset line, the reference clock pads and its
+		 * firmware (iOS's adc-zelus-<board>), and enables it. The
+		 * firmware drives the camera PMUs over the SoC's SPMI (ADT isp
+		 * reg 2 and 3, dart-isp pio-range: control at 0x23c260000,
+		 * buses at +0x20000, +0x30000, +0x40000), which no driver of
+		 * Linux uses; SOC_SPMI0..2 are the PMGR's states at 0x80118.
+		 * The firmware also switches its own sub-blocks through the
+		 * PMGR's ISP power states (ISP_C0..C11 at 0x84000; ADT
+		 * dart-isp pio-range), mapped for it the same way.
+		 */
+		isp: isp@22a000000 {
+			compatible = "apple,t8030-isp";
+			reg = <0x2 0x2a000000 0x0 0x1ac8000>,
+			      <0x2 0x2badc000 0x0 0x42d000>,
+			      <0x2 0x3b040210 0x0 0xc>,
+			      <0x2 0x3c260000 0x0 0x44000>,
+			      <0x2 0x3b080118 0x0 0x18>,
+			      <0x2 0x3b084000 0x0 0x4000>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk", "soc-spmi",
+				    "pmgr-spmi", "pmgr-isp";
+			interrupts = <AIC_IRQ 173 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp_c11>, <&ps_ispsens0>, <&ps_ispsens1>,
+					<&ps_ispsens2>, <&ps_ispsens3>, <&ps_isp_sys>;
+			power-domain-names = "sys", "sens0", "sens1", "sens2",
+					     "sens3", "bus";
+			iommus = <&dart_isp0 0>, <&dart_isp1 0>, <&dart_isp2 0>;
+			status = "disabled";
+		};
+
 		jpeg0: jpeg@265000000 {
 			compatible = "apple,t8030-jpeg", "apple,t8010-jpeg";
 			reg = <0x2 0x65000000 0x0 0x4000>;
