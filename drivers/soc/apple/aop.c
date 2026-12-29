@@ -323,8 +323,10 @@ struct apple_aop_hw {
 	bool chip_bootargs;
 	/* v8Fq: the timebase frequency, which the firmware's timer needs */
 	bool timebase_bootarg;
-	/* alig, bbOn, pARC: from the AOP nub, as iBoot passes them */
+	/* alig and bbOn: from the AOP nub, as iBoot passes them */
 	bool board_bootargs;
+	/* pARC, from the AOP nub; the A13's firmware no longer takes it */
+	bool parc_bootarg;
 	/* Only the bbOn boot argument, from "apple,has-baseband" */
 	bool baseband_bootarg;
 	/* CpAd, WrAd and nCal, as iBoot passes them to an ASCWrapV2 coprocessor */
@@ -961,11 +963,13 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 		of_property_read_u32(np, "apple,aop-memory-alignment", &align);
 		align_le = cpu_to_le32(align);
 		baseband_le = cpu_to_le32(of_property_read_bool(np, "apple,has-baseband"));
-		arc = of_property_read_bool(np, "apple,pmu-arc-reset");
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_ALIG,
 				      &align_le, sizeof(align_le));
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_BBON,
 				      &baseband_le, sizeof(baseband_le));
+	}
+	if (aop->hw->parc_bootarg) {
+		arc = of_property_read_bool(np, "apple,pmu-arc-reset");
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_PARC, &arc, sizeof(arc));
 	}
 	if (aop->hw->baseband_bootarg) {
@@ -2279,6 +2283,7 @@ static const struct apple_aop_hw apple_aop_t8020_hw = {
 	.nonce = true,
 	.timebase_bootarg = true,
 	.board_bootargs = true,
+	.parc_bootarg = true,
 	.ascv2_bootargs = true,
 	.macho = true,
 	.rvbar = true,
@@ -2297,6 +2302,7 @@ static const struct apple_aop_hw apple_aop_t8027_hw = {
 	.nonce = true,
 	.timebase_bootarg = true,
 	.board_bootargs = true,
+	.parc_bootarg = true,
 	.target_bootarg = true,
 	.ascv2_bootargs = true,
 	.macho = true,
