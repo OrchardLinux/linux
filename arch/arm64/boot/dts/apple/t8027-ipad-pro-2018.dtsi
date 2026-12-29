@@ -319,7 +319,7 @@
  * records of the ADT's speaker-config and bde-config and enables it.
  */
 / {
-	sound {
+	speakers: sound-speaker-transport {
 		compatible = "apple,t8020-speakers";
 		model = "iPad Pro 3 Speakers";
 		#address-cells = <1>;
