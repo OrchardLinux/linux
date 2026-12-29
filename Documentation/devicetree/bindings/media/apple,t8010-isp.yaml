@@ -17,16 +17,20 @@ description:
 
 properties:
   compatible:
-    enum:
-      - apple,s5l8960x-isp
-      - apple,s8000-isp
-      - apple,s8001-isp
-      - apple,t7000-isp
-      - apple,t7001-isp
-      - apple,t8010-isp
-      - apple,t8011-isp
-      - apple,t8015-isp
-      - apple,t8020-isp
+    oneOf:
+      - enum:
+          - apple,s5l8960x-isp
+          - apple,s8000-isp
+          - apple,s8001-isp
+          - apple,t7000-isp
+          - apple,t7001-isp
+          - apple,t8010-isp
+          - apple,t8011-isp
+          - apple,t8015-isp
+          - apple,t8020-isp
+      - items:
+          - const: apple,t8027-isp
+          - const: apple,t8020-isp
 
   reg:
     items:
@@ -73,6 +77,15 @@ properties:
   cam-avdd-supply: true
   cam-avdd2-supply: true
   cam-avdd3-supply: true
+  cam-avdd4-supply: true
+  cam0-supply: true
+  cam1-supply: true
+  cam2-supply: true
+  focus-supply: true
+  sphere-svdd-supply: true
+  rcam-enable-supply:
+    description: the rear camera's enable, where the SMC switches it (the
+      2018 iPad Pros)
   cam0-supply: true
   cam1-supply: true
   focus-supply: true
@@ -111,7 +124,16 @@ properties:
     description: the board's camera platform, which selects the firmware's
       sensor setup (0x30 on the iPad mini 2, 0x1a on the iPhone 6 Plus, 0x2a on the iPhone 6, 0x38/0x39 on the iPad mini 4, 0x3b on the iPad Air 2, 0x88 on the iPhone 6s, 0x8d on the iPad Pro 9.7-inch Cellular, 0x90 on
       the iPhone 7, 0x91 on the iPhone 7 Plus, 0xa1 on the iPhone 8 Plus, 0x95/0x96/0x9c/0x9d on the A10X
-      iPad Pro 2 models, 0xc4 on the iPhone XR, 0x2c on the iPad 8)
+      iPad Pro 2 models, 0xc4 on the iPhone XR, 0x2c on the iPad 8, 0xa7 on
+      the iPad Pro 11-inch of 2018)
+
+  apple,sensor-rotation:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 90, 180, 270]
+    default: 270
+    description: the turn that makes the cameras' picture upright on the
+      panel as it is scanned out; 0 on a board whose panel is scanned out
+      in landscape (the iPad Pro 11-inch of 2018)
 
   firmware-name:
     maxItems: 1
@@ -226,7 +248,8 @@ allOf:
   - if:
       properties:
         compatible:
-          const: apple,t8020-isp
+          contains:
+            const: apple,t8020-isp
     then:
       oneOf:
         - properties:
@@ -260,7 +283,6 @@ allOf:
         iommus:
           description: stream 0 of each of the ISP's three DARTs
           maxItems: 3
-        cam-avdd3-supply: false
         focus-supply: false
         sphere-svdd-supply: false
         tele-shutdown-gpios: false
