@@ -4,13 +4,13 @@
 $id: http://devicetree.org/schemas/media/apple,t8010-isp.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A7, A8, A8X, A9, A9X, A10, A10X, A11 and A12 camera ISP
+title: Apple A7, A8, A8X, A9, A9X, A10, A10X, A11, A12 and A13 camera ISP
 
 maintainers:
   - Paul Scalise <paulscalise1@users.noreply.github.com>
 
 description:
-  The A7's, A8's, A8X's, A9's, A9X's, A10's, A10X's, A11's and A12's camera image signal processor, a CPU of its
+  The A7's, A8's, A8X's, A9's, A9X's, A10's, A10X's, A11's, A12's and A13's camera image signal processor, a CPU of its
   own that runs Apple's firmware and drives the camera sensors. The host loads
   the firmware into a window behind the ISP's DART, powers the sensors and
   talks to the firmware through rings in shared memory.
@@ -27,18 +27,33 @@ properties:
       - apple,t8011-isp
       - apple,t8015-isp
       - apple,t8020-isp
+      - apple,t8030-isp
 
   reg:
+    minItems: 3
     items:
       - description: the ISP's registers below its DART
       - description: the ISP's registers above its DART and SMMU
       - description: the sensors' reference clock controls in the PMGR
+      - description:
+          the SoC's SPMI controller (configuration, then three buses),
+          over which the A13's firmware drives the camera PMUs; mapped
+          for the firmware through the ISP's DART only
+      - description: that SPMI controller's power states in the PMGR
+      - description:
+          the PMGR's ISP power states, which the A13's firmware switches
+          for its own sub-blocks; mapped for the firmware through the
+          ISP's DART only
 
   reg-names:
+    minItems: 3
     items:
       - const: isp
       - const: isp-hi
       - const: pmgr-refclk
+      - const: soc-spmi
+      - const: pmgr-spmi
+      - const: pmgr-isp
 
   interrupts:
     minItems: 1
@@ -92,9 +107,9 @@ properties:
   pmu-reset-gpios:
     maxItems: 1
     description: the reset line of the camera PMU that supplies the sensors,
-      on the A11 and A12 phones, or of the iPad 8's camera module controller
-      (ADT minion_reset); the driver takes it out of reset after it powers
-      the sensors
+      on the A11, A12 and A13 phones, or of the iPad 8's camera module
+      controller (ADT minion_reset); the driver takes it out of reset after it
+      powers the sensors
 
   apple,telephoto:
     type: boolean
@@ -113,7 +128,8 @@ properties:
     description: the board's camera platform, which selects the firmware's
       sensor setup (0x30 on the iPad mini 2, 0x1a on the iPhone 6 Plus, 0x2a on the iPhone 6, 0x38/0x39 on the iPad mini 4, 0x3b on the iPad Air 2, 0x88 on the iPhone 6s, 0x8d on the iPad Pro 9.7-inch Cellular, 0x90 on
       the iPhone 7, 0x91 on the iPhone 7 Plus, 0xa1 on the iPhone 8 Plus, 0x95/0x96/0x9c/0x9d on the A10X
-      iPad Pro 2 models, 0xc4 on the iPhone XR, 0x2c on the iPad 8)
+      iPad Pro 2 models, 0xc4 on the iPhone XR, 0x2c on the iPad 8, 0xac on the
+      iPhone 11 Pro)
 
   firmware-name:
     maxItems: 1
@@ -277,6 +293,52 @@ allOf:
         sphere-svdd-supply: false
         tele-shutdown-gpios: false
         strobe-gpios: false
+  - if:
+      properties:
+        compatible:
+          const: apple,t8030-isp
+    then:
+      properties:
+        reg:
+          minItems: 5
+        reg-names:
+          minItems: 5
+        interrupts:
+          maxItems: 1
+        power-domains:
+          description: |
+            The ISP core, its four sensors' domains and ISP_SYS, the bus
+            shared by the ISP CPU and its three DARTs.
+          minItems: 6
+          maxItems: 6
+        power-domain-names:
+          items:
+            - const: sys
+            - const: sens0
+            - const: sens1
+            - const: sens2
+            - const: sens3
+            - const: bus
+        iommus:
+          description: stream 0 of each of the ISP's three DARTs
+          maxItems: 3
+        cam-avdd-supply: false
+        cam-avdd2-supply: false
+        cam-avdd3-supply: false
+        cam0-supply: false
+        cam1-supply: false
+        focus-supply: false
+        sphere-svdd-supply: false
+        rear-shutdown-gpios: false
+        tele-shutdown-gpios: false
+        front-shutdown-gpios: false
+        strobe-gpios: false
+    else:
+      properties:
+        reg:
+          maxItems: 3
+        reg-names:
+          maxItems: 3
   - if:
       properties:
         compatible:
