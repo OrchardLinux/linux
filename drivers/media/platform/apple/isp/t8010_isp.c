@@ -220,6 +220,15 @@
 #define CMD_CH_TORCH_ON		0x603	/* u32 level 1-255 of 50 mA per driver */
 #define CMD_CH_FOCUS_POSITION	0x702	/* u8 0-255; u32 tag */
 #define CMD_CH_AF_CONTINUOUS	0x840f	/* u8 enable, u8 mode */
+/*
+ * The A13's AF windows: 16 per channel, each u16 x, y, width, height in
+ * thousandths of the picture (x + width and y + height at most 1000).
+ * WINDOW_SET only stores one (u32 index, then the window); WINDOW_USE (one
+ * byte per window, 0: unused) hands the stored ones to AF.
+ */
+#define CMD_CH_AF_WINDOW_GET	0x8400	/* u32 index; the window at +0x10 */
+#define CMD_CH_AF_WINDOW_SET	0x8401
+#define CMD_CH_AF_WINDOW_USE	0x8403
 #define CMD_CH_SET_FILE_LOAD	0x111
 #define CMD_CH_DATA_FILE_LOAD	0x118
 #define DATA_FILE_BOOT_SEQ	5
@@ -440,6 +449,7 @@ struct isp_soc {
 	bool rate_cmds;
 	/* the frame metadata's layout is known, without the controls (A12) */
 	bool meta_known;
+	bool af_windows;		/* AF windows: the focus region control */
 };
 
 /* first-fit allocator over part of the window, units of 1 << order bytes */
@@ -502,9 +512,13 @@ struct isp_video {
 	struct list_head pending;	/* queued before the stream started; isp->lock */
 	bool has_ref;			/* holds the firmware: buffers allocated */
 	bool af_on;			/* continuous AF running (isp->lock) */
+	bool af_window;			/* AF window 0 is the focus region (isp->lock) */
+	u32 af_def[2];			/* the firmware's window 0, as WINDOW_SET takes it */
 	struct {			/* the controls as set (isp->lock): what is applied */
 		s32 exp_auto, exp_us, again, ev, awb, wb_temp, lock, focus_auto, focus;
+		struct v4l2_rect region;
 	} set;
+	struct v4l2_rect region_def;	/* the whole picture of the largest size */
 	struct v4l2_ctrl *af_status, *exp_us;
 	struct isp_meta md;		/* the newest frame's, kept after the stream (isp->lock) */
 	/* capture times: the firmware's clock mapped onto CLOCK_MONOTONIC (isp->lock) */
@@ -523,7 +537,7 @@ struct isp_video {
 	struct v4l2_subdev sensor;	/* the camera as a sensor, for media-controller programs */
 	struct media_pad sensor_pad;
 	struct v4l2_ctrl *exp_auto, *exp_abs, *again, *ev_bias, *awb, *wb_temp, *lock3a;
-	struct v4l2_ctrl *focus_auto, *focus_abs, *led_mode, *torch;
+	struct v4l2_ctrl *focus_auto, *focus_abs, *focus_region, *led_mode, *torch;
 	bool starting;			/* in start_streaming (isp->lock) */
 	bool stopping;
 	u32 sequence;
@@ -3177,9 +3191,71 @@ static int isp_apply_wb(struct t8010_isp *isp, struct isp_video *v)
 }
 
 /*
+ * The focus region in thousandths of the picture, as an AF window takes it:
+ * x | y << 16, width | height << 16. False if it covers the whole picture
+ * or lies outside it.
+ */
+static bool isp_af_region(struct isp_video *v, u32 win[2])
+{
+	const struct v4l2_rect *r = &v->set.region;
+	u32 w = v->fmt.width, h = v->fmt.height;
+	u32 x0 = clamp_t(s64, r->left, 0, w), y0 = clamp_t(s64, r->top, 0, h);
+	u32 x1 = clamp_t(s64, (s64)r->left + r->width, 0, w);
+	u32 y1 = clamp_t(s64, (s64)r->top + r->height, 0, h);
+	u32 x, y;
+
+	if (x0 >= x1 || y0 >= y1 || (!x0 && !y0 && x1 == w && y1 == h))
+		return false;
+	x = x0 * 1000 / w;
+	y = y0 * 1000 / h;
+	win[0] = x | y << 16;
+	win[1] = (DIV_ROUND_UP(x1 * 1000, w) - x) | (DIV_ROUND_UP(y1 * 1000, h) - y) << 16;
+	return true;
+}
+
+/*
+ * AF window 0 on the focus region, or back to the window it had before the
+ * first region (the whole picture if that could not be read). Under
+ * isp->lock.
+ */
+static int isp_apply_region(struct t8010_isp *isp, struct isp_video *v)
+{
+	u32 win[3] = { 0 }, use[4] = { 1 }, get[2] = { v->ch, 0 }, reply[6];
+	bool region;
+	int ret;
+
+	if (!v->focus_region)
+		return 0;
+	region = isp_af_region(v, &win[1]);
+	if (!region && !v->af_window)
+		return 0;
+	if (region && !v->af_def[1]) {
+		v->af_def[0] = 0;
+		v->af_def[1] = 1000 | 1000 << 16;
+		/* kept only if WINDOW_SET takes it back (see the defines) */
+		if (!isp_cmd_simple(isp, CMD_CH_AF_WINDOW_GET, 0x18, get, 2, reply) &&
+		    (reply[5] & 0xffff) && reply[5] >> 16 &&
+		    (reply[4] & 0xffff) + (reply[5] & 0xffff) <= 1000 &&
+		    (reply[4] >> 16) + (reply[5] >> 16) <= 1000) {
+			v->af_def[0] = reply[4];
+			v->af_def[1] = reply[5];
+		}
+	}
+	if (!region)
+		memcpy(&win[1], v->af_def, sizeof(v->af_def));
+	ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_WINDOW_SET, 0x18, win, 3);
+	if (!ret)
+		ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_WINDOW_USE, 0x1c, use, 4);
+	if (!ret)
+		v->af_window = region;
+	return ret;
+}
+
+/*
  * Focus (rear): continuous AF (stopped while locked) or a lens position (0 far
  * ... 255 near). Continuous AF does not scan by itself while the scene stays
- * the same, so it starts with a one-shot scan.
+ * the same, so it starts with a one-shot scan, on the focus region if one is
+ * set.
  */
 static int isp_apply_focus(struct t8010_isp *isp, struct isp_video *v)
 {
@@ -3198,7 +3274,9 @@ static int isp_apply_focus(struct t8010_isp *isp, struct isp_video *v)
 		v->af_on = false;
 		return isp_ch_cmd(isp, v->ch, CMD_CH_FOCUS_POSITION, 0x14, pos, 2);
 	}
-	ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_CONTINUOUS, 0x10, &af, 1);
+	ret = isp_apply_region(isp, v);
+	if (!ret)
+		ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_CONTINUOUS, 0x10, &af, 1);
 	if (!ret && af && !v->af_on)
 		ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_ONE_SHOT, 0xc, NULL, 0);
 	if (!ret)
@@ -4317,6 +4395,7 @@ static int isp_torch_led_set(struct led_classdev *led, enum led_brightness b)
 /* applied now while streaming, else when the stream starts */
 #define ISP_CID_HIGH_FRAME_RATE	(V4L2_CID_USER_BASE | 0x1f00)
 #define ISP_CID_UHD_VIDEO	(V4L2_CID_USER_BASE | 0x1f01)
+#define ISP_CID_FOCUS_REGION	(V4L2_CID_USER_BASE | 0x1f02)
 
 static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -4372,6 +4451,9 @@ static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_FOCUS_ABSOLUTE:
 		v->set.focus = ctrl->val;
 		break;
+	case ISP_CID_FOCUS_REGION:
+		v->set.region = *ctrl->p_new.p_rect;
+		break;
 	}
 	if (isp->streaming == v && isp->booted) {
 		switch (ctrl->id) {
@@ -4408,6 +4490,12 @@ static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 			break;
 		case V4L2_CID_AUTO_FOCUS_START:
 			ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_ONE_SHOT, 0xc, NULL, 0);
+			break;
+		case ISP_CID_FOCUS_REGION:
+			/* tap to focus: a scan on the new region, unless focus is manual */
+			ret = isp_apply_region(isp, v);
+			if (!ret && v->set.focus_auto && !(v->set.lock & V4L2_LOCK_FOCUS))
+				ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_ONE_SHOT, 0xc, NULL, 0);
 			break;
 		}
 	}
@@ -4521,6 +4609,31 @@ static void isp_focus_ctrls(struct isp_video *v)
 					 V4L2_AUTO_FOCUS_STATUS_FAILED, 0, 0);
 }
 
+/*
+ * Tap to focus (the A13): the focus region, a rectangle in the picture's
+ * pixels. Each write in auto focus mode starts a scan on it, also when it
+ * has not changed. A region that covers the whole picture, as the default
+ * does (the largest size), leaves the windows to the firmware.
+ */
+static void isp_region_ctrl(struct isp_video *v)
+{
+	struct v4l2_ctrl_config cfg = {
+		.ops = &isp_ctrl_ops,
+		.id = ISP_CID_FOCUS_REGION,
+		.name = "Focus Region",
+		.type = V4L2_CTRL_TYPE_RECT,
+		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+		.p_def.p_const = &v->region_def,
+	};
+	unsigned int i;
+
+	for (i = 0; i < v->n_modes; i++) {
+		v->region_def.width = max(v->region_def.width, v->modes[i].width);
+		v->region_def.height = max(v->region_def.height, v->modes[i].height);
+	}
+	v->focus_region = v4l2_ctrl_new_custom(&v->ctrls, &cfg, NULL);
+}
+
 /* reads give the lens position AF chose; the stream start applies the defaults */
 static void isp_focus_ctrl_flags(struct isp_video *v)
 {
@@ -4530,6 +4643,7 @@ static void isp_focus_ctrl_flags(struct isp_video *v)
 		v->af_status->flags |= V4L2_CTRL_FLAG_VOLATILE;
 	v->set.focus_auto = v->focus_auto ? v->focus_auto->default_value : 0;
 	v->set.focus = v->focus_abs ? v->focus_abs->default_value : 0;
+	v->set.region = v->region_def;
 }
 
 /* the 3A controls: the A10's and the A7/A8/A8X's (has_3a) run the same commands */
@@ -4677,6 +4791,8 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 		 */
 		if (cam->af && !isp->soc->a8_stream)
 			isp_focus_ctrls(v);
+		if (cam->af && isp->soc->af_windows)
+			isp_region_ctrl(v);
 		ret = v->ctrls.error;
 		if (!ret)
 			isp_focus_ctrl_flags(v);
@@ -6573,6 +6689,7 @@ static const struct isp_soc isp_t8030 = {
 	.meta_magic = 0xd41,
 	/* the A12's layout, read only: the frame number, AE, AF and AWB state */
 	.meta_known = true,
+	.af_windows = true,
 	.stop_drain = 0x140081c,
 	.model = "T8030",
 	.chan_pools = 30,
