@@ -23,3 +23,7 @@
 &wifi {
 	brcm,board-type = "apple,fearb";
 };
+
+&sep {
+	compatible = "apple,s8003-sep", "apple,s8000-sep";
+};

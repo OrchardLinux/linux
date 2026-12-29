@@ -707,13 +707,16 @@ struct mesa_a9_bio {
 	wait_queue_head_t *wq;
 	/* Snapshots never take the hardware lock, which spans the finger wait. */
 	struct mutex lock;
-	struct sep_bio_a9_identities ids;
+	struct sep_bio_a9_identities5 ids;
 	struct sep_bio_enrol_poll enrol;
 	struct sep_bio_verify_poll verify;
 	u8 label[SEP_BIO_LABEL_LEN];
 	u8 nonce[SEP_BIO_NONCE_LEN];
 	u8 token_nonce[SEP_BIO_NONCE_LEN];
 	u8 token_identity[SEP_BIO_UUID_LEN];
+	/* Shared mode: what the keystore gave for the passcode, until it is sent */
+	u8 enrol_token[SEP_BIO_A9_AUTH_TOKEN_LEN];
+	bool enrol_shared;
 	u64 minted_mono, minted_boot;
 	u64 generation;
 	bool news;
@@ -1210,6 +1213,36 @@ static int mesa_a9_status_once_locked(struct mesa_a9 *mesa,
 	return ret;
 }
 
+/*
+ * Apple completes patch setup asynchronously and reads sensor status from
+ * the IRQ path.  Until that edge, Mesa may return an all-zero frame.  Poll a
+ * malformed reply as "not ready" for the same bounded interval already used
+ * by the patch state machine; a bus error remains terminal.  This helper is
+ * deliberately patch-only so other status callers retain their stricter
+ * three-read contract.
+ */
+static int mesa_a9_patch_status_locked(struct mesa_a9 *mesa,
+				       struct mesa_a9_status *status)
+{
+	u8 rx[MESA_A9_STATUS_XFER_LEN] = { 0 };
+	int ret;
+
+	/* Seen on the S8000 sensor only; the others keep the strict read. */
+	if (mesa->variant->catacomb != MESA_CATACOMB_S8000)
+		return mesa_a9_status_once_locked(mesa, status);
+	ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx, rx, sizeof(rx));
+	if (ret)
+		return ret;
+	return mesa_status_parse(rx, sizeof(rx), status,
+				 mesa->variant->status_mask);
+}
+/* An invalid frame during the patch load means "not ready" on S8000 only. */
+static bool mesa_a9_patch_not_ready(const struct mesa_a9 *mesa, int ret)
+{
+	return ret == -EPROTO &&
+	       mesa->variant->catacomb == MESA_CATACOMB_S8000;
+}
+
 static void mesa_a9_patch_clear_locked(struct mesa_a9 *mesa)
 {
 	if (mesa->patch_buf) {
@@ -1255,9 +1288,20 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	mesa->patch_attempted = true;
 	mesa->patch_result = -EINPROGRESS;
 
-	ret = mesa_a9_status_once_locked(mesa, &st);
-	if (ret)
+	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
+				 MESA_A9_POLL_INTERVAL_MS);
+	for (polls = 0; polls < max_polls; polls++) {
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && !mesa_a9_patch_not_ready(mesa, ret))
+			goto done;
+		if (!ret)
+			break;
+		msleep(MESA_A9_POLL_INTERVAL_MS);
+	}
+	if (polls == max_polls) {
+		ret = -ETIMEDOUT;
 		goto done;
+	}
 	if (!mesa_id_matches(mesa, &st)) {
 		ret = -ENODEV;
 		goto done;
@@ -1272,10 +1316,10 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
 	for (polls = 0; polls < max_polls; polls++) {
-		ret = mesa_a9_status_once_locked(mesa, &st);
-		if (ret)
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && !mesa_a9_patch_not_ready(mesa, ret))
 			goto done;
-		if (st.state == 0)
+		if (!ret && st.state == 0)
 			break;
 		msleep(MESA_A9_POLL_INTERVAL_MS);
 	}
@@ -1293,11 +1337,11 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	max_polls = DIV_ROUND_UP(MESA_A9_PATCH_POLL_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
 	for (polls = 0; polls < max_polls; polls++) {
-		ret = mesa_a9_status_once_locked(mesa, &st);
-		if (ret)
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && !mesa_a9_patch_not_ready(mesa, ret))
 			goto done;
 		/* AppleMesa case 0x19 gates completion only on status 0x29. */
-		if (st.raw[MESA_A9_STATUS_ST_STATUS] ==
+		if (!ret && st.raw[MESA_A9_STATUS_ST_STATUS] ==
 					MESA_A9_PATCH_DONE_STATUS) {
 			WRITE_ONCE(mesa->patch_loaded, true);
 			mesa->patch_version = st.raw[15] |
@@ -2993,7 +3037,26 @@ static void mesa_a9_reset_enroll_report(struct mesa_a9 *mesa)
 	mesa->relay_sep_status = 0;
 }
 
-static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
+/*
+ * In shared mode the SEP holds the fingerprints of an installed iOS.  Enrolling,
+ * deleting or saving would seal them to keys iOS does not have, so each such
+ * path ends here, before anything is sent to sepOS.  Logged once per path.
+ * A delete and the save after it pass while the sep-bio file is in write-back
+ * mode: its holder writes the result into the files of iOS.  So does the one
+ * enrolment that the file may start there, with a token for iOS's passcode.
+ */
+#define mesa_a9_shared_refused(mesa, what)				\
+({									\
+	bool __shared = apple_sep_a9_xart_shared();			\
+									\
+	if (__shared)							\
+		dev_warn_once(&(mesa)->spi->dev,			\
+			      "shared mode: %s refused\n", what);	\
+	__shared;							\
+})
+
+static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches,
+				 const u8 *token)
 {
 	static const u8 no_catacomb[4] = { 0xff, 0xff, 0xff, 0xff };
 	u8 record[MESA_A9_MATCH_MODE_LEN] = { };
@@ -3002,6 +3065,9 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	unsigned int i, idle = 0;
 	int ret;
 
+	if (!(token && apple_sep_a9_bio_enrolling()) &&
+	    mesa_a9_shared_refused(mesa, "enrol"))
+		return -EPERM;
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
 		return ret;
@@ -3024,7 +3090,8 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	ret = mesa_a9_drain_notifications_locked(mesa, true);
 	if (ret)
 		goto out;
-	if (!mesa->enroll_no_catacomb_sent && !mesa->bio.global_loaded &&
+	/* Never beside the fingers of iOS: it would start an empty record */
+	if (!token && !mesa->enroll_no_catacomb_sent && !mesa->bio.global_loaded &&
 	    !mesa->bio.user_loaded && !mesa->bio.ids.count) {
 		ret = mesa_a9_sbio_xfer(0x2d, no_catacomb, sizeof(no_catacomb),
 					NULL, 0, &out_len, &status);
@@ -3037,10 +3104,16 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	}
 	put_unaligned_le32(MESA_A9_USER_ID, record + 4);
 	put_unaligned_le32(1, record + 8);	/* auth-token form, length 0 */
+	if (token) {
+		/* A keybag with a passcode wants the keystore's token for it */
+		put_unaligned_le32(SEP_BIO_A9_AUTH_TOKEN_LEN, record + 12);
+		memcpy(record + 16, token, SEP_BIO_A9_AUTH_TOKEN_LEN);
+	}
 	out_len = 0;
 	status = 0;
 	ret = mesa_a9_sbio_xfer(0x03, record, sizeof(record), NULL, 0,
 				&out_len, &status);
+	memzero_explicit(record, sizeof(record));
 	if (ret) {
 		mesa->enroll_failed_cmd = 0x03;
 		mesa->enroll_sep_status = status;
@@ -3098,7 +3171,7 @@ out:
 	return ret;
 }
 
-static int mesa_bio_find(const struct sep_bio_a9_identities *ids, const u8 *uuid)
+static int mesa_bio_find(const struct sep_bio_a9_identities5 *ids, const u8 *uuid)
 {
 	unsigned int i;
 
@@ -3106,6 +3179,20 @@ static int mesa_bio_find(const struct sep_bio_a9_identities *ids, const u8 *uuid
 		if (!memcmp(ids->id[i].uuid, uuid, SEP_BIO_UUID_LEN))
 			return i;
 	return -ENOENT;
+}
+
+/*
+ * The table holds the five identities that the enclave can, which is what a
+ * catacomb of iOS may bring.  An enrolment here stops at three: a catacomb is
+ * saved through a 64 KiB buffer, the templates of one finger grow to 19 KiB
+ * as it is used, and a finger that cannot be saved is lost at the next boot.
+ */
+#define MESA_A9_BIO_ENROL_MAX	3U
+
+static u32 mesa_bio_capacity(void)
+{
+	return apple_sep_a9_xart_shared() ? SEP_BIO_A9_CAPACITY5 :
+					    MESA_A9_BIO_ENROL_MAX;
 }
 
 static void mesa_bio_info(void *priv, struct sep_bio_info *out)
@@ -3118,8 +3205,10 @@ static void mesa_bio_info(void *priv, struct sep_bio_info *out)
 	/* The local index cannot attest to a live SEP identity count. */
 	out->enrolled = bio->ids.count;
 	/* Capacity is usable slots in this context, not a hardware count. */
-	out->capacity = mesa_bio_enrol_blocked(mesa) ? 0 : SEP_BIO_A9_CAPACITY;
+	out->capacity = mesa_bio_enrol_blocked(mesa) ? 0 : mesa_bio_capacity();
 	out->enroll_stages = MESA_A9_BIO_STAGES;
+	if (apple_sep_a9_xart_shared())
+		out->reserved[0] |= SEP_BIO_INFO_ENROL_UNSUPPORTED;
 	mutex_unlock(&bio->lock);
 }
 
@@ -3140,11 +3229,20 @@ static void mesa_bio_clear_op(struct mesa_a9_bio *bio)
 	memzero_explicit(bio->nonce, sizeof(bio->nonce));
 	memzero_explicit(bio->token_nonce, sizeof(bio->token_nonce));
 	memset(bio->token_identity, 0, sizeof(bio->token_identity));
+	memzero_explicit(bio->enrol_token, sizeof(bio->enrol_token));
+	bio->enrol_shared = false;
 	memset(bio->label, 0, sizeof(bio->label));
 	WRITE_ONCE(bio->news, false);
 }
 
-static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce)
+/* @token: an enrolment beside the fingers of iOS, which may be five */
+static u32 mesa_bio_enrol_max(const u8 *token)
+{
+	return token ? SEP_BIO_A9_CAPACITY5 : MESA_A9_BIO_ENROL_MAX;
+}
+
+static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce,
+			  const u8 *token)
 {
 	struct mesa_a9_bio *bio = &mesa->bio;
 	bool fresh_enrol;
@@ -3167,12 +3265,23 @@ static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce
 				 "bio start: fresh-provisioning opt-in active on a missing/unrestored store\n");
 		}
 	}
-	if (!ret && label && bio->ids.count >= SEP_BIO_A9_CAPACITY)
+	if (!ret && label && bio->ids.count >= mesa_bio_enrol_max(token))
 		ret = -ENOSPC;
+	/*
+	 * The first template of a user also binds the keybag, and a user
+	 * without a record gets an empty one: not with the keybag of iOS.
+	 */
+	else if (!ret && token && !(bio->global_loaded && bio->user_loaded &&
+				    bio->ids.count))
+		ret = -ENODATA;
 	if (ret)
 		goto out;
 	mesa_bio_clear_op(bio);
 	WRITE_ONCE(bio->cancel, false);
+	if (token) {
+		memcpy(bio->enrol_token, token, sizeof(bio->enrol_token));
+		bio->enrol_shared = true;
+	}
 	if (label) {
 		memcpy(bio->label, label, sizeof(bio->label));
 		bio->enrol.state = SEP_BIO_STATE_PENDING;
@@ -3198,12 +3307,29 @@ out:
 
 static int mesa_bio_enrol(void *priv, const struct sep_bio_enrol_start *req)
 {
-	return mesa_bio_start(priv, req->label, NULL);
+	/* Here, so that the ioctl fails and not the worker behind it. */
+	if (mesa_a9_shared_refused((struct mesa_a9 *)priv, "enrol start"))
+		return -EPERM;
+	return mesa_bio_start(priv, req->label, NULL, NULL);
+}
+
+/*
+ * The enrolment of write-back: the misc layer lets it through at its step of
+ * that mode only, and holds its lock from that check to the end of this.
+ */
+static int mesa_bio_enrol_token(void *priv,
+				const struct sep_bio_a9_enrol_start *req)
+{
+	if (!apple_sep_a9_bio_enrolling()) {
+		mesa_a9_shared_refused((struct mesa_a9 *)priv, "enrol start");
+		return -EPERM;
+	}
+	return mesa_bio_start(priv, req->label, NULL, req->token);
 }
 
 static int mesa_bio_verify(void *priv, const struct sep_bio_verify_start *req)
 {
-	return mesa_bio_start(priv, NULL, req->nonce);
+	return mesa_bio_start(priv, NULL, req->nonce, NULL);
 }
 
 /* Only an explicit negative result counts as a non-match. */
@@ -3254,7 +3380,7 @@ static int mesa_bio_match(struct mesa_a9 *mesa)
 
 static int mesa_bio_record(struct mesa_a9 *mesa, const u8 *label)
 {
-	struct sep_bio_a9_identities *ids = &mesa->bio.ids;
+	struct sep_bio_a9_identities5 *ids = &mesa->bio.ids;
 	const u8 *uuid = mesa->enroll_identity + sizeof(__le32);
 	int i;
 
@@ -3264,7 +3390,7 @@ static int mesa_bio_record(struct mesa_a9 *mesa, const u8 *label)
 	/* A new enrolment must not relabel an existing finger. */
 	if (mesa_bio_find(ids, uuid) >= 0)
 		return -EEXIST;
-	if (ids->count >= SEP_BIO_A9_CAPACITY)
+	if (ids->count >= SEP_BIO_A9_CAPACITY5)
 		return -ENOSPC;
 	i = ids->count++;
 	memcpy(ids->id[i].uuid, uuid, SEP_BIO_UUID_LEN);
@@ -3277,7 +3403,8 @@ static void mesa_bio_work(struct work_struct *work)
 {
 	struct mesa_a9_bio *bio = container_of(work, struct mesa_a9_bio, work);
 	struct mesa_a9 *mesa = container_of(bio, struct mesa_a9, bio);
-	bool enrol, stored = false, dirty = false;
+	bool enrol, stored = false, dirty = false, shared;
+	u8 token[SEP_BIO_A9_AUTH_TOKEN_LEN];
 	int ret;
 
 	mutex_lock(&mesa->lock);
@@ -3286,6 +3413,11 @@ static void mesa_bio_work(struct work_struct *work)
 		mesa_a9_reset_enroll_report(mesa);
 	else
 		mesa->relay_sep_status = 0;
+	mutex_lock(&bio->lock);
+	shared = enrol && bio->enrol_shared;
+	memcpy(token, bio->enrol_token, sizeof(token));
+	memzero_explicit(bio->enrol_token, sizeof(bio->enrol_token));
+	mutex_unlock(&bio->lock);
 	bio->capturing = true;
 	if (READ_ONCE(bio->cancel))
 		ret = -ECANCELED;
@@ -3295,16 +3427,18 @@ static void mesa_bio_work(struct work_struct *work)
 		 !(enrol && mesa_bio_fresh_enrol_allowed(mesa) &&
 		   !(bio->global_loaded && bio->user_loaded)))
 		ret = -EBUSY;
-	else if (enrol && bio->ids.count >= SEP_BIO_A9_CAPACITY)
+	else if (enrol &&
+		 bio->ids.count >= mesa_bio_enrol_max(shared ? token : NULL))
 		ret = -ENOSPC;
 	else if (enrol) {
-		ret = mesa_a9_enroll_locked(mesa, 0);
+		ret = mesa_a9_enroll_locked(mesa, 0, shared ? token : NULL);
 		stored = mesa->enroll_complete;
 	} else {
 		ret = mesa_a9_capture_once_locked(mesa, 1, true);
 		if (READ_ONCE(bio->cancel) && mesa_a9_match_cancel_locked(mesa))
 			WRITE_ONCE(bio->needs_recovery, true);
 	}
+	memzero_explicit(token, sizeof(token));
 	bio->capturing = false;
 	mutex_lock(&bio->lock);
 	if (enrol) {
@@ -3329,6 +3463,9 @@ static void mesa_bio_work(struct work_struct *work)
 		}
 		mesa->enroll_result = ret;
 		memzero_explicit(mesa->enroll_identity, sizeof(mesa->enroll_identity));
+		/* Before the caller can see the end and ask for the save */
+		if (shared)
+			apple_sep_a9_bio_enrol_done(!ret);
 		bio->enrol.guidance = SEP_BIO_GUIDANCE_NONE;
 		bio->enrol.status = 0;
 		if (ret) {
@@ -3507,6 +3644,10 @@ static int mesa_bio_delete(void *priv, const struct sep_bio_delete *req)
 	bool removed = false;
 	int index, ret;
 
+	/* Write-back removes single identities; it never empties the table. */
+	if (!(req && apple_sep_a9_bio_writeback()) &&
+	    mesa_a9_shared_refused(mesa, "delete"))
+		return -EPERM;
 	ret = mesa_bio_lock_idle(mesa);
 	if (ret)
 		return ret;
@@ -3658,11 +3799,16 @@ static int mesa_t7000_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32 *len)
 {
 	struct mesa_a9 *mesa = priv;
+	u32 capacity = *len;
 	u8 key[24] = {};
 	size_t length;
 	u32 status;
 	int ret;
 
+	/* A load stays: it changes nothing that is stored. */
+	if (cmd != SEP_BIO_A9_CATACOMB_LOAD && !apple_sep_a9_bio_writeback() &&
+	    mesa_a9_shared_refused(mesa, "catacomb save"))
+		return -EPERM;
 	ret = mesa_bio_lock_idle(mesa);
 	if (ret)
 		return ret;
@@ -3681,9 +3827,13 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 	put_unaligned_le32(kind == SEP_BIO_A9_GLOBAL ? U32_MAX : MESA_A9_USER_ID, key);
 	switch (cmd) {
 	case SEP_BIO_A9_CATACOMB_PREPARE:
-		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, SEP_BIO_A9_BLOB_MAX,
+		if (capacity < SEP_BIO_A9_BLOB_MAX || capacity > SEP_BIO_A9_LOAD_MAX) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, capacity,
 					&length, &status);
-		if (!ret && (length < 0x40 || length > SEP_BIO_A9_BLOB_MAX))
+		if (!ret && (length < 0x40 || length > capacity))
 			ret = -EPROTO;
 		if (!ret)
 			*len = length;
@@ -3718,7 +3868,7 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 	return ret;
 }
 
-static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities *ids, bool set)
+static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities5 *ids, bool set)
 {
 	struct mesa_a9 *mesa = priv;
 	struct mesa_a9_bio *bio = &mesa->bio;
@@ -3737,7 +3887,7 @@ static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities *ids, bo
 		ret = -EPERM;
 		goto out;
 	}
-	if (ids->count > SEP_BIO_A9_CAPACITY || ids->reserved) {
+	if (ids->count > SEP_BIO_A9_CAPACITY5 || ids->reserved) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -3781,6 +3931,7 @@ static const struct apple_sep_a9_bio_ops mesa_bio_ops = {
 	.delete = mesa_bio_delete,
 	.blob = mesa_bio_blob,
 	.identities = mesa_bio_identities,
+	.enrol_token = mesa_bio_enrol_token,
 };
 
 /*
