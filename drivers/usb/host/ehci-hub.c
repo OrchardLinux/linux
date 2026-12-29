@@ -626,6 +626,12 @@ static int check_reset_complete (
 			return port_status;
 		}
 
+		/* HSIC is high speed only: a companion could not take it either */
+		if (ehci->hsic_ports & BIT(index)) {
+			ehci_dbg(ehci, "HSIC port %d not enabled\n", index + 1);
+			return port_status;
+		}
+
 		ehci_dbg (ehci, "port %d full speed --> companion\n",
 			index + 1);
 
@@ -1152,10 +1158,12 @@ int ehci_hub_control(
 				goto error;
 			/* line status bits may report this as low speed,
 			 * which can be fine if this root hub has a
-			 * transaction translator built in.
+			 * transaction translator built in.  An HSIC port
+			 * has no low speed, whatever its line status says.
 			 */
 			if ((temp & (PORT_PE|PORT_CONNECT)) == PORT_CONNECT
 					&& !ehci_is_TDI(ehci)
+					&& !(ehci->hsic_ports & BIT(wIndex))
 					&& PORT_USB11 (temp)) {
 				ehci_dbg (ehci,
 					"port %d low speed --> companion\n",
