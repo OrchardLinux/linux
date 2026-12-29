@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/usb/apple,n41-baseband.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple iPhone 5 modem
+
+maintainers:
+  - vgs499p <342574562+vgs499p@users.noreply.github.com>
+
+description:
+  The power, reset and handshake lines of the iPhone 5's modem, a Qualcomm
+  MDM9615M. It is a USB device on an HSIC port of the SoC's EHCI controller,
+  which it shares with the Wi-Fi chip.
+
+properties:
+  compatible:
+    const: apple,n41-baseband
+
+  apple,usb-host:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The EHCI controller the modem is on
+
+  apple,usb-port:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description: The modem's port on that controller's root hub, from 1
+
+  hsic-supply:
+    description: The modem's HSIC supply
+
+  bb-on-gpios:
+    maxItems: 1
+    description: Switches the modem's battery supply
+
+  pmu-reset-gpios:
+    maxItems: 1
+    description: Reset of the modem's own PMU
+
+  reset-gpios:
+    maxItems: 1
+
+  radio-on-gpios:
+    maxItems: 1
+    description: The modem's power key
+
+  reset-detect-gpios:
+    maxItems: 1
+    description: Active while the modem is in reset
+
+  hsic-ready-gpios:
+    maxItems: 1
+    description: Tells the modem that the HSIC link has power
+
+  host-ready-gpios:
+    maxItems: 1
+    description: Tells the modem that the host is awake
+
+  device-ready-gpios:
+    maxItems: 1
+    description: The modem tells that it is awake
+
+  uart-rts-gpios:
+    maxItems: 1
+    description: Held low, as it would feed the modem while that is off
+
+required:
+  - compatible
+  - apple,usb-host
+  - apple,usb-port
+  - hsic-supply
+  - bb-on-gpios
+  - pmu-reset-gpios
+  - reset-gpios
+  - radio-on-gpios
+  - reset-detect-gpios
+  - hsic-ready-gpios
+  - host-ready-gpios
+  - device-ready-gpios
+  - uart-rts-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    baseband {
+        compatible = "apple,n41-baseband";
+        apple,usb-host = <&ehci>;
+        apple,usb-port = <2>;
+        hsic-supply = <&bb_ldo>;
+        bb-on-gpios = <&pmu 2 GPIO_ACTIVE_HIGH>;
+        pmu-reset-gpios = <&gpio 8 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+        reset-gpios = <&gpio 204 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+        radio-on-gpios = <&gpio 224 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+        reset-detect-gpios = <&gpio 45 GPIO_ACTIVE_LOW>;
+        hsic-ready-gpios = <&gpio 227 GPIO_ACTIVE_HIGH>;
+        host-ready-gpios = <&gpio 17 GPIO_ACTIVE_HIGH>;
+        device-ready-gpios = <&gpio 211 GPIO_ACTIVE_HIGH>;
+        uart-rts-gpios = <&gpio 26 GPIO_ACTIVE_HIGH>;
+    };
