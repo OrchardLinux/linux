@@ -104,3 +104,10 @@
 		0x00 0x00 0x00 0x03 0x00 0x0c 0x00 0x00 0x00 0x00>;
 	status = "okay";
 };
+
+/* Heard on this board: the amplifiers take every other slot */
+&speakers {
+	cpu {
+		dai-tdm-slot-tx-mask = <1 0 1 0 1 0 1 0>;
+	};
+};
