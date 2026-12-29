@@ -1212,6 +1212,8 @@ MODULE_DEVICE_TABLE(pci, mhi_pci_id_table);
 enum mhi_pci_device_status {
 	MHI_PCI_DEV_STARTED,
 	MHI_PCI_DEV_SUSPENDED,
+	MHI_PCI_DEV_RECOVERING,
+	MHI_PCI_DEV_FORCE_RESET,
 };
 
 struct mhi_pci_device {
@@ -1241,13 +1243,32 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 			      enum mhi_callback cb)
 {
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+	struct mhi_pci_device *mhi_pdev = container_of(mhi_cntrl,
+						       struct mhi_pci_device,
+						       mhi_cntrl);
 
-	/* Nothing to do for now */
 	switch (cb) {
 	case MHI_CB_FATAL_ERROR:
 	case MHI_CB_SYS_ERROR:
 		dev_warn(&pdev->dev, "firmware crashed (%u)\n", cb);
 		pm_runtime_forbid(&pdev->dev);
+		break;
+	case MHI_CB_DEVICE_UNRESPONSIVE:
+		dev_err(&pdev->dev, "device stopped responding\n");
+		pm_runtime_forbid(&pdev->dev);
+		/*
+		 * A device that no longer answers on the bus must be reset in
+		 * hardware. Queue the recovery work, which resets it through
+		 * the PCI reset path (the Apple H9P hotplug slot power cycles
+		 * the endpoint's port). Nothing to do while the controller is
+		 * being torn down.
+		 */
+		if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
+		    test_and_set_bit(MHI_PCI_DEV_RECOVERING, &mhi_pdev->status))
+			break;
+		dev_err(&pdev->dev, "resetting device\n");
+		set_bit(MHI_PCI_DEV_FORCE_RESET, &mhi_pdev->status);
+		queue_work(system_long_wq, &mhi_pdev->recovery_work);
 		break;
 	case MHI_CB_EE_MISSION_MODE:
 		pm_runtime_allow(&pdev->dev);
@@ -1404,6 +1425,9 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
 	pci_restore_state(pdev);
 
+	if (test_and_clear_bit(MHI_PCI_DEV_FORCE_RESET, &mhi_pdev->status))
+		goto err_try_reset;
+
 	if (!mhi_pci_is_alive(mhi_cntrl))
 		goto err_try_reset;
 
@@ -1422,14 +1446,16 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	if (!pdev->is_virtfn)
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 
+	clear_bit(MHI_PCI_DEV_RECOVERING, &mhi_pdev->status);
 	return;
 
 err_unprepare:
 	mhi_unprepare_after_power_down(mhi_cntrl);
 err_try_reset:
-	err = pci_try_reset_function(pdev);
+	err = pci_reset_function(pdev);
 	if (err)
 		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
+	clear_bit(MHI_PCI_DEV_RECOVERING, &mhi_pdev->status);
 }
 
 static void health_check(struct timer_list *t)
