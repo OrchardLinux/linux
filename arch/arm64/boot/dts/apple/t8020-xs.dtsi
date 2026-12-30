@@ -142,6 +142,11 @@
 	status = "okay";
 };
 
+/* the display pipe turns the panel off with the screen */
+&disp0 {
+	backlight = <&dsi_bl>;
+};
+
 /*
  * Touch (ADT /arm-io/spi1/multi-touch, "hid-transport,k1", hbpp-version
  * 0x105): the iPhone X's controller, on SPI1 with chip select AP GPIO 67
