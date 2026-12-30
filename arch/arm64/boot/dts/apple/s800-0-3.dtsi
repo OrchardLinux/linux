@@ -562,6 +562,18 @@
 			status = "disabled";
 		};
 
+		/* ADT /arm-io/pwm: pwm,s8000, pwm,s5l8920x */
+		pwm: pwm@20a118000 {
+			compatible = "apple,s8000-pwm", "apple,s5l8920x-pwm";
+			reg = <0x2 0x0a118000 0x0 0x1000>;
+			clocks = <&clkref>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 210 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_pwm0>;
+			#pwm-cells = <2>;
+			status = "disabled";
+		};
+
 		/* ADT /arm-io/sio: iop,s8000, AppleA7IOP version 1 */
 		sio: dma-controller@20ae00000 {
 			compatible = "apple,s8000-sio";
