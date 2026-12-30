@@ -39,6 +39,7 @@
 #include <linux/processor.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/syscore_ops.h>
 
 #include <asm/cputype.h>
 #include <asm/exception.h>
@@ -216,9 +217,26 @@ static unsigned int aic1_drain_events(struct apple_aic1 *aic)
 	return n;
 }
 
+static void aic1_disarm_timer_window(struct apple_aic1 *aic, u32 win)
+{
+	aic1_write(aic, win + AIC1_LOCAL_MASK_SET, AIC1_LOCAL_TIMER);
+	aic1_write(aic, win + AIC1_TMR_CFG,
+		   aic1_read(aic, win + AIC1_TMR_CFG) & ~AIC1_TMR_CFG_ENABLE);
+	aic1_write(aic, win + AIC1_TMR_STAT, 1);
+}
+
+static void aic1_disarm_all_timers(struct apple_aic1 *aic)
+{
+	unsigned int cpu;
+
+	aic1_disarm_timer_window(aic, AIC1_ALIAS_WINDOW);
+	for (cpu = 0; cpu < AIC1_NR_CPUS; cpu++)
+		aic1_disarm_timer_window(aic, AIC1_CPU_WINDOW(cpu));
+}
+
 /*
- * Lab P0 / I0 HOLD: mask, TARGET=0, IPI quiesce, drain per-CPU EVENT @0x5004,
- * CFG.enable=0.  Do NOT poke PMGR gate 0x4D (kills AIC clocks).
+ * Lab P0 / I0 HOLD: mask, TARGET=0, IPI quiesce, disarm timers, drain per-CPU
+ * EVENT @0x5004, CFG.enable=0.  Do NOT poke PMGR gate 0x4D (kills AIC clocks).
  */
 static void aic1_clear_sticky_nirq(struct apple_aic1 *aic)
 {
@@ -227,6 +245,7 @@ static void aic1_clear_sticky_nirq(struct apple_aic1 *aic)
 	aic1_mask_all(aic);
 	aic1_target_all(aic, 0);
 	aic1_ipi_quiesce(aic);
+	aic1_disarm_all_timers(aic);
 	aic1_drain_events(aic);
 	aic1_mask_all(aic);
 
@@ -234,6 +253,37 @@ static void aic1_clear_sticky_nirq(struct apple_aic1 *aic)
 	cfg |= AIC1_CONFIG_IMPL;
 	cfg &= ~AIC1_CONFIG_ENABLE;
 	aic1_write(aic, AIC1_CONFIG, cfg);
+}
+
+/*
+ * Called by syscore_shutdown() while secondary CPUs are still online (before
+ * machine_shutdown() hotplugs CPU1 off via IPI during kexec, or smp_send_stop()
+ * on reboot). Mask external hardware IRQs here while keeping IPIs, local timers
+ * and AIC1_CONFIG_ENABLE live so CPU1 offline completes cleanly.
+ */
+static void aic1_syscore_shutdown(void *data)
+{
+	if (!apple_aic1)
+		return;
+	aic1_mask_all(apple_aic1);
+	aic1_target_all(apple_aic1, 0);
+}
+
+static const struct syscore_ops aic1_syscore_ops = {
+	.shutdown = aic1_syscore_shutdown,
+};
+
+static struct syscore aic1_syscore = {
+	.ops = &aic1_syscore_ops,
+};
+
+/*
+ * Full controller quiesce after secondary CPUs are offline (machine_kexec()).
+ */
+void apple_aic1_quiesce(void)
+{
+	if (apple_aic1)
+		aic1_clear_sticky_nirq(apple_aic1);
 }
 
 static void aic1_enable_hw(struct apple_aic1 *aic)
@@ -645,6 +695,7 @@ static int __init aic1_of_init(struct device_node *node,
 
 	apple_aic1 = aic;
 	set_handle_irq(aic1_handle_irq);
+	register_syscore(&aic1_syscore);
 
 	aic1_init_smp(aic);
 
@@ -656,51 +707,6 @@ static int __init aic1_of_init(struct device_node *node,
 	pr_info("aic,1: %u IRQs, WHOAMI=%u, CONFIG=%#x (EVENT@0x5004)\n",
 		aic->nr_irq, aic1_read(aic, AIC1_WHOAMI),
 		aic1_read(aic, AIC1_CONFIG));
-
-	/* DIAG-2 (2026-09-13): bulk unmask ALL IRQs — MASK register semantics
-	 * are set/clr write-only (reading returns 0xffffffff on this HW),
-	 * so we can't tell if MASK_CLR actually worked from readback.
-	 * Just carpet-bomb: write ~0 to MASK_CLR for all banks. */
-	{
-		unsigned i, nr_words = DIV_ROUND_UP(aic->nr_irq, 32);
-		pr_err("AIC1-DIAG: bulk unmask ALL IRQs (%u banks)\n", nr_words);
-		for (i = 0; i < nr_words; i++)
-			aic1_write(aic, AIC1_MASK_CLR + i * 4, ~0U);
-		/* also target every IRQ at CPU 0 */
-		for (i = 0; i < aic->nr_irq; i++)
-			aic1_write(aic, AIC1_TARGET_CPU + i * 4, BIT(0));
-	}
-
-	/* DIAG (2026-09-13): dump CPU CPSR to check if IRQs are unmasked
-	 * at CPU level. If PSR.I bit (bit 7) is set, no IRQ exception
-	 * ever fires regardless of AIC1 state. */
-	{
-		u32 cpsr;
-		asm volatile("mrs %0, cpsr" : "=r"(cpsr));
-		pr_err("AIC1-DIAG: CPU CPSR=%#x  (I=%u  F=%u)\n",
-		       cpsr, !!(cpsr & 0x80), !!(cpsr & 0x40));
-	}
-
-	/* DIAG (2026-09-13): fire SW_SET on hwirq 0 for pipeline test
-	 * (nothing else uses IRQ 0). EVENT reg MUST show 0x10000 (type=HW num=0). */
-	pr_err("AIC1-DIAG: SW-firing hwirq 0 to test delivery pipeline\n");
-	{
-		u32 e_pre, e_post, cfg_pre, cfg_post;
-
-		cfg_pre = aic1_read(aic, AIC1_CONFIG);
-		e_pre = aic1_read(aic, aic1_cpu_event_off());
-
-		aic1_write(aic, AIC1_TARGET_CPU + 0 * 4, BIT(0));
-		aic1_write(aic, AIC1_MASK_CLR + 0 * 4, BIT(0));
-		aic1_write(aic, AIC1_SW_SET + 0 * 4, BIT(0));
-		udelay(100);
-
-		e_post = aic1_read(aic, aic1_cpu_event_off());
-		cfg_post = aic1_read(aic, AIC1_CONFIG);
-
-		pr_err("AIC1-DIAG: SW0 cfg pre=%#x post=%#x EVENT pre=%#x post=%#x\n",
-		       cfg_pre, cfg_post, e_pre, e_post);
-	}
 
 	return 0;
 }

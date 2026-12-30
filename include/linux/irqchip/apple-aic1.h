@@ -6,8 +6,10 @@
 
 #ifdef CONFIG_APPLE_AIC1
 void __init apple_aic1_prepare_boot(void);
+void apple_aic1_quiesce(void);
 #else
 static inline void apple_aic1_prepare_boot(void) {}
+static inline void apple_aic1_quiesce(void) {}
 #endif
 
 #endif

@@ -9,6 +9,7 @@
 #include <linux/reboot.h>
 #include <linux/io.h>
 #include <linux/irq.h>
+#include <linux/irqchip/apple-aic1.h>
 #include <linux/memblock.h>
 #include <linux/of_fdt.h>
 #include <asm/mmu_context.h>
@@ -173,5 +174,7 @@ void machine_kexec(struct kimage *image)
 
 	pr_info("Bye!\n");
 
+	local_irq_disable();
+	apple_aic1_quiesce();
 	soft_restart(reboot_entry_phys);
 }
