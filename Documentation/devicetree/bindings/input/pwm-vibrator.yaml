@@ -41,6 +41,18 @@ properties:
       Duty cycle of the direction PWM channel in nanoseconds,
       defaults to 50% of the channel's period.
 
+  max-duty-cycle-ns:
+    description: >
+      Duty cycle of the enable PWM channel in nanoseconds at the strongest
+      vibration, for motors that must not be driven at 100% duty cycle.
+      Defaults to the channel's period.
+
+  min-duty-cycle-ns:
+    description: >
+      Duty cycle of the enable PWM channel in nanoseconds at the weakest
+      vibration, for motors that don't start reliably below it. Defaults
+      to 0.
+
 required:
   - compatible
   - pwm-names
