@@ -168,6 +168,20 @@ struct sftl_geometry {
 	 * device has booted it after some: discard is offered by default.
 	 */
 	bool native_trim;
+	/*
+	 * The VFL header's words at +4 and +8 are all ones, where 12H321
+	 * and 13G36 write the logical page count and 0x100000: the header
+	 * of the FTL that formatted an iPhone 4s (sftl_32gb_2064).
+	 */
+	bool vfl_words_unset;
+	/*
+	 * The first record after the selected save need not carry the next
+	 * sequence: the records that are there are replayed in their order,
+	 * as Project Cascadia's reader replays every record newer than the
+	 * save. Such a context is degraded, so nothing is ever appended to
+	 * its journal, whatever the provider can do.
+	 */
+	bool save_gap;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -280,6 +294,61 @@ static const struct sftl_geometry sftl_64gb_8k = {
 	.hidden_tail_type2 = true, .lpp = 2,
 	.reused_names = true, .moved_epochs = true,
 	.older_epoch_subtype1 = true,
+};
+
+/*
+ * 32 GB PPN 1.0.3 as an iPhone 4s (N94) has it, read on the device through
+ * the raw MTDs on 2026-12-30; the iOS version on the media is not known.
+ * Two buses of four CAUs, eight lanes, 2064 blocks of 256 pages of 8 KiB,
+ * two logical pages a physical page. The first page of block 2061 is a VFL
+ * header on lanes 0-3 (metadata 20 ff ff 00, age 0xffffffff) and blank on
+ * lanes 4-7: its member list at +0x100 names block 2061 of lanes 0 to 7, and
+ * +12 and +14 say 2054 superblocks. Its words at +4 and +8 are all ones.
+ * The LwVM header in logical page 0 gives a medium of 32000000000 bytes,
+ * 7812500 logical pages, and type-2 records go up to page 7812515. The
+ * context (block 337) has the sections of the 8 KiB 64 GB layout, sized for
+ * 2054 superblocks: 2 base, 2 statistics, 6 block table, 10 user sequence
+ * and 4 read count records, then range records in which 0xffffff is an
+ * unmapped run, padded with all-ones records up to the sixteenth. Data
+ * records are type 1 with flag 0 or 1, moved ones (flag 1) with an older
+ * user epoch among them, and type 2 with flag 0 or 1 in the hidden tail;
+ * summaries are 2 or 4 chunks in the last page of a block's last lane.
+ *
+ * That save's block table lists blocks 337, 362 and 565 as context; 362
+ * has been erased since and is an open block of user data. Its first
+ * record has sequence 0x3141fdc1, the save's records are 0x3141edc0 and
+ * up to 0x3141ede7 (24 fixed and 16 range records), and the
+ * eight lanes hold no record between the two. The block table has blocks
+ * 242 and 807 open, and both are blank now. With the records of blocks 362
+ * and 1941 replayed over the save, 664603 of the 664663 mapped logical
+ * pages are where the metadata of their page says; the other 60, all in
+ * the Data partition, still point into block 807 and read as erased. What
+ * the missing sequences held is not known, so the gap is taken on this
+ * layout only, and a disk loaded over it is read-only.
+ *
+ * The VFL's other pages are SLC and were not read: the loader checks them as
+ * on every layout and refuses what differs.
+ *
+ * Reads only, also where the provider programs and erases (apple-h2fmi's
+ * narrow_write). The writer is not modelled here: no source says how wide
+ * a summary this FTL takes from a block it did not close (it wrote 2 and 4
+ * chunks on that phone; Linux closes a block with footer_chunks), which iOS
+ * formatted and last wrote the medium, or whether it replays Linux's
+ * records, and that phone's journal has the gap above.
+ */
+static const struct sftl_geometry sftl_32gb_2064 = {
+	.buses = 2, .caus = 4, .lanes = 8, .blocks = 2064, .pages = 256,
+	.subblocks = 2054, .vfl_pages = 128, .vfl_first = 2054,
+	.bootstrap = { 2061 }, .nr_bootstrap = 1,
+	.map_batch = 16,
+	.disk_pages = 7812500, .lpages = 7812516,
+	.lpp = 2,
+	.hidden_tail_type2 = true,
+	.moved_epochs = true,
+	.degrade_remnants = true,
+	.blank_vfl_bank = true,
+	.vfl_words_unset = true,
+	.save_gap = true,
 };
 
 /*
@@ -436,6 +505,7 @@ static const struct sftl_geometry *const sftl_geometries[] = {
 	&sftl_16gb,
 	&sftl_32gb,
 	&sftl_64gb_8k,
+	&sftl_32gb_2064,
 	&sftl_16gb_8k,
 	&sftl_16gb_n42,
 	&sftl_16gb_n41,
@@ -1492,7 +1562,10 @@ static int sftl_vfl_load_refs(struct apple_sftl *sftl, struct sftl_vfl_scan *sca
 			sftl->medium.subblocks = ftl;
 		}
 	}
-	if (get_unaligned_le16(scan->sample + 10) != 16 ||
+	if ((get_unaligned_le16(scan->sample + 10) != 16 &&
+	     !(sftl->geo->vfl_words_unset &&
+	       get_unaligned_le32(scan->sample + 4) == U32_MAX &&
+	       get_unaligned_le32(scan->sample + 8) == U32_MAX)) ||
 	    get_unaligned_le16(scan->sample + 12) != sftl->geo->subblocks ||
 	    get_unaligned_le16(scan->sample + 14) != sftl->geo->subblocks) {
 		dev_dbg(sftl->ppn->dev,
@@ -2846,10 +2919,21 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		if (sequence == expected + sftl->lpp && sftl_take_torn(sftl, expected - 1))
 			expected = sequence;
 		if (sftl->geo->equal_sequences && prev &&
-		    sequence == (prev->stamp & SFTL_SEQUENCE))
+		    sequence == (prev->stamp & SFTL_SEQUENCE)) {
 			sftl->nr_equal++;
-		else if (sequence != expected++)
+		} else if (sequence == expected) {
+			expected++;
+		} else if (sftl->geo->save_gap &&
+			 expected == sftl->checkpoint_sequence + 1 && sequence > expected) {
+			dev_warn(sftl->ppn->dev,
+				 "no record for the %llu sequences after the save at %llu; replaying from %llu\n",
+				 sequence - expected, sftl->checkpoint_sequence, sequence);
+			/* Nothing here says where a writer would have to go on. */
+			sftl->context_degraded = true;
+			expected = sequence + 1;
+		} else {
 			goto out;
+		}
 		/* Context and summary chunks, and padding, map nothing. */
 		if (sftl_kind(record) == 0x1f || sftl_kind(record) == 0x1c ||
 		    record->key == SFTL_PAD)

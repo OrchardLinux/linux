@@ -6321,6 +6321,251 @@ static void sftl_test_64gb_8k_program_failure_evacuate(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+/* ---- Synthetic 32 GB PPN 1.0 (8 KiB, lpp=2, 8 lanes, 2054 subblocks) tests ----
+ *
+ * The shape of an iPhone 4s's medium as read on 2026-12-30: one VFL bank
+ * whose headers have all ones at +4 and +8, the other bank blank; a save
+ * of 24 fixed and 16 range records; the previous save's block, still
+ * context in the block table, erased and open with user data whose first
+ * sequence is not the one after the save. The disk is read-only whether or
+ * not the provider can write.
+ */
+
+#define S32_PAGE_SIZE		8192U
+#define S32_OOB_SIZE		32U
+#define S32_LPP			2U
+#define S32_LANES		8U
+#define S32_SUBBLOCKS		2054U
+#define S32_LOGICAL_PAGES	7812516U
+#define S32_DISK_PAGES		7812500U
+#define S32_VFL_BLOCK		2061U
+#define S32_CTX_BLOCK		337U
+#define S32_CTX_SPARE		565U
+#define S32_OPEN_BLOCK		362U
+#define S32_CTX_RECORDS		40U	/* 24 fixed + 16 range records */
+#define S32_CTX_FIRST_SEQ	0x3141edc0ULL
+#define S32_CTX_LAST_SEQ	(S32_CTX_FIRST_SEQ + S32_CTX_RECORDS - 1)
+#define S32_OPEN_FIRST_SEQ	0x3141fdc1ULL
+#define S32_OPEN_RECORDS	4U
+
+struct s32_fixture {
+	struct apple_ppn provider;
+	struct apple_ppn_ops ops;
+	struct apple_sftl_context_record ctx[S32_CTX_RECORDS];
+	u8 open_meta[S32_OPEN_RECORDS][APPLE_SFTL_META];
+	u32 header_word;	/* the VFL header's +4 and +8 */
+};
+
+static int s32_vfl_read(const struct s32_fixture *f, unsigned int lane, unsigned int page,
+			u8 *data, u8 *oob, u8 *status)
+{
+	unsigned int i;
+
+	/* Lanes 4-7 are the second bank: blank. */
+	if (lane >= 4 || page > S32_LANES + 1)
+		return 0;
+	memset(oob, 0, S32_OOB_SIZE);
+	oob[0] = 0x20;
+	put_unaligned_le32(U32_MAX - page, oob + 4);
+	*status = 0x40;
+	if (!page || page == S32_LANES + 1) {
+		memset(data, 0, S32_PAGE_SIZE);
+		put_unaligned_le32(U32_MAX, data);
+		put_unaligned_le32(f->header_word, data + 4);
+		put_unaligned_le32(f->header_word, data + 8);
+		put_unaligned_le16(S32_SUBBLOCKS, data + 12);
+		put_unaligned_le16(S32_SUBBLOCKS, data + 14);
+		for (i = 0; i < 8; i++) {
+			put_unaligned_le16(S32_VFL_BLOCK, data + 0x100 + i * 4);
+			data[0x102 + i * 4] = i;
+		}
+		/* The first header was written before any table. */
+		for (i = 0; page && i < S32_LANES; i++)
+			put_unaligned_le16(i + 1, data + 0x200 + i * 32);
+		oob[1] = 0xff;
+		oob[2] = 0xff;
+		return 0;
+	}
+	/* The table of lane page - 1: three FTL blocks on every lane. */
+	memset(data, 0xff, S32_PAGE_SIZE);
+	put_unaligned_le16(0, data + S32_CTX_BLOCK * 2);
+	put_unaligned_le16(0, data + S32_CTX_SPARE * 2);
+	put_unaligned_le16(0, data + S32_OPEN_BLOCK * 2);
+	oob[1] = page - 1;
+	return 0;
+}
+
+static int s32_read_page(void *priv, unsigned int bus, unsigned int cau,
+			 unsigned int block, unsigned int page, bool context,
+			 u8 *data, u8 *oob, u8 *status)
+{
+	struct s32_fixture *f = priv;
+	unsigned int lane = cau * 2 + bus;
+	u32 rec = (page * S32_LANES + lane) * S32_LPP, c;
+
+	memset(data, 0xff, S32_PAGE_SIZE);
+	memset(oob, 0xff, S32_OOB_SIZE);
+	*status = 0x49;
+	if (context)
+		return block == S32_VFL_BLOCK ?
+			s32_vfl_read(f, lane, page, data, oob, status) : 0;
+	if (block == S32_CTX_BLOCK && rec < S32_CTX_RECORDS) {
+		for (c = 0; c < S32_LPP; c++) {
+			memcpy(data + c * APPLE_SFTL_CHUNK, f->ctx[rec + c].data, APPLE_SFTL_CHUNK);
+			memcpy(oob + c * APPLE_SFTL_META, f->ctx[rec + c].meta, APPLE_SFTL_META);
+		}
+		*status = 0x40;
+	} else if (block == S32_OPEN_BLOCK && rec < S32_OPEN_RECORDS) {
+		for (c = 0; c < S32_LPP; c++) {
+			memset(data + c * APPLE_SFTL_CHUNK, 0xa0 + rec + c, APPLE_SFTL_CHUNK);
+			memcpy(oob + c * APPLE_SFTL_META, f->open_meta[rec + c], APPLE_SFTL_META);
+		}
+		*status = 0x40;
+	}
+	return 0;
+}
+
+/* Its presence makes the provider one that can write; nothing may reach it. */
+static int s32_program_page(void *priv, unsigned int bus, unsigned int cau,
+			    unsigned int block, unsigned int page,
+			    const u8 *data, const u8 *oob)
+{
+	return -EROFS;
+}
+
+static struct s32_fixture *s32_fixture_init(struct kunit *test)
+{
+	static const struct {
+		u8 subtype, chunks;
+		u16 entries;
+	} groups[] = { { 1, 2, 0 }, { 2, 2, 0 }, { 3, 6, 512 },
+		       { 5, 10, 256 }, { 6, 4, 1024 } };
+	struct s32_fixture *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	u32 i, j, cursor = 0;
+
+	if (!f)
+		return NULL;
+	for (i = 0; i < ARRAY_SIZE(groups); i++) {
+		for (j = 0; j < groups[i].chunks; j++, cursor++) {
+			u32 start = j * groups[i].entries;
+			u16 n = start >= S32_SUBBLOCKS ? 0 :
+				min_t(u32, groups[i].entries, S32_SUBBLOCKS - start);
+
+			apple_sftl_context_meta(f->ctx[cursor].meta, groups[i].subtype,
+						S32_CTX_FIRST_SEQ + cursor, start, n);
+		}
+	}
+	/* The base names this save's block and a blank spare. */
+	put_unaligned_le32(2, f->ctx[0].data);
+	put_unaligned_le32(S32_CTX_BLOCK, f->ctx[0].data + 4);
+	put_unaligned_le32(S32_CTX_SPARE, f->ctx[0].data + 8);
+	put_unaligned_le32(S32_SUBBLOCKS, f->ctx[1].data + APPLE_SFTL_CHUNK - 4);
+	/* The block table still lists the previous save's block as context. */
+	f->ctx[4].data[S32_CTX_BLOCK * 8] = 7;
+	f->ctx[4].data[S32_OPEN_BLOCK * 8] = 7;
+	f->ctx[4 + S32_CTX_SPARE / 512].data[(S32_CTX_SPARE % 512) * 8] = 7;
+	for (; cursor < S32_CTX_RECORDS; cursor++) {
+		memset(f->ctx[cursor].data, 0xff, APPLE_SFTL_CHUNK);
+		apple_sftl_context_meta(f->ctx[cursor].meta, 4, S32_CTX_FIRST_SEQ + cursor, 0, 0);
+	}
+	/* One range: every logical page unmapped (0xffffff on this layout). */
+	put_unaligned_le32(0, f->ctx[24].data);
+	put_unaligned_le32(0xfffffff0U, f->ctx[24].data + 4);
+	put_unaligned_le32(0xffffffU, f->ctx[24].data + 8);
+	put_unaligned_le32(S32_LOGICAL_PAGES, f->ctx[24].data + 12);
+
+	/* Page 0 of lanes 0 and 1 of the open block. */
+	sftl_test_meta(f->open_meta[0], 1, 0, S32_OPEN_FIRST_SEQ, 100);
+	sftl_test_meta(f->open_meta[1], 1, 0, S32_OPEN_FIRST_SEQ + 1, 101);
+	/* A moved page keeps its older user epoch. */
+	sftl_test_meta(f->open_meta[2], 1, 1, S32_OPEN_FIRST_SEQ + 2, 102);
+	put_unaligned_le32(0x28ba, f->open_meta[2] + 12);
+	/* The hidden tail is written as type 2 with flag 1. */
+	sftl_test_meta(f->open_meta[3], 2, 1, S32_OPEN_FIRST_SEQ + 3, S32_LOGICAL_PAGES - 1);
+
+	f->header_word = U32_MAX;
+	f->ops.read_page = s32_read_page;
+	f->provider = (struct apple_ppn) {
+		.ops = &f->ops, .priv = f,
+		.buses = 2, .caus = 4, .blocks = 2064, .pages = 256,
+		.page_size = S32_PAGE_SIZE, .oob_size = S32_OOB_SIZE,
+	};
+	return f;
+}
+
+static void sftl_test_32gb_2064_load(struct kunit *test)
+{
+	struct s32_fixture *f = s32_fixture_init(test);
+	u8 *buf = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	u8 *want = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, want);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.lpp, (u8)2);
+	KUNIT_EXPECT_EQ(test, info.disk_pages, S32_DISK_PAGES);
+	KUNIT_EXPECT_EQ(test, info.logical_pages, S32_LOGICAL_PAGES);
+	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.checkpoint_sequence, S32_CTX_LAST_SEQ);
+	KUNIT_EXPECT_EQ(test, info.sequence, S32_OPEN_FIRST_SEQ + S32_OPEN_RECORDS - 1);
+	/* Records 0 to 2 are logical pages 100 to 102. */
+	for (i = 0; i < 3; i++) {
+		memset(want, 0xa0 + i, APPLE_SFTL_CHUNK);
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 100 + i, buf), 0);
+		KUNIT_EXPECT_MEMEQ(test, buf, want, APPLE_SFTL_CHUNK);
+	}
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 100, buf, 1), -EROFS);
+	apple_sftl_free(sftl);
+
+	/* 12H321's header words are taken as well. */
+	sftl = NULL;
+	f->header_word = 0x100000;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_32gb_2064_refusals(struct kunit *test)
+{
+	struct s32_fixture *f = s32_fixture_init(test);
+	u8 *buf = kunit_kzalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	/* Any other header word is another format. */
+	f->header_word = 0x200000;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EOPNOTSUPP);
+	KUNIT_EXPECT_NULL(test, sftl);
+	f->header_word = U32_MAX;
+
+	/* Only the first record after the save may skip sequences. */
+	sftl_test_meta(f->open_meta[1], 1, 0, S32_OPEN_FIRST_SEQ + 5, 101);
+	sftl_test_meta(f->open_meta[2], 1, 0, S32_OPEN_FIRST_SEQ + 6, 102);
+	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 7, 103);
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_NULL(test, sftl);
+	sftl_test_meta(f->open_meta[1], 1, 0, S32_OPEN_FIRST_SEQ + 1, 101);
+	sftl_test_meta(f->open_meta[2], 1, 0, S32_OPEN_FIRST_SEQ + 2, 102);
+	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 3, 103);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+
+	/* A provider that programs keeps the disk, and nothing is appended. */
+	sftl = NULL;
+	f->ops.program_page = s32_program_page;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 100, buf, 1), -EROFS);
+	apple_sftl_free(sftl);
+}
+
 static void sftl_test_live_refs_8k_map(struct kunit *test)
 {
 	struct s8k_fixture *f = s8k_fixture_init(test);
@@ -8212,6 +8457,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_64gb_8k_trim_replay),
 	KUNIT_CASE(sftl_test_64gb_8k_trim_program_outcomes),
 	KUNIT_CASE(sftl_test_64gb_8k_program_failure_evacuate),
+	KUNIT_CASE(sftl_test_32gb_2064_load),
+	KUNIT_CASE(sftl_test_32gb_2064_refusals),
 	KUNIT_CASE(sftl_test_live_refs_8k_map),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
 	KUNIT_CASE(sftl_test_n42_write_close_reload),
