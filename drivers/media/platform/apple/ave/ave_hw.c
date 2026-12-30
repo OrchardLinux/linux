@@ -1333,7 +1333,16 @@ static irqreturn_t ave_irq_thread(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-/* a safety net: the interrupt does the work */
+/*
+ * A safety net: the interrupt does the work. It runs only while an answer is
+ * due, and every command puts it off, so that it does not wake the CPU while
+ * pictures come at a steady rate or a stream is open without any.
+ */
+static void ave_poll_later(struct ave_hw *hw)
+{
+	mod_delayed_work(system_percpu_wq, &hw->poll, msecs_to_jiffies(200));
+}
+
 static void ave_poll_work(struct work_struct *work)
 {
 	struct ave_hw *hw = container_of(work, struct ave_hw, poll.work);
@@ -1341,7 +1350,8 @@ static void ave_poll_work(struct work_struct *work)
 	if (!READ_ONCE(hw->booted))
 		return;
 	ave_service(hw);
-	schedule_delayed_work(&hw->poll, msecs_to_jiffies(200));
+	if (READ_ONCE(hw->ave->running) || READ_ONCE(hw->wait_id))
+		ave_poll_later(hw);
 }
 
 /*
@@ -1379,6 +1389,7 @@ static int ave_post(struct ave_hw *hw, const void *cmd, u32 len)
 	WRITE_ONCE(s[0], rel);
 	ring_next(c);
 	ring_doorbell(hw, c);
+	ave_poll_later(hw);
 out:
 	mutex_unlock(&hw->ipc_lock);
 	return ret;
@@ -1784,7 +1795,6 @@ static int ave_boot(struct ave_hw *hw, size_t area)
 	hw->irq_on = true;
 	enable_irq(hw->irq);
 	WRITE_ONCE(hw->booted, true);
-	schedule_delayed_work(&hw->poll, msecs_to_jiffies(200));
 	ave_service(hw);
 	dev_dbg(hw->dev, "firmware up (window %zu MB at %pad)\n", hw->win_size >> 20,
 		&hw->win_iova);
