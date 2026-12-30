@@ -42,6 +42,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/kexec.h>
 #include <linux/math64.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -280,14 +281,16 @@ static int apple_wdt_restart(struct sys_off_data *data)
 static int apple_wdt_reboot_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
 	if (action == SYS_RESTART || action == SYS_POWER_OFF || action == SYS_HALT) {
+		unsigned int secs = (action == SYS_RESTART && kexec_in_progress) ? 60 : 10;
 		u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
 		u32 ctrl = apple_wdt_counter_gated() ?
 			(WDT_CTRL_ENABLE | WDT_CTRL_RESET_EN) : WDT_CTRL_RESET_EN;
 
-		writel_relaxed(now + 10 * APPLE_WDT_REF_HZ, wdt_base + WDT_BITE_TIME);
+		writel_relaxed(now + secs * APPLE_WDT_REF_HZ, wdt_base + WDT_BITE_TIME);
 		writel(ctrl, wdt_base + WDT_CTRL);
-		pr_info("%s: the watchdog will reset the machine in 10 s at the latest\n",
-			action == SYS_RESTART ? "restart" : action == SYS_POWER_OFF ? "power off" : "halt");
+		pr_info("%s: the watchdog will reset the machine in %u s at the latest\n",
+			action == SYS_RESTART ? (kexec_in_progress ? "kexec" : "restart") :
+			action == SYS_POWER_OFF ? "power off" : "halt", secs);
 	}
 	return NOTIFY_DONE;
 }
