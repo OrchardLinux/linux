@@ -35,9 +35,12 @@
  *
  * Register write rules:
  *  - Only the chip's input-limit register (ilim_reg), during ADC
- *    sampling its ADC control register (adc.ctl_reg), and on the D1881, the
- *    D1946 and the D2018 the input suspend bit (insusp_reg, only ever
- *    cleared) are written.
+ *    sampling its ADC control register (adc.ctl_reg), the D2018's charge
+ *    current setting (ichg_reg), and on the D1881, the D1946 and the D2018
+ *    the input suspend bit (insusp_reg) are written.  The D2018 charge
+ *    current setting and input suspend bit are also driven by
+ *    charge_behaviour: inhibit-charge holds the charge current at 0 while
+ *    USB input powers the system, force-discharge suspends the input.
  *  - Clear-on-read PMU event registers (0x01..0x09 on D1946 and D1972,
  *    0x01..0x0a on D1974, 0x01..0x07 on D1881) are never read.
  */
@@ -123,7 +126,11 @@
  *     and the PMU puts 0x02 (100 mA) back on a replug.
  *   - 0x0b bit 6 is VBUS online: 0x6b with a cable in, and it follows an
  *     unplug and replug within the poll (0x01..0x0a are the events).
- *   - 0x1f bit 2 is input suspend (iOS sets it below 75 mA; never here).
+ *   - 0x1f bit 2 is input suspend (iOS sets it below 75 mA).
+ *   - 0x43 low 6 bits is the maximum charge current and 0x44 the charge
+ *     current setting, 50 mA/LSB: iOS's AppleD2018PMUPowerSource writes
+ *     0x44 = min(mA / 50, 0x43 & 0x3f), so 0 stops charging while the USB
+ *     input stays up.
  *   - Armed on a Mac's port with the gauge's temperature: 0x42 ramped to
  *     0x4a (1000 mA) with no sag and the battery charged.
  *   - 12-bit ADC at 0x48..0x4a: control 0x48, start bit 0x40, channel in
@@ -137,6 +144,9 @@
 #define D2018_INSUSP0		0x1f	/* bit 2: input suspend */
 #define D2018_INSUSP0_SUSPEND	BIT(2)
 #define D2018_ILIM		0x42
+#define D2018_ICHG		0x44	/* charge current setting, 50 mA/LSB */
+#define D2018_ICHG_MASK		0x3f
+#define D2018_ICHG_STEP_MA	50
 #define D2018_ADC_CTL		0x48
 #define D2018_ADC_START		BIT(6)
 #define D2018_ADC_CH_MASK	0x3f
@@ -186,6 +196,11 @@
 #define HOT_DECI_C		450
 #define COOL_DECI_C		400
 
+#define PMU_CHG_CHARGE_BEHAVIOURS \
+	(BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) | \
+	 BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) | \
+	 BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE))
+
 /* Apple BrickID / BC1.2 thresholds (AppleARMPMUCharger / iBEC) */
 #define BRICK_FLOOR_MV		1000
 #define BRICK_BIN0_MAX_MV	2220
@@ -224,8 +239,11 @@ struct pmu_chg_chip {
 	u8 ramp_step;		/* codes per ramp step (~100 mA) */
 	u8 log_regs[3];
 	u8 n_log_regs;
-	u8 insusp_reg;		/* with insusp_mask: input suspend, cleared at VBUS on */
+	u8 insusp_reg;		/* with insusp_mask: input suspend */
 	u8 insusp_mask;
+	u8 ichg_reg;		/* charge current setting; 0: no charge behaviour */
+	u8 ichg_mask;
+	unsigned int ichg_step_ma;
 	bool has_chip_rev;
 	unsigned int hard_max_ma;
 	u8 (*ma_to_code)(const struct pmu_chg *c, unsigned int ma);
@@ -261,7 +279,16 @@ struct pmu_chg {
 	bool was_armed;
 	bool hot;
 	bool notify_pending;		/* power_supply_changed() deferred out of suspend */
+	bool ext_notify_pending;	/* battery supply change deferred out of suspend */
 	u8 logged_code;			/* last "would set" logged, to say it once */
+	/* D2018 charge control, settings under lock */
+	struct power_supply *battery;	/* the battery extension's supply */
+	bool cc_supported;		/* the boot charge current was read */
+	bool cc_ext;			/* extension registered or tried */
+	u8 boot_ichg;			/* ichg_reg as the boot loader left it */
+	enum power_supply_charge_behaviour behaviour;
+	bool ichg_held;			/* ichg_reg held at 0 for inhibit-charge */
+	bool input_held;		/* insusp_mask set by force-discharge */
 };
 
 /* D1946 iBEC encoding, 0x9ff0c618..0x9ff0c662 */
@@ -447,6 +474,9 @@ static const struct pmu_chg_chip pmu_d2018_chip = {
 	.n_log_regs = 1,
 	.insusp_reg = D2018_INSUSP0,
 	.insusp_mask = D2018_INSUSP0_SUSPEND,
+	.ichg_reg = D2018_ICHG,
+	.ichg_mask = D2018_ICHG_MASK,
+	.ichg_step_ma = D2018_ICHG_STEP_MA,
 	.hard_max_ma = D2018_HARD_MAX_MA,
 	.ma_to_code = d2018_ma_to_code,
 	.code_to_ma = d1946_code_to_ma,
@@ -839,25 +869,220 @@ static void pmu_chg_log_vbus(struct pmu_chg *c, u8 ilim, bool is_armed)
  * iOS leaves the USB input suspended when it goes to sleep on the battery,
  * and a boot it starts in that state (kloader with no cable) hands the bit
  * over set: a source plugged in later then feeds neither the system nor the
- * battery, whatever the input limit says.  Nothing else here would clear it.
- * Caller holds c->lock.
+ * battery, whatever the input limit says.  A user-selected force-discharge
+ * keeps it set across identification.  Caller holds c->lock.
  */
 static void pmu_chg_resume_input(struct pmu_chg *c)
 {
 	u8 val;
 	int ret;
 
-	if (!c->chip->insusp_mask || pmu_chg_read(c, c->chip->insusp_reg, &val) ||
-	    !(val & c->chip->insusp_mask))
+	if (!c->chip->insusp_mask || pmu_chg_read(c, c->chip->insusp_reg, &val))
+		return;
+	c->input_held = !!(val & c->chip->insusp_mask);
+	if (!c->input_held)
+		return;
+	if (c->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)
 		return;
 	/* Not pmu_chg_write(): that one is for the input limit and tracks it. */
 	ret = regmap_update_bits(c->map, c->chip->insusp_reg, c->chip->insusp_mask, 0);
-	if (ret)
+	if (ret) {
 		dev_warn(c->dev, "VBUS on: input left suspended (0x%02x = 0x%02x): %d\n",
 			 c->chip->insusp_reg, val, ret);
-	else
+	} else {
+		c->input_held = false;
 		dev_info(c->dev, "VBUS on: input was suspended (0x%02x = 0x%02x): resumed\n",
 			 c->chip->insusp_reg, val);
+	}
+}
+
+/* Apply charge_behaviour to the D2018.  Caller holds c->lock. */
+static int pmu_chg_apply_behaviour(struct pmu_chg *c,
+				   enum power_supply_charge_behaviour behaviour,
+				   bool force)
+{
+	bool hold = behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+	bool discharge = behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
+	bool was_hold = c->ichg_held, was_discharge = c->input_held;
+	unsigned int val;
+	u8 code;
+	int ret = 0, err;
+
+	if (!c->cc_supported)
+		return 0;
+
+	/* Set the charge current before re-enabling input, and disable it first. */
+	if (c->chip->ichg_reg && (force || hold != c->ichg_held)) {
+		code = hold ? 0 : c->boot_ichg;
+		err = regmap_write(c->map, c->chip->ichg_reg, code);
+		if (!err) {
+			err = regmap_read(c->map, c->chip->ichg_reg, &val);
+			if (!err && ((val ^ code) & c->chip->ichg_mask))
+				err = -EIO;
+		}
+		if (err) {
+			dev_err_ratelimited(c->dev,
+					    "charge current %s failed: %d\n",
+					    hold ? "hold" : "restore", err);
+			ret = err;
+		} else {
+			c->ichg_held = hold;
+			if (hold != was_hold)
+				dev_info(c->dev,
+					 "charge behaviour: charging %s (0x%02x = 0x%02x)\n",
+					 hold ? "held" : "restored",
+					 c->chip->ichg_reg, (unsigned int)code);
+		}
+	}
+
+	if (c->chip->insusp_mask && (force || discharge != c->input_held)) {
+		err = regmap_update_bits(c->map, c->chip->insusp_reg,
+					 c->chip->insusp_mask,
+					 discharge ? c->chip->insusp_mask : 0);
+		if (err) {
+			dev_err_ratelimited(c->dev,
+					    "input suspend %s failed: %d\n",
+					    discharge ? "set" : "clear", err);
+			if (!ret)
+				ret = err;
+		} else {
+			c->input_held = discharge;
+			if (discharge != was_discharge)
+				dev_info(c->dev, "charge behaviour: input %s\n",
+					 discharge ? "suspended" : "resumed");
+		}
+	}
+
+	return ret;
+}
+
+static void pmu_chg_restore_behaviour(struct pmu_chg *c)
+{
+	int ret;
+
+	if (!c->cc_supported)
+		return;
+	ret = pmu_chg_apply_behaviour(c, POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO, true);
+	if (ret)
+		dev_crit(c->dev, "charge behaviour restore failed: %d\n", ret);
+}
+
+static const enum power_supply_property pmu_chg_cc_props[] = {
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+};
+
+static int pmu_chg_cc_get(struct power_supply *psy,
+			  const struct power_supply_ext *ext, void *data,
+			  enum power_supply_property psp,
+			  union power_supply_propval *val)
+{
+	struct pmu_chg *c = data;
+
+	if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
+		return -EINVAL;
+	mutex_lock(&c->lock);
+	val->intval = c->behaviour;
+	mutex_unlock(&c->lock);
+	return 0;
+}
+
+static int pmu_chg_cc_set(struct power_supply *psy,
+			  const struct power_supply_ext *ext, void *data,
+			  enum power_supply_property psp,
+			  const union power_supply_propval *val)
+{
+	struct pmu_chg *c = data;
+	int value = val->intval;
+	int ret = 0;
+	bool changed = false, defer = false;
+
+	if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
+		return -EINVAL;
+	if (value < 0 || value >= BITS_PER_LONG ||
+	    !(PMU_CHG_CHARGE_BEHAVIOURS & BIT(value)))
+		return -EINVAL;
+
+	mutex_lock(&c->lock);
+	if (c->behaviour != value) {
+		ret = pmu_chg_apply_behaviour(c, value, false);
+		if (!ret) {
+			c->behaviour = value;
+			changed = true;
+			defer = pm_suspend_in_progress();
+			if (defer)
+				c->ext_notify_pending = true;
+		}
+	}
+	mutex_unlock(&c->lock);
+
+	if (ret)
+		return ret;
+	if (changed && !defer)
+		power_supply_changed(psy);
+	return 0;
+}
+
+static int pmu_chg_cc_writeable(struct power_supply *psy,
+				const struct power_supply_ext *ext, void *data,
+				enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
+}
+
+static const struct power_supply_ext pmu_chg_cc_ext = {
+	.name = "apple-pmu-charger-charge-control",
+	.charge_behaviours = PMU_CHG_CHARGE_BEHAVIOURS,
+	.properties = pmu_chg_cc_props,
+	.num_properties = ARRAY_SIZE(pmu_chg_cc_props),
+	.get_property = pmu_chg_cc_get,
+	.set_property = pmu_chg_cc_set,
+	.property_is_writeable = pmu_chg_cc_writeable,
+};
+
+static void pmu_chg_cc_unregister(void *data)
+{
+	struct pmu_chg *c = data;
+	struct power_supply *battery = c->battery;
+
+	if (!battery)
+		return;
+	power_supply_unregister_extension(battery, &pmu_chg_cc_ext);
+	power_supply_put(battery);
+	c->battery = NULL;
+}
+
+/*
+ * The controls go on the battery supply, where desktops look for them.
+ * Caller holds c->lock, or is probe before the work runs.
+ */
+static void pmu_chg_cc_register(struct pmu_chg *c)
+{
+	struct power_supply *battery;
+	int ret;
+
+	if (c->cc_ext || !c->cc_supported)
+		return;
+	battery = power_supply_get_by_name("battery");
+	if (!battery)
+		return;
+	c->cc_ext = true;
+	ret = power_supply_register_extension(battery, &pmu_chg_cc_ext,
+					      c->dev, c);
+	if (ret) {
+		power_supply_put(battery);
+		dev_warn(c->dev, "no charge control on the battery: %pe\n",
+			 ERR_PTR(ret));
+		return;
+	}
+	ret = devm_add_action(c->dev, pmu_chg_cc_unregister, c);
+	if (ret) {
+		power_supply_unregister_extension(battery, &pmu_chg_cc_ext);
+		power_supply_put(battery);
+		dev_warn(c->dev, "no charge control on the battery: %pe\n",
+			 ERR_PTR(ret));
+		return;
+	}
+	c->battery = battery;
 }
 
 /*
@@ -871,6 +1096,10 @@ static void pmu_chg_identify(struct pmu_chg *c, bool is_armed)
 	int ret;
 
 	pmu_chg_reset_session(c);
+
+	/* Keep a user-selected force-discharge suspended across identification. */
+	if (c->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)
+		pmu_chg_apply_behaviour(c, c->behaviour, true);
 
 	/* Start every attachment conservative at 100 mA. */
 	if (is_armed && c->cur_code > c->chip->min_code)
@@ -1139,11 +1368,13 @@ static void pmu_chg_work(struct work_struct *w)
 {
 	struct pmu_chg *c = container_of(to_delayed_work(w), struct pmu_chg, work);
 	bool is_armed = READ_ONCE(armed), online, changed = false;
+	bool notify_battery = false;
 	unsigned int poll_ms = POLL_OFFLINE_MS;
 	u8 st, cur, target, old_code;
 
 	mutex_lock(&c->lock);
 	old_code = c->cur_code;
+	pmu_chg_cc_register(c);
 
 	if (c->was_armed && !is_armed) {
 		if (pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code))
@@ -1172,6 +1403,7 @@ static void pmu_chg_work(struct work_struct *w)
 			pmu_chg_identify(c, is_armed);
 			if (!c->online)
 				goto out;
+			pmu_chg_apply_behaviour(c, c->behaviour, true);
 			if (pmu_chg_read(c, c->chip->ilim_reg, &cur))
 				goto out;
 			c->cur_code = cur;
@@ -1197,10 +1429,18 @@ static void pmu_chg_work(struct work_struct *w)
 		changed = true;
 		if (!c->online)
 			goto out;
+		pmu_chg_apply_behaviour(c, c->behaviour, true);
 		if (pmu_chg_read(c, c->chip->ilim_reg, &cur))
 			goto out;
 		c->cur_code = cur;
 	}
+
+	/* Retry a charge policy that did not apply earlier. */
+	pmu_chg_apply_behaviour(c, c->behaviour, false);
+
+	/* The input is suspended on purpose: leave the input limit alone. */
+	if (c->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)
+		goto out;
 
 	/*
 	 * Steady state: if the PMU dropped ilim back to 0x02, it was either a
@@ -1235,6 +1475,7 @@ static void pmu_chg_work(struct work_struct *w)
 		changed = true;
 		if (!c->online)
 			goto out;
+		pmu_chg_apply_behaviour(c, c->behaviour, true);
 		if (c->usb_type == prev_type && c->source_ma == prev_source &&
 		    prev_source > 0)
 			pmu_chg_sagged(c, sagged_at);
@@ -1275,9 +1516,21 @@ out:
 	} else if (changed) {
 		c->notify_pending = false;
 	}
+	if (c->ext_notify_pending && !pm_suspend_in_progress()) {
+		c->ext_notify_pending = false;
+		notify_battery = true;
+	}
 	mutex_unlock(&c->lock);
 	if (changed)
 		power_supply_changed(c->psy);
+	if (notify_battery) {
+		struct power_supply *bat = power_supply_get_by_name("battery");
+
+		if (bat) {
+			power_supply_changed(bat);
+			power_supply_put(bat);
+		}
+	}
 	queue_delayed_work(system_freezable_wq, &c->work, msecs_to_jiffies(poll_ms));
 }
 
@@ -1429,6 +1682,7 @@ static int pmu_chg_probe(struct platform_device *pdev)
 					  ILIM_HANDOFF_MA, chip->hard_max_ma);
 	c->ceiling = 0xff;
 	c->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	c->behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
 	mutex_init(&c->lock);
 
 	c->dmon_phy = devm_phy_optional_get(&pdev->dev, "dmon");
@@ -1468,6 +1722,14 @@ static int pmu_chg_probe(struct platform_device *pdev)
 	    pmu_chg_read(c, chip->status0_reg, &st))
 		return -EIO;
 	c->cur_code = c->probe_code;
+	if (chip->ichg_reg) {
+		if (pmu_chg_read(c, chip->ichg_reg, &c->boot_ichg))
+			dev_warn(&pdev->dev,
+				 "charge current 0x%02x unreadable, no charge control\n",
+				 chip->ichg_reg);
+		else
+			c->cc_supported = true;
+	}
 	if (chip->has_chip_rev && !pmu_chg_read(c, D1974_CHIP_ID, &id))
 		c->chip_rev = id & 0x0f;
 	c->online = !!(st & chip->vbus_mask);
@@ -1484,6 +1746,7 @@ static int pmu_chg_probe(struct platform_device *pdev)
 	if (IS_ERR(c->psy))
 		return PTR_ERR(c->psy);
 	platform_set_drvdata(pdev, c);
+	pmu_chg_cc_register(c);
 
 	ret = devm_delayed_work_autocancel(&pdev->dev, &c->work, pmu_chg_work);
 	if (ret)
@@ -1498,6 +1761,12 @@ static int pmu_chg_probe(struct platform_device *pdev)
 		 pmu_chg_code_to_ma(c, c->probe_code), st,
 		 c->online ? "on" : "off", c->board_max_ma,
 		 armed ? "armed" : "disarmed (log only)");
+	if (c->cc_supported)
+		dev_info(&pdev->dev,
+			 "%s: charge current 0x%02x = 0x%02x (%u mA, 0x%02x max)\n",
+			 chip->name, chip->ichg_reg, c->boot_ichg,
+			 (unsigned int)(c->boot_ichg & chip->ichg_mask) *
+			 chip->ichg_step_ma, c->boot_ichg & chip->ichg_mask);
 	return 0;
 }
 
@@ -1509,6 +1778,7 @@ static void pmu_chg_shutdown(struct platform_device *pdev)
 		return;
 	cancel_delayed_work_sync(&c->work);
 	mutex_lock(&c->lock);
+	pmu_chg_restore_behaviour(c);
 	if (READ_ONCE(armed))
 		pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code);
 	pmu_chg_set_usb(c, true);
