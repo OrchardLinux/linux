@@ -186,7 +186,9 @@ struct apple_sgx {
 	struct sgx_buf extra[SGX_MAX_EXTRA];
 	int nextra;
 	int boot_result;	/* 0 never tried, 1 acknowledged, -errno */
-	bool suspended;		/* microkernel idled across system suspend */
+	bool suspended;		/* microkernel stopped/idled across system suspend */
+	bool suspend_powered_off; /* PMGR power gates disabled during suspend */
+	const struct firmware *fw; /* cached microkernel firmware for fast resume */
 	unsigned int boots;
 
 	/* the interrupt */

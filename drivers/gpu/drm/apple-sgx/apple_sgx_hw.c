@@ -1091,25 +1091,30 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 	unsigned int n;
 	int ret;
 
-	ret = request_firmware(&fw, v->fw_name, sgx->dev);
-	if (ret) {
-		dev_err(sgx->dev, "no %s (from the IPSW's kernelcache): %d\n",
-			v->fw_name, ret);
-		return ret;
+	if (!sgx->fw) {
+		ret = request_firmware(&fw, v->fw_name, sgx->dev);
+		if (ret) {
+			dev_err(sgx->dev, "no %s (from the IPSW's kernelcache): %d\n",
+				v->fw_name, ret);
+			return ret;
+		}
+		/* Both kexts are 12H321's; the sizes tell them apart. */
+		h = (const void *)fw->data;
+		if (fw->size < sizeof(*h) || memcmp(h->magic, "SGX543FW", 8) ||
+		    le32_to_cpu(h->version) != 1 ||
+		    le32_to_cpu(h->data_size) != v->data_size ||
+		    le32_to_cpu(h->const_size) != v->const_size ||
+		    le32_to_cpu(h->data_off) + v->data_size > fw->size ||
+		    le32_to_cpu(h->const_off) + v->const_size > fw->size ||
+		    strncmp(h->build, "12H321", sizeof(h->build))) {
+			dev_err(sgx->dev, "%s is not %s's microkernel\n", v->fw_name, v->kext);
+			release_firmware(fw);
+			return -EINVAL;
+		}
+		sgx->fw = fw;
 	}
-	/* Both kexts are 12H321's; the sizes tell them apart. */
+	fw = sgx->fw;
 	h = (const void *)fw->data;
-	if (fw->size < sizeof(*h) || memcmp(h->magic, "SGX543FW", 8) ||
-	    le32_to_cpu(h->version) != 1 ||
-	    le32_to_cpu(h->data_size) != v->data_size ||
-	    le32_to_cpu(h->const_size) != v->const_size ||
-	    le32_to_cpu(h->data_off) + v->data_size > fw->size ||
-	    le32_to_cpu(h->const_off) + v->const_size > fw->size ||
-	    strncmp(h->build, "12H321", sizeof(h->build))) {
-		dev_err(sgx->dev, "%s is not %s's microkernel\n", v->fw_name, v->kext);
-		ret = -EINVAL;
-		goto out;
-	}
 
 	if (!sgx->powered) {
 		ret = sgx_power_on(sgx);
@@ -1203,7 +1208,6 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 		}
 	}
 out:
-	release_firmware(fw);
 	return ret;
 }
 
@@ -3084,6 +3088,7 @@ static void apple_sgx_remove(struct platform_device *pdev)
 	cancel_work_sync(&sgx->boot_work);
 	apple_sgx_drm_fini(sgx);
 	debugfs_remove_recursive(sgx->debugfs);
+	release_firmware(sgx->fw);
 }
 
 static int apple_sgx_suspend(struct device *dev)
@@ -3112,8 +3117,17 @@ static int apple_sgx_suspend(struct device *dev)
 	}
 
 	mutex_lock(&sgx->lock);
-	if (sgx->boot_result == 1)
-		ret = sgx_power_cmd(sgx, SGX_POWERCMD_IDLE);
+	if (sgx->boot_result == 1) {
+		ret = sgx_power_cmd(sgx, SGX_POWERCMD_POWEROFF);
+		if (!ret) {
+			if (sgx->irq_on) {
+				disable_irq(sgx->irq);
+				WRITE_ONCE(sgx->irq_on, false);
+			}
+			sgx_power_off(sgx);
+			sgx->suspend_powered_off = true;
+		}
+	}
 	mutex_unlock(&sgx->lock);
 	if (ret) {
 		spin_lock_irqsave(&sgx->blt_lock, flags);
@@ -3133,7 +3147,12 @@ static int apple_sgx_resume(struct device *dev)
 	int ret = 0;
 
 	mutex_lock(&sgx->lock);
-	if (sgx->suspended && sgx->boot_result == 1) {
+	if (sgx->suspended && sgx->suspend_powered_off) {
+		sgx->suspend_powered_off = false;
+		ret = sgx_boot(sgx);
+		if (ret)
+			dev_err(dev, "SGX resume boot failed (%d)\n", ret);
+	} else if (sgx->suspended && sgx->boot_result == 1) {
 		ret = sgx_power_cmd(sgx, SGX_POWERCMD_RESUME);
 		if (ret) {
 			dev_warn(dev, "SGX resume failed (%d), restarting microkernel\n", ret);
