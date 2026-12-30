@@ -1404,6 +1404,25 @@ static int ro_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static void ro_shutdown(struct platform_device *pdev)
+{
+	struct ro *ro = platform_get_drvdata(pdev);
+	unsigned int i;
+
+	if (!ro)
+		return;
+	mutex_lock(&ro->lock);
+	for (i = 0; i < RO_BUSES; i++) {
+		struct ro_bus *b = &ro->bus[i];
+
+		if (b->mode == RO_SDR)
+			ro_sdr_clear(b);
+		else if (b->mode == RO_DDR)
+			ro_clear_irqs(b);
+	}
+	mutex_unlock(&ro->lock);
+}
+
 static const struct of_device_id ro_of_match[] = {
 	{ .compatible = "apple,s5l8945x-fmi" },
 	{ }
@@ -1412,6 +1431,7 @@ MODULE_DEVICE_TABLE(of, ro_of_match);
 
 static struct platform_driver ro_driver = {
 	.probe = ro_probe,
+	.shutdown = ro_shutdown,
 	.driver = {
 		.name = "apple-h2fmi-ro",
 		.of_match_table = ro_of_match,
