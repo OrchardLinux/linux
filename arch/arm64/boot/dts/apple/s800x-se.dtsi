@@ -12,6 +12,19 @@
 / {
 	chassis-type = "handset";
 
+	/*
+	 * ADT pwm/vibrator: channel 1 at 32 kHz. iOS drives the motor at 50 %
+	 * unless the phone's syscfg VbCl gives another value. At 31 % the motor
+	 * of one n69u doesn't always start, at 40 % it does.
+	 */
+	vibrator {
+		compatible = "pwm-vibrator";
+		pwms = <&pwm 1 31250>;
+		pwm-names = "enable";
+		max-duty-cycle-ns = <15625>;
+		min-duty-cycle-ns = <12500>;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -135,6 +148,18 @@
 			 <APPLE_PINMUX(26, 1)>,
 			 <APPLE_PINMUX(27, 1)>;
 	};
+
+	/* PWM channel 1, measured on n69 and n69u: the ADT doesn't name the pin */
+	vibrator_pwm_pins: vibrator-pwm-pins {
+		pinmux = <APPLE_PINMUX(112, 1)>;
+	};
+};
+
+/* Channel 1 drives the vibration motor (ADT pwm/vibrator) */
+&pwm {
+	pinctrl-0 = <&vibrator_pwm_pins>;
+	pinctrl-names = "default";
+	status = "okay";
 };
 
 &wlan_uart4 {
