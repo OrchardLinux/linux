@@ -878,6 +878,38 @@ static int ahts_k1_write(struct apple_hidspi_ts *ts)
 }
 
 /*
+ * Send a host packet and return the controller's two status words. Controllers
+ * with status_stage (N841) run a second transfer via ahts_exchange(); K1
+ * controllers clock the status out while CS stays asserted.
+ */
+static int ahts_write_status(struct apple_hidspi_ts *ts, u32 *word0,
+			     u32 *status)
+{
+	bool ok;
+	int ret;
+
+	if (ts->variant->status_stage) {
+		const u8 *st = ts->status + HIDSPI_STATUS_LEN;
+
+		ret = ahts_exchange(ts, ts->tx, ts->rx, &ok);
+		if (ret)
+			return ret;
+		*word0 = get_unaligned_le32(st);
+		*status = get_unaligned_le32(st + HIDSPI_PAD);
+		if (*status != HIDSPI_STATUS_OK && *word0 == HIDSPI_STATUS_OK)
+			*status = *word0;
+		return 0;
+	}
+
+	ret = ahts_k1_write(ts);
+	if (ret)
+		return ret;
+	*word0 = get_unaligned_le32(ts->rx);
+	*status = get_unaligned_le32(ts->rx + HIDSPI_PAD);
+	return 0;
+}
+
+/*
  * A host packet. A replacement screen's controller ignores those without the
  * firmware's own padding in front.
  */
@@ -916,12 +948,12 @@ static int ahts_request_surface(struct apple_hidspi_ts *ts)
 	return ret;
 }
 
-/* K1, with the IRQ masked and the poll and recovery paths stopped. */
+/* Called with the IRQ masked and the poll and recovery paths stopped. */
 static int ahts_set_feature(struct apple_hidspi_ts *ts, u8 id, const u8 *buf,
 			    size_t len)
 {
 	u8 *pkt = ts->tx + HIDSPI_PAD, *h = pkt + 8;
-	u32 status;
+	u32 word0, status;
 	int ret;
 
 	if (len > HIDSPI_PKT - 20)
@@ -941,11 +973,10 @@ static int ahts_set_feature(struct apple_hidspi_ts *ts, u8 id, const u8 *buf,
 	put_unaligned_le16(crc16(0, h, 8 + len), h + 8 + len);
 	put_unaligned_le16(crc16(0, pkt, HIDSPI_PKT - 2), pkt + HIDSPI_PKT - 2);
 
-	ret = ahts_k1_write(ts);
+	ret = ahts_write_status(ts, &word0, &status);
 	if (ret)
 		return ret;
 
-	status = get_unaligned_le32(ts->rx + HIDSPI_PAD);
 	if (status != HIDSPI_STATUS_OK) {
 		dev_dbg(&ts->spi->dev, "feature report %#04x (%zu bytes): status %#08x\n",
 			id, len, status);
@@ -998,7 +1029,7 @@ static int ahts_k1_power_msg(struct apple_hidspi_ts *ts, u8 cmd, u8 state,
 			     bool last)
 {
 	u8 *pkt = ts->tx + HIDSPI_PAD;
-	u32 status;
+	u32 word0, status;
 	int ret;
 
 	/*
@@ -1016,14 +1047,14 @@ static int ahts_k1_power_msg(struct apple_hidspi_ts *ts, u8 cmd, u8 state,
 	pkt[10] = state;
 	put_unaligned_le16(crc16(0, pkt, HIDSPI_PKT - 2), pkt + HIDSPI_PKT - 2);
 
-	ret = ahts_k1_write(ts);
+	ret = ahts_write_status(ts, &word0, &status);
 	if (ret)
 		return ret;
 	print_hex_dump_debug("ahts sleep tx: ", DUMP_PREFIX_NONE, 16, 1,
 			     ts->tx, 16, false);
 	print_hex_dump_debug("ahts sleep status rx: ", DUMP_PREFIX_NONE, 16, 1,
-			     ts->rx, HIDSPI_STATUS_LEN, false);
-	status = get_unaligned_le32(ts->rx + HIDSPI_PAD);
+			     ts->variant->status_stage ? ts->status + HIDSPI_STATUS_LEN : ts->rx,
+			     HIDSPI_STATUS_LEN, false);
 
 	/*
 	 * Observed on an iPhone XS Max: while the firmware is awake, the
@@ -1033,7 +1064,7 @@ static int ahts_k1_power_msg(struct apple_hidspi_ts *ts, u8 cmd, u8 state,
 	 * wake check decides. Zero after any earlier message, or any other
 	 * value, is a failure.
 	 */
-	if (last && !status && !get_unaligned_le32(ts->rx)) {
+	if (last && !status && !word0) {
 		dev_dbg(&ts->spi->dev, "commit: zero status, taken as asleep\n");
 		return 0;
 	}
@@ -2041,8 +2072,10 @@ static const struct ahts_variant ahts_xs = {
  * (AppleHIDTransportSPI) it answers every packet read with a bare status word
  * in the same chip-select window; unanswered, the firmware returns the same
  * packet again and holds its interrupt (AOP GPIO 19, level low) asserted.
- * Its production HIDSPI profile has zero sleep/resume timings, and its
- * status stage and read ACK are not implemented by the K1 sleep path.
+ * When framed with its status stage (ahts_exchange), the controller ACKs
+ * the 8-byte wake-on-touch feature report (0xbf) and the power sleep/commit
+ * commands with ef be ad de ac 27 68 d5, retains firmware across s2idle,
+ * and wakes on touch via AOP GPIO 19.
  */
 static const struct ahts_variant ahts_n841 = {
 	.name = "Apple iPhone XR Touchscreen",
@@ -2056,6 +2089,7 @@ static const struct ahts_variant ahts_n841 = {
 	.status_stage = true,
 	.idle_fill = 0xff,
 	.read_ack = true,
+	.retained_sleep = true,
 	.replaced_hz = 4000000,
 	.max_x = 827,
 	.max_y = 1791,
