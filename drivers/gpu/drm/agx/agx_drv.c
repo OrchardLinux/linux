@@ -161,6 +161,8 @@ static int agx_get_params(struct drm_device *drm, void *data, struct drm_file *f
 		.max_commands_per_submission = MAX_COMMANDS,
 		.command_timestamp_frequency_hz = 1000000000,
 	};
+	if (agx_partial_renders(agx))
+		p.features |= DRM_ASAHI_FEATURE_PARTIAL_RENDERS;
 	if (agx->ipad_memory) {
 		p.command_timestamp_frequency_hz = 24000000;
 		p.gpu_revision = 0x10; /* J171 G11P_B0, not XS's B1 */
