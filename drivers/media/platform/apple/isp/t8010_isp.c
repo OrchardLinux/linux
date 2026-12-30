@@ -348,7 +348,8 @@ struct isp_soc {
 	/*
 	 * The A7, A8 and A8X run the same H6ISP firmware
 	 * (apple/isp-s5l8960x.bin): the A10's 3A commands (AE, AWB, focus) are
-	 * accepted while streaming, with their own set-files and metadata
+	 * accepted while streaming, with their own set-files and metadata. The
+	 * A9's firmware has the same commands.
 	 */
 	bool has_3a;
 	/* the torch's top level (the rear's flash controls, the torch LED); 0: none */
@@ -4367,6 +4368,10 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 		ret = isp_video_ctrls(v);
 	} else if (isp->soc->has_3a) {
 		ret = isp_3a_ctrls(v);
+		if (!ret && cam->torch && isp_has_torch(isp)) {	/* the A9's flash */
+			isp_torch_ctrls(v);
+			ret = v->ctrls.error;
+		}
 		if (!ret)
 			isp_3a_ctrls_setup(v);
 	} else {
@@ -5419,6 +5424,16 @@ static const struct isp_soc isp_s8000 = {
 	.boards = isp_s8000_boards,
 	.n_boards = ARRAY_SIZE(isp_s8000_boards),
 	.a8_stream = true,
+	/*
+	 * The firmware's command table names the A10's 3A opcodes alike (AE
+	 * bias, integration time and gain, AE and AWB suspend, CCT, AF one-shot,
+	 * focus position, continuous AF). It does not track a scene by itself:
+	 * each AF scan is one the driver asks for.
+	 */
+	.has_3a = true,
+	/* its metadata: the A8's, magic 0x32c and the same section offsets */
+	.meta_magic = 0x32c,
+	.meta_known = true,
 	.torch_max = ARRAY_SIZE(isp_s8000_torch_levels),
 	.torch_levels = isp_s8000_torch_levels,
 	/* the 6s: pools 1 and 2 on channel 0, 16 and 17 on channel 1 */
@@ -5491,6 +5506,10 @@ static const struct isp_soc isp_s8001 = {
 	.cams = isp_s8001_cams,
 	.n_cams = ARRAY_SIZE(isp_s8001_cams),
 	.a8_stream = true,
+	/* the S8000's firmware image: its 3A commands and the A8's metadata */
+	.has_3a = true,
+	.meta_magic = 0x32c,
+	.meta_known = true,
 	.torch_max = ARRAY_SIZE(isp_s8000_torch_levels),
 	.torch_levels = isp_s8000_torch_levels,
 	.chan_pools = 15,
