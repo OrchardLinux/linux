@@ -613,62 +613,6 @@ static struct apple_vxd_buffer *vxd_buf(struct vb2_v4l2_buffer *vbuf)
 }
 
 /*
- * A7 H.264 colocated macroblock data is only used by the decoder.
- * A 1080p buffer takes about 1 MiB. Allocating one coherent block
- * per picture fragments the 16 MiB CMA area before the command rings
- * can be allocated. Map zeroed pages for the full vb2 buffer lifetime
- * instead. Both reference reads and reconstruction writes use this VA.
- */
-static int apple_vxd_alloc_colocated_sg(struct apple_vxd_dev *vxd,
-					struct apple_vxd_buffer *buf, size_t size)
-{
-	struct sg_table *sgt = &buf->colocated_sgt;
-	int ret;
-
-	if (!size || !IS_ALIGNED(size, VXD_GART_PAGE_SIZE))
-		return -EINVAL;
-
-	sgt->sgl = sgl_alloc(size, GFP_KERNEL | __GFP_ZERO, &sgt->orig_nents);
-	if (!sgt->sgl)
-		return -ENOMEM;
-	sgt->nents = sgt->orig_nents;
-	ret = dma_map_sgtable(vxd->dev, sgt, DMA_BIDIRECTIONAL, 0);
-	if (ret)
-		goto free_sgl;
-	ret = apple_vxd_gart_map_sg(vxd, sgt, size, &buf->aux.map);
-	if (ret)
-		goto unmap;
-
-	buf->aux.va = buf->aux.map.va;
-	buf->aux.mem.size = size;
-	return 0;
-
-unmap:
-	dma_unmap_sgtable(vxd->dev, sgt, DMA_BIDIRECTIONAL, 0);
-free_sgl:
-	sgl_free(sgt->sgl);
-	memset(sgt, 0, sizeof(*sgt));
-	return ret;
-}
-
-static void apple_vxd_free_aux(struct apple_vxd_dev *vxd,
-			       struct apple_vxd_buffer *buf)
-{
-	struct sg_table *sgt = &buf->colocated_sgt;
-
-	if (!sgt->sgl) {
-		apple_vxd_dev_buf_free(vxd, &buf->aux);
-		return;
-	}
-
-	apple_vxd_gart_unmap(vxd, &buf->aux.map);
-	dma_unmap_sgtable(vxd->dev, sgt, DMA_BIDIRECTIONAL, 0);
-	sgl_free(sgt->sgl);
-	memset(sgt, 0, sizeof(*sgt));
-	memset(&buf->aux, 0, sizeof(buf->aux));
-}
-
-/*
  * Every buffer gets a GART mapping for its whole life.  The command
  * stream names the bitstream by device address (the 0xa load command,
  * ds-vxd-cmdstream.md section 3.3) and the render target / DPB surfaces
@@ -709,9 +653,13 @@ static int apple_vxd_buf_init(struct vb2_buffer *vb)
 		size_t aux = ctx->coded_fmt_desc->ops->capture_aux_size(ctx);
 
 		if (aux) {
-			if (ctx->vxd->variant->sg_frames &&
-			    ctx->coded_fmt_desc->fourcc == V4L2_PIX_FMT_H264_SLICE)
-				ret = apple_vxd_alloc_colocated_sg(ctx->vxd, buf, aux);
+			/*
+			 * H.264 colocated data is only used by the decoder,
+			 * about 1 MiB per 1080p buffer.
+			 */
+			if (ctx->coded_fmt_desc->fourcc == V4L2_PIX_FMT_H264_SLICE)
+				ret = apple_vxd_dev_buf_alloc_private(ctx->vxd, aux,
+								      &buf->aux);
 			else
 				ret = apple_vxd_dev_buf_alloc(ctx->vxd, aux, &buf->aux);
 			if (ret) {
@@ -732,7 +680,7 @@ static void apple_vxd_buf_cleanup(struct vb2_buffer *vb)
 	struct apple_vxd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	struct apple_vxd_buffer *buf = vxd_buf(to_vb2_v4l2_buffer(vb));
 
-	apple_vxd_free_aux(ctx->vxd, buf);
+	apple_vxd_dev_buf_free(ctx->vxd, &buf->aux);
 	apple_vxd_gart_unmap(ctx->vxd, &buf->map);
 	buf->va = 0;
 }
