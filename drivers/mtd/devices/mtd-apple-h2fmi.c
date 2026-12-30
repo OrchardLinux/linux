@@ -104,6 +104,18 @@ static const struct h2fmi_soc h2fmi_s5l8950x = {
 #define H2FMI_DMA		(H2FMI_DMA_READ | H2FMI_DMA_PROGRAM)
 
 /*
+ * Program and erase on the one package with the narrow address that has
+ * them, the iPhone 4s's 32 GB package (h2fmi_narrow_superblocks()). Off
+ * unless mtd_apple_h2fmi.narrow_write=1 is on the kernel command line: the
+ * SFTL provider then gets its program and erase, which are registered at
+ * probe, so the parameter is read once and cannot change afterwards. The
+ * raw MTDs of such a package never program and never erase.
+ */
+static bool narrow_write;
+module_param(narrow_write, bool, 0444);
+MODULE_PARM_DESC(narrow_write, "Let the SFTL program and erase the iPhone 4s's 32 GB PPN 1.0 package (default off)");
+
+/*
  * The first H2FMI_DMA_VERIFY good pages each bus reads by CDMA one at a
  * time are read again by PIO and compared.  A CDMA transfer that fails,
  * or a page that differs, turns CDMA off until the next boot and the page
@@ -429,6 +441,8 @@ struct h2fmi {
 	bool reset_needed;	/* a transaction failed; reset before the next */
 	unsigned int resets;
 	bool read_only;		/* no program/erase command ever reaches a package */
+	u32 narrow_blocks;	/* narrow address: blocks below this are written */
+	u8 row_bytes;		/* address cycles of a program and of an erase */
 	bool raw_read_only;	/* the raw MTDs never program */
 	/* The S5L8950X's FMI: its CDMA channels and PPN sequencer as 12H321's
 	 * iBEC drives them (h2fmi_dma_init(), h2fmi_seq_init()). */
@@ -1065,7 +1079,7 @@ static int h2fmi_sdr_transmit(struct h2fmi *fmi, struct h2fmi_bus *b, const u8 *
 	unsigned int sector, word;
 	int ret;
 
-	for (sector = 0; sector < H2FMI_PAGE_RAW / H2FMI_SDR_SECTOR; sector++) {
+	for (sector = 0; sector < fmi->page_raw / H2FMI_SDR_SECTOR; sector++) {
 		const u8 *p = raw + sector * H2FMI_SDR_SECTOR;
 
 		if (!(sector % 4))
@@ -1289,6 +1303,8 @@ static int h2fmi_sdr_bringup(struct h2fmi *fmi, const struct h2fmi_geometry *exp
 	fmi->page_raw = page_raw;
 	fmi->full_bytes = h2fmi_ppn_narrow(version) ? H2FMI_NARROW_FULL_BYTES :
 			  H2FMI_WIDE_FULL_BYTES;
+	fmi->row_bytes = h2fmi_ppn_narrow(version) ? h2fmi_narrow_row_bytes(&g) :
+			 H2FMI_WIDE_ROW_BYTES;
 	for (i = 0; i < H2FMI_BUSES; i++) {
 		ret = h2fmi_sdr_set(fmi, &fmi->bus[i], H2FMI_FEATURE_POWER, H2FMI_POWER_ASYNC);
 		if (ret) {
@@ -1639,7 +1655,10 @@ static void h2fmi_split_page(const struct h2fmi *fmi, const u8 *raw, u8 *data, u
 	}
 }
 
-/* Four row-address cycles follow the PPN program command. */
+/*
+ * The row's address cycles follow the PPN program command: four, or three
+ * on a package with the narrow address.
+ */
 static int h2fmi_write_address(struct h2fmi *fmi, struct h2fmi_bus *b,
 			       u32 row)
 {
@@ -1648,7 +1667,7 @@ static int h2fmi_write_address(struct h2fmi *fmi, struct h2fmi_bus *b,
 	if (ret)
 		return ret;
 	writel(row, b->fmc + FMC_ADDR0);
-	writel(3, b->fmc + FMC_ADDRNUM);
+	writel((fmi->row_bytes + 7) & 7, b->fmc + FMC_ADDRNUM);
 	writel(9, b->fmc + FMC_RW_CTRL);
 	return h2fmi_wait(fmi, b->fmc, FMC_STATUS, 9, 9);
 }
@@ -1749,6 +1768,9 @@ static int h2fmi_program_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 		h2fmi_sdr_reset(b);
 		goto done;
 	}
+	/* Only the 16448-byte page is programmed in DDR. */
+	if (fmi->page_raw != H2FMI_PAGE_RAW)
+		return -EOPNOTSUPP;
 	h2fmi_save_ddr(b, &state);
 	if (state.on != FMC_ON_DDR) {
 		h2fmi_fail(fmi);
@@ -1777,27 +1799,27 @@ done:
 	return ret;
 }
 
-static void h2fmi_join_page(u8 *raw, const u8 *data, const u8 *oob)
+/*
+ * The row of a page to program or, with page 0, of a block to erase: the
+ * package's own limits decide which blocks may change.
+ */
+static int h2fmi_write_row(const struct h2fmi *fmi, const struct h2fmi_bus *b,
+			   unsigned int cau, unsigned int block,
+			   unsigned int page, bool erase, u32 *row)
 {
-	unsigned int chunk;
-
-	for (chunk = 0; chunk < H2FMI_CHUNKS; chunk++) {
-		u8 *dst = raw + chunk * H2FMI_CHUNK_RAW;
-		const u8 *src = data + chunk * 4096;
-
-		memcpy(dst, src, H2FMI_CHUNK_LO);
-		memcpy(dst + H2FMI_CHUNK_LO, oob + chunk * H2FMI_CHUNK_META,
-		       H2FMI_CHUNK_META);
-		memcpy(dst + H2FMI_CHUNK_LO + H2FMI_CHUNK_META,
-		       src + H2FMI_CHUNK_LO, H2FMI_CHUNK_HI);
-	}
+	if (h2fmi_ppn_narrow(fmi->version))
+		return h2fmi_narrow_row(&b->geometry, fmi->narrow_blocks, cau,
+					block, page, row);
+	if (erase)
+		return h2fmi_erase_row(&b->geometry, cau, block, row);
+	return h2fmi_program_row(&b->geometry, cau, block, page, row);
 }
 
 /* Erased as this controller reads it: see h2fmi_clean_by_status(). */
 static bool h2fmi_page_erased(const struct h2fmi *fmi, u8 status, const u8 *raw)
 {
 	if (!fmi->clean_by_status)
-		return h2fmi_raw_page_erased(status, raw);
+		return h2fmi_raw_erased(status, raw, fmi->page_raw);
 	return h2fmi_raw_page_erased_bounded(status, raw,
 					     H2FMI_CLEAN_MAX_NON_FF_BYTES,
 					     H2FMI_CLEAN_MAX_ZERO_BITS);
@@ -1817,13 +1839,13 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 	if (!data || !oob)
 		return -EINVAL;
 	/* The boot block and the package's reserved tail stay as they are. */
-	ret = h2fmi_program_row(&b->geometry, cau, block, page, &row);
+	ret = h2fmi_write_row(fmi, b, cau, block, page, false, &row);
 	if (ret)
 		return ret;
-	expected = kmalloc(H2FMI_PAGE_RAW, GFP_KERNEL);
+	expected = kmalloc(fmi->page_raw, GFP_KERNEL);
 	if (!expected)
 		return -ENOMEM;
-	h2fmi_join_page(expected, data, oob);
+	h2fmi_join_chunks(expected, data, oob, h2fmi_chunks(fmi));
 	/* Long SFTL jobs reach the NAND page by page: let the scheduler (and the
 	 * watchdog's pinger) run between pages on a non-preemptible kernel. */
 	cond_resched();
@@ -1849,7 +1871,7 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 		goto landed;
 	ret = h2fmi_read_raw_page(fmi, b, row, &status);
 	if (ret || status != PPN_ST_GOOD ||
-	    memcmp(b->page, expected, H2FMI_PAGE_RAW)) {
+	    memcmp(b->page, expected, fmi->page_raw)) {
 		if (!ret) {
 			h2fmi_fail(fmi);
 			ret = -EIO;
@@ -2528,7 +2550,7 @@ static int h2fmi_erase_transaction(struct h2fmi *fmi, struct h2fmi_bus *b, u32 r
 		h2fmi_sdr_reset(b);
 		writel(1u << H2FMI_CE, b->fmc + FMC_CE_CTRL);
 		h2fmi_sdr_clear(b);
-		ret = h2fmi_cmd_addr_cmd(fmi, b, 0x6a, 0xd7, row, 4);
+		ret = h2fmi_cmd_addr_cmd(fmi, b, 0x6a, 0xd7, row, fmi->row_bytes);
 		if (!ret)
 			ret = h2fmi_cmd1(fmi, b, 0x79);
 		if (!ret)
@@ -2541,6 +2563,9 @@ static int h2fmi_erase_transaction(struct h2fmi *fmi, struct h2fmi_bus *b, u32 r
 		h2fmi_sdr_reset(b);
 		goto done;
 	}
+	/* Only the 4-byte row is erased in DDR. */
+	if (fmi->row_bytes != H2FMI_WIDE_ROW_BYTES)
+		return -EOPNOTSUPP;
 	h2fmi_save_ddr(b, &state);
 	if (state.on != FMC_ON_DDR) {
 		h2fmi_fail(fmi);
@@ -2583,7 +2608,7 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	if (bus >= H2FMI_BUSES)
 		return -EINVAL;
 	b = &fmi->bus[bus];
-	ret = h2fmi_erase_row(&b->geometry, cau, block, &row);
+	ret = h2fmi_write_row(fmi, b, cau, block, 0, true, &row);
 	if (ret)
 		return ret;
 
@@ -2725,8 +2750,9 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 
 	/*
 	 * No other package has a disk (h2fmi_sftl_package()). A package with
-	 * the narrow address is read-only here, so its provider has neither
-	 * program nor erase and its disk is read-only.
+	 * the narrow address is written only when asked (narrow_write):
+	 * without that its provider has neither program nor erase and its
+	 * disk is read-only.
 	 */
 	if (!IS_ENABLED(CONFIG_MTD_APPLE_SFTL) ||
 	    !h2fmi_sftl_package(g, h2fmi_ppn_narrow(fmi->version), fmi->page_raw))
@@ -3136,6 +3162,7 @@ static int h2fmi_probe(struct platform_device *pdev)
 	/* What iBoot's DDR state implies; an SDR bring-up reads the package. */
 	fmi->page_raw = H2FMI_PAGE_RAW;
 	fmi->full_bytes = H2FMI_WIDE_FULL_BYTES;
+	fmi->row_bytes = H2FMI_WIDE_ROW_BYTES;
 	apple_ppn_access_init(&fmi->access);
 
 	ret = h2fmi_clocks(fmi);
@@ -3207,13 +3234,22 @@ static int h2fmi_probe(struct platform_device *pdev)
 					     "PPN package geometries disagree\n");
 	}
 	/*
-	 * Program and erase are measured on PPN 1.5 packages of 16 KiB pages
-	 * only: a narrow-address package is read, whatever its geometry.
+	 * Program and erase are measured on PPN 1.5 packages of 16 KiB pages.
+	 * Of the narrow-address packages one has them, for the SFTL only and
+	 * only with narrow_write (h2fmi_narrow_superblocks()); any other is
+	 * read, whatever its geometry. No raw MTD of a narrow-address package
+	 * programs.
 	 */
-	fmi->read_only = !h2fmi_geometry_writable(&fmi->bus[0].geometry) ||
-			 h2fmi_ppn_narrow(fmi->version) ||
-			 fmi->page_raw != H2FMI_PAGE_RAW;
-	fmi->raw_read_only = fmi->read_only || soc->sftl_only;
+	if (h2fmi_ppn_narrow(fmi->version)) {
+		fmi->narrow_blocks = h2fmi_narrow_superblocks(&fmi->bus[0].geometry,
+							      fmi->page_raw);
+		fmi->read_only = !fmi->narrow_blocks || !narrow_write;
+	} else {
+		fmi->read_only = !h2fmi_geometry_writable(&fmi->bus[0].geometry) ||
+				 fmi->page_raw != H2FMI_PAGE_RAW;
+	}
+	fmi->raw_read_only = fmi->read_only || soc->sftl_only ||
+			     h2fmi_ppn_narrow(fmi->version);
 	if (h2fmi_clean_by_status_package(&fmi->bus[0].geometry) &&
 	    !h2fmi_ppn_narrow(fmi->version))
 		fmi->clean_by_status = true;
@@ -3251,6 +3287,7 @@ static int h2fmi_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "%u CAUs, %u blocks of %u KiB each%s\n",
 		 fmi->ndies, fmi->bus[0].geometry.blocks,
 		 fmi->mtd[0].erasesize / 1024,
+		 fmi->read_only && fmi->narrow_blocks ? ", read-only without narrow_write" :
 		 fmi->read_only ? ", read-only" :
 		 fmi->raw_read_only ? ", program and erase for the SFTL only" : "");
 	return 0;

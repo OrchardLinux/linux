@@ -282,9 +282,15 @@ static inline int h2fmi_page_status(u8 status)
 	}
 }
 
+/* A page of raw_bytes: 16448, or 8224 where a page has two units. */
+static inline bool h2fmi_raw_erased(u8 status, const u8 *raw, u32 raw_bytes)
+{
+	return status == PPN_ST_ERASED && !memchr_inv(raw, 0xff, raw_bytes);
+}
+
 static inline bool h2fmi_raw_page_erased(u8 status, const u8 *raw)
 {
-	return status == PPN_ST_ERASED && !memchr_inv(raw, 0xff, H2FMI_PAGE_RAW);
+	return h2fmi_raw_erased(status, raw, H2FMI_PAGE_RAW);
 }
 
 /*
@@ -366,6 +372,7 @@ static inline u32 h2fmi_ppn_version(const u8 *id)
  */
 #define H2FMI_PPN_NARROW_MAX	0x0104ff
 #define H2FMI_NARROW_ROW_BYTES	3
+#define H2FMI_WIDE_ROW_BYTES	4
 #define H2FMI_NARROW_FULL_BYTES	7
 #define H2FMI_WIDE_FULL_BYTES	8
 
@@ -377,8 +384,8 @@ static inline bool h2fmi_ppn_narrow(u32 version)
 /*
  * The device parameters of a package with the narrow address, whatever its
  * capacity: 12H321's iBEC and iOS's AppleIOPFMI take these fields as the
- * package reports them. Such a package is only ever read here, so what is
- * asked of the fields is that they describe one consistent row: a page of
+ * package reports them. Any such package is read, so what is asked of the
+ * fields is that they describe one consistent row: a page of
  * two or four 4112-byte units, power-of-two pages with an SLC view of half
  * of them, and blocks and CAUs that fit their address bits. The only narrow
  * full address measured is u16 byte count, u16 column and a 3-byte row (the
@@ -461,7 +468,7 @@ static inline int h2fmi_parse_ppn13_64gb_geometry(const u8 *params, size_t len,
  * The packages whose layout the SFTL reads. With the 4-byte row: the
  * measured 64 GB and 16 GB profiles of 16 KiB pages. With the narrow
  * address: the iPhone 4s's 32 GB package (PPN 1.0.3: 4 CAUs of 2064 blocks
- * of 256 pages of 8 KiB on each bus), which is only ever read.
+ * of 256 pages of 8 KiB on each bus).
  */
 static inline bool h2fmi_sftl_package(const struct h2fmi_geometry *g,
 				      bool narrow, u32 raw_bytes)
@@ -474,6 +481,56 @@ static inline bool h2fmi_sftl_package(const struct h2fmi_geometry *g,
 		(g->caus == 2 && g->blocks == 1064 && g->pages == 256 && g->slc_pages == 128) ||
 		(g->caus == 2 && g->blocks == 1056 && g->pages == 256 && g->slc_pages == 128) ||
 		(g->caus == 2 && g->blocks == 2088 && g->pages == 128 && g->slc_pages == 64));
+}
+
+/*
+ * A program and an erase send the row alone (12H321's iBEC, 0x9ff07d32 and
+ * 0x9ff07f7e): on a package with the narrow address that is the page,
+ * block, CAU and SLC bits rounded up to bytes, three on every package
+ * h2fmi_parse_narrow_geometry() takes.
+ */
+static inline unsigned int h2fmi_narrow_row_bytes(const struct h2fmi_geometry *g)
+{
+	return DIV_ROUND_UP(g->page_bits + g->block_bits + g->cau_bits + 1, 8);
+}
+
+/*
+ * The one package with the narrow address that has program and erase: the
+ * iPhone 4s's 32 GB package, whose VFL header gives 2054 superblocks. The
+ * sequences are those of the 4-byte row with a 3-byte row. They program and
+ * erase the iPad 3's PPN 1.3 package, which has this die geometry
+ * (apple-h2fmi-ro, linux#167), and the N94 port of Project Cascadia installs
+ * to a 16 GB iPhone 4s (PPN 1.0.6) with them. On an iPhone 4s with this
+ * package they erased, programmed and erased again one block on four of its
+ * eight CAUs, every page read back. A whole install has not run on it, so
+ * they are offered to the SFTL only, and only with the driver's narrow_write
+ * parameter.
+ *
+ * Returns the exclusive upper bound on the blocks that are programmed and
+ * erased, the superblocks, or 0 for a package that is only read: what lies
+ * above them (the VFL in block 2061 and the rest of the tail) and block 0
+ * stay as they are.
+ */
+#define H2FMI_N94_SUPERBLOCKS	2054U
+
+static inline u32 h2fmi_narrow_superblocks(const struct h2fmi_geometry *g,
+					   u32 raw_bytes)
+{
+	return h2fmi_sftl_package(g, true, raw_bytes) ? H2FMI_N94_SUPERBLOCKS : 0;
+}
+
+/* The normal-view row of a page that may be programmed, or of a block (page 0)
+ * that may be erased, below the bound h2fmi_narrow_superblocks() gave.
+ */
+static inline int h2fmi_narrow_row(const struct h2fmi_geometry *g, u32 superblocks,
+				   unsigned int cau, unsigned int block,
+				   unsigned int page, u32 *row)
+{
+	if (cau >= g->caus || block >= g->blocks || page >= g->pages)
+		return -EINVAL;
+	if (!block || block >= superblocks)
+		return -EPERM;
+	return h2fmi_page_row(g, cau, block, page, row);
 }
 
 static inline void h2fmi_full_address_raw(u32 raw_bytes, u32 row,
