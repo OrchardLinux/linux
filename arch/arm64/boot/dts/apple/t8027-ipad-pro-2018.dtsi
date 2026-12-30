@@ -441,3 +441,8 @@
 		};
 	};
 };
+
+&dispext {
+	apple,usbc-controller = <&hpm0>;
+	status = "okay";
+};
