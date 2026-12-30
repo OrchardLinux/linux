@@ -716,6 +716,15 @@
 				#size-cells = <0>;
 
 				/*
+				 * The clock, where the D1946 has it: the seconds
+				 * counter at 0x5d and iOS's calendar offset at 0xa4.
+				 * Read on this phone under Linux (2026-12-30): the
+				 * counter grew by 10 in 10 s and counter + offset
+				 * was the time of day to the second.
+				 */
+				#include "apple-d1946-rtc.dtsi"
+
+				/*
 				 * USB charger: input current limit at 0x3e.  Nothing
 				 * here can tell a wall charger from a computer's port,
 				 * so ask for no more than such a port gives.

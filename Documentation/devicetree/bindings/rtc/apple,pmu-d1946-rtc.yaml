@@ -10,8 +10,9 @@ maintainers:
   - Alexandre Figueiredo <17xande@gmail.com>
 
 description:
-  The RTC is a child of the Apple D1946 PMU and is accessed through the
-  parent PMU's registers. It has a free-running seconds counter and a
+  The RTC is a child of the Apple D1946 PMU, or of the D1881, which keeps
+  it in the same registers, and is accessed through the parent PMU's
+  registers. It has a free-running seconds counter and a
   separately stored calendar offset.
 
 allOf:
