@@ -88,6 +88,34 @@ struct pvr_file;
 #define PVR_BO_FW_FLAGS_DEVICE_UNCACHED DRM_PVR_BO_BYPASS_DEVICE_CACHE
 
 /**
+ * struct pvr_gem_range_page - A pinned page of a range-backed user object
+ *
+ * Packed: there is one for each page of GPU memory in use.
+ */
+struct pvr_gem_range_page {
+	/** @page: The page, or %NULL if it is not pinned. */
+	struct page *page;
+	/** @dma: Its DMA address. */
+	dma_addr_t dma;
+	/** @pin: Its pin count. */
+	u32 pin;
+} __packed __aligned(4);
+
+/**
+ * struct pvr_gem_range_chunk - State of neighbouring pages of a range-backed object
+ */
+struct pvr_gem_range_chunk {
+	/** @pinned: Number of pages in @pages with a non-zero pin count. */
+	u32 pinned;
+	/** @pages: State of each page; the object's last chunk is cut to its size. */
+	struct pvr_gem_range_page pages[];
+};
+
+/* As many as fit a 1 KiB allocation. */
+#define PVR_GEM_RANGE_CHUNK_PAGES \
+	((SZ_1K - sizeof(struct pvr_gem_range_chunk)) / sizeof(struct pvr_gem_range_page))
+
+/**
  * struct pvr_gem_range - Per-page backing of a range-backed user object
  *
  * A range-backed object (powervr.range_backing=1 at creation, user object, not
@@ -105,13 +133,12 @@ struct pvr_file;
  * export) can exist at the same time: it holds its own references to the same
  * shmem pages, so both views see the same memory.
  *
+ * Big objects are mostly unpinned (suballocator blocks, evicted objects), so the
+ * per-page state sits in chunks that exist only while they hold a pinned page.
+ *
  * All fields are protected by the object's reservation.
  */
 struct pvr_gem_range {
-	/** @pages: Pinned page per object page, or %NULL. */
-	struct page **pages;
-	/** @dma: DMA address of each pinned page. */
-	dma_addr_t *dma;
 	/** @cpu: Pages that hold a CPU-fault pin (dropped after the CPU PTEs are zapped). */
 	unsigned long *cpu;
 	/**
@@ -120,14 +147,14 @@ struct pvr_gem_range {
 	 * page of a still-pinned object stays in RAM: these are what we hold.
 	 */
 	unsigned long *held_map;
-	/** @pin: Pin count of each page. */
-	u32 *pin;
 	/** @npages: Object size in pages. */
 	unsigned long npages;
 	/** @pinned: Number of pages with a non-zero @pin. */
 	unsigned long pinned;
 	/** @held: Number of bits set in @held_map (>= @pinned). */
 	unsigned long held;
+	/** @chunks: State of each %PVR_GEM_RANGE_CHUNK_PAGES pages, or %NULL if none is pinned. */
+	struct pvr_gem_range_chunk *chunks[];
 };
 
 /**
