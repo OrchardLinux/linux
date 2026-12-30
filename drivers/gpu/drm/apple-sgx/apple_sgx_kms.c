@@ -1542,6 +1542,38 @@ err_clk:
 	return ret;
 }
 
+void apple_sgx_kms_shutdown(struct apple_sgx *sgx)
+{
+	struct apple_sgx_kms *kms = sgx->kms;
+	bool display_gated;
+	unsigned long flags;
+
+	if (!kms)
+		return;
+	display_gated = kms->display_pm && kms->display_off;
+	if (kms->dp) {
+		spin_lock_irqsave(&kms->vbi_lock, flags);
+		kms->vbl_irq = false;
+		kms->base_pending = false;
+		kms->vbi_test = false;
+		if (!display_gated) {
+			writel(0, kms->dp + SGX_DP_INT_EN);
+			writel(~0u, kms->dp + SGX_DP_INT_STAT);
+		}
+		spin_unlock_irqrestore(&kms->vbi_lock, flags);
+	}
+	if (kms->vbi_irq > 0)
+		disable_irq(kms->vbi_irq);
+	hrtimer_cancel(&kms->vblank_timer);
+	if (kms->clcd && !display_gated &&
+	    (kms->shown != kms->boot_pa ||
+	     readl(kms->clcd + SGX_CLCD_L0_BASE) != lower_32_bits(kms->boot_pa))) {
+		writel(kms->boot_pa, kms->clcd + SGX_CLCD_L0_BASE);
+		kms->shown = kms->boot_pa;
+		msleep(20);
+	}
+}
+
 /* Before the device is registered.  -ENODEV: no framebuffer, no screen. */
 int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 {

@@ -3086,6 +3086,40 @@ static void apple_sgx_remove(struct platform_device *pdev)
 	debugfs_remove_recursive(sgx->debugfs);
 }
 
+static void apple_sgx_shutdown(struct platform_device *pdev)
+{
+	struct apple_sgx *sgx = platform_get_drvdata(pdev);
+	unsigned long flags;
+
+	if (!sgx)
+		return;
+
+	cancel_work_sync(&sgx->boot_work);
+	apple_sgx_drm_suspend(sgx);
+
+	spin_lock_irqsave(&sgx->blt_lock, flags);
+	sgx->suspended = true;
+	spin_unlock_irqrestore(&sgx->blt_lock, flags);
+	apple_sgx_blt_sync(sgx);
+
+	apple_sgx_kms_shutdown(sgx);
+
+	mutex_lock(&sgx->lock);
+	if (sgx->powered && sgx->boot_result == 1)
+		sgx_power_cmd(sgx, SGX_POWERCMD_POWEROFF);
+	if (sgx->irq > 0 && sgx->irq_on) {
+		disable_irq(sgx->irq);
+		WRITE_ONCE(sgx->irq_on, false);
+	}
+	if (sgx->powered) {
+		sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_ENABLE, 0);
+		sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_ENABLE2, 0);
+		sgx_write(sgx, SGX_MASTER_SOFT_RESET,
+			  SGX_MASTER_RESET_ALL | GENMASK(sgx->ncores - 1, 0));
+	}
+	mutex_unlock(&sgx->lock);
+}
+
 static int apple_sgx_suspend(struct device *dev)
 {
 	struct apple_sgx *sgx = dev_get_drvdata(dev);
@@ -3168,6 +3202,7 @@ MODULE_DEVICE_TABLE(of, apple_sgx_of_match);
 static struct platform_driver apple_sgx_driver = {
 	.probe = apple_sgx_probe,
 	.remove = apple_sgx_remove,
+	.shutdown = apple_sgx_shutdown,
 	.driver = {
 		.name = "apple-sgx",
 		.of_match_table = apple_sgx_of_match,
