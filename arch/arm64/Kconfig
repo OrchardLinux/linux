@@ -482,6 +482,20 @@ config ARM64_ERRATUM_APPLE_FUSION
 
 	  If unsure, say Y.
 
+config ARM64_WORKAROUND_SLOW_LOAD_ACQUIRE
+	bool "Apple A7, A8 and A8X: Avoid slow load-acquire"
+	depends on ARCH_APPLE && ARM64_4K_PAGES
+	default y
+	help
+	  On these CPUs, LDAR and LDAXR take longer than a plain load with a
+	  DMB ISH, most of all after a store. They have no LSE atomics or
+	  LDAPR either.
+
+	  This option patches smp_load_acquire() and the acquire atomics to
+	  use the barrier there. Other CPUs run a NOP in its place.
+
+	  If unsure, say Y.
+
 config ARM64_WORKAROUND_CLEAN_CACHE
 	bool
 
