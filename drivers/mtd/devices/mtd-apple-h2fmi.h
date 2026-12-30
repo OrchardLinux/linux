@@ -457,6 +457,25 @@ static inline int h2fmi_parse_ppn13_64gb_geometry(const u8 *params, size_t len,
 	return -EOPNOTSUPP;
 }
 
+/*
+ * The packages whose layout the SFTL reads. With the 4-byte row: the
+ * measured 64 GB and 16 GB profiles of 16 KiB pages. With the narrow
+ * address: the iPhone 4s's 32 GB package (PPN 1.0.3: 4 CAUs of 2064 blocks
+ * of 256 pages of 8 KiB on each bus), which is only ever read.
+ */
+static inline bool h2fmi_sftl_package(const struct h2fmi_geometry *g,
+				      bool narrow, u32 raw_bytes)
+{
+	if (narrow)
+		return raw_bytes == H2FMI_J2A_PAGE_RAW && g->caus == 4 &&
+		       g->blocks == 2064 && g->pages == 256 && g->slc_pages == 128;
+	return raw_bytes == H2FMI_PAGE_RAW &&
+	       ((g->caus == 8 && g->blocks == 2088 && g->pages == 128 && g->slc_pages == 64) ||
+		(g->caus == 2 && g->blocks == 1064 && g->pages == 256 && g->slc_pages == 128) ||
+		(g->caus == 2 && g->blocks == 1056 && g->pages == 256 && g->slc_pages == 128) ||
+		(g->caus == 2 && g->blocks == 2088 && g->pages == 128 && g->slc_pages == 64));
+}
+
 static inline void h2fmi_full_address_raw(u32 raw_bytes, u32 row,
 					  u32 *addr0, u32 *addr1)
 {

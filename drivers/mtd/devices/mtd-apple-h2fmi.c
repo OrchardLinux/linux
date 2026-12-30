@@ -2718,19 +2718,18 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 		.caus = g->caus,
 		.blocks = g->blocks,
 		.pages = g->pages,
+		.page_size = h2fmi_page_data(fmi),
+		.oob_size = h2fmi_page_oob(fmi),
 		.clean_by_status = fmi->clean_by_status,
 	};
 
 	/*
-	 * The recovery supports the measured 64 GB and 16 GB profiles, all of
-	 * 16 KiB pages behind the 4-byte row: no other package has a disk.
+	 * No other package has a disk (h2fmi_sftl_package()). A package with
+	 * the narrow address is read-only here, so its provider has neither
+	 * program nor erase and its disk is read-only.
 	 */
 	if (!IS_ENABLED(CONFIG_MTD_APPLE_SFTL) ||
-	    h2fmi_ppn_narrow(fmi->version) || fmi->page_raw != H2FMI_PAGE_RAW ||
-	    !((g->caus == 8 && g->blocks == 2088 && g->pages == 128 && g->slc_pages == 64) ||
-	      (g->caus == 2 && g->blocks == 1064 && g->pages == 256 && g->slc_pages == 128) ||
-	      (g->caus == 2 && g->blocks == 1056 && g->pages == 256 && g->slc_pages == 128) ||
-	      (g->caus == 2 && g->blocks == 2088 && g->pages == 128 && g->slc_pages == 64)))
+	    !h2fmi_sftl_package(g, h2fmi_ppn_narrow(fmi->version), fmi->page_raw))
 		return 0;
 	fmi->ppn_ops.read_page = h2fmi_ppn_read;
 	if (fmi->a6)

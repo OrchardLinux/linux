@@ -592,6 +592,49 @@ static void h2fmi_narrow_test(struct kunit *test)
 			-EINVAL);
 }
 
+/*
+ * The device parameters an iPhone 4s (N94) reported on 2026-12-30: PPN 1.0.3,
+ * 4 CAUs of 2064 blocks of 256 pages of 8224 raw bytes, row bits 8 + 12 + 2
+ * + 1. It is the one narrow package with an SFTL layout, and is only read.
+ */
+static void h2fmi_sftl_package_test(struct kunit *test)
+{
+	static const u32 n94_32gb[] = {
+		4, 2, 2064, 12, 256, 128, 8, 1, 2, 8224,
+	};
+	static const u32 ppn10_16gb[] = {
+		2, 3, 2048, 11, 256, 128, 8, 1, 2, 8224,
+	};
+	u8 params[H2FMI_PARAMS_SIZE];
+	struct h2fmi_geometry g;
+	u32 raw = 0, row;
+
+	h2fmi_test_params(params, n94_32gb);
+	KUNIT_ASSERT_EQ(test, h2fmi_parse_narrow_geometry(params, sizeof(params), &g, &raw), 0);
+	KUNIT_EXPECT_EQ(test, raw, (u32)H2FMI_J2A_PAGE_RAW);
+	KUNIT_EXPECT_TRUE(test, h2fmi_sftl_package(&g, true, raw));
+	KUNIT_EXPECT_FALSE(test, h2fmi_geometry_writable(&g));
+	/* Not as a package with the 4-byte row, nor with 16 KiB pages. */
+	KUNIT_EXPECT_FALSE(test, h2fmi_sftl_package(&g, false, raw));
+	KUNIT_EXPECT_FALSE(test, h2fmi_sftl_package(&g, true, H2FMI_PAGE_RAW));
+	/* The VFL header, block 2061 of CAU 3, in the SLC view: bit 22. */
+	KUNIT_ASSERT_EQ(test, h2fmi_slc_row(&g, 3, 2061, 0, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x780d00U);
+	KUNIT_EXPECT_EQ(test, row >> (8 * H2FMI_NARROW_ROW_BYTES), 0U);
+
+	/* The 16 GB package of the N94 port has no layout here. */
+	h2fmi_test_params(params, ppn10_16gb);
+	KUNIT_ASSERT_EQ(test, h2fmi_parse_narrow_geometry(params, sizeof(params), &g, &raw), 0);
+	KUNIT_EXPECT_FALSE(test, h2fmi_sftl_package(&g, true, raw));
+
+	/* The measured profiles of the 4-byte row keep their disk. */
+	g = (struct h2fmi_geometry){ .caus = 2, .blocks = 1056, .pages = 256, .slc_pages = 128 };
+	KUNIT_EXPECT_TRUE(test, h2fmi_sftl_package(&g, false, H2FMI_PAGE_RAW));
+	KUNIT_EXPECT_FALSE(test, h2fmi_sftl_package(&g, true, H2FMI_PAGE_RAW));
+	g.blocks = 1057;
+	KUNIT_EXPECT_FALSE(test, h2fmi_sftl_package(&g, false, H2FMI_PAGE_RAW));
+}
+
 /* The values iBEC 12H321 programs for an FMI page transfer. */
 static void h2fmi_cdma_test(struct kunit *test)
 {
@@ -663,6 +706,7 @@ static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_sdr_facts_test),
 	KUNIT_CASE(h2fmi_ppn13_64gb_test),
 	KUNIT_CASE(h2fmi_narrow_test),
+	KUNIT_CASE(h2fmi_sftl_package_test),
 	KUNIT_CASE(h2fmi_cdma_test),
 	{}
 };
