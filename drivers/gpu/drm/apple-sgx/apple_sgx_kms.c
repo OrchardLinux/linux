@@ -112,7 +112,7 @@
 #define SGX_DP_ENABLE		0x38
 #define SGX_DP_INT_VBI		BIT(0)
 /* how long a flip waits for the VBI before it writes the base itself */
-#define SGX_KMS_VBI_WAIT_MS	40
+#define SGX_KMS_VBI_WAIT_MS	60
 
 /* eDP transmitter registers (A7 adbe_h4's save/restore list; the A6X block
  * at 0x9500000 reads the same registers; 0 is a msleep(50) marker)
@@ -177,6 +177,13 @@ module_param(direct_scanout, bool, 0644);
 MODULE_PARM_DESC(direct_scanout,
 		 "show a flip to a contiguous buffer by moving the display's base, not copying it");
 
+/* The VBI's handler can run after the blank (0.7 ms) is over: the display is
+ * then into a frame of the buffer before, which must not be let go yet. */
+static uint flip_hold = 1;
+module_param(flip_hold, uint, 0644);
+MODULE_PARM_DESC(flip_hold,
+		 "keep the buffer before for a frame more: 0 never, 1 when the base was written after the blank, 2 always");
+
 struct apple_sgx_kms {
 	struct apple_sgx *sgx;
 	struct drm_simple_display_pipe pipe;
@@ -216,6 +223,11 @@ struct apple_sgx_kms {
 	wait_queue_head_t vbi_wq;
 	bool vbl_irq, base_pending, base_vref, flip_vbi;
 	dma_addr_t base_pa;
+	/* base_written: base_pa is in, after the blank: done at the next VBI
+	 * (n_late of them, the last at line late_line) */
+	bool base_written;
+	unsigned long n_late;
+	u32 late_line;
 	/* copy_flip: this commit's flip went by a copy; its event waits for
 	 * the next VBI (vbi_seq counts them) */
 	bool copy_flip;
@@ -401,6 +413,7 @@ static void sgx_kms_point(struct apple_sgx_kms *kms, dma_addr_t pa)
 		spin_lock_irqsave(&kms->vbi_lock, flags);
 		kms->base_pa = pa;
 		kms->base_pending = true;
+		kms->base_written = false;
 		if (ref && kms->base_vref)
 			extra = true;
 		else if (ref)
@@ -423,6 +436,7 @@ static bool sgx_kms_base_now(struct apple_sgx_kms *kms)
 	if (kms->base_pending)
 		writel(kms->base_pa, kms->clcd + SGX_CLCD_L0_BASE);
 	kms->base_pending = false;
+	kms->base_written = false;
 	kms->base_vref = false;
 	return put;
 }
@@ -626,9 +640,24 @@ static irqreturn_t sgx_kms_vbi(int irq, void *data)
 		spin_unlock(&kms->vbi_lock);
 		return st ? IRQ_HANDLED : IRQ_NONE;
 	}
-	if (kms->base_pending) {
-		put = sgx_kms_base_now(kms);
+	if (kms->base_pending && !kms->base_written) {
+		uint hold = READ_ONCE(flip_hold);
+		u32 line;
+
+		writel(kms->base_pa, kms->clcd + SGX_CLCD_L0_BASE);
 		kms->n_at_vbi++;
+		/* (line 0 through the blank) */
+		line = sgx_kms_line(kms);
+		if (line) {
+			kms->n_late++;
+			kms->late_line = line;
+		}
+		if (hold > 1 || (hold && line))
+			kms->base_written = true;
+		else
+			put = sgx_kms_base_now(kms);
+	} else if (kms->base_pending) {
+		put = sgx_kms_base_now(kms);
 	}
 	now = ktime_get();
 	us = ktime_us_delta(now, kms->vbi_last);
@@ -1013,6 +1042,8 @@ static int sgx_kms_screen_show(struct seq_file *m, void *unused)
 			   READ_ONCE(kms->vbi_max_us), en, st);
 		seq_printf(m, "flips done at a VBI %lu, with no VBI in time (written at once) %lu\n",
 			   READ_ONCE(kms->n_at_vbi), READ_ONCE(kms->n_timeout));
+		seq_printf(m, "bases written after the blank %lu, the last at line %u\n",
+			   READ_ONCE(kms->n_late), READ_ONCE(kms->late_line));
 		seq_printf(m, "flips by a copy, done at the next VBI %lu\n",
 			   READ_ONCE(kms->n_copy_paced));
 	} else {
