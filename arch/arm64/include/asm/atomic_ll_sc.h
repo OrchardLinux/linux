@@ -11,10 +11,30 @@
 #define __ASM_ATOMIC_LL_SC_H
 
 #include <linux/stringify.h>
+#include <asm/alternative-macros.h>
 #include <asm/xwreg.h>
 
 #ifndef CONFIG_CC_HAS_K_CONSTRAINT
 #define K
+#endif
+
+/*
+ * LDAXR is slow on some CPUs. There, the acquire atomics use LDXR and end with
+ * a full barrier. DMB ISHLD isn't enough: taking a lock has to keep the stores
+ * before a preceding unlock ahead of the stores that follow.
+ */
+#define __LL_(args)		"ldxr" args "\n"
+#define __LL_END_
+
+#ifdef CONFIG_ARM64_WORKAROUND_SLOW_LOAD_ACQUIRE
+#define __LL_ALT(old, new)						\
+	ALTERNATIVE(old, new, ARM64_WORKAROUND_SLOW_LOAD_ACQUIRE) "\n"
+
+#define __LL_a(args)		__LL_ALT("ldaxr" args, "ldxr" args)
+#define __LL_END_a		__LL_ALT("nop", "dmb ish")
+#else
+#define __LL_a(args)		"ldaxr" args "\n"
+#define __LL_END_a
 #endif
 
 /*
@@ -49,10 +69,11 @@ __ll_sc_atomic_##op##_return##name(int i, atomic_t *v)			\
 									\
 	asm volatile("// atomic_" #op "_return" #name "\n"		\
 	"	prfm	pstl1strm, %2\n"				\
-	"1:	ld" #acq "xr	%w0, %2\n"				\
+	"1:	" __LL_##acq("	%w0, %2")				\
 	"	" #asm_op "	%w0, %w0, %w3\n"			\
 	"	st" #rel "xr	%w1, %w0, %2\n"				\
 	"	cbnz	%w1, 1b\n"					\
+	__LL_END_##acq							\
 	"	" #mb							\
 	: "=&r" (result), "=&r" (tmp), "+Q" (v->counter)		\
 	: __stringify(constraint) "r" (i)				\
@@ -70,10 +91,11 @@ __ll_sc_atomic_fetch_##op##name(int i, atomic_t *v)			\
 									\
 	asm volatile("// atomic_fetch_" #op #name "\n"			\
 	"	prfm	pstl1strm, %3\n"				\
-	"1:	ld" #acq "xr	%w0, %3\n"				\
+	"1:	" __LL_##acq("	%w0, %3")				\
 	"	" #asm_op "	%w1, %w0, %w4\n"			\
 	"	st" #rel "xr	%w2, %w1, %3\n"				\
 	"	cbnz	%w2, 1b\n"					\
+	__LL_END_##acq							\
 	"	" #mb							\
 	: "=&r" (result), "=&r" (val), "=&r" (tmp), "+Q" (v->counter)	\
 	: __stringify(constraint) "r" (i)				\
@@ -145,10 +167,11 @@ __ll_sc_atomic64_##op##_return##name(s64 i, atomic64_t *v)		\
 									\
 	asm volatile("// atomic64_" #op "_return" #name "\n"		\
 	"	prfm	pstl1strm, %2\n"				\
-	"1:	ld" #acq "xr	%0, %2\n"				\
+	"1:	" __LL_##acq("	%0, %2")				\
 	"	" #asm_op "	%0, %0, %3\n"				\
 	"	st" #rel "xr	%w1, %0, %2\n"				\
 	"	cbnz	%w1, 1b\n"					\
+	__LL_END_##acq							\
 	"	" #mb							\
 	: "=&r" (result), "=&r" (tmp), "+Q" (v->counter)		\
 	: __stringify(constraint) "r" (i)				\
@@ -166,10 +189,11 @@ __ll_sc_atomic64_fetch_##op##name(s64 i, atomic64_t *v)			\
 									\
 	asm volatile("// atomic64_fetch_" #op #name "\n"		\
 	"	prfm	pstl1strm, %3\n"				\
-	"1:	ld" #acq "xr	%0, %3\n"				\
+	"1:	" __LL_##acq("	%0, %3")				\
 	"	" #asm_op "	%1, %0, %4\n"				\
 	"	st" #rel "xr	%w2, %1, %3\n"				\
 	"	cbnz	%w2, 1b\n"					\
+	__LL_END_##acq							\
 	"	" #mb							\
 	: "=&r" (result), "=&r" (val), "=&r" (tmp), "+Q" (v->counter)	\
 	: __stringify(constraint) "r" (i)				\
@@ -253,11 +277,12 @@ __ll_sc__cmpxchg_case_##name##sz(volatile void *ptr,			\
 									\
 	asm volatile(							\
 	"	prfm	pstl1strm, %[v]\n"				\
-	"1:	ld" #acq "xr" #sfx "\t%" #w "[oldval], %[v]\n"		\
+	"1:	" __LL_##acq(#sfx "\t%" #w "[oldval], %[v]")		\
 	"	eor	%" #w "[tmp], %" #w "[oldval], %" #w "[old]\n"	\
 	"	cbnz	%" #w "[tmp], 2f\n"				\
 	"	st" #rel "xr" #sfx "\t%w[tmp], %" #w "[new], %[v]\n"	\
 	"	cbnz	%w[tmp], 1b\n"					\
+	__LL_END_##acq							\
 	"	" #mb "\n"						\
 	"2:"								\
 	: [tmp] "=&r" (tmp), [oldval] "=&r" (oldval),			\

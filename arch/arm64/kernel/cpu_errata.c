@@ -745,6 +745,15 @@ static const struct midr_range apple_fusion_list[] = {
 };
 #endif
 
+#ifdef CONFIG_ARM64_WORKAROUND_SLOW_LOAD_ACQUIRE
+static const struct midr_range slow_load_acquire_cpus[] = {
+	MIDR_ALL_VERSIONS(MIDR_APPLE_A7_CYCLONE),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_A8_TYPHOON),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_A8X_TYPHOON),
+	{}
+};
+#endif
+
 #ifdef CONFIG_ARM64_WORKAROUND_DISABLE_CNP
 static const struct midr_range cnp_erratum_cpus[] = {
 #ifdef CONFIG_NVIDIA_CARMEL_CNP_ERRATUM
@@ -1121,6 +1130,13 @@ const struct arm64_cpu_capabilities arm64_errata[] = {
 		.capability = ARM64_WORKAROUND_APPLE_FUSION,
 		ERRATA_MIDR_RANGE_LIST(apple_fusion_list),
 		.cpu_enable = apple_fusion_taint,
+	},
+#endif
+#ifdef CONFIG_ARM64_WORKAROUND_SLOW_LOAD_ACQUIRE
+	{
+		.desc = "Slow load-acquire",
+		.capability = ARM64_WORKAROUND_SLOW_LOAD_ACQUIRE,
+		ERRATA_MIDR_RANGE_LIST(slow_load_acquire_cpus),
 	},
 #endif
 	{

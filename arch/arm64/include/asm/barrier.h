@@ -201,6 +201,16 @@ do {									\
 	}								\
 } while (0)
 
+/* The barrier form is for CPUs with a slow LDAR. The vDSO keeps LDAR. */
+#if defined(CONFIG_ARM64_WORKAROUND_SLOW_LOAD_ACQUIRE) && !defined(BUILD_VDSO)
+#define __LDAR(sfx, reg)						\
+	ALTERNATIVE("ldar" #sfx " " #reg ", %1\nnop",			\
+		    "ldr" #sfx " " #reg ", %1\ndmb ish",		\
+		    ARM64_WORKAROUND_SLOW_LOAD_ACQUIRE)
+#else
+#define __LDAR(sfx, reg)	"ldar" #sfx " " #reg ", %1"
+#endif
+
 #define __smp_load_acquire(p)						\
 ({									\
 	union { __unqual_scalar_typeof(*p) __val; char __c[1]; } __u;	\
@@ -209,22 +219,22 @@ do {									\
 	kasan_check_read(__p, sizeof(*p));				\
 	switch (sizeof(*p)) {						\
 	case 1:								\
-		asm volatile ("ldarb %w0, %1"				\
+		asm volatile (__LDAR(b, %w0)				\
 			: "=r" (*(__u8 *)__u.__c)			\
 			: "Q" (*__p) : "memory");			\
 		break;							\
 	case 2:								\
-		asm volatile ("ldarh %w0, %1"				\
+		asm volatile (__LDAR(h, %w0)				\
 			: "=r" (*(__u16 *)__u.__c)			\
 			: "Q" (*__p) : "memory");			\
 		break;							\
 	case 4:								\
-		asm volatile ("ldar %w0, %1"				\
+		asm volatile (__LDAR(, %w0)				\
 			: "=r" (*(__u32 *)__u.__c)			\
 			: "Q" (*__p) : "memory");			\
 		break;							\
 	case 8:								\
-		asm volatile ("ldar %0, %1"				\
+		asm volatile (__LDAR(, %0)				\
 			: "=r" (*(__u64 *)__u.__c)			\
 			: "Q" (*__p) : "memory");			\
 		break;							\
