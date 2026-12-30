@@ -38,6 +38,7 @@ bool pvr_gem_range_backing_enabled(void)
 	return READ_ONCE(range_backing);
 }
 
+static struct pvr_gem_range_page *pvr_gem_range_page(struct pvr_gem_range *r, pgoff_t i);
 static void pvr_gem_range_put_page(struct pvr_gem_object *bo, pgoff_t i);
 static void pvr_gem_range_drop_cpu_locked(struct pvr_gem_object *bo, bool rescue);
 static void pvr_gem_range_forget_held(struct pvr_gem_object *bo);
@@ -90,11 +91,13 @@ static void pvr_gem_object_free(struct drm_gem_object *obj)
 
 		/* No GPU mapping is left (each VA holds a reference), and no CPU mapping. */
 		pvr_gem_range_drop_cpu_locked(bo, false);
-		for (i = 0; i < r->npages; i++) {
-			if (!r->pin[i])
+		for (i = 0; r->pinned && i < r->npages; i++) {
+			struct pvr_gem_range_page *p = pvr_gem_range_page(r, i);
+
+			if (!p || !p->pin)
 				continue;
 			atomic64_inc(&pvr_dev->gem_reclaim.range_unpin_leak);
-			r->pin[i] = 0;
+			p->pin = 0;
 			pvr_gem_range_put_page(bo, i);
 		}
 		pvr_gem_range_forget_held(bo);
@@ -167,12 +170,13 @@ static vm_fault_t pvr_gem_fault(struct vm_fault *vmf)
 	if (bo->range && !bo->base.sgt) {
 		/* Range backing: page in and pin only the faulting page. */
 		int err = pvr_gem_range_cpu_pin_locked(bo, offset);
+		struct pvr_gem_range_page *p = pvr_gem_range_page(bo->range, offset);
 
 		if (err)
 			ret = err == -ENOMEM ? VM_FAULT_OOM : VM_FAULT_SIGBUS;
 		else
 			ret = vmf_insert_pfn(vmf->vma, vmf->address,
-					     page_to_pfn(bo->range->pages[offset]));
+					     page_to_pfn(p->page));
 		dma_resv_unlock(obj->resv);
 		return ret;
 	}
@@ -572,22 +576,18 @@ pvr_gem_object_create_common(struct pvr_device *pvr_dev, size_t size, u64 flags)
 	if (!(flags & (PVR_BO_KERNEL_PINNED | DRM_PVR_BO_PM_FW_PROTECT)) &&
 	    READ_ONCE(range_backing)) {
 		size_t npages = shmem_obj->base.size >> PAGE_SHIFT;
+		size_t nchunks = DIV_ROUND_UP(npages, PVR_GEM_RANGE_CHUNK_PAGES);
 		size_t longs = BITS_TO_LONGS(npages);
 		struct pvr_gem_range *r;
 
-		r = kvzalloc(sizeof(*r) + npages * (sizeof(*r->pages) + sizeof(*r->dma) +
-						    sizeof(*r->pin)) + 2 * longs * sizeof(long),
+		r = kvzalloc(struct_size(r, chunks, nchunks) + 2 * longs * sizeof(long),
 			     GFP_KERNEL);
 		if (!r) {
 			pvr_gem_object_put(pvr_obj);
 			return ERR_PTR(-ENOMEM);
 		}
-		/* 8-byte members first, the u32 counts last. */
-		r->pages = (struct page **)(r + 1);
-		r->dma = (dma_addr_t *)(r->pages + npages);
-		r->cpu = (unsigned long *)(r->dma + npages);
+		r->cpu = (unsigned long *)(r->chunks + nchunks);
 		r->held_map = r->cpu + longs;
-		r->pin = (u32 *)(r->held_map + longs);
 		r->npages = npages;
 		pvr_obj->range = r;
 		atomic_inc(&pvr_dev->gem_reclaim.range_bos);
@@ -768,13 +768,23 @@ bool pvr_gem_is_resident(struct pvr_gem_object *bo)
 	return bo->base.sgt || (bo->range && bo->range->pinned);
 }
 
-/* Page in object page @i, pin it and map it for the device. */
+/* State of object page @i, or %NULL if no page near it is pinned. */
+static struct pvr_gem_range_page *pvr_gem_range_page(struct pvr_gem_range *r, pgoff_t i)
+{
+	struct pvr_gem_range_chunk *chunk = r->chunks[i / PVR_GEM_RANGE_CHUNK_PAGES];
+
+	return chunk ? &chunk->pages[i % PVR_GEM_RANGE_CHUNK_PAGES] : NULL;
+}
+
+/* Page in object page @i, map it for the device and give it its first pin. */
 static int pvr_gem_range_get_page(struct pvr_gem_object *bo, pgoff_t i)
 {
 	struct drm_gem_object *obj = gem_from_pvr_gem(bo);
 	struct address_space *mapping = obj->filp->f_mapping;
 	struct pvr_gem_range *r = bo->range;
+	struct pvr_gem_range_chunk **chunk = &r->chunks[i / PVR_GEM_RANGE_CHUNK_PAGES];
 	struct device *dev = obj->dev->dev;
+	struct pvr_gem_range_page *p;
 	struct folio *folio;
 	struct page *page;
 	dma_addr_t dma;
@@ -794,8 +804,22 @@ static int pvr_gem_range_get_page(struct pvr_gem_object *bo, pgoff_t i)
 		folio_put(folio);
 		return -ENOMEM;
 	}
-	r->pages[i] = page;
-	r->dma[i] = dma;
+	if (!*chunk) {
+		pgoff_t first = rounddown(i, PVR_GEM_RANGE_CHUNK_PAGES);
+
+		*chunk = kzalloc_flex(**chunk, pages,
+				      min(r->npages - first, PVR_GEM_RANGE_CHUNK_PAGES));
+		if (!*chunk) {
+			dma_unmap_page(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+			folio_put(folio);
+			return -ENOMEM;
+		}
+	}
+	(*chunk)->pinned++;
+	p = pvr_gem_range_page(r, i);
+	p->page = page;
+	p->dma = dma;
+	p->pin = 1;
 	r->pinned++;
 	atomic64_add(PAGE_SIZE, &to_pvr_device(obj->dev)->gem_reclaim.range_pinned_bytes);
 	if (!__test_and_set_bit(i, r->held_map)) {
@@ -810,15 +834,21 @@ static void pvr_gem_range_put_page(struct pvr_gem_object *bo, pgoff_t i)
 {
 	struct drm_gem_object *obj = gem_from_pvr_gem(bo);
 	struct pvr_gem_range *r = bo->range;
-	struct folio *folio = page_folio(r->pages[i]);
+	struct pvr_gem_range_chunk **chunk = &r->chunks[i / PVR_GEM_RANGE_CHUNK_PAGES];
+	struct pvr_gem_range_page *p = pvr_gem_range_page(r, i);
+	struct folio *folio = page_folio(p->page);
 
-	dma_unmap_page(obj->dev->dev, r->dma[i], PAGE_SIZE, DMA_BIDIRECTIONAL);
+	dma_unmap_page(obj->dev->dev, p->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
 	/* The GPU or the CPU may have written it: keep the data when it is reclaimed. */
 	folio_mark_dirty(folio);
 	folio_mark_accessed(folio);
 	folio_put(folio);
-	r->pages[i] = NULL;
-	r->dma[i] = 0;
+	p->page = NULL;
+	p->dma = 0;
+	if (!--(*chunk)->pinned) {
+		kfree(*chunk);
+		*chunk = NULL;
+	}
 	r->pinned--;
 	atomic64_sub(PAGE_SIZE, &to_pvr_device(obj->dev)->gem_reclaim.range_pinned_bytes);
 }
@@ -903,9 +933,11 @@ void pvr_gem_range_unpin_locked(struct pvr_gem_object *bo, u64 offset, u64 size)
 	first = offset >> PAGE_SHIFT;
 	last = (offset + size) >> PAGE_SHIFT;
 	for (i = first; i < last; i++) {
-		if (!r->pin[i])
+		struct pvr_gem_range_page *p = pvr_gem_range_page(r, i);
+
+		if (!p || !p->pin)
 			continue;
-		if (!--r->pin[i])
+		if (!--p->pin)
 			pvr_gem_range_put_page(bo, i);
 	}
 	pvr_gem_range_idle_locked(bo, true);
@@ -933,12 +965,15 @@ int pvr_gem_range_pin_locked(struct pvr_gem_object *bo, u64 offset, u64 size)
 	first = offset >> PAGE_SHIFT;
 	last = (offset + size) >> PAGE_SHIFT;
 	for (i = first; i < last; i++) {
-		if (!r->pin[i]) {
-			err = pvr_gem_range_get_page(bo, i);
-			if (err)
-				break;
+		struct pvr_gem_range_page *p = pvr_gem_range_page(r, i);
+
+		if (p && p->pin) {
+			p->pin++;
+			continue;
 		}
-		r->pin[i]++;
+		err = pvr_gem_range_get_page(bo, i);
+		if (err)
+			break;
 	}
 	if (err) {
 		atomic64_inc(&to_pvr_device(obj->dev)->gem_reclaim.range_pin_fail);
@@ -959,13 +994,17 @@ static int pvr_gem_range_cpu_pin_locked(struct pvr_gem_object *bo, pgoff_t i)
 {
 	struct pvr_device *pvr_dev = to_pvr_device(gem_from_pvr_gem(bo)->dev);
 	struct pvr_gem_range *r = bo->range;
+	struct pvr_gem_range_page *p;
 	int err;
 
 	if (i >= r->npages)
 		return -EINVAL;
 	if (test_bit(i, r->cpu))
 		return 0;
-	if (!r->pin[i]) {
+	p = pvr_gem_range_page(r, i);
+	if (p && p->pin) {
+		p->pin++;
+	} else {
 		err = pvr_gem_range_get_page(bo, i);
 		if (err) {
 			atomic64_inc(&pvr_dev->gem_reclaim.range_pin_fail);
@@ -973,7 +1012,6 @@ static int pvr_gem_range_cpu_pin_locked(struct pvr_gem_object *bo, pgoff_t i)
 			return err;
 		}
 	}
-	r->pin[i]++;
 	__set_bit(i, r->cpu);
 	atomic64_add(PAGE_SIZE, &pvr_dev->gem_reclaim.range_cpu_pinned_bytes);
 	pvr_gem_clear_evicted_locked(bo);
@@ -990,9 +1028,11 @@ static void pvr_gem_range_drop_cpu_locked(struct pvr_gem_object *bo, bool rescue
 	unsigned long i;
 
 	for_each_set_bit(i, r->cpu, r->npages) {
+		struct pvr_gem_range_page *p = pvr_gem_range_page(r, i);
+
 		__clear_bit(i, r->cpu);
 		atomic64_sub(PAGE_SIZE, &pvr_dev->gem_reclaim.range_cpu_pinned_bytes);
-		if (r->pin[i] && !--r->pin[i])
+		if (p && p->pin && !--p->pin)
 			pvr_gem_range_put_page(bo, i);
 	}
 	pvr_gem_range_idle_locked(bo, rescue);
@@ -1011,10 +1051,12 @@ static void pvr_gem_range_drop_cpu_locked(struct pvr_gem_object *bo, bool rescue
 struct sg_table *pvr_gem_range_sgt(struct pvr_gem_object *bo, u64 offset, u64 size)
 {
 	struct pvr_gem_range *r = bo->range;
+	struct pvr_gem_range_page *p;
 	struct scatterlist *sg = NULL;
 	unsigned int runs = 0;
 	struct sg_table *sgt;
 	pgoff_t i, first, last;
+	dma_addr_t next = 0;
 	int err;
 
 	if (!pvr_gem_range_valid(bo, offset, size))
@@ -1022,10 +1064,12 @@ struct sg_table *pvr_gem_range_sgt(struct pvr_gem_object *bo, u64 offset, u64 si
 	first = offset >> PAGE_SHIFT;
 	last = (offset + size) >> PAGE_SHIFT;
 	for (i = first; i < last; i++) {
-		if (!r->pages[i])
+		p = pvr_gem_range_page(r, i);
+		if (!p || !p->page)
 			return ERR_PTR(-EINVAL);
-		if (i == first || r->dma[i] != r->dma[i - 1] + PAGE_SIZE)
+		if (i == first || p->dma != next)
 			runs++;
+		next = p->dma + PAGE_SIZE;
 	}
 	sgt = kzalloc_obj(*sgt);
 	if (!sgt)
@@ -1036,13 +1080,15 @@ struct sg_table *pvr_gem_range_sgt(struct pvr_gem_object *bo, u64 offset, u64 si
 		return ERR_PTR(err);
 	}
 	for (i = first; i < last; i++) {
-		if (sg && r->dma[i] == r->dma[i - 1] + PAGE_SIZE) {
+		p = pvr_gem_range_page(r, i);
+		if (sg && p->dma == next) {
 			sg_dma_len(sg) += PAGE_SIZE;
-			continue;
+		} else {
+			sg = sg ? sg_next(sg) : sgt->sgl;
+			sg_dma_address(sg) = p->dma;
+			sg_dma_len(sg) = PAGE_SIZE;
 		}
-		sg = sg ? sg_next(sg) : sgt->sgl;
-		sg_dma_address(sg) = r->dma[i];
-		sg_dma_len(sg) = PAGE_SIZE;
+		next = p->dma + PAGE_SIZE;
 	}
 	return sgt;
 }
