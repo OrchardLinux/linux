@@ -121,8 +121,8 @@
 
 /*
  * The touch controller (ADT /arm-io/spi1/multi-touch, "hid-transport,spi"):
- * chip select on AP GPIO 67, reset on 5. Its interrupt line, AOP GPIO 19,
- * does not signal reports with this firmware and is left out.
+ * chip select on AP GPIO 67, reset on 5, interrupt on AOP GPIO 19 (group 6,
+ * level low, wakeup-capable for tap-to-wake).
  */
 &spi1 {
 	cs-gpios = <&pinctrl_ap 67 GPIO_ACTIVE_LOW>;
@@ -139,6 +139,7 @@
 		firmware-name = "apple/n841-touch";
 		/* ADT multi-touch interrupts = <0x13 0x06000001>: pin 19, group 6, level low */
 		interrupts-extended = <&pinctrl_aop 19 IRQ_TYPE_LEVEL_LOW>;
+		wakeup-source;
 		touchscreen-size-x = <828>;
 		touchscreen-size-y = <1792>;
 	};
