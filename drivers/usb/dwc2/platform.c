@@ -376,6 +376,15 @@ static void dwc2_driver_shutdown(struct platform_device *dev)
 	struct dwc2_hsotg *hsotg = platform_get_drvdata(dev);
 
 	if (hsotg->ll_hw_enabled) {
+		if (dwc2_is_device_mode(hsotg)) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&hsotg->lock, flags);
+			if (dwc2_is_device_enabled(hsotg))
+				dwc2_hsotg_core_disconnect(hsotg);
+			dwc2_hsotg_disconnect(hsotg);
+			spin_unlock_irqrestore(&hsotg->lock, flags);
+		}
 		dwc2_disable_global_interrupts(hsotg);
 		synchronize_irq(hsotg->irq);
 		dwc2_lowlevel_hw_disable(hsotg);
