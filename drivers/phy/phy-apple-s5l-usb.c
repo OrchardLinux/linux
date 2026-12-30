@@ -856,6 +856,7 @@ struct s5l_usb1phy {
 	struct clk_bulk_data *clks;
 	int num_clks;
 	struct regulator *hsic_supply;
+	struct phy *phy;
 	bool on;
 };
 
@@ -941,7 +942,9 @@ static int s5l_usb1phy_probe(struct platform_device *pdev)
 	phy = devm_phy_create(dev, NULL, &s5l_usb1phy_ops);
 	if (IS_ERR(phy))
 		return PTR_ERR(phy);
+	p->phy = phy;
 	phy_set_drvdata(phy, p);
+	platform_set_drvdata(pdev, p);
 	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
 	return PTR_ERR_OR_ZERO(provider);
 }
@@ -1060,6 +1063,16 @@ static int s5l_usbphy_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static void s5l_usbphy_shutdown(struct platform_device *pdev)
+{
+	if (of_device_is_compatible(pdev->dev.of_node, "apple,s5l8945x-usb1-phy")) {
+		struct s5l_usb1phy *p = platform_get_drvdata(pdev);
+
+		if (p && p->on)
+			s5l_usb1phy_power_off(p->phy);
+	}
+}
+
 static const struct of_device_id s5l_usbphy_of_match[] = {
 	{ .compatible = "apple,s5l8950x-otgphy", .data = &s5l8950x_usbphy_data },
 	{ .compatible = "apple,s5l8955x-otgphy", .data = &s5l8955x_usbphy_data },
@@ -1073,7 +1086,8 @@ static const struct of_device_id s5l_usbphy_of_match[] = {
 MODULE_DEVICE_TABLE(of, s5l_usbphy_of_match);
 
 static struct platform_driver s5l_usbphy_driver = {
-	.probe  = s5l_usbphy_probe,
+	.probe    = s5l_usbphy_probe,
+	.shutdown = s5l_usbphy_shutdown,
 	.driver = {
 		.name           = "phy-apple-s5l-usb",
 		.of_match_table = s5l_usbphy_of_match,
