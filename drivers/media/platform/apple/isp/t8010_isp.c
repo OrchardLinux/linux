@@ -64,7 +64,9 @@
  * camera PMUs, and through their I2C bridges the sensors, over the SoC's
  * SPMI controller, which it gets mapped through the DART.
  * Its front sensor needs a signed boot sequence only if it is provisioned;
- * the firmware boots a non-provisioned one with its own patch.
+ * the firmware boots a non-provisioned one with its own patch. The same
+ * holds for the iPhone 11 Pro's front infrared sensor, a camera of its own
+ * (GREY or NV12) that streams without the TrueDepth projector.
  * It also powers its own sub-blocks (the PDE among them) through the PMGR's
  * ISP power states, once it has been told where they are.
  * Debugfs is t8030-isp/.
@@ -289,12 +291,14 @@ struct isp_cam {
 	const char *label;		/* the video device's name */
 	const char *boot_file;		/* required for a provisioned sensor */
 	bool boot_optional;		/* not every sensor of this camera is provisioned */
+	u8 boot_sections;		/* the boot file's record sections; 0: 2 (Yonkers) */
 	unsigned int ch;
 	unsigned int shutdown;
 	bool optional;
 	bool front;			/* faces the user */
 	bool af;			/* autofocus */
 	bool torch;			/* the flash and the high frame rates */
+	bool ir;			/* monochrome (infrared): GREY, no white balance */
 	/*
 	 * Each mode's preset is picked by its size from the presets the
 	 * firmware reports (CH_CAMERA_CONFIG_GET), the mode's own if none fits
@@ -665,7 +669,7 @@ struct t8010_isp {
 	struct dentry *dbg;
 	int irq;
 
-	struct isp_video video[4];	/* the cameras the board has, in cams order */
+	struct isp_video video[5];	/* the cameras the board has, in cams order */
 	unsigned int n_video;		/* slots to clean up, including a disconnected camera */
 	struct isp_video *streaming;
 	unsigned int users;		/* queues holding the firmware */
@@ -1414,12 +1418,45 @@ static int isp_cmd_simple(struct t8010_isp *isp, u16 op, u32 len, const u32 *arg
  * decides from the sensor's fuses whether it is provisioned; it boots a
  * non-provisioned IMX514 with a patch of its own, so the A13's front camera
  * does without the file (boot_optional). iOS has no YonkersPatch then either.
+ *
+ * The A13's front infrared sensor (VD56G0, "Savage") works the same way:
+ * a provisioned one boots only from this phone's SavagePatch.DAT, a
+ * non-provisioned one from the firmware's own patch. Its file has three
+ * sections of 3-byte records (u16 register, big-endian, and a value: clock
+ * set-up, certificate, patch), which the firmware's VD56G0 driver takes from
+ * the header at +4, +8 and +0xc. iOS's own loader (AppleH10CamIn's
+ * SpmiLoadSavageFirmwareFiles, which writes the records to the sensor
+ * itself) also knows a fourth section at +0x10: allow it, unused. The last
+ * of three sections (the patch) may be empty.
  */
+static bool isp_boot_seq_valid(const struct isp_cam *cam, const struct firmware *fw)
+{
+	unsigned int n = cam->boot_sections ?: 2, i;
+	u64 sum = 0, body;
+	u32 len;
+
+	if (fw->size <= BOOT_SEQ_HEADER_SIZE || fw->size > SZ_64K)
+		return false;
+	body = fw->size - BOOT_SEQ_HEADER_SIZE;
+	for (i = 0; i < n; i++) {
+		len = get_unaligned_le32(fw->data + 4 + 4 * i);
+		/* Savage: iOS's SavagePatch.DAT may carry an empty patch section */
+		if ((!len && !(n > 2 && i == n - 1)) || (n > 2 && len % 3))
+			return false;
+		sum += len;
+	}
+	if (sum == body)
+		return true;
+	if (n == 2)
+		return false;
+	len = get_unaligned_le32(fw->data + 4 + 4 * n);
+	return !(len % 3) && sum + len == body;
+}
+
 static int isp_request_boot_seq(struct t8010_isp *isp, const struct isp_cam *cam)
 {
 	struct isp_boot_seq *seq = &isp->boot_seq[cam->ch];
 	const struct firmware *fw;
-	u32 first, second;
 	int ret;
 
 	ret = request_firmware_direct(&fw, cam->boot_file, isp->dev);
@@ -1427,11 +1464,7 @@ static int isp_request_boot_seq(struct t8010_isp *isp, const struct isp_cam *cam
 		return ret;
 
 	ret = -EINVAL;
-	if (fw->size <= BOOT_SEQ_HEADER_SIZE || fw->size > SZ_64K)
-		goto out;
-	first = get_unaligned_le32(fw->data + 4);
-	second = get_unaligned_le32(fw->data + 8);
-	if (!first || !second || (u64)first + second != fw->size - BOOT_SEQ_HEADER_SIZE)
+	if (!isp_boot_seq_valid(cam, fw))
 		goto out;
 
 	seq->data = devm_kmemdup(isp->dev, fw->data, fw->size, GFP_KERNEL);
@@ -2977,12 +3010,17 @@ static void isp_fill_fmt(const struct isp_mode *m, u32 pixfmt, struct v4l2_pix_f
 	memset(f, 0, sizeof(*f));
 	f->width = m->width;
 	f->height = m->height;
-	f->pixelformat = isp_yuyv(pixfmt) ? V4L2_PIX_FMT_YUYV : V4L2_PIX_FMT_NV12;
+	f->pixelformat = isp_yuyv(pixfmt) ? V4L2_PIX_FMT_YUYV :
+			 pixfmt == V4L2_PIX_FMT_GREY ? V4L2_PIX_FMT_GREY : V4L2_PIX_FMT_NV12;
 	f->field = V4L2_FIELD_NONE;
 	if (isp_yuyv(pixfmt)) {
 		f->bytesperline = ALIGN(2 * m->width, 64);
 		f->sizeimage = f->bytesperline * m->height;
 	} else {
+		/*
+		 * GREY is the luma plane of the NV12 the firmware writes: the
+		 * buffer keeps room for the chroma plane after it
+		 */
 		f->bytesperline = ALIGN(m->width, 64);
 		f->sizeimage = f->bytesperline * m->height * 3 / 2;
 	}
@@ -2995,12 +3033,17 @@ static void isp_fill_fmt(const struct isp_mode *m, u32 pixfmt, struct v4l2_pix_f
 
 /*
  * @v's format for @m: on the A9 NV12 only, at output range 1, which reads as
- * video range (black at 16 in a dark room)
+ * video range (black at 16 in a dark room); an infrared camera GREY unless
+ * NV12 is asked for
  */
 static void isp_video_fmt(struct isp_video *v, const struct isp_mode *m, u32 pixfmt,
 			  struct v4l2_pix_format *f)
 {
-	isp_fill_fmt(m, v->isp->soc->controls ? pixfmt : V4L2_PIX_FMT_NV12, f);
+	if (v->cam->ir)
+		pixfmt = pixfmt == V4L2_PIX_FMT_NV12 ? pixfmt : V4L2_PIX_FMT_GREY;
+	else if (!v->isp->soc->controls)
+		pixfmt = V4L2_PIX_FMT_NV12;
+	isp_fill_fmt(m, pixfmt, f);
 	if (v->isp->soc->a8_stream)
 		f->quantization = V4L2_QUANTIZATION_LIM_RANGE;
 }
@@ -3296,7 +3339,8 @@ static int isp_apply_controls(struct t8010_isp *isp, struct isp_video *v)
 		ret = isp_apply_bias(isp, v) ?: isp_apply_exposure(isp, v);
 	else
 		ret = isp_apply_exposure(isp, v) ?: isp_apply_bias(isp, v);
-	if (!ret)
+	/* the infrared sensor is monochrome: its channel runs no AWB */
+	if (!ret && !v->cam->ir)
 		ret = isp_apply_wb(isp, v);
 	v->af_on = false;
 	if (!ret && v->focus_auto)
@@ -4117,10 +4161,24 @@ static int isp_querycap(struct file *file, void *fh, struct v4l2_capability *cap
 	return 0;
 }
 
+/* NV12 always, YUYV with the A10's controls, GREY (first) on an infrared camera */
+static bool isp_fmt_ok(struct isp_video *v, u32 pixfmt)
+{
+	return pixfmt == V4L2_PIX_FMT_NV12 ||
+	       (isp_yuyv(pixfmt) && v->isp->soc->controls) ||
+	       (pixfmt == V4L2_PIX_FMT_GREY && v->cam->ir);
+}
+
 static int isp_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 {
 	struct isp_video *v = video_drvdata(file);
 
+	if (v->cam->ir) {
+		if (f->index > 1)
+			return -EINVAL;
+		f->pixelformat = f->index ? V4L2_PIX_FMT_NV12 : V4L2_PIX_FMT_GREY;
+		return 0;
+	}
 	if (f->index > (v->isp->soc->controls ? 1 : 0))
 		return -EINVAL;
 	f->pixelformat = f->index ? V4L2_PIX_FMT_YUYV : V4L2_PIX_FMT_NV12;
@@ -4170,8 +4228,7 @@ static int isp_enum_framesizes(struct file *file, void *fh, struct v4l2_frmsizee
 	struct isp_video *v = video_drvdata(file);
 	const struct isp_mode *m = isp_listed_mode(v, fs->index);
 
-	if ((fs->pixel_format != V4L2_PIX_FMT_NV12 &&
-	     (!isp_yuyv(fs->pixel_format) || !v->isp->soc->controls)) || !m)
+	if (!isp_fmt_ok(v, fs->pixel_format) || !m)
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_DISCRETE;
 	fs->discrete.width = m->width;
@@ -4185,9 +4242,7 @@ static int isp_enum_frameintervals(struct file *file, void *fh, struct v4l2_frmi
 	const struct isp_mode *m = isp_find_mode(v, fi->width, fi->height);
 	unsigned int i, n = 0;
 
-	if ((fi->pixel_format != V4L2_PIX_FMT_NV12 &&
-	     (!isp_yuyv(fi->pixel_format) || !v->isp->soc->controls)) ||
-	    m->width != fi->width ||
+	if (!isp_fmt_ok(v, fi->pixel_format) || m->width != fi->width ||
 	    m->height != fi->height)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(isp_rates); i++) {
@@ -4755,7 +4810,7 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 	v->mode = &v->modes[0];
 	v->fps = isp_pick_rate(v, v->mode, 30);
 	v->want_fps = 30;
-	isp_video_fmt(v, v->mode, V4L2_PIX_FMT_NV12, &v->fmt);
+	isp_video_fmt(v, v->mode, cam->ir ? V4L2_PIX_FMT_GREY : V4L2_PIX_FMT_NV12, &v->fmt);
 	memset(v->meta, -1, sizeof(v->meta));
 	memset(v->spare, -1, sizeof(v->spare));
 	INIT_LIST_HEAD(&v->pending);
@@ -5092,6 +5147,35 @@ static const struct file_operations isp_boot_fops = {
 	.open = simple_open,
 };
 
+/*
+ * Commands that could drive the TrueDepth projector (the dot projector and
+ * the flood illuminator next to the A12/A13 front infrared camera), by the
+ * A13 firmware's command table: the AE projector brackets and sequences,
+ * CH_PROJECTOR_* (on/off, parameters, LUT, force-off, allow-on, watchdog,
+ * request, pattern, sequence, usage, test mode), Face ID (CH_FID_*) and
+ * time-of-flight (CH_TOF_*); and on an infrared channel, whose strobe is the
+ * projector driver, every torch and strobe command (0x600-0x62f). The driver
+ * sends none of these; neither may raw commands.
+ */
+static bool isp_cmd_projector(struct t8010_isp *isp, u16 op, const u32 *args, unsigned int n)
+{
+	const struct isp_cam *cams = isp->board ? isp->board->cams : isp->soc->cams;
+	unsigned int n_cams = isp->board ? isp->board->n_cams : isp->soc->n_cams, i;
+
+	if (op == 0x251 || op == 0x252 || op == 0x259 || op == 0x25a ||
+	    (op >= 0x60b && op <= 0x60e) || (op >= 0x61b && op <= 0x628) ||
+	    (op >= 0x3000 && op <= 0x30ff) || (op >= 0x3300 && op <= 0x33ff))
+		return true;
+	if (op < 0x600 || op > 0x62f)
+		return false;
+	if (!n)
+		return true;
+	for (i = 0; i < n_cams; i++)
+		if (cams[i].ir && cams[i].ch == args[0])
+			return true;
+	return false;
+}
+
 /* "OPCODE LEN [WORD...]": a command on the IO ring, words from +8; reply in the log */
 static ssize_t isp_cmd_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
 {
@@ -5108,7 +5192,7 @@ static ssize_t isp_cmd_write(struct file *f, const char __user *ubuf, size_t len
 	buf[len] = 0;
 	p = buf;
 	tok = strsep(&p, " \n");
-	if (!tok || kstrtou32(tok, 0, &op))
+	if (!tok || kstrtou32(tok, 0, &op) || op > U16_MAX)
 		return -EINVAL;
 	tok = strsep(&p, " \n");
 	if (!tok || kstrtou32(tok, 0, &size) || size < 8 || size > sizeof(reply))
@@ -5116,6 +5200,10 @@ static ssize_t isp_cmd_write(struct file *f, const char __user *ubuf, size_t len
 	while ((tok = strsep(&p, " \n")) && n < ARRAY_SIZE(args))
 		if (*tok && !kstrtou32(tok, 0, &args[n]))
 			n++;
+	if (isp_cmd_projector(isp, op, args, n)) {
+		dev_warn(isp->dev, "cmd %#x could drive the projector: refused\n", op);
+		return -EPERM;
+	}
 	mutex_lock(&isp->lock);
 	ret = isp->booted ? isp_cmd_simple(isp, op, size, args, min(n, (size - 8) / 4), reply) :
 			    -EIO;
@@ -6621,14 +6709,33 @@ static const struct isp_mode isp_t8030_modes[] = {
 };
 
 /*
+ * The front infrared camera (VD56G0, sensor 0xd56): the firmware's VD56G0
+ * driver has three sensor modes, all 1104x1312 (one with three more lines).
+ * Its full size and half of it, scaled by the ISP from the preset of that
+ * shape (auto_preset); the window and raw room of the other A13 modes,
+ * which cover the firmware's raw buffers for any of its sensors.
+ */
+static const struct isp_mode isp_t8030_ir_modes[] = {
+	{ 1104, 1312, 0, 30, 192, 232 }, { 552, 656, 0, 30, 192, 232 },
+};
+
+/*
  * The iPhone 11 Pro (platform 0xac): all three rear cameras and the front
- * colour camera, in channel order. There are no shutdown lines: the
- * firmware powers each sensor through the camera PMUs. The rear wide keeps
- * the A12's table (its preset numbers are what it streamed with before the
- * presets were read) and picks presets like the others once they are known.
- * The front infrared camera (channel 3) is not offered. The wide and the
- * telephoto have a focus actuator (FOCUS_LIMITS_GET answers, the DAC follows
- * the position); the ultra wide has none.
+ * colour camera, in channel order, then the front infrared camera (channel
+ * 3, last so that the other nodes keep their numbers). There are no
+ * shutdown lines: the firmware powers each sensor through the camera PMUs.
+ * The rear wide keeps the A12's table (its preset numbers are what it
+ * streamed with before the presets were read) and picks presets like the
+ * others once they are known. The wide and the telephoto have a focus
+ * actuator (FOCUS_LIMITS_GET answers, the DAC follows the position); the
+ * ultra wide has none.
+ *
+ * The infrared camera streams what the sensor sees by ambient light: the
+ * driver sends no projector command (see isp_cmd_projector()), and the
+ * firmware's projector driver (CStrobeRigel) refuses to switch the flood
+ * illuminator or the dot projector on unless the host has allowed it
+ * (CH_PROJECTOR_ALLOW_ON). A provisioned sensor needs this phone's
+ * SavagePatch.DAT from iOS Preboot as its boot file.
  */
 static const struct isp_cam isp_t8030_d421_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .auto_preset = true,
@@ -6644,6 +6751,11 @@ static const struct isp_cam isp_t8030_d421_cams[] = {
 	{ .name = "ultrawide", .label = "Ultra wide camera", .ch = 4, .shutdown = 0,
 	  .auto_preset = true,
 	  .modes = isp_t8030_modes, .n_modes = ARRAY_SIZE(isp_t8030_modes) },
+	{ .name = "infrared", .label = "Front infrared camera", .ch = 3, .shutdown = 2,
+	  .front = true, .ir = true,
+	  .boot_file = "apple/isp-t8030-savage.dat", .boot_optional = true,
+	  .boot_sections = 3, .auto_preset = true,
+	  .modes = isp_t8030_ir_modes, .n_modes = ARRAY_SIZE(isp_t8030_ir_modes) },
 };
 
 static const struct isp_board isp_t8030_boards[] = {
