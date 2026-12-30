@@ -595,7 +595,8 @@ static void h2fmi_narrow_test(struct kunit *test)
 /*
  * The device parameters an iPhone 4s (N94) reported on 2026-12-30: PPN 1.0.3,
  * 4 CAUs of 2064 blocks of 256 pages of 8224 raw bytes, row bits 8 + 12 + 2
- * + 1. It is the one narrow package with an SFTL layout, and is only read.
+ * + 1. It is the one narrow package with an SFTL layout, and the one with
+ * program and erase.
  */
 static void h2fmi_sftl_package_test(struct kunit *test)
 {
@@ -622,10 +623,34 @@ static void h2fmi_sftl_package_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, row, 0x780d00U);
 	KUNIT_EXPECT_EQ(test, row >> (8 * H2FMI_NARROW_ROW_BYTES), 0U);
 
+	/*
+	 * Program and erase: a 3-byte row, the 2054 superblocks without
+	 * block 0, and nothing of the tail (the VFL is in block 2061).
+	 */
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_row_bytes(&g), (unsigned int)H2FMI_NARROW_ROW_BYTES);
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_superblocks(&g, raw), 2054U);
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_superblocks(&g, H2FMI_PAGE_RAW), 0U);
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_row(&g, 2054, 0, 0, 0, &row), -EPERM);
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_row(&g, 2054, 3, 2054, 0, &row), -EPERM);
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_row(&g, 2054, 0, 2061, 0, &row), -EPERM);
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_row(&g, 2054, 0, 2063, 255, &row), -EPERM);
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_row(&g, 2054, 4, 1, 0, &row), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_row(&g, 2054, 0, 2064, 0, &row), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_row(&g, 2054, 0, 1, 256, &row), -EINVAL);
+	/* A package that is only read has no block to write. */
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_row(&g, 0, 0, 1, 0, &row), -EPERM);
+	KUNIT_ASSERT_EQ(test, h2fmi_narrow_row(&g, 2054, 0, 1, 0, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x100U);
+	KUNIT_ASSERT_EQ(test, h2fmi_narrow_row(&g, 2054, 3, 2053, 255, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x3805ffU);
+	KUNIT_EXPECT_EQ(test, row >> (8 * H2FMI_NARROW_ROW_BYTES), 0U);
+
 	/* The 16 GB package of the N94 port has no layout here. */
 	h2fmi_test_params(params, ppn10_16gb);
 	KUNIT_ASSERT_EQ(test, h2fmi_parse_narrow_geometry(params, sizeof(params), &g, &raw), 0);
 	KUNIT_EXPECT_FALSE(test, h2fmi_sftl_package(&g, true, raw));
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_superblocks(&g, raw), 0U);
+	KUNIT_EXPECT_EQ(test, h2fmi_narrow_row_bytes(&g), (unsigned int)H2FMI_NARROW_ROW_BYTES);
 
 	/* The measured profiles of the 4-byte row keep their disk. */
 	g = (struct h2fmi_geometry){ .caus = 2, .blocks = 1056, .pages = 256, .slc_pages = 128 };
