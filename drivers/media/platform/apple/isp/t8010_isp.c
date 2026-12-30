@@ -352,6 +352,12 @@ struct isp_soc {
 	 * A9's firmware has the same commands.
 	 */
 	bool has_3a;
+	/*
+	 * Continuous AF does not follow the scene (the A9): the driver asks for
+	 * a scan once the focus value has moved off its sharp level and the
+	 * scene holds still again
+	 */
+	bool af_rescan;
 	/* the torch's top level (the rear's flash controls, the torch LED); 0: none */
 	u32 torch_max;
 	/* the firmware's level for each step 1..torch_max; NULL: the step itself */
@@ -422,6 +428,7 @@ struct isp_meta {
 	u32 exp_us, lux, cct;	/* exposure, scene brightness, AWB's estimate (K) */
 	u16 again, isp_gain, sensor_gain;	/* x256 */
 	u16 focus;		/* lens position 0-255 */
+	u32 af_fv;		/* the AF window's focus value (contrast), af_rescan */
 	u16 wb[3];		/* AWB's R, G, B gains, 4.12 */
 	bool ae_stable, af_moving, af_settled;
 	u64 ap_ns;		/* CLOCK_MONOTONIC when it came back */
@@ -447,6 +454,9 @@ struct isp_video {
 	struct list_head pending;	/* queued before the stream started; isp->lock */
 	bool has_ref;			/* holds the firmware: buffers allocated */
 	bool af_on;			/* continuous AF running (isp->lock) */
+	/* af_rescan: the scene's sharp focus value and where it stands (isp->lock) */
+	u8 af_state, af_n;
+	u32 af_ref, af_last;
 	struct {			/* the controls as set (isp->lock): what is applied */
 		s32 exp_auto, exp_us, again, ev, awb, wb_temp, lock, focus_auto, focus;
 	} set;
@@ -567,6 +577,7 @@ struct t8010_isp {
 	u32 last_reply[64];
 	u32 last_reply_len;
 	struct delayed_work poll;
+	struct work_struct af_work;	/* af_rescan: a scan asked for */
 	struct dentry *dbg;
 	int irq;
 
@@ -937,6 +948,75 @@ static inline bool isp_meta_has(u32 off, u32 len, u32 size)
 static u32 isp_meta_size(struct t8010_isp *isp, u32 ch);
 
 /* the AE, AF and AWB results of a returned metadata buffer */
+/*
+ * af_rescan: half a second after a scan has settled (the value still climbs
+ * for a while, as the exposure catches up), the focus value is the scene's
+ * sharp level. When the value moves off it by more than a quarter down or to
+ * twice it (the camera turned to something else, or something came close),
+ * wait until the scene holds still (the value steady within 5% for a third of
+ * a second) and, if it is still off, ask for one scan, as iOS's camera does.
+ * Under isp->lock.
+ */
+enum { AF_SCAN, AF_HOLD, AF_SETTLE, AF_WATCH, AF_CHANGED };
+#define AF_HOLD_FRAMES		8	/* a scan asked for shows within this */
+#define AF_SETTLE_FRAMES	15
+#define AF_STILL_FRAMES		10
+
+static bool isp_af_off(u64 fv, u64 ref)
+{
+	return fv * 4 < ref * 3 || fv > ref * 2;
+}
+
+static void isp_af_track(struct t8010_isp *isp, struct isp_video *v)
+{
+	const struct isp_meta *md = &v->md;
+	u64 fv = md->af_fv, last = v->af_last, ref = v->af_ref;
+
+	v->af_last = fv;
+	if (!v->af_on || !fv)
+		return;
+	if (md->af_moving || !md->af_settled) {
+		v->af_state = AF_SCAN;
+		return;
+	}
+	switch (v->af_state) {
+	case AF_HOLD:
+		if (++v->af_n < AF_HOLD_FRAMES)
+			return;
+		fallthrough;
+	case AF_SCAN:
+		v->af_ref = fv;
+		v->af_n = 0;
+		v->af_state = AF_SETTLE;
+		return;
+	case AF_SETTLE:
+		v->af_ref = fv;
+		if (++v->af_n >= AF_SETTLE_FRAMES)
+			v->af_state = AF_WATCH;
+		return;
+	case AF_WATCH:
+		if (isp_af_off(fv, ref)) {
+			v->af_state = AF_CHANGED;
+			v->af_n = 0;
+		}
+		return;
+	case AF_CHANGED:
+		if ((fv > last ? fv - last : last - fv) * 20 > last) {
+			v->af_n = 0;
+		} else if (++v->af_n < AF_STILL_FRAMES) {
+			return;
+		} else if (!isp_af_off(fv, ref)) {
+			v->af_state = AF_WATCH;	/* it came back: a passing shadow */
+		} else {
+			dev_dbg(isp->dev, "refocus: focus value %llu, was %llu\n", fv, ref);
+			v->af_state = AF_HOLD;
+			v->af_n = 0;
+			schedule_work(&isp->af_work);
+		}
+		return;
+	}
+}
+
 static void isp_parse_meta(struct t8010_isp *isp, struct isp_buf *b)
 {
 	const u8 *m = isp->win + b->rel;
@@ -977,6 +1057,8 @@ static void isp_parse_meta(struct t8010_isp *isp, struct isp_buf *b)
 		md->af_settled = get_unaligned_le16(m + off[3] + 0x18);
 		md->focus = get_unaligned_le16(m + off[3] + 0x1a);
 		md->af_moving = get_unaligned_le16(m + off[3] + 0x1a8);
+		if (isp->soc->af_rescan)
+			md->af_fv = get_unaligned_le32(m + off[3]);
 	}
 	if (isp_meta_has(off[4], 0x12, size)) {	/* white balance */
 		md->cct = get_unaligned_le32(m + off[4] + 0x08);
@@ -985,6 +1067,8 @@ static void isp_parse_meta(struct t8010_isp *isp, struct isp_buf *b)
 		md->wb[2] = get_unaligned_le16(m + off[4] + 0x10);
 	}
 	md->valid = true;
+	if (isp->soc->af_rescan)
+		isp_af_track(isp, isp->streaming);
 	dev_dbg(isp->dev, "frame %u: %u us, gains %u %u %u, AE %s, %u K, wb %u %u %u\n",
 		md->frame, md->exp_us, md->again, md->isp_gain, md->sensor_gain,
 		md->ae_stable ? "stable" : "moving", md->cct, md->wb[0], md->wb[1], md->wb[2]);
@@ -2814,6 +2898,20 @@ static int isp_apply_wb(struct t8010_isp *isp, struct isp_video *v)
  * ... 255 near). Continuous AF does not scan by itself while the scene stays
  * the same, so it starts with a one-shot scan.
  */
+/* af_rescan: the scan isp_af_track() asked for */
+static void isp_af_work(struct work_struct *work)
+{
+	struct t8010_isp *isp = container_of(work, struct t8010_isp, af_work);
+	struct isp_video *v;
+
+	mutex_lock(&isp->lock);
+	v = isp->streaming;
+	if (v && !v->stopping && v->af_on &&
+	    isp_ch_cmd(isp, v->ch, CMD_CH_AF_ONE_SHOT, 0xc, NULL, 0))
+		dev_dbg(isp->dev, "refocus not taken\n");
+	mutex_unlock(&isp->lock);
+}
+
 static int isp_apply_focus(struct t8010_isp *isp, struct isp_video *v)
 {
 	u32 af = v->set.focus_auto && !(v->set.lock & V4L2_LOCK_FOCUS);
@@ -2825,8 +2923,11 @@ static int isp_apply_focus(struct t8010_isp *isp, struct isp_video *v)
 		return isp_ch_cmd(isp, v->ch, CMD_CH_FOCUS_POSITION, 0x14, pos, 2);
 	}
 	ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_CONTINUOUS, 0x10, &af, 1);
-	if (!ret && af && !v->af_on)
+	if (!ret && af && !v->af_on) {
 		ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_ONE_SHOT, 0xc, NULL, 0);
+		v->af_state = AF_HOLD;
+		v->af_n = 0;
+	}
 	if (!ret)
 		v->af_on = af;
 	return ret;
@@ -4129,6 +4230,8 @@ static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 			break;
 		case V4L2_CID_AUTO_FOCUS_START:
 			ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_ONE_SHOT, 0xc, NULL, 0);
+			v->af_state = AF_HOLD;
+			v->af_n = 0;
 			break;
 		}
 	}
@@ -4770,6 +4873,8 @@ static int isp_meta_show(struct seq_file *sf, void *unused)
 		   md.again, md.isp_gain, md.sensor_gain, md.lux, md.cct);
 	seq_printf(sf, "focus %u, moving %d, settled %d; wb gains %u %u %u /4096\n", md.focus,
 		   md.af_moving, md.af_settled, md.wb[0], md.wb[1], md.wb[2]);
+	if (isp->soc->af_rescan)
+		seq_printf(sf, "focus value %u\n", md.af_fv);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(isp_meta);
@@ -4936,6 +5041,7 @@ static int isp_probe(struct platform_device *pdev)
 	mutex_init(&isp->lock);
 	mutex_init(&isp->torch_lock);
 	INIT_DELAYED_WORK(&isp->poll, isp_poll_work);
+	INIT_WORK(&isp->af_work, isp_af_work);
 	INIT_DELAYED_WORK(&isp->off_work, isp_off_work);
 	platform_set_drvdata(pdev, isp);
 
@@ -5117,6 +5223,7 @@ static void isp_remove(struct platform_device *pdev)
 	for (i = 0; i < isp->n_video; i++)
 		isp_camera_unregister(&isp->video[i]);
 	debugfs_remove_recursive(isp->dbg);
+	cancel_work_sync(&isp->af_work);
 	cancel_delayed_work_sync(&isp->off_work);
 	mutex_lock(&isp->lock);
 	isp_power_off(isp);
@@ -5431,6 +5538,7 @@ static const struct isp_soc isp_s8000 = {
 	 * each AF scan is one the driver asks for.
 	 */
 	.has_3a = true,
+	.af_rescan = true,
 	/* its metadata: the A8's, magic 0x32c and the same section offsets */
 	.meta_magic = 0x32c,
 	.meta_known = true,
@@ -5508,6 +5616,7 @@ static const struct isp_soc isp_s8001 = {
 	.a8_stream = true,
 	/* the S8000's firmware image: its 3A commands and the A8's metadata */
 	.has_3a = true,
+	.af_rescan = true,
 	.meta_magic = 0x32c,
 	.meta_known = true,
 	.torch_max = ARRAY_SIZE(isp_s8000_torch_levels),
