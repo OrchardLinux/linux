@@ -96,6 +96,7 @@
 #include <media/v4l2-event.h>
 #include <media/v4l2-fh.h>
 #include <media/v4l2-ioctl.h>
+#include <media/v4l2-rect.h>
 #include <media/v4l2-subdev.h>
 #include <media/videobuf2-v4l2.h>
 
@@ -139,7 +140,7 @@
 #define CMD_CH_CONFIG_SELECT	0x107
 #define CMD_CH_RECYCLE_MODE	0x10e	/* CH_BUFFER_RECYCLE_MODE_SET */
 #define CMD_CH_RECYCLE_START	0x10f	/* CH_BUFFER_RECYCLE_START */
-#define CMD_CH_CROP		0x801	/* CH_CROP_SET: x, y, width, height */
+#define CMD_CH_CROP		0x801	/* CH_CROP_SET: x, y, width, height in the preset */
 #define CMD_CH_SIF_PIXEL_FORMAT	0x115	/* u8 format, u8: {1, 0} = raw buffers 10-bit packed */
 #define CMD_CH_INFO_GET		0x10d
 #define CMD_CH_POOL_CONFIG_GET	0x116	/* CH_BUFFER_POOL_CONFIG_GET */
@@ -212,6 +213,10 @@ enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
 
 struct isp_mode;
 
+struct isp_size {
+	u16 width, height;
+};
+
 /*
  * A camera: its firmware channel, its shutdown line (the index into the
  * shutdown GPIOs: rear, tele, front) and its sensor modes. An optional
@@ -230,6 +235,9 @@ struct isp_cam {
 	bool torch;			/* the flash and the high frame rates */
 	const struct isp_mode *modes;
 	unsigned int n_modes;
+	/* the presets' sizes, by number, where the modes have no crop_w: for the crop */
+	const struct isp_size *presets;
+	unsigned int n_presets;
 };
 
 /*
@@ -430,6 +438,7 @@ struct isp_video {
 	const struct isp_mode *modes, *mode;
 	unsigned int n_modes;
 	struct v4l2_pix_format fmt;
+	struct v4l2_rect crop;		/* what of the preset is scaled to fmt */
 	unsigned int fps;		/* AE's frame-rate cap */
 	unsigned int want_fps;		/* the rate asked for (it picks the sensor mode) */
 	bool hfr;			/* "High Frame Rate": rates above 60 fps offered */
@@ -2447,6 +2456,15 @@ static const struct isp_mode isp_front_modes[] = {
 	{ 3088, 2320, 3, 30, 224, 64 },
 };
 
+static const struct isp_size isp_rear_presets[] = {
+	[1] = { 4032, 3024 }, [2] = { 4096, 2304 }, [3] = { 2048, 1152 },
+	[5] = { 2048, 1152 }, [8] = { 2048, 1536 },
+};
+
+static const struct isp_size isp_front_presets[] = {
+	[1] = { 3120, 2336 }, [2] = { 3840, 2160 }, [3] = { 3088, 2320 },
+};
+
 /*
  * The A9 (6s): its presets by CH_CAMERA_CONFIG_GET, rear 4 (2048x1152, about
  * 60 fps) and 1 (4032x3024, 12 MP), front 0 (1376x968), 4 (1376x776) and 3
@@ -2515,6 +2533,14 @@ static const struct isp_mode isp_j171_front_modes[] = {
 	{ 1280, 720, 1, 30, 192, 24 }, { 640, 360, 1, 30, 192, 24 },
 	{ 1280, 960, 0, 30, 192, 24 }, { 1024, 768, 0, 30, 192, 24 },
 	{ 640, 480, 0, 30, 192, 24 },
+};
+
+static const struct isp_size isp_j171_rear_presets[] = {
+	{ 3272, 2456 }, { 3272, 1844 }, { 1636, 924 }, { 1636, 1228 },
+};
+
+static const struct isp_size isp_j171_front_presets[] = {
+	{ 1280, 960 }, { 1376, 776 },
 };
 
 static const unsigned int isp_rates[] = { 240, 120, 60, 30, 24, 15 };
@@ -2825,6 +2851,35 @@ static int isp_apply_controls(struct t8010_isp *isp, struct isp_video *v)
 	return ret;
 }
 
+/* the area a crop of @v's mode can take, all of its preset; empty if not known */
+static struct v4l2_rect isp_crop_bounds(const struct isp_video *v)
+{
+	const struct isp_mode *m = v->mode;
+	struct v4l2_rect r = { .width = m->crop_w, .height = m->crop_h };
+
+	if (!r.width && m->preset < v->cam->n_presets) {
+		r.width = v->cam->presets[m->preset].width;
+		r.height = v->cam->presets[m->preset].height;
+	}
+	return r;
+}
+
+static void isp_set_mode(struct isp_video *v, const struct isp_mode *m)
+{
+	if (v->mode == m)
+		return;
+	v->mode = m;
+	v->crop = isp_crop_bounds(v);
+}
+
+/* under isp->lock */
+static int isp_set_crop(struct t8010_isp *isp, struct isp_video *v)
+{
+	u32 crop[5] = { v->ch, v->crop.left, v->crop.top, v->crop.width, v->crop.height };
+
+	return isp_cmd_simple(isp, CMD_CH_CROP, 0x1c, crop, 5, NULL);
+}
+
 /*
  * The metadata buffers, queued, and the spare frame buffers of a stream that
  * starts; under isp->lock
@@ -2883,6 +2938,7 @@ static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 	u32 stride = v->fmt.bytesperline, ch = v->ch;
 	u32 sel[2] = { ch, m->preset }, on[2] = { ch, 1 };
 	bool yuyv = isp_yuyv(v->fmt.pixelformat);
+	struct v4l2_rect all = isp_crop_bounds(v);
 	/*
 	 * +0x14 range: 0 full (iOS '420f', what the format says), 1/2 video range;
 	 * +0x18 format: 0 two planes 4:2:0, 1 one plane packed 4:2:2 (Y U Y V)
@@ -2892,6 +2948,9 @@ static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 	int ret;
 
 	ret = isp_cmd_simple(isp, CMD_CH_CONFIG_SELECT, 0x10, sel, 2, NULL);
+	/* the preset comes with the crop it has by default */
+	if (!ret && !v4l2_rect_equal(&v->crop, &all))
+		ret = isp_set_crop(isp, v);
 	if (!ret)
 		ret = isp_cmd_simple(isp, CMD_CH_OUTPUT_CONFIG, 0x38, out, 12, NULL);
 	if (!ret)
@@ -2928,8 +2987,8 @@ static bool isp_mode_largest(const struct isp_cam *cam, const struct isp_mode *m
 
 /*
  * The A8's stream setup, which the A9's firmware streams with: buffer
- * recycling, the crop (the whole preset), the output at range 1, SIF format
- * {3, 1}, and the metadata and frame buffers queued before CH_START. No rate
+ * recycling, the crop, the output at range 1, SIF format {3, 1}, and the
+ * metadata and frame buffers queued before CH_START. No rate
  * or 3A commands: there is no set-file for it yet. Under isp->lock; @v
  * streams from here on, the caller undoes that if this fails.
  */
@@ -2938,7 +2997,6 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 	const struct isp_mode *m = v->mode;
 	u32 stride = v->fmt.bytesperline, ch = v->ch;
 	u32 sel[2] = { ch, m->preset }, on[2] = { ch, 1 };
-	u32 crop[5] = { ch, 0, 0, m->crop_w, m->crop_h };
 	/* +0x14 range 1, +0x18 format 0 (two planes 4:2:0), the strides */
 	u32 out[7] = { ch, m->width, m->height, 1, 0, stride, stride };
 	struct isp_vb *ivb, *batch[BUF_MSG_MAX];
@@ -2951,7 +3009,7 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 	if (!ret)
 		ret = isp_cmd_simple(isp, CMD_CH_RECYCLE_START, 0xc, &ch, 1, NULL);
 	if (!ret)
-		ret = isp_cmd_simple(isp, CMD_CH_CROP, 0x1c, crop, 5, NULL);
+		ret = isp_set_crop(isp, v);
 	if (!ret)
 		ret = isp_cmd_simple(isp, CMD_CH_OUTPUT_CONFIG, 0x38, out, 7, NULL);
 	if (!ret)
@@ -3663,8 +3721,11 @@ static int isp_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 	if (vb2_is_busy(&v->queue))
 		return -EBUSY;
-	v->mode = isp_mode_for_rate(v, isp_find_mode(v, f->fmt.pix.width, f->fmt.pix.height),
-				    min(v->want_fps, isp_rate_cap(v)));
+	isp_set_mode(v, isp_mode_for_rate(v, isp_find_mode(v, f->fmt.pix.width,
+							   f->fmt.pix.height),
+					  min(v->want_fps, isp_rate_cap(v))));
+	/* the last program's crop is not for the next one */
+	v->crop = isp_crop_bounds(v);
 	isp_video_fmt(v, v->mode, f->fmt.pix.pixelformat, &v->fmt);
 	v->fps = isp_pick_rate(v, v->mode, min(v->want_fps, isp_rate_cap(v)));
 	f->fmt.pix = v->fmt;
@@ -3742,13 +3803,77 @@ static int isp_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
 		return -EINVAL;
 	v->want_fps = t->numerator ? t->denominator / t->numerator : 30;
 	if (!vb2_is_busy(&v->queue))
-		v->mode = isp_mode_for_rate(v, v->mode, min(v->want_fps, isp_rate_cap(v)));
+		isp_set_mode(v, isp_mode_for_rate(v, v->mode, min(v->want_fps, isp_rate_cap(v))));
 	v->fps = isp_pick_rate(v, v->mode, min(v->want_fps, isp_rate_cap(v)));
 	mutex_lock(&isp->lock);
 	if (isp->streaming == v)
 		isp_set_rate(isp, v);
 	mutex_unlock(&isp->lock);
 	return isp_g_parm(file, fh, a);
+}
+
+static int isp_g_selection(struct file *file, void *fh, struct v4l2_selection *s)
+{
+	struct isp_video *v = video_drvdata(file);
+	struct v4l2_rect all = isp_crop_bounds(v);
+
+	if (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || !all.width)
+		return -EINVAL;
+	switch (s->target) {
+	case V4L2_SEL_TGT_CROP:
+		s->r = v->crop;
+		return 0;
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		s->r = all;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/*
+ * The part of the sensor mode that the ISP scales to the format's size: a
+ * digital zoom that costs the CPU nothing. Never smaller than the frame, the
+ * ISP is not asked to enlarge. Also while streaming.
+ */
+static int isp_s_selection(struct file *file, void *fh, struct v4l2_selection *s)
+{
+	struct isp_video *v = video_drvdata(file);
+	struct t8010_isp *isp = v->isp;
+	const struct v4l2_rect all = isp_crop_bounds(v), old = v->crop;
+	const struct v4l2_rect least = { .width = v->mode->width, .height = v->mode->height };
+	struct v4l2_rect r = s->r, in = all;
+	int ret = 0;
+
+	if (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || s->target != V4L2_SEL_TGT_CROP ||
+	    !all.width)
+		return -EINVAL;
+	/* in fours: every size and place of the raw picture the firmware is known to take */
+	r.width = round_down(r.width, 4);
+	r.height = round_down(r.height, 4);
+	v4l2_rect_set_min_size(&r, &least);
+	v4l2_rect_set_max_size(&r, &all);
+	/* the A10's ISP hangs on a 4K crop right of or below the middle */
+	if (v->mode->uhd) {
+		in.width = (all.width + r.width) / 2;
+		in.height = (all.height + r.height) / 2;
+	}
+	v4l2_rect_map_inside(&r, &in);
+	r.left = round_down(r.left, 4);
+	r.top = round_down(r.top, 4);
+	if ((s->flags & V4L2_SEL_FLAG_GE && !v4l2_rect_enclosed(&s->r, &r)) ||
+	    (s->flags & V4L2_SEL_FLAG_LE && !v4l2_rect_enclosed(&r, &s->r)))
+		return -ERANGE;
+
+	mutex_lock(&isp->lock);
+	v->crop = r;
+	if (isp->streaming == v && isp->booted && !v4l2_rect_equal(&r, &old))
+		ret = isp_set_crop(isp, v);
+	if (ret)
+		v->crop = old;
+	mutex_unlock(&isp->lock);
+	s->r = v->crop;
+	return ret;
 }
 
 static int isp_enum_input(struct file *file, void *fh, struct v4l2_input *inp)
@@ -3790,6 +3915,8 @@ static const struct v4l2_ioctl_ops isp_ioctl_ops = {
 	.vidioc_enum_frameintervals = isp_enum_frameintervals,
 	.vidioc_g_parm = isp_g_parm,
 	.vidioc_s_parm = isp_s_parm,
+	.vidioc_g_selection = isp_g_selection,
+	.vidioc_s_selection = isp_s_selection,
 	.vidioc_enum_input = isp_enum_input,
 	.vidioc_g_input = isp_g_input,
 	.vidioc_s_input = isp_s_input,
@@ -4215,7 +4342,7 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 	v->ch = cam->ch;
 	v->modes = cam->modes;
 	v->n_modes = cam->n_modes;
-	v->mode = &v->modes[0];
+	isp_set_mode(v, &v->modes[0]);
 	v->fps = isp_pick_rate(v, v->mode, 30);
 	v->want_fps = 30;
 	isp_video_fmt(v, v->mode, V4L2_PIX_FMT_NV12, &v->fmt);
@@ -4400,7 +4527,7 @@ static int isp_sensor_set_frame_interval(struct v4l2_subdev *sd, struct v4l2_sub
 		mutex_lock(&v->lock);
 		v->want_fps = fps;
 		if (!vb2_is_busy(&v->queue))
-			v->mode = isp_mode_for_rate(v, v->mode, fps);
+			isp_set_mode(v, isp_mode_for_rate(v, v->mode, fps));
 		v->fps = isp_pick_rate(v, v->mode, fps);
 		mutex_lock(&v->isp->lock);
 		if (v->isp->streaming == v)
@@ -5104,6 +5231,11 @@ static const struct isp_mode isp_t8015_front_modes[] = {
 	{ 3088, 2320, 3, 30, 256, 72, true },
 };
 
+/* not preset 1, whose size is not recorded, nor 8, wider than the 4:3 it is used for */
+static const struct isp_size isp_t8015_rear_presets[] = {
+	[2] = { 4224, 2376 }, [3] = { 2112, 1188 },
+};
+
 static const struct isp_reg_val isp_t8010_power_on[] = {
 	{ 0xc0000 + ISP_REFCLK_EN(0), 0 }, { 0xc0000 + ISP_REFCLK_EN(2), 0 },
 };
@@ -5112,13 +5244,16 @@ static const struct isp_reg_val isp_t8010_power_on[] = {
 static const struct isp_cam isp_t8010_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
 	  .af = true, .torch = true,
-	  .modes = isp_rear_modes, .n_modes = ARRAY_SIZE(isp_rear_modes) },
+	  .modes = isp_rear_modes, .n_modes = ARRAY_SIZE(isp_rear_modes),
+	  .presets = isp_rear_presets, .n_presets = ARRAY_SIZE(isp_rear_presets) },
 	{ .name = "tele", .label = "Telephoto camera", .ch = 1, .shutdown = 1,
 	  .optional = true, .af = true,
-	  .modes = isp_rear_modes, .n_modes = ARRAY_SIZE(isp_rear_modes) },
+	  .modes = isp_rear_modes, .n_modes = ARRAY_SIZE(isp_rear_modes),
+	  .presets = isp_rear_presets, .n_presets = ARRAY_SIZE(isp_rear_presets) },
 	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2,
 	  .front = true,
-	  .modes = isp_front_modes, .n_modes = ARRAY_SIZE(isp_front_modes) },
+	  .modes = isp_front_modes, .n_modes = ARRAY_SIZE(isp_front_modes),
+	  .presets = isp_front_presets, .n_presets = ARRAY_SIZE(isp_front_presets) },
 };
 
 /*
@@ -5129,10 +5264,12 @@ static const struct isp_cam isp_t8010_cams[] = {
 static const struct isp_cam isp_j171_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
 	  .af = true, .torch = true,
-	  .modes = isp_j171_rear_modes, .n_modes = ARRAY_SIZE(isp_j171_rear_modes) },
+	  .modes = isp_j171_rear_modes, .n_modes = ARRAY_SIZE(isp_j171_rear_modes),
+	  .presets = isp_j171_rear_presets, .n_presets = ARRAY_SIZE(isp_j171_rear_presets) },
 	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2,
 	  .front = true,
-	  .modes = isp_j171_front_modes, .n_modes = ARRAY_SIZE(isp_j171_front_modes) },
+	  .modes = isp_j171_front_modes, .n_modes = ARRAY_SIZE(isp_j171_front_modes),
+	  .presets = isp_j171_front_presets, .n_presets = ARRAY_SIZE(isp_j171_front_presets) },
 };
 
 /* the boards whose cameras differ from their SoC's phones */
@@ -5673,13 +5810,16 @@ static const struct isp_reg_val isp_t8015_power_on[] = {
 static const struct isp_cam isp_t8015_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
 	  .af = true, .torch = true,
-	  .modes = isp_t8015_rear_modes, .n_modes = ARRAY_SIZE(isp_t8015_rear_modes) },
+	  .modes = isp_t8015_rear_modes, .n_modes = ARRAY_SIZE(isp_t8015_rear_modes),
+	  .presets = isp_t8015_rear_presets, .n_presets = ARRAY_SIZE(isp_t8015_rear_presets) },
 	{ .name = "tele", .label = "Telephoto camera", .ch = 1, .shutdown = 1,
 	  .optional = true, .af = true,
-	  .modes = isp_t8015_rear_modes, .n_modes = ARRAY_SIZE(isp_t8015_rear_modes) },
+	  .modes = isp_t8015_rear_modes, .n_modes = ARRAY_SIZE(isp_t8015_rear_modes),
+	  .presets = isp_t8015_rear_presets, .n_presets = ARRAY_SIZE(isp_t8015_rear_presets) },
 	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2,
 	  .front = true,
-	  .modes = isp_t8015_front_modes, .n_modes = ARRAY_SIZE(isp_t8015_front_modes) },
+	  .modes = isp_t8015_front_modes, .n_modes = ARRAY_SIZE(isp_t8015_front_modes),
+	  .presets = isp_front_presets, .n_presets = ARRAY_SIZE(isp_front_presets) },
 };
 
 static const struct isp_soc isp_t8015 = {
@@ -5800,12 +5940,24 @@ static const struct isp_mode isp_t8020_front_modes[] = {
 	{ 3392, 2324, 0, 30, 192, 232, true },
 };
 
+static const struct isp_size isp_t8020_rear_presets[] = {
+	[2] = { 4224, 2376 }, [4] = { 2112, 1188 }, [6] = { 2112, 1588 },
+	[8] = { 4032, 3024 },
+};
+
+static const struct isp_size isp_t8020_front_presets[] = {
+	[0] = { 3392, 2324 }, [1] = { 3392, 1908 }, [2] = { 1696, 956 },
+	[7] = { 1776, 1220 },
+};
+
 static const struct isp_cam isp_t8020_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .torch = true,
-	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes) },
+	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes),
+	  .presets = isp_t8020_rear_presets, .n_presets = ARRAY_SIZE(isp_t8020_rear_presets) },
 	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
 	  .boot_file = "apple/isp-t8020-yonkers.dat",
-	  .modes = isp_t8020_front_modes, .n_modes = ARRAY_SIZE(isp_t8020_front_modes) },
+	  .modes = isp_t8020_front_modes, .n_modes = ARRAY_SIZE(isp_t8020_front_modes),
+	  .presets = isp_t8020_front_presets, .n_presets = ARRAY_SIZE(isp_t8020_front_presets) },
 };
 
 /*
@@ -5841,6 +5993,10 @@ static const struct isp_mode isp_j171a_front_modes[] = {
 	{ 640, 480, 0, 30, 192, 160 },
 };
 
+static const struct isp_size isp_j171a_rear_presets[] = {
+	{ 3264, 2448 }, { 3264, 1844 }, { 1632, 924 }, { 1632, 1228 },
+};
+
 /*
  * No telephoto, TrueDepth or infrared camera; the front needs no boot file.
  * The clocks are iOS's (AppleH10CamIn's platform table): the rear sensor
@@ -5852,9 +6008,11 @@ static const struct isp_mode isp_j171a_front_modes[] = {
  */
 static const struct isp_cam isp_j171a_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
-	  .modes = isp_j171a_rear_modes, .n_modes = ARRAY_SIZE(isp_j171a_rear_modes) },
+	  .modes = isp_j171a_rear_modes, .n_modes = ARRAY_SIZE(isp_j171a_rear_modes),
+	  .presets = isp_j171a_rear_presets, .n_presets = ARRAY_SIZE(isp_j171a_rear_presets) },
 	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
-	  .modes = isp_j171a_front_modes, .n_modes = ARRAY_SIZE(isp_j171a_front_modes) },
+	  .modes = isp_j171a_front_modes, .n_modes = ARRAY_SIZE(isp_j171a_front_modes),
+	  .presets = isp_j171_front_presets, .n_presets = ARRAY_SIZE(isp_j171_front_presets) },
 };
 
 /*
