@@ -40,10 +40,19 @@ allOf:
       properties:
         ana-supply: false
         clocks: false
-        wakeup-source: false
       required:
         - core-supply
         - clken-supply
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,d421-touchscreen
+              - apple,n104-touchscreen
+    then:
+      properties:
+        wakeup-source: false
   - if:
       properties:
         compatible:
