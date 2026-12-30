@@ -23,6 +23,7 @@
 #include "flowring.h"
 #include "bus.h"
 #include "tracepoint.h"
+#include "awdl.h"
 
 
 #define MSGBUF_IOCTL_RESP_TIMEOUT		msecs_to_jiffies(2000)
@@ -1317,6 +1318,9 @@ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 		brcmu_pkt_buf_free_skb(skb);
 		return;
 	}
+
+	if (unlikely(brcmf_awdl_is_awdl_if(ifp)))
+		brcmf_awdl_rx_decap(skb);
 
 	skb->protocol = eth_type_trans(skb, ifp->ndev);
 	brcmf_netif_rx(ifp, skb);

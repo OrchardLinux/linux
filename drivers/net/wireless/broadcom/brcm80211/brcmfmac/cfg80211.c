@@ -33,6 +33,7 @@
 #include "vendor.h"
 #include "bus.h"
 #include "common.h"
+#include "awdl.h"
 #include "fwvid.h"
 
 #define BRCMF_SCAN_IE_LEN_MAX		2048
@@ -1035,7 +1036,12 @@ void brcmf_set_mpc(struct brcmf_if *ifp, int mpc)
 	struct brcmf_pub *drvr = ifp->drvr;
 	s32 err = 0;
 
-	if (check_vif_up(ifp->vif)) {
+	if (mpc && brcmf_awdl_is_active(drvr)) {
+		brcmf_dbg(INFO, "keep MPC disabled while AWDL is active\n");
+		return;
+	}
+
+	if (check_vif_up(ifp->vif) || (!mpc && brcmf_awdl_is_active(drvr))) {
 		err = brcmf_fil_iovar_int_set(ifp, "mpc", mpc);
 		if (err) {
 			bphy_err(drvr, "fail to set mpc\n");
@@ -3419,6 +3425,10 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	/* Do not enable the power save after assoc if it is a p2p interface */
 	if (ifp->vif->wdev.iftype == NL80211_IFTYPE_P2P_CLIENT) {
 		brcmf_dbg(INFO, "Do not enable power save for P2P clients\n");
+		pm = PM_OFF;
+	}
+	if (brcmf_awdl_is_active(drvr)) {
+		brcmf_dbg(INFO, "Do not enable power save while AWDL is active\n");
 		pm = PM_OFF;
 	}
 	brcmf_dbg(INFO, "power save %s\n", (pm ? "enabled" : "disabled"));
@@ -8110,6 +8120,8 @@ static s32 brcmf_config_dongle(struct brcmf_cfg80211_info *cfg)
 	brcmf_dongle_scantime(ifp);
 
 	power_mode = cfg->pwr_save ? PM_FAST : PM_OFF;
+	if (brcmf_awdl_is_active(drvr))
+		power_mode = PM_OFF;
 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, power_mode);
 	if (err)
 		goto default_conf_out;
