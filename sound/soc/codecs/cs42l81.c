@@ -211,6 +211,8 @@ struct cs42l81 {
 	u8 *xfer_buf;		/* 2 x 5 bytes, DMA-safe */
 	u8 dmic2_src;		/* channel 1's DMIC2A/2B source, 0: DMIC1B */
 
+	struct mutex lock;	/* protects regmap sequences and codec state */
+
 	unsigned int rate_code;
 	unsigned int slot_bytes;
 	bool core_on;
@@ -236,7 +238,7 @@ struct cs42l81 {
 	/* headphone jack */
 	struct snd_soc_component *component;
 	struct snd_soc_jack *jack;
-	struct mutex jack_lock;	/* jack */
+	struct mutex jack_lock;	/* protects jack pointer and reporting */
 	struct delayed_work jack_work;
 };
 
@@ -743,6 +745,8 @@ static int cs42l81_core_event(struct snd_soc_dapm_widget *w,
 		snd_soc_dapm_to_component(w->dapm);
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
 
+	guard(mutex)(&cs->lock);
+
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		return cs42l81_core_power_up(cs);
@@ -761,6 +765,8 @@ static int cs42l81_spk_event(struct snd_soc_dapm_widget *w,
 		snd_soc_dapm_to_component(w->dapm);
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
 	struct regmap *map = cs->regmap;
+
+	guard(mutex)(&cs->lock);
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
@@ -803,6 +809,8 @@ static int cs42l81_hp_event(struct snd_soc_dapm_widget *w,
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
 	struct regmap *map = cs->regmap;
 	unsigned int spk_pdn;
+
+	guard(mutex)(&cs->lock);
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
@@ -852,6 +860,8 @@ static int cs42l81_adc_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *component =
 		snd_soc_dapm_to_component(w->dapm);
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&cs->lock);
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
@@ -932,6 +942,8 @@ static int cs42l81_ctl_get(struct snd_kcontrol *kcontrol,
 	struct soc_mixer_control *mc =
 		(struct soc_mixer_control *)kcontrol->private_value;
 
+	guard(mutex)(&cs->lock);
+
 	if (mc->reg == CS42L81_CTL_SPK_SW)
 		ucontrol->value.integer.value[0] = cs->spk_switch;
 	else
@@ -952,6 +964,8 @@ static int cs42l81_ctl_put(struct snd_kcontrol *kcontrol,
 
 	if (v < 0 || v > cs42l81_ctl_max(cs, mc))
 		return -EINVAL;
+
+	guard(mutex)(&cs->lock);
 
 	if (mc->reg == CS42L81_CTL_SPK_SW) {
 		if (v == cs->spk_switch)
@@ -1094,6 +1108,8 @@ static int cs42l81_hw_params(struct snd_pcm_substream *substream,
 		return code;
 	if (width != 16 && width != 32)
 		return -EINVAL;
+
+	guard(mutex)(&cs->lock);
 
 	if (code == cs->rate_code && width / 8 == cs->slot_bytes)
 		return 0;
@@ -1252,8 +1268,8 @@ static int cs42l81_suspend(struct device *dev)
 	if (!cs->component)
 		return 0;
 
-	cancel_delayed_work_sync(&cs->jack_work);
 	disable_irq(cs->spi->irq);
+	cancel_delayed_work_sync(&cs->jack_work);
 	dapm = snd_soc_component_to_dapm(cs->component);
 	snd_soc_dapm_disable_pin(dapm, "Core");
 	snd_soc_dapm_sync(dapm);
@@ -1388,6 +1404,10 @@ static int cs42l81_spi_probe(struct spi_device *spi)
 	cs->adc_switch = 1;
 
 	ret = cs42l81_check_id(cs);
+	if (ret)
+		return ret;
+
+	ret = devm_mutex_init(dev, &cs->lock);
 	if (ret)
 		return ret;
 
