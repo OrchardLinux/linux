@@ -32,6 +32,8 @@ struct pwm_vibrator {
 	struct work_struct play_work;
 	u16 level;
 	u32 direction_duty_cycle;
+	u64 min_duty_cycle;
+	u64 max_duty_cycle;
 	bool vcc_on;
 };
 
@@ -53,7 +55,10 @@ static int pwm_vibrator_start(struct pwm_vibrator *vibrator)
 	gpiod_set_value_cansleep(vibrator->enable_gpio, 1);
 
 	pwm_get_state(vibrator->pwm, &state);
-	pwm_set_relative_duty_cycle(&state, vibrator->level, 0xffff);
+	state.duty_cycle = vibrator->min_duty_cycle +
+			   DIV_ROUND_CLOSEST_ULL((vibrator->max_duty_cycle -
+						  vibrator->min_duty_cycle) *
+						 vibrator->level, 0xffff);
 	state.enabled = true;
 
 	err = pwm_apply_might_sleep(vibrator->pwm, &state);
@@ -129,6 +134,7 @@ static int pwm_vibrator_probe(struct platform_device *pdev)
 {
 	struct pwm_vibrator *vibrator;
 	struct pwm_state state;
+	u32 duty_cycle;
 	int err;
 
 	vibrator = devm_kzalloc_obj(&pdev->dev, *vibrator);
@@ -166,6 +172,18 @@ static int pwm_vibrator_probe(struct platform_device *pdev)
 			err);
 		return err;
 	}
+
+	vibrator->max_duty_cycle = state.period;
+	if (!device_property_read_u32(&pdev->dev, "max-duty-cycle-ns",
+				      &duty_cycle))
+		vibrator->max_duty_cycle = duty_cycle;
+	if (!device_property_read_u32(&pdev->dev, "min-duty-cycle-ns",
+				      &duty_cycle))
+		vibrator->min_duty_cycle = duty_cycle;
+	if (vibrator->max_duty_cycle > state.period ||
+	    vibrator->min_duty_cycle > vibrator->max_duty_cycle)
+		return dev_err_probe(&pdev->dev, -EINVAL,
+				     "invalid duty cycle limits\n");
 
 	vibrator->pwm_dir = devm_pwm_get(&pdev->dev, "direction");
 	err = PTR_ERR_OR_ZERO(vibrator->pwm_dir);
