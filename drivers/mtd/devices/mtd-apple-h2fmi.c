@@ -436,7 +436,39 @@ struct h2fmi {
 	bool sdr_allowed;	/* the packages may be reset to SDR */
 	bool clean_by_status;	/* a 49 page is erased (h2fmi_clean_by_status()) */
 	unsigned int clean_logged;
+	u32 version;		/* read ID bytes 3..5 after an SDR reset; else 0 */
+	u32 page_raw;		/* raw bytes a page: 16448, or 8224 */
+	u8 full_bytes;		/* address cycles of an SDR page read */
 };
+
+/* A raw page is two or four units of one 4 KiB chunk and its 16 OOB bytes. */
+static unsigned int h2fmi_chunks(const struct h2fmi *fmi)
+{
+	return fmi->page_raw / H2FMI_CHUNK_RAW;
+}
+
+static u32 h2fmi_page_data(const struct h2fmi *fmi)
+{
+	return h2fmi_chunks(fmi) * (H2FMI_CHUNK_LO + H2FMI_CHUNK_HI);
+}
+
+static u32 h2fmi_page_oob(const struct h2fmi *fmi)
+{
+	return h2fmi_chunks(fmi) * H2FMI_CHUNK_META;
+}
+
+/*
+ * Packages with the narrow address (PPN 1.4 and older) are read by the
+ * geometry they report; every other package must be a measured profile.
+ */
+static int h2fmi_parse_params(struct h2fmi *fmi, const u8 *params,
+			      struct h2fmi_geometry *g, u32 *page_raw)
+{
+	if (h2fmi_ppn_narrow(fmi->version))
+		return h2fmi_parse_narrow_geometry(params, H2FMI_PARAMS_SIZE, g, page_raw);
+	*page_raw = H2FMI_PAGE_RAW;
+	return h2fmi_parse_geometry(params, H2FMI_PARAMS_SIZE, g);
+}
 
 /*
  * h2fmi_wait_done: poll until (reg & mask) == want, then write want back --
@@ -1008,12 +1040,12 @@ static void h2fmi_sdr_unit_start(struct h2fmi_bus *b, bool transmit)
 }
 
 /* The units arrive in the stream order of the raw page. */
-static int h2fmi_sdr_receive(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *raw)
+static int h2fmi_sdr_receive(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *raw, u32 length)
 {
 	unsigned int sector, word;
 	int ret;
 
-	for (sector = 0; sector < H2FMI_PAGE_RAW / H2FMI_SDR_SECTOR; sector++) {
+	for (sector = 0; sector < length / H2FMI_SDR_SECTOR; sector++) {
 		u8 *p = raw + sector * H2FMI_SDR_SECTOR;
 
 		if (!(sector % 4))
@@ -1189,6 +1221,7 @@ static int h2fmi_sdr_bringup(struct h2fmi *fmi, const struct h2fmi_geometry *exp
 {
 	struct h2fmi_geometry g;
 	u8 id[H2FMI_ID_SIZE], firmware[H2FMI_FIRMWARE_SIZE];
+	u32 version = 0, page_raw;
 	unsigned int i, cau;
 	int ret;
 
@@ -1215,20 +1248,47 @@ static int h2fmi_sdr_bringup(struct h2fmi *fmi, const struct h2fmi_geometry *exp
 		ret = h2fmi_sdr_id(fmi, b, id);
 		if (ret)
 			return ret;
-		if (!h2fmi_ppn_id(id)) {
-			dev_err(fmi->dev, "bus %u: ID %*ph is not PPN 1.5\n", i, H2FMI_ID_SIZE, id);
+		if (!h2fmi_ppn_id(id) && !h2fmi_ppn_narrow(h2fmi_ppn_version(id))) {
+			dev_err(fmi->dev, "bus %u: ID %*ph is not PPN 1.0 to 1.5\n", i,
+				H2FMI_ID_SIZE, id);
 			return -ENODEV;
 		}
+		if (i && h2fmi_ppn_version(id) != version) {
+			dev_err(fmi->dev, "bus %u: ID %*ph, bus 0 has PPN version %06x\n", i,
+				H2FMI_ID_SIZE, id, version);
+			return -ENODEV;
+		}
+		version = h2fmi_ppn_version(id);
 	}
+	/* After a failure, the same packages must answer. */
+	if (expect && version != fmi->version)
+		return -ENODEV;
+	fmi->version = version;
 	ret = h2fmi_sdr_get(fmi, &fmi->bus[0], 0x92, 0x97, 0, 1, fmi->bus[0].page,
 			    H2FMI_PARAMS_SIZE);
-	if (!ret)
-		ret = h2fmi_parse_geometry(fmi->bus[0].page, H2FMI_PARAMS_SIZE, &g);
-	if (ret)
+	if (ret) {
+		dev_err(fmi->dev, "PPN device parameters: %d\n", ret);
 		return ret;
+	}
+	/*
+	 * A narrow-address package is accepted by what it reports, not from
+	 * a table of measured ones: its parameters go to the log, so that a
+	 * package this driver cannot read yet still says what it is.
+	 */
+	if (h2fmi_ppn_narrow(version) && !expect)
+		dev_info(fmi->dev, "PPN %u.%u.%u device parameters: %64ph\n",
+			 id[3], id[4], id[5], fmi->bus[0].page);
+	ret = h2fmi_parse_params(fmi, fmi->bus[0].page, &g, &page_raw);
+	if (ret) {
+		dev_err(fmi->dev, "unsupported PPN parameters: %64ph\n", fmi->bus[0].page);
+		return ret;
+	}
 	/* After a failure, the parameters must describe the package in use. */
-	if (expect && memcmp(expect, &g, sizeof(g)))
+	if (expect && (memcmp(expect, &g, sizeof(g)) || page_raw != fmi->page_raw))
 		return -ENODEV;
+	fmi->page_raw = page_raw;
+	fmi->full_bytes = h2fmi_ppn_narrow(version) ? H2FMI_NARROW_FULL_BYTES :
+			  H2FMI_WIDE_FULL_BYTES;
 	for (i = 0; i < H2FMI_BUSES; i++) {
 		ret = h2fmi_sdr_set(fmi, &fmi->bus[i], H2FMI_FEATURE_POWER, H2FMI_POWER_ASYNC);
 		if (ret) {
@@ -1242,8 +1302,10 @@ static int h2fmi_sdr_bringup(struct h2fmi *fmi, const struct h2fmi_geometry *exp
 	}
 	ret = h2fmi_sdr_get(fmi, &fmi->bus[0], 0xee, 0xe7, H2FMI_FEATURE_FIRMWARE, 2,
 			    firmware, sizeof(firmware));
-	if (ret)
+	if (ret) {
+		dev_err(fmi->dev, "PPN firmware version: %d\n", ret);
 		return ret;
+	}
 	for (i = 0; i < H2FMI_BUSES; i++)
 		for (cau = 0; cau < g.caus; cau++) {
 			ret = h2fmi_sdr_get(fmi, &fmi->bus[i], 0xee, 0xe7,
@@ -1377,9 +1439,9 @@ static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row
 		h2fmi_sdr_reset(b);
 		return ret;
 	}
-	if (length != H2FMI_PAGE_RAW)
+	if (length != fmi->page_raw)
 		return -EINVAL;
-	h2fmi_full_address(row, &addr0, &addr1);
+	h2fmi_full_address_raw(length, row, &addr0, &addr1);
 	h2fmi_sdr_reset(b);
 	writel(1u << H2FMI_CE, b->fmc + FMC_CE_CTRL);
 	h2fmi_sdr_clear(b);
@@ -1387,7 +1449,7 @@ static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row
 	if (!ret) {
 		writel(addr0, b->fmc + FMC_ADDR0);
 		writel(addr1, b->fmc + FMC_ADDR1);
-		writel((8 + 7) & 7, b->fmc + FMC_ADDRNUM);
+		writel((fmi->full_bytes + 7) & 7, b->fmc + FMC_ADDRNUM);
 		writel(0xb, b->fmc + FMC_RW_CTRL);
 		ret = h2fmi_wait(fmi, b->fmc, FMC_STATUS, 0xb, 0xb);
 	}
@@ -1397,7 +1459,7 @@ static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row
 	if (!ret && !(*status & BIT(4))) {
 		ret = h2fmi_cmd1(fmi, b, 0x7a);
 		if (!ret)
-			ret = h2fmi_sdr_receive(fmi, b, buffer);
+			ret = h2fmi_sdr_receive(fmi, b, buffer, length);
 		end_ret = h2fmi_cmd1(fmi, b, 0x77);
 	}
 	writel(0, b->fmc + FMC_CE_CTRL);
@@ -1488,7 +1550,7 @@ static int h2fmi_read_raw_page(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row, 
 
 	if (!h2fmi_dma_on(fmi, b))
 		return h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-					      b->page, H2FMI_PAGE_RAW, st, false);
+					      b->page, fmi->page_raw, st, false);
 	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
 				     b->page, H2FMI_PAGE_RAW, st, true);
 	if (ret == -EAGAIN) {
@@ -1529,6 +1591,7 @@ static int h2fmi_read_raw_page(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row, 
 
 static int h2fmi_read_geometry(struct h2fmi *fmi, struct h2fmi_bus *b)
 {
+	u32 page_raw = 0;
 	u8 status = 0;
 	int ret;
 
@@ -1538,24 +1601,28 @@ static int h2fmi_read_geometry(struct h2fmi *fmi, struct h2fmi_bus *b)
 	if (!ret && status != PPN_ST_GOOD)
 		ret = -EIO;
 	if (!ret) {
-		ret = h2fmi_parse_geometry(b->page, H2FMI_PARAMS_SIZE,
-					   &b->geometry);
+		ret = h2fmi_parse_params(fmi, b->page, &b->geometry, &page_raw);
 		/* Keep what the package said, so a new profile can be added. */
 		if (ret)
 			dev_err(fmi->dev, "unsupported PPN parameters: %*ph\n",
 				64, b->page);
+		else if (page_raw != fmi->page_raw)
+			ret = -EINVAL;
 	}
 	mutex_unlock(&b->lock);
 	return ret;
 }
 
-/* Strip the FTL's metadata out of a raw page: 4 x (1024 data, 16 meta, 3072
- * data) becomes 16384 of data and, if asked, 64 of OOB. */
-static void h2fmi_split_page(const u8 *raw, u8 *data, u8 *oob)
+/*
+ * Strip the FTL's metadata out of a raw page: 4 x (1024 data, 16 meta, 3072
+ * data) becomes 16384 of data and, if asked, 64 of OOB; an 8224-byte page
+ * has two such units.
+ */
+static void h2fmi_split_page(const struct h2fmi *fmi, const u8 *raw, u8 *data, u8 *oob)
 {
-	int c;
+	unsigned int c;
 
-	for (c = 0; c < H2FMI_CHUNKS; c++) {
+	for (c = 0; c < h2fmi_chunks(fmi); c++) {
 		const u8 *src = raw + c * H2FMI_CHUNK_RAW;
 
 		if (data) {
@@ -1860,17 +1927,17 @@ static bool h2fmi_clean_by_status(struct h2fmi *fmi, struct h2fmi_bus *b, u32 ro
 	if (!fmi->clean_by_status)
 		return false;
 	if (fmi->clean_logged < 8) {
-		for (i = 0; i < H2FMI_PAGE_RAW; i++) {
+		for (i = 0; i < fmi->page_raw; i++) {
 			ff += b->page[i] == 0xff;
 			zero += !b->page[i];
 		}
 		fmi->clean_logged++;
 		dev_dbg(fmi->dev,
 			"row %08x status 49 with data: %u FF, %u 00 of %u bytes, data %16ph meta %16ph; taken as erased (%u/8)\n",
-			row, ff, zero, H2FMI_PAGE_RAW, b->page, b->page + H2FMI_CHUNK_LO,
+			row, ff, zero, fmi->page_raw, b->page, b->page + H2FMI_CHUNK_LO,
 			fmi->clean_logged);
 	}
-	memset(b->page, 0xff, H2FMI_PAGE_RAW);
+	memset(b->page, 0xff, fmi->page_raw);
 	return true;
 }
 
@@ -1880,14 +1947,14 @@ static int h2fmi_read_page_at(struct mtd_info *mtd, loff_t from,
 	struct h2fmi_die *die = mtd->priv;
 	struct h2fmi *fmi = die->fmi;
 	struct h2fmi_bus *b = &fmi->bus[die->bus];
-	u64 page = (u64)from >> H2FMI_PAGE_SHIFT;
+	u64 page = (u64)from >> mtd->writesize_shift;
 	u32 blk = page >> b->geometry.page_bits;
 	u32 pg = page & (b->geometry.pages - 1);
 	u32 row;
 	u8 st = 0;
 	int ret;
 
-	if (from < 0 || from >= mtd->size || (from & H2FMI_PAGE_MASK))
+	if (from < 0 || from >= mtd->size || (from & mtd->writesize_mask))
 		return -EINVAL;
 	ret = h2fmi_page_row(&b->geometry, die->cau, blk, pg, &row);
 	if (ret)
@@ -1905,13 +1972,13 @@ static int h2fmi_read_page_at(struct mtd_info *mtd, loff_t from,
 	ret = h2fmi_read_raw_page(fmi, b, row, &st);
 	if (!ret && h2fmi_page_status(st) >= 0) {
 		if (st == PPN_ST_ERASED &&
-		    memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
+		    memchr_inv(b->page, 0xff, fmi->page_raw) &&
 		    !h2fmi_clean_by_status(fmi, b, row)) {
 			dev_err_ratelimited(fmi->dev, "%s: row %08x: status 49 with data that is not erased\n",
 					    mtd->name, row);
 			ret = -EBADMSG;
 		} else
-			h2fmi_split_page(b->page, data, oob);
+			h2fmi_split_page(fmi, b->page, data, oob);
 	}
 	mutex_unlock(&b->lock);
 
@@ -1940,8 +2007,8 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 		return ret;
 
 	/* Retired pages have no data phase. Never return a stale page buffer. */
-	memset(data, 0, H2FMI_PAGE_DATA);
-	memset(oob, 0, H2FMI_PAGE_OOB);
+	memset(data, 0, h2fmi_page_data(fmi));
+	memset(oob, 0, h2fmi_page_oob(fmi));
 	/* Long SFTL jobs reach the NAND page by page: let the scheduler (and the
 	 * watchdog's pinger) run between pages on a non-preemptible kernel. */
 	cond_resched();
@@ -1950,14 +2017,14 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 		return ret;
 	ret = h2fmi_read_raw_page(fmi, b, row, status);
 	if (!ret && h2fmi_page_status(*status) >= 0) {
-		if (*status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
+		if (*status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, fmi->page_raw) &&
 		    !h2fmi_clean_by_status(fmi, b, row)) {
 			dev_warn_ratelimited(fmi->dev,
 					     "bus %u CAU %u block %u page %u%s: status 49 with data that is not erased\n",
 					     bus, cau, block, page, context ? " (SLC)" : "");
 			ret = -EIO;
 		} else {
-			h2fmi_split_page(b->page, data, oob);
+			h2fmi_split_page(fmi, b->page, data, oob);
 		}
 	} else if (!ret && *status != PPN_ST_RETIRED) {
 		dev_warn_ratelimited(fmi->dev, "bus %u CAU %u block %u page %u%s: page status %#04x\n",
@@ -2654,8 +2721,12 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 		.clean_by_status = fmi->clean_by_status,
 	};
 
-	/* The recovery supports the measured 64 GB and 16 GB profiles. */
+	/*
+	 * The recovery supports the measured 64 GB and 16 GB profiles, all of
+	 * 16 KiB pages behind the 4-byte row: no other package has a disk.
+	 */
 	if (!IS_ENABLED(CONFIG_MTD_APPLE_SFTL) ||
+	    h2fmi_ppn_narrow(fmi->version) || fmi->page_raw != H2FMI_PAGE_RAW ||
 	    !((g->caus == 8 && g->blocks == 2088 && g->pages == 128 && g->slc_pages == 64) ||
 	      (g->caus == 2 && g->blocks == 1064 && g->pages == 256 && g->slc_pages == 128) ||
 	      (g->caus == 2 && g->blocks == 1056 && g->pages == 256 && g->slc_pages == 128) ||
@@ -2726,6 +2797,7 @@ static int h2fmi_mtd_read_oob(struct mtd_info *mtd, loff_t from,
 	size_t len = ops->len, ooblen = ops->ooblen;
 	u8 *datbuf = ops->datbuf, *oobbuf = ops->oobbuf;
 	u32 ooboffs = ops->ooboffs;
+	u32 page_data = mtd->writesize;
 	u8 oob[H2FMI_PAGE_OOB];
 	int maxbitflips = 0;
 	u8 *page = NULL;
@@ -2737,7 +2809,7 @@ static int h2fmi_mtd_read_oob(struct mtd_info *mtd, loff_t from,
 		return 0;
 
 	while (len || ooblen) {
-		loff_t base = from & ~(loff_t)H2FMI_PAGE_MASK;
+		loff_t base = from & ~(loff_t)mtd->writesize_mask;
 		u32 skip = (u32)(from - base);
 		bool direct = false;
 		u8 *dst = NULL;
@@ -2749,12 +2821,12 @@ static int h2fmi_mtd_read_oob(struct mtd_info *mtd, loff_t from,
 		 * caller's buffer.  The bounce is only for a partial page, and
 		 * is only allocated if one turns up. */
 		if (len) {
-			if (!skip && len >= H2FMI_PAGE_DATA) {
+			if (!skip && len >= page_data) {
 				dst = datbuf;
 				direct = true;
 			} else {
 				if (!page) {
-					page = kmalloc(H2FMI_PAGE_DATA, GFP_KERNEL);
+					page = kmalloc(page_data, GFP_KERNEL);
 					if (!page) {
 						ret = -ENOMEM;
 						break;
@@ -2784,7 +2856,7 @@ static int h2fmi_mtd_read_oob(struct mtd_info *mtd, loff_t from,
 		maxbitflips = max(maxbitflips, bf);
 
 		if (len) {
-			size_t n = min_t(size_t, len, H2FMI_PAGE_DATA - skip);
+			size_t n = min_t(size_t, len, page_data - skip);
 
 			if (!direct)
 				memcpy(datbuf, page + skip, n);
@@ -2802,7 +2874,7 @@ static int h2fmi_mtd_read_oob(struct mtd_info *mtd, loff_t from,
 			ooboffs = 0;
 		}
 
-		from = base + H2FMI_PAGE_DATA;
+		from = base + page_data;
 		if (from >= mtd->size)
 			break;
 	}
@@ -2851,12 +2923,12 @@ static int h2fmi_setup_mtd(struct h2fmi *fmi, int idx)
 	 * together; there is no erase.  A read-only instance has no write
 	 * method at all, so the MTD core answers every write with an error. */
 	mtd->flags = fmi->raw_read_only ? MTD_NO_ERASE : MTD_WRITEABLE | MTD_NO_ERASE;
-	mtd->erasesize = g->pages * H2FMI_PAGE_DATA;
+	mtd->erasesize = g->pages * h2fmi_page_data(fmi);
 	mtd->size = (u64)g->blocks * mtd->erasesize;
-	mtd->writesize = H2FMI_PAGE_DATA;
-	mtd->writebufsize = H2FMI_PAGE_DATA;
-	mtd->oobsize = H2FMI_PAGE_OOB;
-	mtd->oobavail = H2FMI_PAGE_OOB;
+	mtd->writesize = h2fmi_page_data(fmi);
+	mtd->writebufsize = h2fmi_page_data(fmi);
+	mtd->oobsize = h2fmi_page_oob(fmi);
+	mtd->oobavail = h2fmi_page_oob(fmi);
 	/* The package corrects its own data and never says by how much, only
 	 * whether the page wants rewriting.  So: one notional bit of strength,
 	 * a threshold of one, and _read_oob returns 1 for "wants rewriting" --
@@ -3062,6 +3134,9 @@ static int h2fmi_probe(struct platform_device *pdev)
 	fmi->read_only = true;
 	fmi->sdr_allowed = !soc->no_sdr_reset;
 	fmi->clean_by_status = soc->clean_by_status;
+	/* What iBoot's DDR state implies; an SDR bring-up reads the package. */
+	fmi->page_raw = H2FMI_PAGE_RAW;
+	fmi->full_bytes = H2FMI_WIDE_FULL_BYTES;
 	apple_ppn_access_init(&fmi->access);
 
 	ret = h2fmi_clocks(fmi);
@@ -3132,9 +3207,16 @@ static int h2fmi_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev, -EINVAL,
 					     "PPN package geometries disagree\n");
 	}
-	fmi->read_only = !h2fmi_geometry_writable(&fmi->bus[0].geometry);
+	/*
+	 * Program and erase are measured on PPN 1.5 packages of 16 KiB pages
+	 * only: a narrow-address package is read, whatever its geometry.
+	 */
+	fmi->read_only = !h2fmi_geometry_writable(&fmi->bus[0].geometry) ||
+			 h2fmi_ppn_narrow(fmi->version) ||
+			 fmi->page_raw != H2FMI_PAGE_RAW;
 	fmi->raw_read_only = fmi->read_only || soc->sftl_only;
-	if (h2fmi_clean_by_status_package(&fmi->bus[0].geometry))
+	if (h2fmi_clean_by_status_package(&fmi->bus[0].geometry) &&
+	    !h2fmi_ppn_narrow(fmi->version))
 		fmi->clean_by_status = true;
 	if (fmi->a6) {
 		for (i = 0; i < H2FMI_BUSES; i++)
