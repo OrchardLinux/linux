@@ -1455,6 +1455,19 @@ static const struct file_operations pvr_drm_driver_fops = {
 	.show_fdinfo = drm_show_fdinfo,
 };
 
+static struct drm_gem_object *
+pvr_gem_prime_import_sg_table(struct drm_device *dev, struct dma_buf_attachment *attach,
+			      struct sg_table *sgt)
+{
+	struct drm_gem_object *obj = drm_gem_shmem_prime_import_sg_table(dev, attach, sgt);
+
+	/* Local imports reuse the marked exporter and skip this callback. */
+	if (!IS_ERR(obj) && pvr_device_is_apple(to_pvr_device(dev)))
+		WRITE_ONCE(gem_to_pvr_gem(obj)->ever_shared, true);
+
+	return obj;
+}
+
 static struct drm_driver pvr_drm_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_RENDER |
 			   DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
@@ -1474,7 +1487,7 @@ static struct drm_driver pvr_drm_driver = {
 	.minor = PVR_DRIVER_MINOR,
 	.patchlevel = PVR_DRIVER_PATCHLEVEL,
 
-	.gem_prime_import_sg_table = drm_gem_shmem_prime_import_sg_table,
+	.gem_prime_import_sg_table = pvr_gem_prime_import_sg_table,
 	.gem_create_object = pvr_gem_create_object,
 };
 

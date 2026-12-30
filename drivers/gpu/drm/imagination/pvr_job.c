@@ -350,9 +350,20 @@ struct pvr_job_data {
  * Jobs do not wait for those fences themselves: a compositor would then wait
  * for every client that maps one of its buffers.
  */
-static bool pvr_gem_is_shared(struct drm_gem_object *obj)
+static bool pvr_gem_needs_write_fence(struct drm_gem_object *obj, bool reserving)
 {
-	return obj->dma_buf || drm_gem_is_imported(obj);
+	/* The VM reservation is a plain GEM object. */
+	if (obj->funcs == &pvr_gem_object_funcs) {
+		struct pvr_gem_object *bo = gem_to_pvr_gem(obj);
+
+		/* A later mark alone must not add a fence without a slot. */
+		if (reserving)
+			bo->shared_at_reserve = READ_ONCE(bo->ever_shared);
+		if (bo->shared_at_reserve)
+			return true;
+	}
+
+	return READ_ONCE(obj->dma_buf) || drm_gem_is_imported(obj);
 }
 
 /* Room for one fence of each job of the submission on every shared buffer. */
@@ -363,7 +374,7 @@ static int pvr_apple_reserve_shared_fences(struct drm_exec *exec, u32 job_count)
 	drm_exec_for_each_locked_object(exec, obj) {
 		int err;
 
-		if (!pvr_gem_is_shared(obj))
+		if (!pvr_gem_needs_write_fence(obj, true))
 			continue;
 		err = dma_resv_reserve_fences(obj->resv, job_count);
 		if (err)
@@ -378,7 +389,7 @@ static void pvr_apple_add_shared_fences(struct drm_exec *exec, struct dma_fence 
 	struct drm_gem_object *obj;
 
 	drm_exec_for_each_locked_object(exec, obj) {
-		if (pvr_gem_is_shared(obj))
+		if (pvr_gem_needs_write_fence(obj, false))
 			dma_resv_add_fence(obj->resv, fence, DMA_RESV_USAGE_WRITE);
 	}
 }
@@ -726,7 +737,7 @@ update_job_resvs(struct pvr_job_data *job_data, struct drm_exec *exec)
 	 */
 	for (u32 i = 0; i < job_data->bo_count; i++) {
 		struct drm_gem_object *obj = job_data->bos[i];
-		bool write = apple && pvr_gem_is_shared(obj);
+		bool write = apple && pvr_gem_needs_write_fence(obj, false);
 
 		dma_resv_add_fence(obj->resv, fence, write ? DMA_RESV_USAGE_WRITE :
 							     DMA_RESV_USAGE_BOOKKEEP);

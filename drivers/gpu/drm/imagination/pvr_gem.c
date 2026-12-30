@@ -112,11 +112,18 @@ static void pvr_gem_object_free(struct drm_gem_object *obj)
 static struct dma_buf *pvr_gem_export(struct drm_gem_object *obj, int flags)
 {
 	struct pvr_gem_object *pvr_obj = gem_to_pvr_gem(obj);
+	struct pvr_device *pvr_dev = to_pvr_device(obj->dev);
+	struct dma_buf *buf;
 
 	if (pvr_obj->flags & DRM_PVR_BO_PM_FW_PROTECT)
 		return ERR_PTR(-EPERM);
 
-	return drm_gem_prime_export(obj, flags);
+	buf = drm_gem_prime_export(obj, flags);
+	/* The ordered increment puts the mark before PRIME publishes obj->dma_buf. */
+	if (!IS_ERR(buf) && pvr_device_is_apple(pvr_dev) && !xchg(&pvr_obj->ever_shared, true))
+		atomic64_inc_return(&pvr_dev->export_seq);
+
+	return buf;
 }
 
 static int pvr_gem_mmap(struct drm_gem_object *gem_obj, struct vm_area_struct *vma)
@@ -232,7 +239,7 @@ static void pvr_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
 	pvr_gem_lru_update_locked(bo);
 }
 
-static const struct drm_gem_object_funcs pvr_gem_object_funcs = {
+const struct drm_gem_object_funcs pvr_gem_object_funcs = {
 	.free = pvr_gem_object_free,
 	.status = pvr_gem_object_status,
 	.print_info = drm_gem_shmem_object_print_info,

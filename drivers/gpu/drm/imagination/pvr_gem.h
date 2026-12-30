@@ -182,6 +182,12 @@ struct pvr_gem_object {
 	/** @pages_evicted: Backing pages released; protected by the reservation. */
 	bool pages_evicted;
 
+	/** @ever_shared: Stays set across last handle close and local reimport. */
+	bool ever_shared;
+
+	/** @shared_at_reserve: Snapshot of @ever_shared under the BO reservation. */
+	bool shared_at_reserve;
+
 	/** @range: Per-page backing, or %NULL for a whole-object backing (see &struct pvr_gem_range). */
 	struct pvr_gem_range *range;
 
@@ -212,6 +218,8 @@ static_assert(offsetof(struct pvr_gem_object, base) == 0,
 #define gem_from_pvr_gem(pvr_obj) (&(pvr_obj)->base.base)
 
 #define gem_to_pvr_gem(gem_obj) container_of_const(gem_obj, struct pvr_gem_object, base.base)
+
+extern const struct drm_gem_object_funcs pvr_gem_object_funcs;
 
 /* Functions defined in pvr_gem.c */
 

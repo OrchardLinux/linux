@@ -100,6 +100,9 @@ struct pvr_device {
 	 */
 	struct mutex submit_order;
 
+	/** @export_seq: Number of first exports of native BOs. */
+	atomic64_t export_seq;
+
 	/** @gem_reclaim: GEM residency. */
 	struct {
 		/* Every &struct pvr_gem_object, charged to the memcg that creates it. */

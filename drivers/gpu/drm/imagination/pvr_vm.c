@@ -85,6 +85,12 @@ struct pvr_vm_context {
 	 */
 	struct list_head pins;
 
+	/** @shared_bos: Shared BOs with unlisted mappings, protected by @lock. */
+	struct list_head shared_bos;
+
+	/** @export_seq: First exports covered by the last successful scan. */
+	s64 export_seq;
+
 	/** @is_userspace_context: Mappings must lie within the userspace heaps. */
 	bool is_userspace_context;
 
@@ -187,6 +193,12 @@ struct pvr_vm_unpin {
 struct pvr_vm_bo {
 	/** @base: The wrapped drm_gpuvm_bo object. */
 	struct drm_gpuvm_bo base;
+
+	/** @shared_link: Entry in the VM's @shared_bos list. */
+	struct list_head shared_link;
+
+	/** @unlisted_count: Unlisted mappings in this VM, including both ends of a split. */
+	unsigned long unlisted_count;
 
 	/**
 	 * @evicted: Mappings are evicted and wait for a job that names the BO
@@ -489,15 +501,44 @@ err_bind_op_fini:
 	return err;
 }
 
+static bool pvr_vm_track_shared(struct pvr_vm_bo *bo)
+{
+	struct pvr_vm_context *vm = to_pvr_vm_context(bo->base.vm);
+	struct drm_gem_object *obj = bo->base.obj;
+
+	lockdep_assert_held(&vm->lock);
+	if (!READ_ONCE(gem_to_pvr_gem(obj)->ever_shared) &&
+	    !READ_ONCE(obj->dma_buf) && !drm_gem_is_imported(obj))
+		return false;
+
+	if (list_empty(&bo->shared_link))
+		list_add_tail(&bo->shared_link, &vm->shared_bos);
+
+	return true;
+}
+
+static void pvr_vm_gpuva_link(struct pvr_vm_gpuva *va, struct drm_gpuvm_bo *vm_bo)
+{
+	struct pvr_vm_bo *bo = to_pvr_vm_bo(vm_bo);
+
+	drm_gpuva_link(&va->base, vm_bo);
+	if (!va->listed && ++bo->unlisted_count == 1)
+		pvr_vm_track_shared(bo);
+}
+
 static void pvr_vm_gpuva_unlink(struct drm_gpuva *va)
 {
 	struct drm_gpuvm_bo *vm_bo = va->vm_bo;
+	struct pvr_vm_bo *bo = to_pvr_vm_bo(vm_bo);
+
+	if (!to_pvr_vm_gpuva(va)->listed && --bo->unlisted_count == 0)
+		list_del_init(&bo->shared_link);
 
 	/* pvr_vm_prepare_objects() only locks objects with a live VA. */
 	if (list_is_singular(&vm_bo->list.gpuva)) {
 		if (vm_bo->evicted)
 			drm_gpuvm_bo_evict(vm_bo, false);
-		to_pvr_vm_bo(vm_bo)->evicted = false;
+		bo->evicted = false;
 	}
 	drm_gpuva_unlink(va);
 }
@@ -536,7 +577,7 @@ pvr_vm_gpuva_map(struct drm_gpuva_op *op, void *op_ctx)
 	if (ctx->listed)
 		pvr_gem->idle.last_retired = max(pvr_gem->idle.last_retired, ktime_get());
 	drm_gpuva_map(&ctx->vm_ctx->gpuvm_mgr, &ctx->new_va->base, &op->map);
-	drm_gpuva_link(&ctx->new_va->base, ctx->gpuvm_bo);
+	pvr_vm_gpuva_link(ctx->new_va, ctx->gpuvm_bo);
 	ctx->new_va = NULL;
 	/* The BO's evicted mappings are now needed by every job, as this one is. */
 	if (!ctx->listed && to_pvr_vm_bo(ctx->gpuvm_bo)->evicted) {
@@ -648,12 +689,12 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 	drm_gpuva_remap(&ctx->prev_va->base, &ctx->next_va->base, &op->remap);
 
 	if (op->remap.prev) {
-		drm_gpuva_link(&ctx->prev_va->base, vm_bo);
+		pvr_vm_gpuva_link(ctx->prev_va, vm_bo);
 		ctx->prev_va = NULL;
 	}
 
 	if (op->remap.next) {
-		drm_gpuva_link(&ctx->next_va->base, vm_bo);
+		pvr_vm_gpuva_link(ctx->next_va, vm_bo);
 		ctx->next_va = NULL;
 	}
 
@@ -728,7 +769,10 @@ static struct drm_gpuvm_bo *pvr_vm_bo_alloc(void)
 {
 	struct pvr_vm_bo *vm_bo = kzalloc_obj(*vm_bo);
 
-	return vm_bo ? &vm_bo->base : NULL;
+	if (!vm_bo)
+		return NULL;
+	INIT_LIST_HEAD(&vm_bo->shared_link);
+	return &vm_bo->base;
 }
 
 static void pvr_vm_bo_free(struct drm_gpuvm_bo *vm_bo)
@@ -827,6 +871,7 @@ pvr_vm_create_context(struct pvr_device *pvr_dev, bool is_userspace_context)
 	vm_ctx->idle.last_retired = ktime_get();
 	vm_ctx->lru_next = jiffies;
 	INIT_LIST_HEAD(&vm_ctx->pins);
+	INIT_LIST_HEAD(&vm_ctx->shared_bos);
 	kref_init(&vm_ctx->ref_count);
 	atomic_inc(&pvr_dev->live.vm_ctxs);	/* until pvr_vm_context_release() */
 
@@ -2110,20 +2155,37 @@ static int pvr_vm_prepare_evicted(struct pvr_vm_context *vm,
 /* A shared BO behind listed mappings gets the fence of the jobs that name it only. */
 static int pvr_vm_prepare_shared(struct pvr_vm_context *vm, struct drm_exec *exec)
 {
+	struct pvr_vm_bo *bo;
 	struct drm_gpuva *va;
+	s64 seq;
+	int err;
 
 	lockdep_assert_held(&vm->lock);
-	drm_gpuvm_for_each_va(va, &vm->gpuvm_mgr) {
-		struct drm_gem_object *obj = va->gem.obj;
-		int err;
-
-		if (!obj || to_pvr_vm_gpuva(va)->listed ||
-		    (!obj->dma_buf && !drm_gem_is_imported(obj)))
-			continue;
-		err = drm_exec_lock_obj(exec, obj);
+	list_for_each_entry(bo, &vm->shared_bos, shared_link) {
+		err = drm_exec_lock_obj(exec, bo->base.obj);
 		if (err)
 			return err;
 	}
+
+	/*
+	 * Catch first exports that raced with locking. The acquire pairs
+	 * with pvr_gem_export() so the scan sees the marks it counts.
+	 */
+	seq = atomic64_read_acquire(&vm->pvr_dev->export_seq);
+	if (seq == vm->export_seq)
+		return 0;
+
+	drm_gpuvm_for_each_va(va, &vm->gpuvm_mgr) {
+		if (!va->gem.obj || to_pvr_vm_gpuva(va)->listed ||
+		    !pvr_vm_track_shared(to_pvr_vm_bo(va->vm_bo)))
+			continue;
+		err = drm_exec_lock_obj(exec, va->gem.obj);
+		if (err)
+			return err;
+	}
+
+	/* An export during the scan must trigger another scan next time. */
+	vm->export_seq = seq;
 	return 0;
 }
 
