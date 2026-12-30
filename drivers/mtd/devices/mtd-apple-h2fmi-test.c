@@ -496,6 +496,102 @@ static void h2fmi_ppn13_64gb_test(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, oob_out, oob_in, H2FMI_J2A_PAGE_OOB);
 }
 
+/*
+ * PPN 1.4 and older: the address widths follow the version, as 12H321's
+ * iBEC decides them, and the geometry is what the package reports. The ID
+ * is an iPhone 4s's (50 50 4e 01 00 03, PPN 1.0.3); the parameters are the
+ * 16 GB iPhone 4s package of Project Cascadia's N94 port (PPN 1.0.6: 2 CAUs
+ * of 2048 blocks, 256 pages of 8224 raw bytes, row bits 8 + 11 + 3 + 1).
+ */
+static void h2fmi_narrow_test(struct kunit *test)
+{
+	static const u8 ppn_103[H2FMI_ID_SIZE] = { 'P', 'P', 'N', 1, 0, 3, 0, 0 };
+	static const u8 ppn_14ff[H2FMI_ID_SIZE] = { 'P', 'P', 'N', 1, 4, 0xff, 0, 0 };
+	static const u8 ppn_155[H2FMI_ID_SIZE] = { 'P', 'P', 'N', 1, 5, 5, 0, 0 };
+	static const u8 onfi[H2FMI_ID_SIZE] = { 'O', 'N', 'F', 1, 0, 3, 0, 0 };
+	static const u32 ppn10_16gb[] = {
+		2, 3, 2048, 11, 256, 128, 8, 1, 2, 8224,
+	};
+	u32 fields[ARRAY_SIZE(ppn10_16gb)];
+	u8 params[H2FMI_PARAMS_SIZE];
+	struct h2fmi_geometry g;
+	u32 addr0, addr1, raw, row;
+
+	KUNIT_EXPECT_EQ(test, h2fmi_ppn_version(ppn_103), 0x010003U);
+	KUNIT_EXPECT_EQ(test, h2fmi_ppn_version(ppn_155), 0x010505U);
+	KUNIT_EXPECT_EQ(test, h2fmi_ppn_version(onfi), 0U);
+	KUNIT_EXPECT_TRUE(test, h2fmi_ppn_narrow(h2fmi_ppn_version(ppn_103)));
+	KUNIT_EXPECT_TRUE(test, h2fmi_ppn_narrow(h2fmi_ppn_version(ppn_14ff)));
+	KUNIT_EXPECT_FALSE(test, h2fmi_ppn_narrow(h2fmi_ppn_version(ppn_155)));
+	KUNIT_EXPECT_FALSE(test, h2fmi_ppn_narrow(h2fmi_ppn_version(onfi)));
+	KUNIT_EXPECT_FALSE(test, h2fmi_ppn_id(ppn_103));
+
+	h2fmi_test_params(params, ppn10_16gb);
+	raw = 0;
+	KUNIT_ASSERT_EQ(test, h2fmi_parse_narrow_geometry(params, sizeof(params), &g, &raw), 0);
+	KUNIT_EXPECT_EQ(test, raw, (u32)H2FMI_J2A_PAGE_RAW);
+	KUNIT_EXPECT_EQ(test, g.caus, 2U);
+	KUNIT_EXPECT_EQ(test, g.blocks, 2048U);
+	KUNIT_EXPECT_EQ(test, g.pages, 256U);
+	KUNIT_EXPECT_EQ(test, g.slc_pages, 128U);
+	KUNIT_EXPECT_EQ(test, h2fmi_bad_block_bytes(&g), 256U);
+	/* The measured profiles are not this package: it is never written. */
+	KUNIT_EXPECT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), -EOPNOTSUPP);
+	KUNIT_EXPECT_FALSE(test, h2fmi_geometry_writable(&g));
+
+	/* The last page of the last block of CAU 1, and its SLC view. */
+	KUNIT_ASSERT_EQ(test, h2fmi_page_row(&g, 1, 2047, 255, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0xfffffU);
+	KUNIT_ASSERT_EQ(test, h2fmi_slc_row(&g, 1, 2047, 127, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x4fff7fU);
+	/* 0A <8224, column 0, 3-byte row> 37: seven address cycles. */
+	h2fmi_full_address_raw(raw, row, &addr0, &addr1);
+	KUNIT_EXPECT_EQ(test, addr0, 0x2020U);
+	KUNIT_EXPECT_EQ(test, addr1, 0x4fff7fU);
+	KUNIT_EXPECT_EQ(test, addr1 >> (8 * H2FMI_NARROW_ROW_BYTES), 0U);
+	KUNIT_EXPECT_EQ(test, 2 + 2 + H2FMI_NARROW_ROW_BYTES, H2FMI_NARROW_FULL_BYTES);
+	KUNIT_EXPECT_EQ(test, raw % H2FMI_CHUNK_RAW, 0U);
+
+	/* A 16 KiB page is read the same way. */
+	memcpy(fields, ppn10_16gb, sizeof(fields));
+	fields[9] = H2FMI_PAGE_RAW;
+	h2fmi_test_params(params, fields);
+	KUNIT_ASSERT_EQ(test, h2fmi_parse_narrow_geometry(params, sizeof(params), &g, &raw), 0);
+	KUNIT_EXPECT_EQ(test, raw, (u32)H2FMI_PAGE_RAW);
+
+	/* Any other page size, or a row that needs a fourth byte. */
+	fields[9] = 16480;
+	h2fmi_test_params(params, fields);
+	KUNIT_EXPECT_EQ(test, h2fmi_parse_narrow_geometry(params, sizeof(params), &g, &raw),
+			-EOPNOTSUPP);
+	memcpy(fields, ppn10_16gb, sizeof(fields));
+	fields[1] = 5;
+	h2fmi_test_params(params, fields);
+	KUNIT_EXPECT_EQ(test, h2fmi_parse_narrow_geometry(params, sizeof(params), &g, &raw),
+			-EOPNOTSUPP);
+	/* Fields that do not fit their address bits. */
+	memcpy(fields, ppn10_16gb, sizeof(fields));
+	fields[2] = 2049;
+	h2fmi_test_params(params, fields);
+	KUNIT_EXPECT_EQ(test, h2fmi_parse_narrow_geometry(params, sizeof(params), &g, &raw),
+			-EOPNOTSUPP);
+	memcpy(fields, ppn10_16gb, sizeof(fields));
+	fields[4] = 255;
+	h2fmi_test_params(params, fields);
+	KUNIT_EXPECT_EQ(test, h2fmi_parse_narrow_geometry(params, sizeof(params), &g, &raw),
+			-EOPNOTSUPP);
+	memcpy(fields, ppn10_16gb, sizeof(fields));
+	fields[0] = 9;
+	h2fmi_test_params(params, fields);
+	KUNIT_EXPECT_EQ(test, h2fmi_parse_narrow_geometry(params, sizeof(params), &g, &raw),
+			-EOPNOTSUPP);
+	/* Not device parameters at all. */
+	h2fmi_test_params(params, ppn10_16gb);
+	params[0] ^= 1;
+	KUNIT_EXPECT_EQ(test, h2fmi_parse_narrow_geometry(params, sizeof(params), &g, &raw),
+			-EINVAL);
+}
+
 /* The values iBEC 12H321 programs for an FMI page transfer. */
 static void h2fmi_cdma_test(struct kunit *test)
 {
@@ -566,6 +662,7 @@ static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_erase_status_test),
 	KUNIT_CASE(h2fmi_sdr_facts_test),
 	KUNIT_CASE(h2fmi_ppn13_64gb_test),
+	KUNIT_CASE(h2fmi_narrow_test),
 	KUNIT_CASE(h2fmi_cdma_test),
 	{}
 };

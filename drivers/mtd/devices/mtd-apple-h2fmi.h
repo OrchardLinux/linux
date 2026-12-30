@@ -349,6 +349,81 @@ static inline bool h2fmi_ppn13_id(const u8 *id)
 	return !memcmp(id, "PPN", 3) && id[3] == 1 && id[4] == 3;
 }
 
+/* Read ID bytes 3..5 as iBEC keeps them: 0x010505 is 1.5.5; 0 is not PPN. */
+static inline u32 h2fmi_ppn_version(const u8 *id)
+{
+	if (memcmp(id, "PPN", 3))
+		return 0;
+	return id[3] << 16 | id[4] << 8 | id[5];
+}
+
+/*
+ * 12H321's iBEC takes the address widths from the version it read: above
+ * 1.4.ff a row is 4 bytes and a read's full address 8; up to 1.4.ff the row
+ * is the page, block, CAU and SLC bits of the device parameters rounded up
+ * to bytes, and the full address is 7 bytes (the iPhone 4s's PPN 1.0
+ * packages; measured as 3 and 7 on the iPad 3's PPN 1.3 package).
+ */
+#define H2FMI_PPN_NARROW_MAX	0x0104ff
+#define H2FMI_NARROW_ROW_BYTES	3
+#define H2FMI_NARROW_FULL_BYTES	7
+#define H2FMI_WIDE_FULL_BYTES	8
+
+static inline bool h2fmi_ppn_narrow(u32 version)
+{
+	return version && version <= H2FMI_PPN_NARROW_MAX;
+}
+
+/*
+ * The device parameters of a package with the narrow address, whatever its
+ * capacity: 12H321's iBEC and iOS's AppleIOPFMI take these fields as the
+ * package reports them. Such a package is only ever read here, so what is
+ * asked of the fields is that they describe one consistent row: a page of
+ * two or four 4112-byte units, power-of-two pages with an SLC view of half
+ * of them, and blocks and CAUs that fit their address bits. The only narrow
+ * full address measured is u16 byte count, u16 column and a 3-byte row (the
+ * iPad 3's PPN 1.3 package), so a row of more than 24 bits including the
+ * SLC bit is refused.
+ */
+static inline int h2fmi_parse_narrow_geometry(const u8 *params, size_t len,
+					      struct h2fmi_geometry *geometry,
+					      u32 *page_raw)
+{
+	struct h2fmi_geometry g;
+	u32 slc_bits, raw_bytes;
+
+	if (len != H2FMI_PARAMS_SIZE ||
+	    memcmp(params, "PPN Device Info", sizeof("PPN Device Info") - 1))
+		return -EINVAL;
+	g.caus = get_unaligned_le32(params + 0x10);
+	g.cau_bits = get_unaligned_le32(params + 0x14);
+	g.blocks = get_unaligned_le32(params + 0x18);
+	g.block_bits = get_unaligned_le32(params + 0x1c);
+	g.pages = get_unaligned_le32(params + 0x20);
+	g.slc_pages = get_unaligned_le32(params + 0x24);
+	g.page_bits = get_unaligned_le32(params + 0x28);
+	slc_bits = get_unaligned_le32(params + 0x2c);
+	raw_bytes = get_unaligned_le32(params + 0x34);
+	if (raw_bytes != H2FMI_PAGE_RAW && raw_bytes != H2FMI_J2A_PAGE_RAW)
+		return -EOPNOTSUPP;
+	if (slc_bits != 1 || g.page_bits > 24 || g.block_bits > 24 ||
+	    g.cau_bits > 24 ||
+	    g.page_bits + g.block_bits + g.cau_bits + slc_bits >
+	    8 * H2FMI_NARROW_ROW_BYTES)
+		return -EOPNOTSUPP;
+	if (!g.pages || g.pages != BIT(g.page_bits) ||
+	    g.slc_pages * 2 != g.pages ||
+	    !g.blocks || g.blocks > BIT(g.block_bits) ||
+	    !g.caus || g.caus > BIT(g.cau_bits))
+		return -EOPNOTSUPP;
+	/* A block's bytes and a CAU's bad-block table stay within 32 bits. */
+	if (g.page_bits > 16 || g.blocks > U16_MAX)
+		return -EOPNOTSUPP;
+	*geometry = g;
+	*page_raw = raw_bytes;
+	return 0;
+}
+
 /* Measured 64 GB PPN 1.3 package on iPad3,3 (j2a): 4 CAUs x 2064 blocks x
  * 256 MLC / 128 SLC pages of 8224 raw bytes (2 x 4112 B chunks).
  */
