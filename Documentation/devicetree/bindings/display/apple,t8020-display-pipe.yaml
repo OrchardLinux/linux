@@ -38,6 +38,10 @@ properties:
     minItems: 1
     maxItems: 8
 
+  backlight:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The panel's backlight, switched off with the display.
+
 required:
   - compatible
   - reg
