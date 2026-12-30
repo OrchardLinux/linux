@@ -53,6 +53,21 @@ bool apple_sftl_layout_for(u32 subblocks, u8 lpp, struct apple_sftl_layout *out)
 		layout.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH;
 		layout.map_min = APPLE_SFTL_64GB_8K_MAP_MIN;
 		layout.footer_max = 32;
+	} else if (subblocks == APPLE_SFTL_16GB_8K_SUBBLOCKS && (!lpp || lpp == 2)) {
+		/* 13G37 (iOS 9.3.6) on 16 GB PPN 1.3 iPad3,3: 2048 superblocks
+		 * of 2048 slots (4 lanes * 256 pages * 2 lpp), unmapped
+		 * sentinel 0x3fffff, 18 opaque records, map batches of 16.
+		 */
+		layout.subblocks = subblocks;
+		layout.lpp = 2;
+		layout.stride = APPLE_SFTL_16GB_8K_STRIDE;
+		layout.lane_slots = 512;
+		layout.logical_pages = APPLE_SFTL_16GB_LOGICAL_PAGES;
+		layout.unmapped_sentinel = 0x3fffffU;
+		layout.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH;
+		layout.map_min = APPLE_SFTL_64GB_8K_MAP_MIN;
+		layout.footer_max = 16;
+		layout.cached_stats = true;
 	} else if (subblocks + 16 >= APPLE_SFTL_N42_SUBBLOCKS &&
 		   subblocks < APPLE_SFTL_16GB_VFL_FIRST && (!lpp || lpp == 4)) {
 		/* The superblock count is the VFL header's, as the loader takes
