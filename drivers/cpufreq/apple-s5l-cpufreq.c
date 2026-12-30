@@ -33,16 +33,16 @@
 #define IDLE_RETRIES		1000
 
 /*
- * Apple A5 (S5L8940X) PMGR registers, verified against iOS 9.3.5 iBEC
- * disassembly and live K93AP silicon readback:
+ * Apple A5 (S5L8940X) and A5X (S5L8945X) PMGR registers, verified against
+ * iOS 9.3.5 iBEC disassembly and live K93AP / J2AAP silicon readback:
  *   - PLLn (+n * 8): f = (2 * ref_hz) * M / (P * 2^S) when EN=1 and OFF=0.
- *   - CPU_CLK_CFG (+0x38): SRC=[29:28] (1 = PLL0, 2 = PLL1), BUSY=BIT(30),
- *     DIV=[4:0].
+ *   - CPU_CLK_CFG (+0x38 on S5L8940X, +0x48 on S5L8945X): SRC=[29:28]
+ *     (1 = PLL0, 2 = PLL1), BUSY=BIT(30), DIV=[4:0].
  *
- * The iPad 2 is handed over on PLL0 (1000 MHz), the iPhone 4S on PLL1
- * (800 MHz). Divider-only mode stays on the PLL the CPUs were booted from, at
- * the boot voltage (never touching the PLLs or DWI Buck0), and refuses any OPP
- * above the boot frequency.
+ * The iPad 2 and iPad 3 are handed over on PLL0 (1000 MHz), the iPhone 4S on
+ * PLL1 (800 MHz). Divider-only mode stays on the PLL the CPUs were booted from,
+ * at the boot voltage (never touching the PLLs or DWI Buck0), and refuses any
+ * OPP above the boot frequency.
  */
 #define A5_PMGR_PLL(src)	(((src) - 1) * 8)
 #define A5_PLL_EN		BIT(31)
@@ -52,6 +52,7 @@
 #define A5_PLL_S_MASK		GENMASK(2, 0)
 
 #define A5_PMGR_CPU_CLK_CFG	0x0038
+#define A5X_PMGR_CPU_CLK_CFG	0x0048
 #define A5_CPU_CLK_BUSY		BIT(30)
 #define A5_CPU_CLK_SRC_MASK	GENMASK(29, 28)
 #define A5_CPU_CLK_SRC_PLL0	1U
@@ -65,6 +66,7 @@ struct s5l_soc_data {
 	int (*probe_hw)(struct platform_device *pdev, struct s5l_cpufreq *s,
 			struct device *cpu, unsigned long ref_hz);
 	const struct cpufreq_driver *driver_ops;
+	unsigned int a5_clk_cfg_off;
 };
 
 struct s5l_cpufreq {
@@ -76,6 +78,7 @@ struct s5l_cpufreq {
 	unsigned int last_slot;
 	bool uncertain;
 	u64 a5_pll_hz;
+	unsigned int a5_clk_cfg_off;
 	unsigned int a5_src;
 	unsigned int a5_boot_div;
 	struct delayed_work readback;
@@ -223,6 +226,7 @@ unlock:
 static int s5l_policy_init(struct cpufreq_policy *policy)
 {
 	struct s5l_cpufreq *s = cpufreq_get_driver_data();
+	struct device *cpu = get_cpu_device(policy->cpu);
 
 	if (!cpumask_test_cpu(policy->cpu, &s->cpus))
 		return -ENODEV;
@@ -234,6 +238,8 @@ static int s5l_policy_init(struct cpufreq_policy *policy)
 	/* The latency is not measured: the core's default, and its normal governor interval. */
 	policy->cpuinfo.transition_latency = CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS;
 	policy->transition_delay_us = USEC_PER_MSEC;
+	if (cpu)
+		policy->suspend_freq = dev_pm_opp_get_suspend_opp_freq(cpu) / 1000;
 	return 0;
 }
 
@@ -243,10 +249,10 @@ static int a5_wait_idle(struct s5l_cpufreq *s, unsigned int *cfg)
 	int ret;
 
 	for (i = 0; i <= IDLE_RETRIES; i++) {
-		ret = regmap_read(s->pmgr, A5_PMGR_CPU_CLK_CFG, &first);
+		ret = regmap_read(s->pmgr, s->a5_clk_cfg_off, &first);
 		if (ret)
 			return ret;
-		ret = regmap_read(s->pmgr, A5_PMGR_CPU_CLK_CFG, cfg);
+		ret = regmap_read(s->pmgr, s->a5_clk_cfg_off, cfg);
 		if (ret)
 			return ret;
 		if (!((first | *cfg) & A5_CPU_CLK_BUSY))
@@ -297,7 +303,7 @@ static int a5_target_index(struct cpufreq_policy *policy, unsigned int index)
 	}
 
 	/* Divider-only update: keep SRC and all upper bits intact. */
-	ret = regmap_write_bits(s->pmgr, A5_PMGR_CPU_CLK_CFG,
+	ret = regmap_write_bits(s->pmgr, s->a5_clk_cfg_off,
 				A5_CPU_CLK_DIV_MASK,
 				FIELD_PREP(A5_CPU_CLK_DIV_MASK, div));
 	if (ret)
@@ -332,6 +338,7 @@ static const struct cpufreq_driver a5_driver = {
 	.verify = cpufreq_generic_frequency_table_verify,
 	.get = a5_get,
 	.target_index = a5_target_index,
+	.suspend = cpufreq_generic_suspend,
 };
 
 static int s5l_validate_table(struct s5l_cpufreq *s, struct device *cpu,
@@ -475,8 +482,8 @@ static int s5l8940x_probe_hw(struct platform_device *pdev, struct s5l_cpufreq *s
 		return dev_err_probe(dev, -EINVAL,
 				     "OPP table missing boot divider %u\n", s->a5_boot_div);
 
-	dev_info(dev, "S5L8940X A5 divider-only cpufreq: PLL%u=%llu Hz, boot_div=%u\n",
-		 s->a5_src - 1, s->a5_pll_hz, s->a5_boot_div);
+	dev_info(dev, "S5L894x divider-only cpufreq: PLL%u=%llu Hz, boot_div=%u (cfg +0x%x)\n",
+		 s->a5_src - 1, s->a5_pll_hz, s->a5_boot_div, s->a5_clk_cfg_off);
 	return 0;
 }
 
@@ -488,6 +495,13 @@ static const struct s5l_soc_data s5l8950x_soc_data = {
 static const struct s5l_soc_data s5l8940x_soc_data = {
 	.probe_hw = s5l8940x_probe_hw,
 	.driver_ops = &a5_driver,
+	.a5_clk_cfg_off = A5_PMGR_CPU_CLK_CFG,
+};
+
+static const struct s5l_soc_data s5l8945x_soc_data = {
+	.probe_hw = s5l8940x_probe_hw,
+	.driver_ops = &a5_driver,
+	.a5_clk_cfg_off = A5X_PMGR_CPU_CLK_CFG,
 };
 
 static int s5l_probe(struct platform_device *pdev)
@@ -527,6 +541,7 @@ static int s5l_probe(struct platform_device *pdev)
 	if (ret)
 		goto remove_opps;
 
+	s->a5_clk_cfg_off = soc->a5_clk_cfg_off;
 	ret = soc->probe_hw(pdev, s, cpu, clk_get_rate(ref));
 	if (ret)
 		goto free_table;
@@ -558,6 +573,7 @@ static void s5l_remove(struct platform_device *pdev)
 
 static const struct of_device_id s5l_of_match[] = {
 	{ .compatible = "apple,s5l8950x-cpufreq", .data = &s5l8950x_soc_data },
+	{ .compatible = "apple,s5l8945x-cpufreq", .data = &s5l8945x_soc_data },
 	{ .compatible = "apple,s5l8940x-cpufreq", .data = &s5l8940x_soc_data },
 	{}
 };
