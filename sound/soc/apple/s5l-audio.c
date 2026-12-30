@@ -1486,12 +1486,37 @@ static const struct of_device_id s5l_audio_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, s5l_audio_of_match);
 
+static void s5l_audio_shutdown(struct platform_device *pdev)
+{
+	struct s5l_audio *a = platform_get_drvdata(pdev);
+	unsigned long flags;
+	int i;
+
+	if (!a)
+		return;
+	for (i = 0; i < 2; i++) {
+		struct s5l_dir *d = &a->dir[i];
+
+		if (d->capture && !a->has_capture)
+			continue;
+		spin_lock_irqsave(&a->lock, flags);
+		if (d->running) {
+			d->running = false;
+			a->v->port_stop(a, d->capture);
+			s5l_dma_stop(d);
+		}
+		spin_unlock_irqrestore(&a->lock, flags);
+		hrtimer_cancel(&d->timer);
+	}
+}
+
 static struct platform_driver s5l_audio_driver = {
 	.driver = {
 		.name = "s5l-audio",
 		.of_match_table = s5l_audio_of_match,
 	},
 	.probe = s5l_audio_probe,
+	.shutdown = s5l_audio_shutdown,
 };
 static struct platform_driver * const s5l_drivers[] = {
 	&s5l_audio_driver,
