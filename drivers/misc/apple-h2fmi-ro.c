@@ -689,10 +689,13 @@ static int ro_do_get(struct ro *ro, unsigned int bus, unsigned int ce, u8 op, u8
 
 /* ---- read-only MTD view (needs CONFIG_MTD) ----
  *
- * Measured iPad3,3 geometries (four packages, CE0 and CE1 on both buses,
- * 8 KiB data + 32 B OOB pages):
- *   - 32 GB PPN 1.6: 2 CAUs/CE (cau_bits 3), 2048 blocks (11 bits), 8 lanes
- *   - 64 GB PPN 1.3: 4 CAUs/CE (cau_bits 2), 2064 blocks (12 bits), 16 lanes
+ * Measured iPad3,3 geometries (8 KiB data + 32 B OOB pages):
+ *   - 16 GB PPN 1.3: CE0 on both buses (0x101), 2 CAUs/CE (cau_bits 1),
+ *     2064 blocks (12 bits), 4 lanes
+ *   - 32 GB PPN 1.6: CE0/CE1 on both buses (0x303), 2 CAUs/CE (cau_bits 3),
+ *     2048 blocks (11 bits), 8 lanes
+ *   - 64 GB PPN 1.3: CE0/CE1 on both buses (0x303), 4 CAUs/CE (cau_bits 2),
+ *     2064 blocks (12 bits), 16 lanes
  *
  * Each lane is a read-only MTD twice: the normal (MLC) view and the SLC view
  * the VFL and FTL context use. lane = bus + 2 * (caus * ce + cau).
@@ -717,6 +720,12 @@ static const struct ro_geom ro_geoms[] = {
 		.pages = 256, .slc_pages = 128, .page_bits = 8, .lanes = 16,
 		.row_bytes = 3, .full_bytes = 7,
 		/* linux#167: programs, erases and iOS round trips on a j2a */
+		.mutable = true,
+	},
+	{ /* 16 GB PPN 1.3 */
+		.caus = 2, .cau_bits = 1, .blocks = 2064, .block_bits = 12,
+		.pages = 256, .slc_pages = 128, .page_bits = 8, .lanes = 4,
+		.row_bytes = 3, .full_bytes = 7,
 		.mutable = true,
 	},
 };
