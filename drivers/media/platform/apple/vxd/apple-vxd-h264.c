@@ -192,7 +192,7 @@ static int apple_vxd_h264_start(struct apple_vxd_ctx *ctx)
 	ret = apple_vxd_dev_buf_alloc(vxd, APPLE_VXD_H264_CAVLC_BUF, &h->cavlc);
 	if (ret)
 		goto err_free;
-	ret = apple_vxd_dev_buf_alloc(vxd, intra, &h->intra);
+	ret = apple_vxd_dev_buf_alloc_private(vxd, intra, &h->intra);
 	if (ret)
 		goto err_cavlc;
 	ret = apple_vxd_dev_buf_alloc(vxd, state, &h->stream_state);

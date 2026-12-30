@@ -241,14 +241,18 @@ out:
 	return ret;
 }
 
+/*
+ * This runs at every power-up of the core(s), when up to 1 MiB in one piece
+ * may not be available, so the buffers only the core uses are single pages.
+ */
 static int msvdx_alloc_or_zero_buf(struct apple_vxd_dev *vxd, size_t size,
 				   struct apple_vxd_dev_buf *buf)
 {
-	if (buf->mem.raw_vaddr) {
-		memset(buf->mem.vaddr, 0, buf->mem.size);
+	if (buf->mem.size) {
+		apple_vxd_dev_buf_zero(vxd, buf);
 		return 0;
 	}
-	return apple_vxd_dev_buf_alloc(vxd, size, buf);
+	return apple_vxd_dev_buf_alloc_private(vxd, size, buf);
 }
 
 /* The rendec and NALU buffers the INIT message hands the firmware. */

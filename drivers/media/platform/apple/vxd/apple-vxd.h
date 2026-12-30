@@ -182,6 +182,7 @@ struct apple_vxd_dma_buf {
 /* A zeroed, GART-mapped buffer the core reads or writes (decode context). */
 struct apple_vxd_dev_buf {
 	struct apple_vxd_dma_buf mem;
+	struct sg_table sgt;		/* single pages instead of mem, no CPU mapping */
 	struct apple_vxd_mapping map;
 	u32 va;				/* device address of mem.vaddr */
 };
@@ -303,7 +304,6 @@ struct apple_vxd_buffer {
 	 * register 0x62ec), allocated with the buffer.
 	 */
 	struct apple_vxd_dev_buf aux;
-	struct sg_table colocated_sgt;	/* A7 device-only H.264 side data */
 	/* DPB identity when this CAPTURE's H.264 stored motion was written. */
 	u64 h264_ref_ts[V4L2_H264_NUM_DPB_ENTRIES];
 	u16 h264_ref_valid;
@@ -633,6 +633,10 @@ int apple_vxd_gart_map_sg(struct apple_vxd_dev *vxd, struct sg_table *sgt,
 void apple_vxd_gart_unmap(struct apple_vxd_dev *vxd,
 			  struct apple_vxd_mapping *map);
 int apple_vxd_dev_buf_alloc(struct apple_vxd_dev *vxd, size_t size,
+			    struct apple_vxd_dev_buf *buf);
+int apple_vxd_dev_buf_alloc_private(struct apple_vxd_dev *vxd, size_t size,
+				    struct apple_vxd_dev_buf *buf);
+void apple_vxd_dev_buf_zero(struct apple_vxd_dev *vxd,
 			    struct apple_vxd_dev_buf *buf);
 void apple_vxd_dev_buf_free(struct apple_vxd_dev *vxd,
 			    struct apple_vxd_dev_buf *buf);

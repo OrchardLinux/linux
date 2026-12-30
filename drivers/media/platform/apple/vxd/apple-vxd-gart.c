@@ -534,9 +534,68 @@ int apple_vxd_dev_buf_alloc(struct apple_vxd_dev *vxd, size_t size,
 	return 0;
 }
 
+/*
+ * The same for a buffer only the device uses. Variants with an SG window
+ * get single pages and no CPU address: a large block may not be available
+ * on a system that has been in use for a while.
+ */
+int apple_vxd_dev_buf_alloc_private(struct apple_vxd_dev *vxd, size_t size,
+				    struct apple_vxd_dev_buf *buf)
+{
+	struct sg_table *sgt = &buf->sgt;
+	int ret;
+
+	if (!vxd->variant->sg_frames)
+		return apple_vxd_dev_buf_alloc(vxd, size, buf);
+
+	size = ALIGN(size, VXD_GART_PAGE_SIZE);
+	sgt->sgl = sgl_alloc(size, GFP_KERNEL | __GFP_ZERO, &sgt->orig_nents);
+	if (!sgt->sgl)
+		return -ENOMEM;
+	sgt->nents = sgt->orig_nents;
+	ret = dma_map_sgtable(vxd->dev, sgt, DMA_BIDIRECTIONAL, 0);
+	if (ret)
+		goto free_sgl;
+	ret = apple_vxd_gart_map_sg(vxd, sgt, size, &buf->map);
+	if (ret)
+		goto unmap;
+
+	buf->va = buf->map.va;
+	buf->mem.size = size;
+	return 0;
+
+unmap:
+	dma_unmap_sgtable(vxd->dev, sgt, DMA_BIDIRECTIONAL, 0);
+free_sgl:
+	sgl_free(sgt->sgl);
+	memset(sgt, 0, sizeof(*sgt));
+	return ret;
+}
+
+void apple_vxd_dev_buf_zero(struct apple_vxd_dev *vxd,
+			    struct apple_vxd_dev_buf *buf)
+{
+	struct sg_table *sgt = &buf->sgt;
+
+	if (!sgt->sgl) {
+		memset(buf->mem.vaddr, 0, buf->mem.size);
+		return;
+	}
+	dma_sync_sgtable_for_cpu(vxd->dev, sgt, DMA_BIDIRECTIONAL);
+	sg_zero_buffer(sgt->sgl, sgt->orig_nents, buf->mem.size, 0);
+	dma_sync_sgtable_for_device(vxd->dev, sgt, DMA_BIDIRECTIONAL);
+}
+
 void apple_vxd_dev_buf_free(struct apple_vxd_dev *vxd,
 			    struct apple_vxd_dev_buf *buf)
 {
+	if (buf->sgt.sgl) {
+		apple_vxd_gart_unmap(vxd, &buf->map);
+		dma_unmap_sgtable(vxd->dev, &buf->sgt, DMA_BIDIRECTIONAL, 0);
+		sgl_free(buf->sgt.sgl);
+		memset(buf, 0, sizeof(*buf));
+		return;
+	}
 	if (!buf->mem.raw_vaddr)
 		return;
 	apple_vxd_gart_unmap(vxd, &buf->map);
