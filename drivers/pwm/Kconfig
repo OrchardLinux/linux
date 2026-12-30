@@ -85,6 +85,18 @@ config PWM_APPLE
 	  To compile this driver as a module, choose M here: the module
 	  will be called pwm-apple.
 
+config PWM_APPLE_S5L8920X
+	tristate "Apple S5L8920X PWM support"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on HAS_IOMEM && COMMON_CLK
+	help
+	  PWM framework driver for the three channel PWM block of older
+	  Apple SoCs such as the A9. It drives the vibration motor of the
+	  first generation iPhone SE.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called pwm-apple-s5l8920x.
+
 config PWM_ARGON_FAN_HAT
 	tristate "Argon40 Fan HAT support"
 	depends on I2C && OF
