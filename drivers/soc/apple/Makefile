@@ -22,6 +22,12 @@ apple-aop-y := aop.o
 obj-$(CONFIG_APPLE_AOP_SPUAPP) += apple-aop-spuapp.o
 apple-aop-spuapp-y := aop-spuapp.o
 
+obj-$(CONFIG_APPLE_AOP_HAPTICS) += apple-aop-haptics.o
+apple-aop-haptics-y := aop-haptics.o
+
+obj-$(CONFIG_APPLE_HOMER) += apple-homer.o
+apple-homer-y := homer.o
+
 obj-$(CONFIG_APPLE_AOP_SMC) += apple-aop-smc.o
 apple-aop-smc-y := aop-smc.o
 
@@ -33,3 +39,6 @@ obj-$(CONFIG_APPLE_MIPI_DSI_PANEL_PM) += mipi-dsi-panel-pm.o
 obj-$(CONFIG_APPLE_PMP_T8020) += pmp_t8020.o
 obj-$(CONFIG_APPLE_MCC_S5L8960X) += mcc-s5l8960x.o
 obj-$(CONFIG_APPLE_MCC_T8020) += mcc-t8020.o
+
+obj-$(CONFIG_APPLE_SEP_A9) += sep-a9.o
+obj-$(CONFIG_APPLE_MESA_A9) += mesa-a9.o

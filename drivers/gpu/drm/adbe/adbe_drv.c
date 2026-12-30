@@ -150,6 +150,7 @@
  */
 #define ADP_FORMAT_XRGB8888	0x053e4001
 #define ADP_FORMAT_XRGB2101010	0x013e4001
+#define ADP_FORMAT_SPLIT_10BIT	0x036e4001
 #define ADP_LAYERS		0x4068
 
 /*
@@ -398,6 +399,9 @@ struct adbe_panel {
 };
 
 static const struct adbe_panel adbe_panels_s8000[] = {
+	{ 640, 1136, 50, 89 },		/* 4-inch iPhone SE, 326 ppi */
+	{ 750, 1334, 58, 104 },		/* 4.7-inch iPhone 6s and 7, 326 ppi */
+	{ 1080, 1920, 68, 122 },	/* 5.5-inch iPhone 6s Plus and 7 Plus, 401 ppi */
 	{ 1536, 2048, 148, 197 },	/* 9.7-inch iPad 5 and iPad 6 */
 	{ 1620, 2160, 155, 207 },	/* 10.2-inch iPad 7 */
 	{ }
@@ -584,6 +588,7 @@ struct adbe {
 	struct device_link *ldo_link, *bl_link;
 	bool panel_ready;	/* supply and ordering in place */
 	bool panel_off;		/* the supply is off for this sleep */
+	bool fetch_off;		/* layer 0 disabled for this sleep */
 	bool panel_lost;	/* a wake did not bring the panel back */
 	bool bl_held;		/* backlight held off after a failed wake */
 	ktime_t panel_off_at;
@@ -1025,7 +1030,12 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 		/* Format, both bases, both strides. One plane: the second like the first. */
 		u32 layer[5] = { format, base, base, stride, stride };
 
-		if (format == adbe->boot_format && base == adbe->boot_base) {
+		/*
+		 * The CRC test redirects only the first plane. Keep reading
+		 * the low bits of a split image at their original address.
+		 */
+		if (format == adbe->boot_format &&
+		    (base == adbe->boot_base || format == ADP_FORMAT_SPLIT_10BIT)) {
 			layer[2] = adbe->boot_base1;
 			layer[4] = adbe->boot_stride1;
 		}
@@ -1414,7 +1424,7 @@ static const struct drm_plane_funcs adbe_plane_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane = drm_atomic_helper_disable_plane,
 	.destroy = drm_plane_cleanup,
-	.reset = drm_atomic_helper_plane_reset,
+	.atomic_create_state = drm_atomic_helper_plane_create_state,
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
 };
@@ -1690,7 +1700,7 @@ static const struct drm_crtc_helper_funcs adbe_crtc_helper_funcs = {
 };
 
 static const struct drm_crtc_funcs adbe_crtc_funcs = {
-	.reset = drm_atomic_helper_crtc_reset,
+	.atomic_create_state = drm_atomic_helper_crtc_create_state,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
@@ -2191,6 +2201,13 @@ out:
 	return ret;
 }
 
+static bool adbe_boot_plane1_live(struct adbe *adbe)
+{
+	return adbe->boot_format != ADP_FORMAT_SPLIT_10BIT ||
+	       (readl(adbe->regs + ADP_BASE + 4) == adbe->boot_base1 &&
+		readl(adbe->regs + ADP_STRIDE + 4) == adbe->boot_stride1);
+}
+
 /* No IRQ is requested yet. Require this packet's applied bit before sampling. */
 static int adbe_verify_show(struct adbe *adbe, u32 base, u32 stride,
 			    u32 *crc, u32 *errors)
@@ -2209,7 +2226,8 @@ static int adbe_verify_show(struct adbe *adbe, u32 base, u32 stride,
 	ret = adbe_verify_sample(adbe, crc, errors);
 	if ((!ret || ret == -EAGAIN) &&
 	    (readl(adbe->regs + ADP_BASE) != base ||
-	     readl(adbe->regs + ADP_STRIDE) != stride))
+	     readl(adbe->regs + ADP_STRIDE) != stride ||
+	     !adbe_boot_plane1_live(adbe)))
 		return -EIO;
 	return ret;
 out:
@@ -2336,7 +2354,7 @@ static int adbe_dart_verify(struct adbe *adbe, struct device *sdev,
 		goto verdict;
 	}
 	reason = "no alias IOVA window";
-	if (adbe_verify_overlap(bus, len, iova, len) ||
+	if (adbe_verify_overlap(bus, len, iova, adbe->boot_iova_len) ||
 	    adbe_verify_aliases(iova, bus, len, alias))
 		goto cleanup;
 	reason = "alias mapping failed";
@@ -2710,6 +2728,40 @@ static int adbe_dart_bind(struct adbe *adbe)
 }
 
 /*
+ * The simple-framebuffer format alone does not distinguish a packed
+ * 10-bit layer from a split layer. The latter must keep its second plane
+ * mapped even when the first is temporarily read through a CRC alias.
+ * Only map pages owned by the boot framebuffer. Never infer ownership of
+ * adjacent RAM from the display registers.
+ */
+static int adbe_boot_mapping_size(struct adbe *adbe, u32 iova, size_t *len)
+{
+	u32 base = adbe->boot_base1 & ~ADBE_ADDR_TAG;
+	u32 pitch = adbe->boot_stride1 & ~ADBE_ADDR_TAG;
+	u64 end;
+
+	*len = PAGE_ALIGN(adbe->fb_size);
+	if (!adbe->full_layer)
+		return adbe->boot_format == ADP_FORMAT_SPLIT_10BIT ? -EINVAL : 0;
+
+	if (adbe->boot_format == ADP_FORMAT_XRGB2101010 ||
+	    adbe->boot_format == ADP_FORMAT_XRGB8888)
+		return 0;
+	if (adbe->boot_format != ADP_FORMAT_SPLIT_10BIT)
+		return -EOPNOTSUPP;
+	if (base != (u64)iova + adbe->fb_size ||
+	    pitch < adbe->mode.hdisplay || pitch > adbe->pitch)
+		return -ERANGE;
+
+	end = adbe->fb_size + (u64)pitch * adbe->mode.vdisplay;
+	end = PAGE_ALIGN(end);
+	if (end > resource_size(&adbe->boot))
+		return -ERANGE;
+	*len = end;
+	return 0;
+}
+
+/*
  * Switch the pipe from bypass to translated scanout. The boot framebuffer
  * stays where the pipe reads it: its bypass bus address is mapped to its
  * physical address in the scanout device's default domain while that
@@ -2724,13 +2776,18 @@ static int adbe_dart_init(struct adbe *adbe)
 {
 	struct device *dev = adbe->drm.dev;
 	u32 iova = adbe->boot_base & ~ADBE_ADDR_TAG;
-	size_t len = PAGE_ALIGN(adbe->fb_size);
+	size_t len, boot_len;
 	struct platform_device *spdev;
 	struct iommu_domain *domain;
 	struct device *sdev;
 	int ret, f0;
 
-	if (iova < ADBE_DART_MIN_WINDOW || (u64)iova + len > ADBE_BUS_LIMIT ||
+	ret = adbe_boot_mapping_size(adbe, iova, &boot_len);
+	if (ret)
+		return ret;
+	/* Scratch images and aliases carry only the first plane. */
+	len = PAGE_ALIGN(adbe->fb_size);
+	if (iova < ADBE_DART_MIN_WINDOW || (u64)iova + boot_len > ADBE_BUS_LIMIT ||
 	    !IS_ALIGNED(adbe->boot.start, PAGE_SIZE) ||
 	    !IS_ALIGNED(iova, PAGE_SIZE)) {
 		dev_warn(dev, "boot framebuffer at bus %#x leaves no IOVA window\n",
@@ -2776,17 +2833,27 @@ static int adbe_dart_init(struct adbe *adbe)
 		ret = -ENODEV;
 		goto bypass;
 	}
-	ret = iommu_map(domain, iova, adbe->boot.start, len, IOMMU_READ,
+	ret = iommu_map(domain, iova, adbe->boot.start, boot_len, IOMMU_READ,
 			GFP_KERNEL);
 	if (ret)
 		goto bypass;
+	if (adbe->boot_format == ADP_FORMAT_SPLIT_10BIT) {
+		u32 second = adbe->boot_base1 & ~ADBE_ADDR_TAG;
+
+		if (iommu_iova_to_phys(domain, second) !=
+		    adbe->boot.start + (second - iova)) {
+			ret = -EIO;
+			goto bypass;
+		}
+	}
 	if (iommu_iova_to_phys(domain, iova) != adbe->boot.start ||
-	    iommu_iova_to_phys(domain, iova + len - 1) !=
-	    adbe->boot.start + len - 1) {
+	    iommu_iova_to_phys(domain, iova + boot_len - 1) !=
+	    adbe->boot.start + boot_len - 1 || !adbe_boot_plane1_live(adbe)) {
 		ret = -EIO;
 		goto bypass;
 	}
 
+	adbe->boot_iova_len = boot_len;
 	f0 = apple_dart_fault_count(&adbe->dart->dev);
 	ret = dart_scanout_verify ?
 	      adbe_dart_verify(adbe, sdev, domain, iova, len, f0) :
@@ -2796,7 +2863,6 @@ static int adbe_dart_init(struct adbe *adbe)
 
 	adbe->scanout = spdev;
 	adbe->domain = domain;
-	adbe->boot_iova_len = len;
 	adbe->bus_offset = 0;
 	drm_dev_set_dma_dev(&adbe->drm, sdev);
 	dev_info(dev, "scanout through the display DART, boot framebuffer at %#x\n",
@@ -2806,7 +2872,8 @@ static int adbe_dart_init(struct adbe *adbe)
 
 bypass:
 	/* An unconfirmed boot base must retain its alias mappings and domain. */
-	if ((readl(adbe->regs + ADP_BASE) & ~ADBE_ADDR_TAG) != iova) {
+	if ((readl(adbe->regs + ADP_BASE) & ~ADBE_ADDR_TAG) != iova ||
+	    !adbe_boot_plane1_live(adbe)) {
 		dev_err(dev, "display DART cannot restore boot scanout; leaving mappings alive\n");
 		return -EIO;
 	}
@@ -2830,7 +2897,7 @@ static void adbe_dart_exit(struct adbe *adbe)
 
 	cancel_delayed_work_sync(&adbe->hold_work);
 	base = readl(adbe->regs + ADP_BASE);
-	if (base != adbe->boot_base) {
+	if (base != adbe->boot_base || !adbe_boot_plane1_live(adbe)) {
 		dev_err(adbe->drm.dev,
 			"pipe reads %#x, not the boot framebuffer: display DART left translating\n",
 			base);
@@ -3722,11 +3789,6 @@ static int adbe_probe(struct platform_device *pdev)
 	want = dart_scanout_req >= 0 ? dart_scanout_req :
 	       of_property_read_bool(scanout, "apple,dart-scanout-default");
 	of_node_put(scanout);
-	/* The DART would need the boot layer's second plane mapped too. */
-	if (want && adbe->full_layer) {
-		dev_info(dev, "two-plane boot layer: scanout stays in bypass\n");
-		want = false;
-	}
 
 	dart_scanout = false;
 	if (scanout && want) {
@@ -3827,6 +3889,39 @@ static void adbe_shutdown(struct platform_device *pdev)
 	writel(adbe->saved_inten, adbe->regs + ADP_INTEN);
 }
 
+/*
+ * With the panel off, the pipe would still read the black boot framebuffer
+ * from DRAM on every frame, about 750 MB/s at 1536x2048 and 60 Hz. Clearing
+ * layer 0's enable in ADP_VALID stops the fetch while the timing generator
+ * runs on, and the enable comes back on wake before the panel's supply.
+ * The change goes through the parameter FIFO, so it lands on a frame
+ * boundary: written directly, re-enabling the layer mid-frame sets
+ * OutUnder. On an iPad Air 2 (J82), awake with the backlight off, the
+ * layer disabled this way drew about 44 mA less from the battery.
+ */
+static void adbe_fetch_set(struct adbe *adbe, bool on)
+{
+	u32 valid = readl(adbe->regs + ADP_VALID), want, v, words[2];
+	unsigned long flags;
+
+	want = on ? valid | ADP_LAYER_EN(0) : valid & ~ADP_LAYER_EN(0);
+	if (want != valid && !adbe_fifo_wait_ready(adbe)) {
+		adbe_pkt_add(words, 0, ADP_VALID, want);
+		spin_lock_irqsave(&adbe->drm.event_lock, flags);
+		adbe_pkt_push(adbe, words, ARRAY_SIZE(words));
+		spin_unlock_irqrestore(&adbe->drm.event_lock, flags);
+		if (readl_poll_timeout(adbe->regs + ADP_VALID, v, v == want,
+				       1000, ADBE_PARK_WAIT_US)) {
+			dev_dbg(adbe->drm.dev,
+				"layer enable packet not applied, writing ADP_VALID\n");
+			writel(want, adbe->regs + ADP_VALID);
+		}
+	} else if (want != valid) {
+		writel(want, adbe->regs + ADP_VALID);
+	}
+	adbe->fetch_off = !on;
+}
+
 static int adbe_suspend(struct device *dev)
 {
 	struct adbe *adbe = dev_get_drvdata(dev);
@@ -3837,6 +3932,8 @@ static int adbe_suspend(struct device *dev)
 		return ret;
 	/* The pipe now shows the black boot framebuffer. */
 	adbe_panel_off(adbe);
+	if (adbe->panel_off)
+		adbe_fetch_set(adbe, false);
 
 	return 0;
 }
@@ -3845,6 +3942,8 @@ static int adbe_resume(struct device *dev)
 {
 	struct adbe *adbe = dev_get_drvdata(dev);
 
+	if (adbe->fetch_off)
+		adbe_fetch_set(adbe, true);
 	adbe_panel_on(adbe);
 
 	return drm_mode_config_helper_resume(&adbe->drm);

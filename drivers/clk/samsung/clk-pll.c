@@ -777,8 +777,9 @@ static unsigned long samsung_pll46xx_recalc_rate(struct clk_hw *hw,
 				unsigned long parent_rate)
 {
 	struct samsung_clk_pll *pll = to_clk_pll(hw);
-	u32 mdiv, pdiv, sdiv, kdiv, pll_con0, pll_con1, shift;
+	u32 mdiv, pdiv, sdiv, pll_con0, pll_con1, shift;
 	u64 fvco = parent_rate;
+	s32 kdiv;
 
 	pll_con0 = readl_relaxed(pll->con_reg);
 	pll_con1 = readl_relaxed(pll->con_reg + 4);
@@ -788,6 +789,9 @@ static unsigned long samsung_pll46xx_recalc_rate(struct clk_hw *hw,
 	sdiv = (pll_con0 >> PLL46XX_SDIV_SHIFT) & PLL46XX_SDIV_MASK;
 	kdiv = pll->type == pll_4650c ? pll_con1 & PLL4650C_KDIV_MASK :
 					pll_con1 & PLL46XX_KDIV_MASK;
+	/* The PLL1460x's fraction is signed: M = 33, K = -15204 is 32.768. */
+	if (pll->type == pll_1460x)
+		kdiv = (s16)kdiv;
 
 	shift = ((pll->type == pll_4600) || (pll->type == pll_1460x)) ? 16 : 10;
 
@@ -1591,8 +1595,8 @@ static const struct clk_ops samsung_a9fraco_clk_min_ops = {
 static void __init _samsung_clk_register_pll(struct samsung_clk_provider *ctx,
 				const struct samsung_pll_clock *pll_clk)
 {
+	struct clk_init_data init = {};
 	struct samsung_clk_pll *pll;
-	struct clk_init_data init;
 	unsigned int len = 0;
 	int ret;
 
@@ -1726,6 +1730,7 @@ static void __init _samsung_clk_register_pll(struct samsung_clk_provider *ctx,
 		else
 			init.ops = &samsung_pll2650xx_clk_ops;
 		break;
+	case pll_309:
 	case pll_531x:
 	case pll_4311:
 		init.ops = &samsung_pll531x_clk_ops;

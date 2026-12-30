@@ -173,7 +173,7 @@ static void dwc2_restore_essential_regs(struct dwc2_hsotg *hsotg, int rmode,
 	/* Umnask global Interrupt in GAHBCFG and restore it */
 	dwc2_writel(hsotg, gr->gahbcfg | GAHBCFG_GLBL_INTR_EN, GAHBCFG);
 
-	/* Clear all pending interupts */
+	/* Clear all pending interrupts */
 	dwc2_writel(hsotg, 0xffffffff, GINTSTS);
 
 	/* Unmask restore done interrupt */
@@ -319,7 +319,16 @@ static void dwc2_wait_for_mode(struct dwc2_hsotg *hsotg,
 			break;
 		}
 
-		usleep_range(1000, 2000);
+		/*
+		 * On the Apple S5L boards this runs before the platform has a
+		 * clock event: usleep_range() is an hrtimer sleep and would
+		 * never return there. mdelay() busy-waits on the delay timer
+		 * and needs no tick.
+		 */
+		if (IS_ENABLED(CONFIG_ARCH_APPLE_S5L))
+			mdelay(1);
+		else
+			usleep_range(1000, 2000);
 	}
 }
 

@@ -10,6 +10,7 @@
 #define _LINUX_MFD_MT6397_RTC_H_
 
 #include <linux/jiffies.h>
+#include <linux/notifier.h>
 #include <linux/mutex.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
@@ -49,6 +50,13 @@
 
 #define RTC_AL_SEC             0x0018
 
+/* The high byte of four of the alarms is spare, always-on storage */
+#define RTC_AL_HOU             0x001c
+#define RTC_AL_DOM             0x001e
+#define RTC_AL_DOW             0x0020
+#define RTC_AL_MTH             0x0022
+#define RTC_SPARE_MASK         GENMASK(15, 8)
+
 #define RTC_AL_SEC_MASK        0x003f
 #define RTC_AL_MIN_MASK        0x003f
 #define RTC_AL_HOU_MASK        0x001f
@@ -76,6 +84,10 @@ struct mt6397_rtc {
 	int                     irq;
 	u32                     addr_base;
 	const struct mtk_rtc_data *data;
+	/* Added to the year register to give years since 1900 */
+	int                     year_offset;
+	/* Marks "reboot bootloader" for the MediaTek bootloader */
+	struct notifier_block   reboot_nb;
 };
 
 #endif /* _LINUX_MFD_MT6397_RTC_H_ */

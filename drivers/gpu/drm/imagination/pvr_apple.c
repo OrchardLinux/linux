@@ -2869,8 +2869,8 @@ int pvr_apple_reset(struct pvr_device *pvr_dev)
 	pvr_apple_devfreq_suspend(apple);
 	mutex_lock(&apple->submit_lock);
 	dev_warn(dev, "resetting the GPU\n");
+	/* Jobs still in the schedulers keep their order, as in pvr_apple_suspend() */
 	pvr_apple_cancel_fences(apple, -ETIMEDOUT);
-	pvr_apple_forget_scenes(apple);
 	spin_lock_irq(&apple->fence_lock);
 	apple->busy_since = 0;
 	spin_unlock_irq(&apple->fence_lock);
@@ -2945,7 +2945,12 @@ int pvr_apple_suspend(struct pvr_device *pvr_dev)
 	n = pvr_apple_cancel_fences(apple, -ETIMEDOUT);
 	if (n)
 		dev_warn(dev, "%u GPU jobs ended unfinished before sleep\n", n);
-	pvr_apple_forget_scenes(apple);
+	/*
+	 * The schedulers may hold jobs back until after sleep, a fragment job
+	 * whose geometry job is lost now among them: later jobs stay ordered
+	 * after those (no pvr_apple_forget_scenes()), or a new geometry job
+	 * would run next to a waiting one and take its fragment job.
+	 */
 	spin_lock_irq(&apple->fence_lock);
 	apple->busy_since = 0;
 	spin_unlock_irq(&apple->fence_lock);
@@ -2997,8 +3002,8 @@ int pvr_apple_resume(struct pvr_device *pvr_dev)
  * every Vulkan device can point at the same pages instead of pinning its own
  * (32 MiB each from Mesa: 36 MB per GPU client, 2026-11-03).
  *
- * The pages are as many as Mesa's G9P parameter buffer (32 MiB): a device's
- * smaller lists, created first, must not size them.
+ * The pages are as many as the chip's largest list in Mesa: a device's smaller
+ * lists, created first, must not size them, and a larger one gets its own.
  *
  * Return: a new reference to the shared pages, ERR_PTR(-E2BIG) if a list
  * needs more than they hold (it then gets its own), or another ERR_PTR().
@@ -3008,11 +3013,12 @@ int pvr_apple_resume(struct pvr_device *pvr_dev)
 struct pvr_gem_object *pvr_apple_pm_pages(struct pvr_device *pvr_dev, size_t size)
 {
 	struct pvr_apple *apple = to_apple(pvr_dev);
+	size_t shared = apple->chip->pm_pages_size ?: APPLE_PM_PAGES_SIZE;
 	struct pvr_gem_object *obj;
 
 	mutex_lock(&apple->pm_lock);
 	if (!apple->pm_pages) {
-		obj = pvr_gem_object_create(pvr_dev, max_t(size_t, size, APPLE_PM_PAGES_SIZE),
+		obj = pvr_gem_object_create(pvr_dev, max(size, shared),
 					    PVR_BO_FW_FLAGS_DEVICE_CACHED);
 		if (IS_ERR(obj)) {
 			mutex_unlock(&apple->pm_lock);
@@ -3132,7 +3138,11 @@ void pvr_apple_device_info_init(struct pvr_device *pvr_dev)
 	 */
 	switch (pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id)) {
 	case PVR_PACKED_BVNC(1, 70, 4, 3):	/* A7 */
+	case PVR_PACKED_BVNC(3, 10, 4, 5):	/* A8 */
 		pvr_dev->features.num_clusters = 4;
+		break;
+	case PVR_PACKED_BVNC(7, 5, 8, 3):	/* A8X */
+		pvr_dev->features.num_clusters = 8;
 		break;
 	case PVR_PACKED_BVNC(9, 13, 12, 1):	/* A9X */
 	case PVR_PACKED_BVNC(13, 7, 12, 2):	/* A10X */
@@ -3257,14 +3267,15 @@ u32 pvr_apple_stream_musthave(struct pvr_device *pvr_dev, enum pvr_stream_type t
 }
 
 /* Reclaim cannot wait behind a chip submission or firmware restart. */
-bool pvr_apple_vm_evictable(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx)
+enum pvr_apple_evict pvr_apple_vm_evictable(struct pvr_device *pvr_dev,
+					    struct pvr_vm_context *vm_ctx)
 {
 	struct pvr_apple *apple = to_apple(pvr_dev);
-	bool allowed;
+	enum pvr_apple_evict allowed = PVR_APPLE_EVICT_NONE;
 
-	if (!mutex_trylock(&apple->submit_lock))
-		return false;
-	allowed = apple->chip->vm_evictable && apple->chip->vm_evictable(apple, vm_ctx);
+	if (!apple->chip->vm_evictable || !mutex_trylock(&apple->submit_lock))
+		return allowed;
+	allowed = apple->chip->vm_evictable(apple, vm_ctx);
 	mutex_unlock(&apple->submit_lock);
 	return allowed;
 }

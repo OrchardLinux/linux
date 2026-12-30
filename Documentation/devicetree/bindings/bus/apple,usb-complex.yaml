@@ -31,6 +31,8 @@ allOf:
       properties:
         dma-ranges: false
     else:
+      properties:
+        usb-role-switch: false
       required:
         - dma-ranges
 
@@ -82,6 +84,12 @@ properties:
 
   nonposted-mmio: true
 
+  usb-role-switch:
+    $ref: /schemas/usb/apple,t8020-usb-role-switch.yaml#
+    description:
+      Lightning role switch of the T8020. It has no registers of its own,
+      so its node has no unit address. The host controllers are below it.
+
 patternProperties:
   "^.*@[0-9a-f]+$":
     description: Hardware attached to the bus
@@ -131,5 +139,51 @@ examples:
 
         reg = <0x2 0x1c900000 0x0 0x100>;
         power-domains = <&ps_usb>;
+      };
+    };
+
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/phy/phy.h>
+
+    soc {
+      #address-cells = <2>;
+      #size-cells = <2>;
+
+      bus@239000000 {
+        compatible = "apple,t8020-usb-complex", "simple-pm-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        nonposted-mmio;
+        ranges;
+
+        reg = <0x2 0x39000000 0x0 0x60>;
+        power-domains = <&ps_usbctlreg>;
+
+        usb-role-switch {
+          compatible = "apple,t8020-usb-role-switch";
+          #address-cells = <2>;
+          #size-cells = <2>;
+          ranges;
+          nonposted-mmio;
+          phys = <&ausbphy0 PHY_TYPE_USB2>;
+          phy-names = "usb2-phy";
+          apple,usb-device = <&usbdev>;
+          apple,tristar = <&tristar>;
+          apple,accessory-power = <&accbuck>;
+          eis-afe-gpios = <&pinctrl_aop 40 0>;
+          acc-reset-gpios = <&pinctrl_aop 48 1>;
+
+          usb@239200000 {
+            compatible = "apple,t8020-ehci", "generic-ehci";
+            reg = <0x2 0x39200000 0x0 0x10000>;
+            interrupt-parent = <&aic>;
+            interrupts = <AIC_IRQ 446 IRQ_TYPE_LEVEL_HIGH>;
+            power-domains = <&ps_usb2host0>;
+            resets = <&ps_usb2host0>;
+            iommus = <&dart_usb 1>;
+          };
+        };
       };
     };

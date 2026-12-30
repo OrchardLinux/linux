@@ -12,6 +12,7 @@
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/pinctrl/apple.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	interrupt-parent = <&aic>;
@@ -83,6 +84,7 @@
 			next-level-cache = <&l2_cache>;
 			i-cache-size = <0x10000>;
 			d-cache-size = <0x10000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -96,6 +98,7 @@
 			next-level-cache = <&l2_cache>;
 			i-cache-size = <0x10000>;
 			d-cache-size = <0x10000>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache: l2-cache {
@@ -371,6 +374,31 @@
 		};
 
 		/*
+		 * ADT /arm-io/mca1: the Taptic Engine's TDM link of the iPhone
+		 * 6s and 6s Plus (iOS merges it onto pad 2, the speaker's),
+		 * SmartIO endpoint 0x2a, bitclock from NCO 1. The iPhone SE's
+		 * MCA1 is its Bluetooth link instead.
+		 */
+		mca1: mca@20a0a4000 {
+			compatible = "apple,s8000-mca-tdm";
+			reg = <0x2 0x0a0a4000 0x0 0x4000>,
+			      <0x2 0x0a002004 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 202 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca1>;
+			clocks = <&nco 1>;
+			clock-names = "bitclk";
+			dmas = <&sio 0x2a>;
+			dma-names = "tx";
+			apple,sio-fifo = <0xcc 0xac>;
+			#clock-cells = <0>;
+			clock-output-names = "mca1-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
 		 * ADT /arm-io/mca2: the speaker TDM link of the iPhone 6s and 6s
 		 * Plus (pad 2), SmartIO endpoint 0x2c, bitclock from NCO 2. The
 		 * compatible names that link's setup, so the boards that have
@@ -390,6 +418,28 @@
 			dma-names = "tx";
 			#clock-cells = <0>;
 			clock-output-names = "mca2-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * ADT /arm-io/mca3: the baseband voice link (aud3 -> pin3),
+		 * SmartIO endpoints 0x2e (TX) and 0x2f (RX). The iPhone 6s and
+		 * 6s Plus use it for the Mav13 modem's voice port, which
+		 * clocks both directions.
+		 */
+		mca3: mca@20a0ac000 {
+			compatible = "apple,s8000-mca-baseband";
+			reg = <0x2 0x0a0ac000 0x0 0x4000>,
+			      <0x2 0x0a00200c 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 204 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca3>;
+			dmas = <&sio 0x2e>, <&sio 0x2f>;
+			dma-names = "tx", "rx";
+			#clock-cells = <0>;
+			clock-output-names = "mca3-mclk";
 			#sound-dai-cells = <0>;
 			status = "disabled";
 		};
@@ -655,6 +705,19 @@
 			reg-names = "soc-ps";
 		};
 
+		/*
+		 * ADT tempsensor0..5, tempsensor,s8000 (AppleT700XTempSensor): the
+		 * PMGR SOC and the ACC (TCC) blocks, at the same addresses and
+		 * offsets on the S8000 and the S8003.
+		 */
+		die_temp: thermal-sensor@20e0c0000 {
+			compatible = "apple,s8003-thermal";
+			reg = <0x2 0x0e0c0000 0x0 0x1000>,
+			      <0x2 0x02230000 0x0 0x1000>;
+			reg-names = "soc", "tcc";
+			#thermal-sensor-cells = <1>;
+		};
+
 		aic:interrupt-controller@20e100000 {
 			compatible = "apple,s8000-aic", "apple,aic";
 			reg = <0x2 0x0e100000 0x0 0x100000>;
@@ -763,6 +826,10 @@
 				compatible = "apple,s8000-aop-gyro";
 			};
 
+			aop_compass: compass {
+				compatible = "apple,s8000-aop-compass";
+			};
+
 			aop_pressure: pressure {
 				compatible = "apple,s8000-aop-pressure";
 			};
@@ -798,6 +865,113 @@
 		interrupts = <AIC_IRQ 76 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 79 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-affinity = <&cpu0 &cpu1>;
+	};
+};
+
+/ {
+	/*
+	 * Trips are margins below the 100 C alarm iBoot programs, not iOS's
+	 * skin temperature policy.
+	 */
+	thermal-zones {
+		soc0-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <100>;
+			thermal-sensors = <&die_temp 0>;
+
+			trips {
+				soc0_passive: passive {
+					temperature = <80000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				hot {
+					temperature = <90000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc0_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc1-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <100>;
+			thermal-sensors = <&die_temp 1>;
+
+			trips {
+				soc1_passive: passive {
+					temperature = <80000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				hot {
+					temperature = <90000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc1_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		tcc2-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <100>;
+			thermal-sensors = <&die_temp 5>;
+
+			trips {
+				tcc2_passive: passive {
+					temperature = <80000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				hot {
+					temperature = <90000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&tcc2_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 };
 

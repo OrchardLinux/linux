@@ -21,6 +21,17 @@ endmenu
 
 menu "Proximity and distance sensors"
 
+config APPLE_AOP_PROX
+	tristate "Apple AOP proximity sensor"
+	depends on APPLE_AOP_T8010
+	help
+	  Say yes here to get support for the proximity sensor beside the
+	  earpiece that the Always-On Processor (AOP) of Apple A11 iPhones
+	  serves. It tells whether the phone is held to an ear.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called apple_aop_prox.
+
 config CROS_EC_MKBP_PROXIMITY
 	tristate "ChromeOS EC MKBP Proximity sensor"
 	depends on CROS_EC

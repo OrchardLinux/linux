@@ -63,6 +63,8 @@
  * @broken_ext_create_conn: controller lists LE Extended Create Connection
  *	but rejects it
  * @use_bdaddr_property: require the unit address supplied by firmware
+ * @keep_default_bdaddr: run with the controller's default address when the
+ *	firmware supplies none, instead of staying unconfigured
  * @power_off_on_close: power-cycle and repeat setup across HCI opens
  * @no_uart_clock_set: UART clock set command for >3Mbps mode is unavailable
  * @max_autobaud_speed: max baudrate supported by device in autobaud mode
@@ -80,6 +82,7 @@ struct bcm_device_data {
 	bool	broken_ext_scan;
 	bool	broken_ext_create_conn;
 	bool	use_bdaddr_property;
+	bool	keep_default_bdaddr;
 	bool	power_off_on_close;
 	bool	no_uart_clock_set;
 	u32	max_autobaud_speed;
@@ -144,6 +147,8 @@ struct bcm_apple_data {
  * @broken_ext_create_conn: controller lists LE Extended Create Connection
  *	but rejects it
  * @use_bdaddr_property: require the unit address supplied by firmware
+ * @keep_default_bdaddr: run with the controller's default address when the
+ *	firmware supplies none, instead of staying unconfigured
  * @no_uart_clock_set: UART clock set command for >3Mbps mode is unavailable
  * @pcm_int_params: keep the initial PCM configuration
  * @use_autobaud_mode: start Bluetooth device in autobaud mode
@@ -204,6 +209,7 @@ struct bcm_device {
 	bool			broken_ext_scan;
 	bool			broken_ext_create_conn;
 	bool			use_bdaddr_property;
+	bool			keep_default_bdaddr;
 	bool			power_off_on_close;
 	bool			serdev_closed;
 	int			(*hci_open)(struct hci_dev *hdev);
@@ -812,6 +818,17 @@ static int bcm_setup_apple_radio(struct hci_dev *hdev,
 	return 0;
 }
 
+/* The same test hci_dev_get_bd_addr_from_property() applies. */
+static bool bcm_has_bdaddr_property(struct hci_dev *hdev)
+{
+	struct fwnode_handle *fwnode = dev_fwnode(hdev->dev.parent);
+	bdaddr_t ba;
+
+	return fwnode_property_read_u8_array(fwnode, "local-bd-address",
+					     (u8 *)&ba, sizeof(ba)) >= 0 &&
+	       bacmp(&ba, BDADDR_ANY);
+}
+
 static int bcm_setup(struct hci_uart *hu)
 {
 	struct bcm_data *bcm = hu->priv;
@@ -922,10 +939,18 @@ static int bcm_setup(struct hci_uart *hu)
 
 	/* Some devices ship with the controller default address.
 	 * Allow the bootloader to set a valid address through the
-	 * device tree.
+	 * device tree. When it has not, keep the default address
+	 * rather than leaving the controller unconfigured.
 	 */
-	if (hci_test_quirk(hu->hdev, HCI_QUIRK_INVALID_BDADDR))
-		hci_set_quirk(hu->hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
+	if (hci_test_quirk(hu->hdev, HCI_QUIRK_INVALID_BDADDR)) {
+		if (bcm->dev && bcm->dev->keep_default_bdaddr &&
+		    !bcm_has_bdaddr_property(hu->hdev)) {
+			bt_dev_warn(hu->hdev, "BCM: No device address given, keeping the default");
+			hci_clear_quirk(hu->hdev, HCI_QUIRK_INVALID_BDADDR);
+		} else {
+			hci_set_quirk(hu->hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
+		}
+	}
 
 	if (!bcm_request_irq(bcm))
 		err = bcm_setup_sleep(hu);
@@ -1778,7 +1803,7 @@ static int bcm_probe(struct platform_device *pdev)
 	struct bcm_device *dev;
 	int ret;
 
-	dev = devm_kzalloc(&pdev->dev, sizeof(*dev), GFP_KERNEL);
+	dev = devm_kzalloc_obj(&pdev->dev, *dev);
 	if (!dev)
 		return -ENOMEM;
 
@@ -2117,7 +2142,7 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
 	const struct bcm_device_data *data;
 	int err;
 
-	bcmdev = devm_kzalloc(&serdev->dev, sizeof(*bcmdev), GFP_KERNEL);
+	bcmdev = devm_kzalloc_obj(&serdev->dev, *bcmdev);
 	if (!bcmdev)
 		return -ENOMEM;
 
@@ -2182,6 +2207,7 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
 		bcmdev->broken_ext_scan = data->broken_ext_scan;
 		bcmdev->broken_ext_create_conn = data->broken_ext_create_conn;
 		bcmdev->use_bdaddr_property = data->use_bdaddr_property;
+		bcmdev->keep_default_bdaddr = data->keep_default_bdaddr;
 		bcmdev->power_off_on_close = data->power_off_on_close;
 		bcmdev->no_uart_clock_set = data->no_uart_clock_set;
 		if (data->max_speed && bcmdev->oper_speed > data->max_speed)
@@ -2280,6 +2306,18 @@ static struct bcm_device_data bcm4357b1_d21_device_data = {
 	.fixup_le_adv_report_evt_type = true,
 };
 
+/*
+ * The A5 to A6X iPhones and iPads (BCM4329, BCM4330, BCM4334 with Apple's
+ * patchram). The BCM4334's legacy advertising reports carry reserved
+ * event-type bits (0x20, 0x24 and 0x13 seen on the iPad mini 1). Without a
+ * local-bd-address in the device tree they run with the controller's
+ * default address.
+ */
+static struct bcm_device_data bcm_apple_s5l_device_data = {
+	.fixup_le_adv_report_evt_type = true,
+	.keep_default_bdaddr = true,
+};
+
 static struct bcm_device_data bcm4324b5_a7_device_data = {
 	.fixup_le_adv_report_evt_type = true,
 };
@@ -2340,16 +2378,27 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	/* The iPad 5 BCM4355C0 needs the same sequence as the iPad 7 C1. */
 	{ .compatible = "apple,j71t-bcm4355c0-bt",
 	  .data = &bcm4355_j172_device_data },
-	/* The iPad Air 2 BCM4350C2 runs the plain sequence at 115,200 baud. */
-	{ .compatible = "apple,j81-bcm4350c2-bt" },
+	/*
+	 * The iPad Air 2 BCM4350C2 (compatible covers both C0 and C2 board
+	 * variants): the plain sequence at 115,200 baud; reserved bits in LE
+	 * advertising event types, as the A7 iPads' BCM4324B5 and iPad mini
+	 * 4's BCM4350C5.
+	 */
+	{ .compatible = "apple,j81-bcm4350c2-bt",
+	  .data = &bcm4324b5_a7_device_data },
 	/*
 	 * The iPhone 5s BCM43342A1: the plain sequence, Patchram at 115,200
 	 * baud, as the A7 iPads' BCM4324B5; the loader's address.
 	 */
 	{ .compatible = "apple,n51-bcm43342a1-bt",
 	  .data = &bcm43342a1_n51_device_data },
-	/* The iPhone 6s Plus BCM4350C5, as the iPad Air 2's C2 so far. */
-	{ .compatible = "apple,n66-bcm4350c5-bt" },
+	/*
+	 * The iPhone 6s Plus BCM4350C5: the plain sequence at 115,200 baud
+	 * and reserved bits in LE advertising event types, as the iPad Air 2
+	 * and iPad mini 4 BCM4350.
+	 */
+	{ .compatible = "apple,n66-bcm4350c5-bt",
+	  .data = &bcm4324b5_a7_device_data },
 	/* The iPhone SE BCM43452 uses the plain sequence at 115,200 baud. */
 	{ .compatible = "apple,n69-bcm43452-bt" },
 	/* The iPhone 8 Plus BCM4357B1: legacy LE scanning and connections. */
@@ -2357,14 +2406,22 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	  .data = &bcm4357b1_d21_device_data },
 	/* The iPod touch 6 BCM4345B1 uses the plain sequence at 115,200 baud. */
 	{ .compatible = "apple,n102-bcm4345b1-bt" },
+	{ .compatible = "apple,s5l-bcm4329-bt", .data = &bcm_apple_s5l_device_data },
+	{ .compatible = "apple,s5l-bcm4330-bt", .data = &bcm_apple_s5l_device_data },
+	{ .compatible = "apple,s5l-bcm4334-bt", .data = &bcm_apple_s5l_device_data },
 	/* The A7 iPads' BCM4324B5: the plain sequence, Patchram at 115,200 baud. */
 	{ .compatible = "apple,s5l8960x-bcm4324b5-bt",
 	  .data = &bcm4324b5_a7_device_data },
 	/* The iPad Pro (9.7-inch) BCM4355B3 (SimbaA, SimbaB). */
 	{ .compatible = "apple,s8001-bcm4355b3-bt",
 	  .data = &bcm4355c1_ipad8_device_data },
-	/* The iPad Pro (12.9-inch) BCM4350C5, as the iPhone 6s's so far. */
-	{ .compatible = "apple,s8001-bcm4350c5-bt" },
+	/*
+	 * The iPad Pro (12.9-inch) BCM4350C5: the plain sequence at 115,200
+	 * baud and reserved bits in LE advertising event types, as the
+	 * iPhone 6s and iPad mini 4 BCM4350C5.
+	 */
+	{ .compatible = "apple,s8001-bcm4350c5-bt",
+	  .data = &bcm4324b5_a7_device_data },
 	/*
 	 * The iPad mini 4 BCM4350C5: the plain sequence, Patchram at 115,200
 	 * baud, as the iPhone 6s's; reserved bits in LE advertising event
@@ -2389,6 +2446,7 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	{ .compatible = "brcm,bcm4355c1-bt", .data = &bcm4355_device_data },
 	{ .compatible = "brcm,bcm4357-bt", .data = &bcm4357_device_data },
 	{ .compatible = "brcm,bcm4335a0" },
+	{ .compatible = "brcm,bcm4384-bt" },
 	{ .compatible = "cypress,cyw4373a0-bt", .data = &cyw4373a0_device_data },
 	{ .compatible = "infineon,cyw55572-bt", .data = &cyw55572_device_data },
 	{ },

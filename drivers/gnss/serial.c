@@ -8,6 +8,7 @@
 #include <linux/errno.h>
 #include <linux/gnss.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -30,7 +31,7 @@ static int gnss_serial_open(struct gnss_device *gdev)
 		return ret;
 
 	serdev_device_set_baudrate(serdev, gserial->speed);
-	serdev_device_set_flow_control(serdev, false);
+	serdev_device_set_flow_control(serdev, gserial->flow_control);
 
 	ret = pm_runtime_get_sync(&serdev->dev);
 	if (ret < 0) {
@@ -51,7 +52,17 @@ static void gnss_serial_close(struct gnss_device *gdev)
 	struct gnss_serial *gserial = gnss_get_drvdata(gdev);
 	struct serdev_device *serdev = gserial->serdev;
 
+	/*
+	 * A receiver that keeps CTS deasserted would stall the final drain
+	 * for the port's closing wait. Drop what it did not take.
+	 */
+	if (gserial->flow_control) {
+		serdev_device_write_flush(serdev);
+		serdev_device_set_flow_control(serdev, false);
+	}
+
 	serdev_device_close(serdev);
+	gserial->last_rx = 0;
 
 	pm_runtime_put(&serdev->dev);
 }
@@ -64,12 +75,12 @@ static int gnss_serial_write_raw(struct gnss_device *gdev,
 	int ret;
 
 	/* write is only buffered synchronously */
-	ret = serdev_device_write(serdev, buf, count, MAX_SCHEDULE_TIMEOUT);
+	ret = serdev_device_write(serdev, buf, count, gserial->write_timeout);
 	if (ret < 0 || ret < count)
 		return ret;
 
 	/* FIXME: determine if interrupted? */
-	serdev_device_wait_until_sent(serdev, 0);
+	serdev_device_wait_until_sent(serdev, gserial->write_timeout);
 
 	return count;
 }
@@ -85,6 +96,8 @@ static size_t gnss_serial_receive_buf(struct serdev_device *serdev,
 {
 	struct gnss_serial *gserial = serdev_device_get_drvdata(serdev);
 	struct gnss_device *gdev = gserial->gdev;
+
+	gserial->last_rx = jiffies ?: 1;
 
 	return gnss_insert_raw(gdev, buf, count);
 }
@@ -246,7 +259,12 @@ static int gnss_serial_suspend(struct device *dev)
 	 * device here if it is open.
 	 */
 
-	if (!pm_runtime_suspended(dev))
+	if (pm_runtime_suspended(dev))
+		return 0;
+
+	if (gserial->ops && gserial->ops->suspend)
+		ret = gserial->ops->suspend(gserial);
+	else
 		ret = gnss_serial_set_power(gserial, GNSS_SERIAL_STANDBY);
 
 	return ret;
@@ -257,7 +275,12 @@ static int gnss_serial_resume(struct device *dev)
 	struct gnss_serial *gserial = dev_get_drvdata(dev);
 	int ret = 0;
 
-	if (!pm_runtime_suspended(dev))
+	if (pm_runtime_suspended(dev))
+		return 0;
+
+	if (gserial->ops && gserial->ops->resume)
+		ret = gserial->ops->resume(gserial);
+	else
 		ret = gnss_serial_set_power(gserial, GNSS_SERIAL_ACTIVE);
 
 	return ret;

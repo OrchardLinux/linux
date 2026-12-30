@@ -259,6 +259,15 @@ config BACKLIGHT_HP700
 	  If you have an HP Jornada 700 series,
 	  say Y to include backlight control driver.
 
+config BACKLIGHT_EXYNOS_DSIM
+	tristate "Panel behind a Samsung DSIM set up by the bootloader"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on HAS_IOMEM
+	help
+	  Brightness and power of a command-mode MIPI DSI panel, such as the
+	  Samsung Galaxy S6's, whose picture is still the bootloader's
+	  framebuffer.
+
 config BACKLIGHT_PWM
 	tristate "Generic PWM based Backlight Driver"
 	depends on PWM
@@ -514,6 +523,23 @@ config BACKLIGHT_AS3711
 	help
 	  If you have an Austrian Microsystems AS3711 say Y to enable the
 	  backlight driver.
+
+config BACKLIGHT_APPLE_PMU_WLED
+	tristate "Apple iPad mini 1 backlight (D1946 PMU white LEDs)"
+	depends on MFD_APPLE_PMU_I2C || COMPILE_TEST
+	help
+	  The iPad mini 1's backlight, driven by the white-LED strings of its
+	  D1946 PMU, as /sys/class/backlight/apple-pmu-wled (0..2047).
+
+config BACKLIGHT_APPLE_LM3534
+	tristate "Apple TI LM3534 + DWI backlight (iPhone 5 / N42)"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
+	depends on I2C && OF
+	select REGMAP_I2C
+	help
+	  Backlight driver for Apple S5L8950X devices (iPhone 5) using an
+	  external TI LM3534 LED driver over I2C0 for enable control and the
+	  SoC DWI block for 11-bit brightness updates (0..2047).
 
 config BACKLIGHT_GPIO
 	tristate "Generic GPIO based Backlight Driver"

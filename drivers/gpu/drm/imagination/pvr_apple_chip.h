@@ -318,6 +318,7 @@ struct pvr_apple {
  *	TA->TA and 3D->3D order; pvr_sync then turns a dependency on a render
  *	job's finished fence into its scheduled fence plus a firmware wait
  *	(pvr_apple_job_fw_deps()).
+ * @pm_pages_size: Bytes of parameter-manager pages all free lists share, 0: 32 MiB
  * @own_pm_pages: The chip allocates the parameter manager's pages itself; a
  *	free list has none (pvr_apple_free_list_has_pages()).
  * @gate_off_ms: How long the GPU's power domain stays off before the firmware
@@ -401,6 +402,7 @@ struct pvr_apple_chip {
 	const struct pvr_stream_cmd_defs *compute_stream;
 	unsigned int scenes;
 	bool fw_render_deps;
+	size_t pm_pages_size;
 	bool own_pm_pages;
 	unsigned int gate_off_ms;
 	unsigned int autosuspend_ms;
@@ -444,7 +446,8 @@ struct pvr_apple_chip {
 	void (*events)(struct pvr_apple *apple);
 	int (*vm_init)(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx);
 	void (*vm_fini)(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx);
-	bool (*vm_evictable)(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx);
+	enum pvr_apple_evict (*vm_evictable)(struct pvr_apple *apple,
+					     struct pvr_vm_context *vm_ctx);
 	unsigned int (*vm_scenes)(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx);
 	/*
 	 * Whether the firmware orders a fragment job after its geometry job

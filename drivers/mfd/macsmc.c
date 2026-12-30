@@ -19,10 +19,9 @@
 #include <linux/of_platform.h>
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/unaligned.h>
-
-#define SMC_APP_ENDPOINT		0
 
 /* We don't actually know the true size here but this seem reasonable */
 #define SMC_SHMEM_SIZE			0x1000
@@ -457,7 +456,7 @@ static void apple_smc_shutdown(struct platform_device *pdev)
 	int ret;
 
 	/* Normal restart and poweroff still need the SMC for the final command. */
-	if (!kexec_reboot_in_progress() || !apple_rtkit_is_running(smc->rtk))
+	if (!kexec_is_in_progress() || !apple_rtkit_is_running(smc->rtk))
 		return;
 
 	/*
@@ -486,6 +485,7 @@ static int apple_smc_probe(struct platform_device *pdev)
 	u32 dev_cnt;
 	const struct mfd_cell *devs;
 	int ret;
+	u16 rtk_ver;
 	uintptr_t type;
 
 	type = (uintptr_t)of_device_get_match_data(dev);
@@ -520,7 +520,7 @@ static int apple_smc_probe(struct platform_device *pdev)
 			return -ENODEV;
 	}
 
-	smc = devm_kzalloc(dev, sizeof(*smc), GFP_KERNEL);
+	smc = devm_kzalloc_obj(dev, *smc);
 	if (!smc)
 		return -ENOMEM;
 
@@ -539,13 +539,16 @@ static int apple_smc_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to wake up SMC");
 
-	smc->ep = apple_rtkit_app_ep_to_ep(smc->rtk, SMC_APP_ENDPOINT);
-	if (!smc->ep)
-		return dev_err_probe(dev, ret, "Failed to get SMC endpoint");
-
 	ret = devm_add_action_or_reset(dev, apple_smc_rtkit_shutdown, smc);
 	if (ret)
 		return ret;
+
+	apple_rtkit_protocol_version(smc->rtk, &rtk_ver, NULL);
+
+	if (rtk_ver < 11)
+		smc->ep = 0x6;
+	else
+		smc->ep = 0x20;
 
 	ret = apple_rtkit_start_ep(smc->rtk, smc->ep);
 	if (ret)
@@ -594,6 +597,30 @@ static int apple_smc_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int apple_smc_suspend_late(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+
+	if (smc)
+		apple_rtkit_syslog_suspend(smc->rtk);
+
+	return 0;
+}
+
+static int apple_smc_resume_early(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+
+	if (smc)
+		apple_rtkit_syslog_resume(smc->rtk);
+
+	return 0;
+}
+
+static const struct dev_pm_ops apple_smc_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_smc_suspend_late, apple_smc_resume_early)
+};
+
 static const struct of_device_id apple_smc_of_match[] = {
 	{ .compatible = "apple,t8012-smc", .data = (void*)SMC_TYPE_T8012 },
 	{ .compatible = "apple,t8015-smc", .data = (void*)SMC_TYPE_T8015 },
@@ -610,6 +637,7 @@ static struct platform_driver apple_smc_driver = {
 	.driver = {
 		.name = "macsmc",
 		.of_match_table = apple_smc_of_match,
+		.pm = pm_sleep_ptr(&apple_smc_pm_ops),
 	},
 	.shutdown = apple_smc_shutdown,
 	.probe = apple_smc_probe,

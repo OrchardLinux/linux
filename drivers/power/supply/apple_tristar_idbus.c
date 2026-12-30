@@ -30,6 +30,7 @@
 #include <linux/i2c.h>
 #include <linux/minmax.h>
 #include <linux/string.h>
+#include <linux/usb/apple-tristar.h>
 
 #include "apple_tristar_idbus.h"
 
@@ -49,8 +50,18 @@
 #define TRISTAR_IDBUS_REG_TX_END	0x60
 #define TRISTAR_IDBUS_REG_GO		0x61
 #define TRISTAR_IDBUS_TX_PREPARE	0x01
-/* The revision whose ID-bus engine this file drives */
+/*
+ * The revisions whose ID-bus engine this file drives: 0x8a (iPhone 6s, iPhone
+ * SE, iPhone 7) and 0x89 (iPhone 6 Plus, iPad mini 2).
+ */
 #define TRISTAR_IDBUS_CBTL1610_REV	0x8a
+#define TRISTAR_IDBUS_CBTL1610_REV_A8	0x89
+
+static bool tristar_idbus_known_revision(int rev)
+{
+	return rev == TRISTAR_IDBUS_CBTL1610_REV ||
+	       rev == TRISTAR_IDBUS_CBTL1610_REV_A8;
+}
 
 #define TRISTAR_IDBUS_EV_RESET		0x04
 #define TRISTAR_IDBUS_EV_DIGITAL_ID	0x08
@@ -163,7 +174,10 @@ static int tristar_idbus_read(struct tristar_idbus *ib, u8 reg)
 
 	if (ib->io_error)
 		return ib->io_error;
-	ret = tristar_idbus_reg_read(ib->client, reg);
+	if (ib->cbtl1612)
+		ret = i2c_smbus_read_byte_data(ib->client, reg);
+	else
+		ret = tristar_idbus_reg_read(ib->client, reg);
 	if (ret < 0)
 		return tristar_idbus_fail(ib, ret);
 	if (reg == TRISTAR_IDBUS_REG_CTRL)
@@ -231,6 +245,14 @@ static int tristar_idbus_block_read(struct tristar_idbus *ib, u8 reg, u8 *buf,
 
 	if (ib->io_error)
 		return ib->io_error;
+	if (ib->cbtl1612) {
+		struct i2c_msg msgs[] = { sel, rx };
+
+		ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
+		if (ret == ARRAY_SIZE(msgs))
+			return 0;
+		return tristar_idbus_fail(ib, ret < 0 ? ret : -EIO);
+	}
 	i2c_lock_bus(client->adapter, I2C_LOCK_SEGMENT);
 	ret = __i2c_transfer(client->adapter, &sel, 1);
 	if (ret == 1)
@@ -275,7 +297,7 @@ static int tristar_idbus_check_revision(struct tristar_idbus *ib)
 
 	if (ret < 0)
 		return ret;
-	return ret == TRISTAR_IDBUS_CBTL1610_REV ? 0 : -ENODEV;
+	return tristar_idbus_known_revision(ret) ? 0 : -ENODEV;
 }
 
 /* ---- Transfers ---- */
@@ -342,6 +364,10 @@ static int __tristar_idbus_transfer(struct tristar_idbus *ib, const u8 *tx,
 		ev = tristar_idbus_read_event(ib);
 		if (ev < 0)
 			return ev;
+		/* CBTL1612 has no AP fault acknowledgment in this path. */
+		if (ib->cbtl1612 && (ev & (TRISTAR_IDBUS_EV_FAULT | TRISTAR_IDBUS_EV_RESET |
+					   TRISTAR_IDBUS_EV_ERROR | TRISTAR_IDBUS_EV_TIMEOUT)))
+			return -EIO;
 		if (ev & TRISTAR_IDBUS_EV_FAULT) {
 			ret = tristar_idbus_ack_fault(ib);
 			if (ret)
@@ -446,7 +472,7 @@ int tristar_idbus_status(struct tristar_idbus *ib)
 
 	if (ret < 0)
 		return ret;
-	if (ret != TRISTAR_IDBUS_CBTL1610_REV)
+	if (!tristar_idbus_known_revision(ret))
 		return -ENODEV;
 	return tristar_idbus_reg_read(ib->client, TRISTAR_IDBUS_REG_STATUS);
 }
@@ -655,3 +681,28 @@ int tristar_idbus_power_handshake(struct tristar_idbus *ib, bool acc_on, bool ne
 				      TRISTAR_IDBUS_POWER_ACK, false, ack);
 }
 EXPORT_SYMBOL_GPL(tristar_idbus_power_handshake);
+
+/*
+ * Powered camera adapters on the A12 use the same reverse TX window
+ * and CRC. Require a fresh response and avoid the older controller's
+ * fault acknowledgment and BREAK recovery.
+ */
+int apple_cbtl1612_command(struct i2c_client *client, const u8 *tx, size_t tx_len,
+			   u8 *response, size_t size)
+{
+	struct tristar_idbus ib = { .client = client, .cbtl1612 = true };
+	int ev;
+
+	if (!tx_len || tx_len > TRISTAR_IDBUS_MAX_TX ||
+	    size < 2 || size > TRISTAR_IDBUS_MAX_FRAME)
+		return -EINVAL;
+	ev = tristar_idbus_read_event(&ib);
+	if (ev < 0)
+		return ev;
+	if (ev & TRISTAR_IDBUS_EV_FAULT)
+		return -EIO;
+
+	return __tristar_idbus_transfer(&ib, tx, tx_len, size - 1, tx[0] + 1,
+					tx[0] == TRISTAR_IDBUS_GET_ID, 10, true, response);
+}
+EXPORT_SYMBOL_GPL(apple_cbtl1612_command);

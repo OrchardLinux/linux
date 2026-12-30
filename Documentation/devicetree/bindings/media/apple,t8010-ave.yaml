@@ -4,24 +4,29 @@
 $id: http://devicetree.org/schemas/media/apple,t8010-ave.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A10 and A11 video encoder (AVE2)
+title: Apple A8/A8X, A10, and A11 video encoder (AVE H7 / AVE2)
 
 maintainers:
   - Paul Scalise <paulscalise1@users.noreply.github.com>
 
 description:
-  The A10's and the A11's H.264 and HEVC video encoder. Apple's firmware runs
-  on a 32-bit ARM CPU of the block's own and drives the encoder core. The
-  host loads the firmware, talks to it through a mailbox in the CPU's control
-  block, and maps its memory through the block's DART. On the A10 the host
-  also opens the translation unit in front of that DART; the A11's is part of
-  its DART's node.
+  The Apple A8/A8X (H7, H.264 only) and A10/A11 (AVE2, H.264 and HEVC) video
+  encoder. Apple's firmware runs on a 32-bit ARM CPU of the block's own and
+  drives the encoder core. The host loads the firmware, talks to it through a
+  mailbox in the CPU's control block, and maps its memory through the block's
+  DART. On the A10 the host also opens the translation unit in front of that
+  DART; on the A8/A8X and A11 it is part of the DART's node.
 
 properties:
   compatible:
-    enum:
-      - apple,t8010-ave
-      - apple,t8015-ave
+    oneOf:
+      - enum:
+          - apple,t7000-ave
+          - apple,t8010-ave
+          - apple,t8015-ave
+      - items:
+          - const: apple,t7001-ave
+          - const: apple,t7000-ave
 
   reg:
     minItems: 2
@@ -35,15 +40,12 @@ properties:
     maxItems: 1
 
   power-domains:
+    minItems: 4
     maxItems: 5
 
   power-domain-names:
-    items:
-      - const: sys
-      - const: pipe4
-      - const: pipe5
-      - const: me0
-      - const: me1
+    minItems: 4
+    maxItems: 5
 
   iommus:
     maxItems: 1
@@ -93,6 +95,33 @@ allOf:
           items:
             - const: cpu
             - const: pmgr
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t7000-ave
+    then:
+      properties:
+        power-domains:
+          maxItems: 4
+        power-domain-names:
+          items:
+            - const: sys
+            - const: pipe4
+            - const: me0
+            - const: me1
+    else:
+      properties:
+        power-domains:
+          minItems: 5
+        power-domain-names:
+          items:
+            - const: sys
+            - const: pipe4
+            - const: pipe5
+            - const: me0
+            - const: me1
 
 additionalProperties: false
 

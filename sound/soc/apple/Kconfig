@@ -36,15 +36,16 @@ config SND_SOC_APPLE_T8010_PDM
 	  microphones of the iPad 6 and iPad 7.
 
 config SND_SOC_APPLE_MAGGIE
-	tristate "Apple Maggie FPGA (iPhone 7 loudspeakers)"
+	tristate "Apple Maggie FPGA (iPhone 7 loudspeakers and Taptic Engine)"
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on SPI && GPIOLIB && COMMON_CLK
-	depends on APPLE_AOP_SPUAPP
+	depends on APPLE_AOP_SPUAPP && APPLE_AOP_HAPTICS
 	help
 	  The FPGA behind the iPhone 7's loudspeakers, which clocks their
 	  frame on MCA1. The driver loads its bitstream, provides the
 	  frame while the loudspeakers play, and drives the bottom
-	  speaker's amplifier through the Always-On Processor.
+	  speaker's amplifier through the Always-On Processor. It also
+	  runs the Taptic Engine.
 
 config SND_SOC_APPLE_AOP_MIC
 	tristate "Apple AOP microphones"
@@ -54,8 +55,9 @@ config SND_SOC_APPLE_AOP_MIC
 	select SND_DMAENGINE_PCM
 	help
 	  Capture driver for the PDM microphones of the 2020 iPad Pro
-	  (A12Z) behind the Always-On Processor (AOP), through the AOP
-	  audio firmware and SmartIO DMA: five channels of float at 48 kHz.
+	  (A12Z) and the iPad 8 (A12) behind the Always-On Processor (AOP),
+	  through the AOP audio firmware and SmartIO DMA: five (iPad Pro) or
+	  two (iPad 8) channels of float at 48 kHz.
 
 config SND_SOC_APPLE_T8020_SPEAKERS
 	tristate "Apple A12 speaker card"
@@ -76,3 +78,18 @@ config SND_SOC_APPLE_J120_SPEAKERS
 	  Drive the four MAX98723 speaker amplifiers on the J120 iPad Pro.
 
 endmenu
+
+config SND_SOC_APPLE_S5L_AUDIO
+	tristate "iPad mini 1, iPad 2, iPad 3, iPad 4 and iPhone 5 audio (Apple A5/A5X/A6/A6X, CDMA)"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
+	depends on COMMON_CLK && I2C
+	select SND_SOC_CS35L19
+	select SND_SOC_CS42L63
+	default ARCH_APPLE_S5L
+	help
+	  The iPad mini 1 (A5, S5L8942X) speakers: the MCA audio port, its
+	  CDMA channel and the clocks and pin routing they need, as an ALSA
+	  card with the two CS35L19 amplifiers.  The iPad 3 (A5X, S5L8945X)
+	  speaker, and the iPad 2's (A5, S5L8940X) with its headphones and
+	  microphones: the I2S0 port, its CDMA channels and the CS42L63 codec.
+	  The iPhone 5 (A6, S5L8950X) speaker: MCA0 and its CS35L19 amplifier.

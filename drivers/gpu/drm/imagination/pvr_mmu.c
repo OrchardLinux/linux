@@ -13,6 +13,7 @@
 #include "pvr_rogue_mmu_defs.h"
 
 #include <drm/drm_drv.h>
+#include <drm/drm_print.h>
 #include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/dma-mapping.h>
@@ -136,8 +137,10 @@ int pvr_mmu_flush_exec(struct pvr_device *pvr_dev, bool wait)
 
 	/* Apple's firmware invalidates on a context generation change instead. */
 	if (pvr_device_is_apple(pvr_dev)) {
-		if (atomic_xchg(&pvr_dev->mmu_flush_cache_flags, 0))
-			pvr_apple_mmu_flush(pvr_dev);
+		scoped_guard(spinlock_irqsave, &pvr_dev->mmu_flush_lock) {
+			if (atomic_xchg(&pvr_dev->mmu_flush_cache_flags, 0))
+				pvr_apple_mmu_flush(pvr_dev);
+		}
 		goto err_drm_dev_exit;
 	}
 
@@ -2392,19 +2395,18 @@ pvr_mmu_op_context_create(struct pvr_mmu_context *ctx, struct sg_table *sgt,
 
 	if (size) {
 		/*
-		 * Count absolute regions touched by the inclusive device-VA range.
-		 * BO offsets only locate the backing pages, and masked table indices
-		 * wrap when a mapping crosses a parent table boundary.
-		 * Existing tables do not consume preallocations, so this is an upper bound.
+		 * The page tables needed are set by the device-virtual range
+		 * being mapped: one level 1 table per 1GiB region and one
+		 * level 0 table per 2MiB region the range touches. Tables that
+		 * already exist are not consumed, so this is an upper bound.
 		 */
-		const u64 first = device_addr;
-		const u64 last = device_addr + size - 1;
+		const u64 last_addr = device_addr + size - 1;
 		const u64 l1_count =
-			(last >> ROGUE_MMUCTRL_VADDR_PC_INDEX_SHIFT) -
-			(first >> ROGUE_MMUCTRL_VADDR_PC_INDEX_SHIFT) + 1;
+			(last_addr >> ROGUE_MMUCTRL_VADDR_PC_INDEX_SHIFT) -
+			(device_addr >> ROGUE_MMUCTRL_VADDR_PC_INDEX_SHIFT) + 1;
 		const u64 l0_count =
-			(last >> ROGUE_MMUCTRL_VADDR_PD_INDEX_SHIFT) -
-			(first >> ROGUE_MMUCTRL_VADDR_PD_INDEX_SHIFT) + 1;
+			(last_addr >> ROGUE_MMUCTRL_VADDR_PD_INDEX_SHIFT) -
+			(device_addr >> ROGUE_MMUCTRL_VADDR_PD_INDEX_SHIFT) + 1;
 
 		/*
 		 * Alloc and push page table entries until we have enough of
@@ -2599,7 +2601,9 @@ pvr_mmu_map_sgl(struct pvr_mmu_op_context *op_ctx, struct scatterlist *sgl,
 
 err_destroy_pages:
 	memcpy(&op_ctx->curr_page, &ptr_copy, sizeof(op_ctx->curr_page));
-	err = pvr_mmu_op_context_unmap_curr_page(op_ctx, page);
+	if (pvr_mmu_op_context_unmap_curr_page(op_ctx, page))
+		drm_err(from_pvr_device(op_ctx->mmu_ctx->pvr_dev),
+			"%s : Failure in unmapping pages\n", __func__);
 
 	return err;
 }

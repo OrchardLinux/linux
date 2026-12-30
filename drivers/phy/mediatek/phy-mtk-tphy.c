@@ -111,11 +111,16 @@
 
 #define U3P_U2PHYDTM1		0x06C
 #define P2C_RG_UART_EN			BIT(16)
+#define P2C_FORCE_VBUSVALID		BIT(13)
+#define P2C_FORCE_SESSEND		BIT(12)
+#define P2C_FORCE_AVALID		BIT(10)
 #define P2C_FORCE_IDDIG		BIT(9)
 #define P2C_RG_VBUSVALID		BIT(5)
 #define P2C_RG_SESSEND			BIT(4)
 #define P2C_RG_AVALID			BIT(2)
 #define P2C_RG_IDDIG			BIT(1)
+#define P2C_FORCE_VBUS_MASK \
+		(P2C_FORCE_VBUSVALID | P2C_FORCE_SESSEND | P2C_FORCE_AVALID)
 
 #define U3P_U2PHYBC12C		0x080
 #define P2C_RG_CHGDT_EN		BIT(0)
@@ -934,13 +939,19 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
 	switch (mode) {
 	case PHY_MODE_USB_DEVICE:
 		tmp |= P2C_FORCE_IDDIG | P2C_RG_IDDIG;
+		tmp &= ~P2C_FORCE_VBUS_MASK;
 		break;
 	case PHY_MODE_USB_HOST:
-		tmp |= P2C_FORCE_IDDIG;
+		/*
+		 * A host supplies VBUS itself: take it as valid, so that a port
+		 * whose VBUS is not routed back to the comparators (a device
+		 * soldered to it, powered on its own) still starts a session.
+		 */
+		tmp |= P2C_FORCE_IDDIG | P2C_FORCE_VBUS_MASK;
 		tmp &= ~P2C_RG_IDDIG;
 		break;
 	case PHY_MODE_USB_OTG:
-		tmp &= ~(P2C_FORCE_IDDIG | P2C_RG_IDDIG);
+		tmp &= ~(P2C_FORCE_IDDIG | P2C_RG_IDDIG | P2C_FORCE_VBUS_MASK);
 		break;
 	default:
 		return;
@@ -1573,7 +1584,7 @@ static int mtk_tphy_probe(struct platform_device *pdev)
 	struct resource res;
 	int port, ret;
 
-	tphy = devm_kzalloc(dev, sizeof(*tphy), GFP_KERNEL);
+	tphy = devm_kzalloc_obj(dev, *tphy);
 	if (!tphy)
 		return -ENOMEM;
 
@@ -1582,8 +1593,7 @@ static int mtk_tphy_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	tphy->nphys = of_get_child_count(np);
-	tphy->phys = devm_kcalloc(dev, tphy->nphys,
-				       sizeof(*tphy->phys), GFP_KERNEL);
+	tphy->phys = devm_kzalloc_objs(dev, *tphy->phys, tphy->nphys);
 	if (!tphy->phys)
 		return -ENOMEM;
 
@@ -1618,7 +1628,7 @@ static int mtk_tphy_probe(struct platform_device *pdev)
 		struct phy *phy;
 		int retval;
 
-		instance = devm_kzalloc(dev, sizeof(*instance), GFP_KERNEL);
+		instance = devm_kzalloc_obj(dev, *instance);
 		if (!instance)
 			return -ENOMEM;
 

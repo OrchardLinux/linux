@@ -78,6 +78,15 @@ properties:
       Clocks the firmware's own peripherals need from its start on, such
       as the MCLK of a speaker amplifier the firmware brings up itself.
 
+  mesa-1v8-supply:
+    description:
+      The 1.8 V supply of the Touch ID sensor, which the Home button's force
+      sensor shares on the iPhone 8 and 8 Plus. The firmware looks for
+      the force sensor as it starts.
+
+  mesa-3v0-supply:
+    description: The 3 V supply shared by the Touch ID and force sensors.
+
   apple,ecid:
     $ref: /schemas/types.yaml#/definitions/uint64
     description:
@@ -221,11 +230,13 @@ properties:
       microphones:
         type: object
         description:
-          A12X/Z only. The PDM microphones the firmware captures (the Apple
-          device tree's alc0), whose samples SmartIO carries.
+          A12X/Z and the iPad 8. The PDM microphones the firmware captures
+          (the Apple device tree's alc0), whose samples SmartIO carries.
         properties:
           compatible:
-            const: apple,t8027-aop-mic
+            enum:
+              - apple,t8020-aop-mic
+              - apple,t8027-aop-mic
           apple,pmgr:
             $ref: /schemas/types.yaml#/definitions/phandle
             description: The mini PMGR with the LEAP block's clock and power words.
@@ -248,12 +259,31 @@ properties:
             compatible:
               not:
                 contains:
+                  enum:
+                    - apple,t8020-aop-audio
+                    - apple,t8027-aop-audio
+        then:
+          properties:
+            microphones: false
+      - if:
+          properties:
+            compatible:
+              not:
+                contains:
                   const: apple,t8027-aop-audio
+          not:
+            required:
+              - microphones
         then:
           required:
             - "#clock-cells"
+      - if:
+          required:
+            - microphones
+        then:
           properties:
-            microphones: false
+            "#clock-cells": false
+            "#sound-dai-cells": false
     additionalProperties: false
 
   spuapp:
@@ -299,6 +329,83 @@ properties:
     required:
       - compatible
       - "#clock-cells"
+    additionalProperties: false
+
+  aop-button:
+    type: object
+    description:
+      The firmware's service for the solid-state Home button. On the iPhone 8
+      it detects the clicks, from the force sensor's scans while the Touch ID
+      sensor detects a finger. On the iPhone 7 it is used for the haptics
+      alone. The firmware switches the Taptic Engine's amplifier on only
+      after this service was told that the Maggie FPGA runs.
+    properties:
+      compatible:
+        enum:
+          - apple,t8010-aop-button
+          - apple,t8015-aop-button
+    required:
+      - compatible
+    additionalProperties: false
+
+  mesa:
+    type: object
+    description:
+      The firmware's watch over the Touch ID sensor in the Home button, whose
+      finger detection starts the force sensor's scans.
+    properties:
+      compatible:
+        const: apple,t8015-aop-mesa
+    required:
+      - compatible
+    additionalProperties: false
+
+  prox:
+    type: object
+    description:
+      The proximity sensor beside the earpiece, which the firmware runs.
+    properties:
+      compatible:
+        const: apple,t8015-aop-prox
+
+      apple,prox-calibration:
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        minItems: 144
+        maxItems: 144
+        description:
+          The unit's factory calibration of the sensor, the prox-calibration
+          property of the Apple device tree. No bootloader copies it yet; the
+          sensor also works without it.
+
+    required:
+      - compatible
+    additionalProperties: false
+
+  turtle:
+    type: object
+    description: The force sensor under the Home button.
+    properties:
+      compatible:
+        const: apple,t8015-aop-turtle
+
+      apple,module-revision:
+        $ref: /schemas/types.yaml#/definitions/string
+        description:
+          The Home button module's revision, the Apple device tree's turtle
+          module-revision.
+
+    patternProperties:
+      "^apple,(bt-pico-cal|bt-inverse-filter-cal|orb-offset-cal|turtle-hot-probe-cal)$":
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        maxItems: 64
+        description:
+          The unit's factory calibration of the force sensor, the property of
+          the same name (without the prefix) of the Apple device tree's
+          turtle node. No bootloader copies it yet; the driver hands it to
+          the firmware as a property of the service.
+
+    required:
+      - compatible
     additionalProperties: false
 
 patternProperties:
@@ -366,6 +473,10 @@ patternProperties:
     required:
       - compatible
     additionalProperties: false
+
+dependencies:
+  mesa-1v8-supply: [ mesa-3v0-supply ]
+  mesa-3v0-supply: [ mesa-1v8-supply ]
 
 required:
   - compatible

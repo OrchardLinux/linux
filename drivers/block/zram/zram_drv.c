@@ -32,6 +32,7 @@
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
 #include <linux/part_stat.h>
+#include <linux/scatterlist.h>
 #include <linux/kernel_read_file.h>
 #include <linux/rcupdate.h>
 
@@ -58,6 +59,45 @@ static const struct block_device_operations zram_devops;
 
 static void slot_free(struct zram *zram, unsigned long index);
 
+static struct zram_table_entry *slot_entry(struct zram *zram,
+					   unsigned long index)
+{
+	struct zram_table_entry *chunk;
+
+	chunk = READ_ONCE(zram->table[index / ZRAM_CHUNK_SLOTS]);
+	return &chunk[index % ZRAM_CHUNK_SLOTS];
+}
+
+/* A slot whose chunk is missing has never been written to */
+static bool slot_present(struct zram *zram, unsigned long index)
+{
+	return READ_ONCE(zram->table[index / ZRAM_CHUNK_SLOTS]);
+}
+
+static unsigned long chunk_last_slot(unsigned long index)
+{
+	return index - index % ZRAM_CHUNK_SLOTS + ZRAM_CHUNK_SLOTS - 1;
+}
+
+static bool alloc_slot_chunk(struct zram *zram, unsigned long index)
+{
+	struct zram_table_entry *chunk;
+
+	if (slot_present(zram, index))
+		return true;
+
+	chunk = kcalloc(ZRAM_CHUNK_SLOTS, sizeof(*chunk),
+			GFP_NOIO | __GFP_NOWARN);
+	/* Another writer may have installed the chunk meanwhile */
+	if (!chunk)
+		return slot_present(zram, index);
+
+	/* Lost the race against another writer */
+	if (cmpxchg(&zram->table[index / ZRAM_CHUNK_SLOTS], NULL, chunk))
+		kfree(chunk);
+	return true;
+}
+
 /*
  * entry locking rules:
  *
@@ -69,10 +109,13 @@ static void slot_free(struct zram *zram, unsigned long index);
  *
  * 4) Use TRY lock variant when in atomic context
  *    - must check return value and handle locking failers
+ *
+ * 5) Only a slot that is present can be locked. It stays present until the
+ *    device is reset, so one slot_present() check before lock() is enough
  */
 static __must_check bool slot_trylock(struct zram *zram, unsigned long index)
 {
-	unsigned long *lock = &zram->table[index].__lock;
+	unsigned long *lock = &slot_entry(zram, index)->__lock;
 
 	if (!test_and_set_bit_lock(ZRAM_ENTRY_LOCK_BIT, lock)) {
 		mutex_acquire(&zram->table_lock_map, 0, 1, _RET_IP_);
@@ -85,7 +128,7 @@ static __must_check bool slot_trylock(struct zram *zram, unsigned long index)
 
 static void slot_lock(struct zram *zram, unsigned long index)
 {
-	unsigned long *lock = &zram->table[index].__lock;
+	unsigned long *lock = &slot_entry(zram, index)->__lock;
 
 	mutex_acquire(&zram->table_lock_map, 0, 0, _RET_IP_);
 	wait_on_bit_lock(lock, ZRAM_ENTRY_LOCK_BIT, TASK_UNINTERRUPTIBLE);
@@ -94,7 +137,7 @@ static void slot_lock(struct zram *zram, unsigned long index)
 
 static void slot_unlock(struct zram *zram, unsigned long index)
 {
-	unsigned long *lock = &zram->table[index].__lock;
+	unsigned long *lock = &slot_entry(zram, index)->__lock;
 
 	mutex_release(&zram->table_lock_map, _RET_IP_);
 	clear_and_wake_up_bit(ZRAM_ENTRY_LOCK_BIT, lock);
@@ -112,43 +155,43 @@ static inline struct zram *dev_to_zram(struct device *dev)
 
 static unsigned long get_slot_handle(struct zram *zram, unsigned long index)
 {
-	return zram->table[index].handle;
+	return slot_entry(zram, index)->handle;
 }
 
 static void set_slot_handle(struct zram *zram, unsigned long index,
 			    unsigned long handle)
 {
-	zram->table[index].handle = handle;
+	slot_entry(zram, index)->handle = handle;
 }
 
 static bool test_slot_flag(struct zram *zram, unsigned long index,
 			   enum zram_pageflags flag)
 {
-	return zram->table[index].attr.flags & BIT(flag);
+	return slot_entry(zram, index)->attr.flags & BIT(flag);
 }
 
 static void set_slot_flag(struct zram *zram, unsigned long index,
 			  enum zram_pageflags flag)
 {
-	zram->table[index].attr.flags |= BIT(flag);
+	slot_entry(zram, index)->attr.flags |= BIT(flag);
 }
 
 static void clear_slot_flag(struct zram *zram, unsigned long index,
 			    enum zram_pageflags flag)
 {
-	zram->table[index].attr.flags &= ~BIT(flag);
+	slot_entry(zram, index)->attr.flags &= ~BIT(flag);
 }
 
 static size_t get_slot_size(struct zram *zram, unsigned long index)
 {
-	return zram->table[index].attr.flags & (BIT(ZRAM_FLAG_SHIFT) - 1);
+	return slot_entry(zram, index)->attr.flags & (BIT(ZRAM_FLAG_SHIFT) - 1);
 }
 
 static void set_slot_size(struct zram *zram, unsigned long index, size_t size)
 {
-	unsigned long flags = zram->table[index].attr.flags >> ZRAM_FLAG_SHIFT;
+	unsigned long flags = slot_entry(zram, index)->attr.flags >> ZRAM_FLAG_SHIFT;
 
-	zram->table[index].attr.flags = (flags << ZRAM_FLAG_SHIFT) | size;
+	slot_entry(zram, index)->attr.flags = (flags << ZRAM_FLAG_SHIFT) | size;
 }
 
 static inline bool slot_allocated(struct zram *zram, unsigned long index)
@@ -166,14 +209,14 @@ static inline void set_slot_comp_priority(struct zram *zram,
 	 * Clear previous priority value first, in case if we recompress
 	 * further an already recompressed page
 	 */
-	zram->table[index].attr.flags &= ~(ZRAM_COMP_PRIORITY_MASK <<
-					   ZRAM_COMP_PRIORITY_BIT1);
-	zram->table[index].attr.flags |= (prio << ZRAM_COMP_PRIORITY_BIT1);
+	slot_entry(zram, index)->attr.flags &= ~(ZRAM_COMP_PRIORITY_MASK <<
+						  ZRAM_COMP_PRIORITY_BIT1);
+	slot_entry(zram, index)->attr.flags |= (prio << ZRAM_COMP_PRIORITY_BIT1);
 }
 
 static inline u32 get_slot_comp_priority(struct zram *zram, unsigned long index)
 {
-	u32 prio = zram->table[index].attr.flags >> ZRAM_COMP_PRIORITY_BIT1;
+	u32 prio = slot_entry(zram, index)->attr.flags >> ZRAM_COMP_PRIORITY_BIT1;
 
 	return prio & ZRAM_COMP_PRIORITY_MASK;
 }
@@ -183,7 +226,7 @@ static void mark_slot_accessed(struct zram *zram, unsigned long index)
 	clear_slot_flag(zram, index, ZRAM_IDLE);
 	clear_slot_flag(zram, index, ZRAM_PP_SLOT);
 #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
-	zram->table[index].attr.ac_time = (u32)ktime_get_boottime_seconds();
+	slot_entry(zram, index)->attr.ac_time = (u32)ktime_get_boottime_seconds();
 #endif
 }
 
@@ -415,13 +458,18 @@ static ssize_t mem_used_max_store(struct device *dev,
  * Mark all pages which are older than or equal to cutoff as IDLE.
  * Callers should hold the zram init lock in read mode
  */
-static void mark_idle(struct zram *zram, ktime_t cutoff)
+static void mark_idle(struct zram *zram, time64_t cutoff)
 {
 	int is_idle = 1;
 	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
 	unsigned long index;
 
 	for (index = 0; index < nr_pages; index++) {
+		if (!slot_present(zram, index)) {
+			index = chunk_last_slot(index);
+			continue;
+		}
+
 		/*
 		 * Do not mark ZRAM_SAME slots as ZRAM_IDLE, because no
 		 * post-processing (recompress, writeback) happens to the
@@ -439,7 +487,7 @@ static void mark_idle(struct zram *zram, ktime_t cutoff)
 
 #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
 		is_idle = !cutoff ||
-			ktime_after(cutoff, zram->table[index].attr.ac_time);
+			cutoff > slot_entry(zram, index)->attr.ac_time;
 #endif
 		if (is_idle)
 			set_slot_flag(zram, index, ZRAM_IDLE);
@@ -453,21 +501,26 @@ static ssize_t idle_store(struct device *dev, struct device_attribute *attr,
 			  const char *buf, size_t len)
 {
 	struct zram *zram = dev_to_zram(dev);
-	ktime_t cutoff = 0;
+	time64_t cutoff = 0;
 
 	if (!sysfs_streq(buf, "all")) {
 		/*
 		 * If it did not parse as 'all' try to treat it as an integer
 		 * when we have memory tracking enabled.
 		 */
+		time64_t uptime;
 		u32 age_sec;
 
-		if (IS_ENABLED(CONFIG_ZRAM_TRACK_ENTRY_ACTIME) &&
-		    !kstrtouint(buf, 0, &age_sec))
-			cutoff = ktime_sub((u32)ktime_get_boottime_seconds(),
-					   age_sec);
-		else
+		if (!IS_ENABLED(CONFIG_ZRAM_TRACK_ENTRY_ACTIME) ||
+		    kstrtouint(buf, 0, &age_sec))
 			return -EINVAL;
+
+		/* No slot can be older than the system uptime */
+		uptime = ktime_get_boottime_seconds();
+		if (age_sec >= uptime)
+			return len;
+
+		cutoff = uptime - age_sec;
 	}
 
 	guard(rwsem_read)(&zram->dev_lock);
@@ -1200,10 +1253,15 @@ static void scan_slots_for_writeback(struct zram *zram, u32 mode,
 				     unsigned long lo, unsigned long hi,
 				     struct zram_pp_ctl *ctl)
 {
-	unsigned long index = lo;
+	unsigned long index;
 
-	while (index < hi) {
+	for (index = lo; index < hi; index++) {
 		bool ok = true;
+
+		if (!slot_present(zram, index)) {
+			index = chunk_last_slot(index);
+			continue;
+		}
 
 		slot_lock(zram, index);
 		if (!slot_allocated(zram, index))
@@ -1228,7 +1286,6 @@ next:
 		slot_unlock(zram, index);
 		if (!ok)
 			break;
-		index++;
 	}
 }
 
@@ -1342,9 +1399,9 @@ static int decompress_bdev_page(struct zram *zram, struct page *page,
 				unsigned long index)
 {
 	struct zcomp_strm *zstrm;
+	struct scatterlist sg[1];
 	unsigned int size;
 	int ret, prio;
-	void *src;
 
 	slot_lock(zram, index);
 	/* Since slot was unlocked we need to make sure it's still ZRAM_WB */
@@ -1363,13 +1420,18 @@ static int decompress_bdev_page(struct zram *zram, struct page *page,
 	size = get_slot_size(zram, index);
 	prio = get_slot_comp_priority(zram, index);
 
+	sg_init_table(sg, 1);
+	sg_set_page(sg, page, size, 0);
+
 	zstrm = zcomp_stream_get(zram->comps[prio]);
-	src = kmap_local_page(page);
-	ret = zcomp_decompress(zram->comps[prio], zstrm, src, size,
+	ret = zcomp_decompress(zram->comps[prio], zstrm, sg, size,
 			       zstrm->local_copy);
-	if (!ret)
-		copy_page(src, zstrm->local_copy);
-	kunmap_local(src);
+	if (!ret) {
+		void *dst = kmap_local_page(page);
+
+		copy_page(dst, zstrm->local_copy);
+		kunmap_local(dst);
+	}
 	zcomp_stream_put(zstrm);
 	slot_unlock(zram, index);
 
@@ -1542,68 +1604,75 @@ static void zram_debugfs_destroy(void)
 	debugfs_remove_recursive(zram_debugfs_root);
 }
 
-static ssize_t read_block_state(struct file *file, char __user *buf,
-				size_t count, loff_t *ppos)
+static void *zram_block_state_start(struct seq_file *seq, loff_t *pos)
 {
-	char *kbuf;
-	unsigned long index;
-	ssize_t written = 0;
-	struct zram *zram = file->private_data;
+	struct zram *zram = seq->private;
 	unsigned long nr_pages;
 
-	kbuf = kvmalloc(count, GFP_KERNEL);
-	if (!kbuf)
-		return -ENOMEM;
-
-	guard(rwsem_read)(&zram->dev_lock);
-	if (!init_done(zram)) {
-		kvfree(kbuf);
-		return -EINVAL;
-	}
+	down_read(&zram->dev_lock);
+	if (!init_done(zram))
+		return ERR_PTR(-EINVAL);
 
 	nr_pages = zram->disksize >> PAGE_SHIFT;
+	if (*pos >= nr_pages)
+		return NULL;
 
-	for (index = *ppos; index < nr_pages; index++) {
-		int copied;
-
-		slot_lock(zram, index);
-		if (!slot_allocated(zram, index))
-			goto next;
-
-		copied = snprintf(kbuf + written, count,
-			"%12lu %12u.%06d %c%c%c%c%c%c\n",
-			index, zram->table[index].attr.ac_time, 0,
-			test_slot_flag(zram, index, ZRAM_SAME) ? 's' : '.',
-			test_slot_flag(zram, index, ZRAM_WB) ? 'w' : '.',
-			test_slot_flag(zram, index, ZRAM_HUGE) ? 'h' : '.',
-			test_slot_flag(zram, index, ZRAM_IDLE) ? 'i' : '.',
-			get_slot_comp_priority(zram, index) ? 'r' : '.',
-			test_slot_flag(zram, index,
-				       ZRAM_INCOMPRESSIBLE) ? 'n' : '.');
-
-		if (count <= copied) {
-			slot_unlock(zram, index);
-			break;
-		}
-		written += copied;
-		count -= copied;
-next:
-		slot_unlock(zram, index);
-		*ppos += 1;
-	}
-
-	if (copy_to_user(buf, kbuf, written))
-		written = -EFAULT;
-	kvfree(kbuf);
-
-	return written;
+	return pos;
 }
 
-static const struct file_operations proc_zram_block_state_op = {
-	.open = simple_open,
-	.read = read_block_state,
-	.llseek = default_llseek,
+static void *zram_block_state_next(struct seq_file *seq, void *v, loff_t *pos)
+{
+	struct zram *zram = seq->private;
+	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
+
+	if (!slot_present(zram, *pos))
+		*pos = chunk_last_slot(*pos);
+	++*pos;
+	if (*pos >= nr_pages)
+		return NULL;
+
+	return pos;
+}
+
+static void zram_block_state_stop(struct seq_file *seq, void *v)
+{
+	struct zram *zram = seq->private;
+
+	up_read(&zram->dev_lock);
+}
+
+static int zram_block_state_show(struct seq_file *seq, void *v)
+{
+	struct zram *zram = seq->private;
+	unsigned long index = *(loff_t *)v;
+
+	if (!slot_present(zram, index))
+		return 0;
+
+	slot_lock(zram, index);
+	if (slot_allocated(zram, index)) {
+		seq_printf(seq, "%12lu %12u.%06d %c%c%c%c%c%c\n",
+			   index, slot_entry(zram, index)->attr.ac_time, 0,
+			   test_slot_flag(zram, index, ZRAM_SAME) ? 's' : '.',
+			   test_slot_flag(zram, index, ZRAM_WB) ? 'w' : '.',
+			   test_slot_flag(zram, index, ZRAM_HUGE) ? 'h' : '.',
+			   test_slot_flag(zram, index, ZRAM_IDLE) ? 'i' : '.',
+			   get_slot_comp_priority(zram, index) ? 'r' : '.',
+			   test_slot_flag(zram, index,
+					  ZRAM_INCOMPRESSIBLE) ? 'n' : '.');
+	}
+	slot_unlock(zram, index);
+
+	return 0;
+}
+
+static const struct seq_operations zram_block_state_sops = {
+	.start = zram_block_state_start,
+	.next = zram_block_state_next,
+	.stop = zram_block_state_stop,
+	.show = zram_block_state_show,
 };
+DEFINE_SEQ_ATTRIBUTE(zram_block_state);
 
 static void zram_debugfs_register(struct zram *zram)
 {
@@ -1613,7 +1682,7 @@ static void zram_debugfs_register(struct zram *zram)
 	zram->debugfs_dir = debugfs_create_dir(zram->disk->disk_name,
 						zram_debugfs_root);
 	debugfs_create_file("block_state", 0400, zram->debugfs_dir,
-				zram, &proc_zram_block_state_op);
+				zram, &zram_block_state_fops);
 }
 
 static void zram_debugfs_unregister(struct zram *zram)
@@ -1716,11 +1785,6 @@ static int comp_params_store(struct zram *zram, u32 prio, s32 level,
 			pr_err("failed to load dictionary %s (err=%zd)\n",
 			       dict_path, sz);
 			return sz;
-		}
-		if (sz == 0) {
-			pr_err("failed to load dictionary %s (empty file)\n",
-			       dict_path);
-			return -EINVAL;
 		}
 	}
 
@@ -1985,10 +2049,17 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
 		return;
 
 	/* Free all pages that are still in this zram device */
-	for (index = 0; index < num_pages; index++)
+	for (index = 0; index < num_pages; index++) {
+		if (!slot_present(zram, index)) {
+			index = chunk_last_slot(index);
+			continue;
+		}
 		slot_free(zram, index);
+	}
 
 	zs_destroy_pool(zram->mem_pool);
+	for (index = 0; index < num_pages; index += ZRAM_CHUNK_SLOTS)
+		kfree(zram->table[index / ZRAM_CHUNK_SLOTS]);
 	vfree(zram->table);
 	zram->table = NULL;
 	lockdep_unregister_key(&zram->table_lock_key);
@@ -1999,7 +2070,8 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 	unsigned long num_pages;
 
 	num_pages = disksize >> PAGE_SHIFT;
-	zram->table = vzalloc(array_size(num_pages, sizeof(*zram->table)));
+	zram->table = vcalloc(DIV_ROUND_UP(num_pages, ZRAM_CHUNK_SLOTS),
+			      sizeof(*zram->table));
 	if (!zram->table)
 		return false;
 
@@ -2024,7 +2096,7 @@ static void slot_free(struct zram *zram, unsigned long index)
 	unsigned long handle;
 
 #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
-	zram->table[index].attr.ac_time = 0;
+	slot_entry(zram, index)->attr.ac_time = 0;
 #endif
 
 	clear_slot_flag(zram, index, ZRAM_IDLE);
@@ -2086,15 +2158,19 @@ static int read_same_filled_page(struct zram *zram, struct page *page,
 static int read_incompressible_page(struct zram *zram, struct page *page,
 				    unsigned long index)
 {
+	struct scatterlist sg[2];
 	unsigned long handle;
 	void *src, *dst;
 
 	handle = get_slot_handle(zram, index);
-	src = zs_obj_read_begin(zram->mem_pool, handle, PAGE_SIZE, NULL);
+	zs_obj_read_sg_begin(zram->mem_pool, handle, sg, PAGE_SIZE);
+	/* an incompressible object never spans two pages */
+	src = kmap_local_page(sg_page(sg));
 	dst = kmap_local_page(page);
 	copy_page(dst, src);
 	kunmap_local(dst);
-	zs_obj_read_end(zram->mem_pool, handle, PAGE_SIZE, src);
+	kunmap_local(src);
+	zs_obj_read_sg_end(zram->mem_pool, handle);
 
 	return 0;
 }
@@ -2103,9 +2179,10 @@ static int read_compressed_page(struct zram *zram, struct page *page,
 				unsigned long index)
 {
 	struct zcomp_strm *zstrm;
+	struct scatterlist sg[2];
 	unsigned long handle;
 	unsigned int size;
-	void *src, *dst;
+	void *dst;
 	int ret, prio;
 
 	handle = get_slot_handle(zram, index);
@@ -2113,12 +2190,11 @@ static int read_compressed_page(struct zram *zram, struct page *page,
 	prio = get_slot_comp_priority(zram, index);
 
 	zstrm = zcomp_stream_get(zram->comps[prio]);
-	src = zs_obj_read_begin(zram->mem_pool, handle, size,
-				zstrm->local_copy);
+	zs_obj_read_sg_begin(zram->mem_pool, handle, sg, size);
 	dst = kmap_local_page(page);
-	ret = zcomp_decompress(zram->comps[prio], zstrm, src, size, dst);
+	ret = zcomp_decompress(zram->comps[prio], zstrm, sg, size, dst);
 	kunmap_local(dst);
-	zs_obj_read_end(zram->mem_pool, handle, size, src);
+	zs_obj_read_sg_end(zram->mem_pool, handle);
 	zcomp_stream_put(zstrm);
 
 	return ret;
@@ -2128,25 +2204,23 @@ static int read_compressed_page(struct zram *zram, struct page *page,
 static int read_from_zspool_raw(struct zram *zram, struct page *page,
 				unsigned long index)
 {
-	struct zcomp_strm *zstrm;
+	struct scatterlist sg[2];
 	unsigned long handle;
 	unsigned int size;
-	void *src;
+	void *dst;
 
 	handle = get_slot_handle(zram, index);
 	size = get_slot_size(zram, index);
 
 	/*
-	 * We need to get stream just for ->local_copy buffer, in
-	 * case if object spans two physical pages. No decompression
-	 * takes place here, as we read raw compressed data.
+	 * No decompression takes place here, we copy out raw compressed
+	 * data directly into the destination page.
 	 */
-	zstrm = zcomp_stream_get(zram->comps[ZRAM_PRIMARY_COMP]);
-	src = zs_obj_read_begin(zram->mem_pool, handle, size,
-				zstrm->local_copy);
-	memcpy_to_page(page, 0, src, size);
-	zs_obj_read_end(zram->mem_pool, handle, size, src);
-	zcomp_stream_put(zstrm);
+	zs_obj_read_sg_begin(zram->mem_pool, handle, sg, size);
+	dst = kmap_local_page(page);
+	sg_copy_to_buffer(sg, sg_nents(sg), dst, size);
+	kunmap_local(dst);
+	zs_obj_read_sg_end(zram->mem_pool, handle);
 
 	memzero_page(page, size, PAGE_SIZE - size);
 
@@ -2175,6 +2249,11 @@ static int zram_read_page(struct zram *zram, struct page *page,
 			  unsigned long index, struct bio *parent)
 {
 	int ret;
+
+	if (!slot_present(zram, index)) {
+		memzero_page(page, 0, PAGE_SIZE);
+		return 0;
+	}
 
 	slot_lock(zram, index);
 	if (!test_slot_flag(zram, index, ZRAM_WB)) {
@@ -2293,6 +2372,9 @@ static int zram_write_page(struct zram *zram, struct page *page,
 	unsigned long element;
 	bool same_filled;
 
+	if (!alloc_slot_chunk(zram, index))
+		return -ENOMEM;
+
 	mem = kmap_local_page(page);
 	same_filled = page_same_filled(mem, &element);
 	kunmap_local(mem);
@@ -2399,6 +2481,11 @@ static void scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio,
 
 	for (index = 0; index < nr_pages; index++) {
 		bool ok = true;
+
+		if (!slot_present(zram, index)) {
+			index = chunk_last_slot(index);
+			continue;
+		}
 
 		slot_lock(zram, index);
 		if (!slot_allocated(zram, index))
@@ -2713,12 +2800,19 @@ static void zram_bio_discard(struct zram *zram, struct bio *bio)
 	}
 
 	while (n >= PAGE_SIZE) {
-		slot_lock(zram, index);
-		slot_free(zram, index);
-		slot_unlock(zram, index);
-		atomic64_inc(&zram->stats.notify_free);
-		index++;
-		n -= PAGE_SIZE;
+		unsigned long nr = 1;
+
+		if (slot_present(zram, index)) {
+			slot_lock(zram, index);
+			slot_free(zram, index);
+			slot_unlock(zram, index);
+		} else {
+			nr = min(chunk_last_slot(index) - index + 1,
+				 n >> PAGE_SHIFT);
+		}
+		atomic64_add(nr, &zram->stats.notify_free);
+		index += nr;
+		n -= nr << PAGE_SHIFT;
 	}
 
 end_bio:
@@ -2745,9 +2839,11 @@ static void zram_bio_read(struct zram *zram, struct bio *bio)
 		}
 		flush_dcache_page(bv.bv_page);
 
-		slot_lock(zram, index);
-		mark_slot_accessed(zram, index);
-		slot_unlock(zram, index);
+		if (slot_present(zram, index)) {
+			slot_lock(zram, index);
+			mark_slot_accessed(zram, index);
+			slot_unlock(zram, index);
+		}
 
 		bio_advance_iter_single(bio, &iter, bv.bv_len);
 	} while (iter.bi_size);
@@ -2818,6 +2914,9 @@ static void zram_slot_free_notify(struct block_device *bdev,
 	zram = bdev->bd_disk->private_data;
 
 	atomic64_inc(&zram->stats.notify_free);
+	if (!slot_present(zram, index))
+		return;
+
 	if (!slot_trylock(zram, index)) {
 		atomic64_inc(&zram->stats.miss_free);
 		return;

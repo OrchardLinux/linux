@@ -54,6 +54,14 @@
 		clock-output-names = "spi2";
 	};
 
+	spi3_clk: clock-spi3 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		/* ADT clock ID 0x12f: clock-frequencies[47]. */
+		clock-frequency = <60000000>;
+		clock-output-names = "spi3";
+	};
+
 	cpus {
 		/*
 		 * PMGR CPU start block (m1n1 smp.c CPU_START_OFF_S5L8960X):
@@ -323,6 +331,82 @@
 		};
 
 		/*
+		 * The video encoder's DART and SMMU (ADT dart-ave, "dart,t7000"
+		 * with "dart,s5l8960x" fallback, AIC 128/127, PMGR gate 0x23
+		 * under VENC).
+		 */
+		dart_ave: iommu@207c30000 {
+			compatible = "apple,t7000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07c30000 0x0 0x4000>,
+			      <0x2 0x07c20000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 128 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 127 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_venc>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+		};
+
+		/*
+		 * Video encoder (AVE H7 / "Hermes", ADT ave,t7000, AIC 130).
+		 * Firmware (apple/ave-t7001.bin) runs on its own ARM32 CPU and
+		 * accesses DRAM and the VENC PMGR page through dart_ave.
+		 */
+		ave: video-encoder@207c80000 {
+			compatible = "apple,t7000-ave";
+			reg = <0x2 0x07c80000 0x0 0x80000>,
+			      <0x2 0x0e021000 0x0 0x1000>;
+			reg-names = "cpu", "pmgr";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 130 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_venc>, <&ps_venc_pipe>,
+					<&ps_venc_me0>, <&ps_venc_me1>;
+			power-domain-names = "sys", "pipe4", "me0", "me1";
+			iommus = <&dart_ave 0>;
+			firmware-name = "apple/ave-t7001.bin";
+		};
+
+		/*
+		 * JPEG codec: a single core in a 0x2000 MMIO window (no
+		 * RST-log SRAM) through dart-jpeg stream 0, ADT jpeg@207b00000
+		 * and dart-jpeg@207b02000 (AIC 139/140), on ps_jpg.
+		 */
+		jpeg: jpeg@207b00000 {
+			compatible = "apple,t7000-jpeg";
+			reg = <0x2 0x07b00000 0x0 0x2000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 139 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			iommus = <&dart_jpeg 0>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT dart-jpeg ("dart,t7000", "dart,s5l8960x"): single 0x2000
+		 * DART register window with no SMMU front end, on the JPEG
+		 * core's power state. ADT lists IRQs 0x8c and 0x8d; the first
+		 * is the DART fault interrupt.
+		 */
+		dart_jpeg: iommu@207b02000 {
+			compatible = "apple,t7000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07b02000 0x0 0x2000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 140 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "okay";
+		};
+
+		/*
 		 * Imagination MSVDX ("VXD393") H.264 decoder, ADT vxd@7F00000
 		 * (vxd-version 5). It has its own two-level GART, so no DART.
 		 * Part of the SoC: every A8 device has it.
@@ -502,6 +586,23 @@
 			status = "disabled";
 		};
 
+		/*
+		 * UART8 (Apple's /arm-io/uart8, which carries the oscar node of
+		 * the M8 motion coprocessor on the iPhone 6 and 6 Plus),
+		 * disabled until a board enables it.
+		 */
+		serial8: serial@20a0e0000 {
+			compatible = "apple,t7000-uart", "apple,t8010-uart", "apple,s5l-uart";
+			reg = <0x2 0x0a0e0000 0x0 0x4000>;
+			reg-io-width = <4>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 166 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>, <&clkref>;
+			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart8>;
+			status = "disabled";
+		};
+
 		i2c0: i2c@20a110000 {
 			compatible = "apple,t7000-i2c", "apple,i2c";
 			reg = <0x2 0x0a110000 0x0 0x1000>;
@@ -577,6 +678,18 @@
 			interrupts = <AIC_IRQ 154 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&spi2_clk>;
 			power-domains = <&ps_spi2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		spi3: spi@20a08c000 {
+			compatible = "apple,t7000-spi", "apple,spi";
+			reg = <0x2 0x0a08c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 155 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&spi3_clk>;
+			power-domains = <&ps_spi3>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -683,6 +796,25 @@
 #endif
 		};
 
+		/*
+		 * Secure Enclave (ADT /arm-io/sep: iop,s5l8960x, AppleA7IOPV1
+		 * mailbox at +0x1000). TZ0 range registers sit at arm-io+0x480
+		 * and AP fuse word 1 at 0x20e02a004. The driver stays inert
+		 * unless sep_a9.enable=1 is passed.
+		 */
+		sep: sep@20da00000 {
+			compatible = "apple,t7000-sep";
+			reg = <0x2 0x0da00000 0x0 0x2000>,
+			      <0x2 0x00000480 0x0 0x18>,
+			      <0x2 0x0e02a004 0x0 0x4>;
+			reg-names = "sep", "tz", "fuse-lock";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 98 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 97 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 100 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 99 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
 		pmgr: power-management@20e000000 {
 			compatible = "apple,t7000-pmgr", "apple,pmgr", "syscon", "simple-mfd";
 			#address-cells = <1>;
@@ -786,6 +918,16 @@
 			uart7_pins: uart7-pins {
 				pinmux = <APPLE_PINMUX(200, 1)>,
 					 <APPLE_PINMUX(201, 1)>;
+			};
+
+			/*
+			 * The ADT names only TX (function-tx, pin 58, function
+			 * 1); RX is taken to be the next pin, as on UART7 and on
+			 * the T7001's UART8.
+			 */
+			uart8_pins: uart8-pins {
+				pinmux = <APPLE_PINMUX(58, 1)>,
+					 <APPLE_PINMUX(59, 1)>;
 			};
 
 			/*

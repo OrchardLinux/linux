@@ -87,6 +87,7 @@
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&mistral_opp>;
 			capacity-dmips-mhz = <633>;
+			dynamic-power-coefficient = <150>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
@@ -102,6 +103,7 @@
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&mistral_opp>;
 			capacity-dmips-mhz = <633>;
+			dynamic-power-coefficient = <150>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
@@ -117,6 +119,7 @@
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&mistral_opp>;
 			capacity-dmips-mhz = <633>;
+			dynamic-power-coefficient = <150>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
@@ -132,6 +135,7 @@
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&mistral_opp>;
 			capacity-dmips-mhz = <633>;
+			dynamic-power-coefficient = <150>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
@@ -147,6 +151,7 @@
 			performance-domains = <&cpufreq_p>;
 			operating-points-v2 = <&monsoon_opp>;
 			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <700>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
@@ -162,6 +167,7 @@
 			performance-domains = <&cpufreq_p>;
 			operating-points-v2 = <&monsoon_opp>;
 			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <700>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
@@ -185,37 +191,48 @@
 		};
 	};
 
+	/*
+	 * opp-level is the number of the cluster's performance state.
+	 * opp-microvolt is from the tables that iBoot fills into Apple's
+	 * device tree at boot (voltage-states1 and voltage-states5, read on an
+	 * iPhone 8 Plus). Only the energy model uses it: the clusters set their
+	 * voltages themselves.
+	 *
+	 * Level 1 of each cluster, 300 MHz, is left out: a switch to it does
+	 * not change the voltage. A cluster that comes from a faster level
+	 * would idle there at that level's voltage.
+	 */
 	mistral_opp: opp-table-0 {
 		compatible = "operating-points-v2";
 
-		opp01 {
-			opp-hz = /bits/ 64 <300000000>;
-			opp-level = <1>;
-			clock-latency-ns = <1800>;
-		};
 		opp02 {
 			opp-hz = /bits/ 64 <453000000>;
 			opp-level = <2>;
+			opp-microvolt = <587000>;
 			clock-latency-ns = <140000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <672000000>;
 			opp-level = <3>;
+			opp-microvolt = <612000>;
 			clock-latency-ns = <105000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <972000000>;
 			opp-level = <4>;
+			opp-microvolt = <734000>;
 			clock-latency-ns = <115000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <1272000000>;
 			opp-level = <5>;
+			opp-microvolt = <840000>;
 			clock-latency-ns = <125000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <1572000000>;
 			opp-level = <6>;
+			opp-microvolt = <968000>;
 			clock-latency-ns = <135000>;
 		};
 #if 0
@@ -223,6 +240,7 @@
 		opp07 {
 			opp-hz = /bits/ 64 <1680000000>;
 			opp-level = <7>;
+			opp-microvolt = <968000>;
 			clock-latency-ns = <135000>;
 			turbo-mode;
 		};
@@ -232,39 +250,40 @@
 	monsoon_opp: opp-table-1 {
 		compatible = "operating-points-v2";
 
-		opp01 {
-			opp-hz = /bits/ 64 <300000000>;
-			opp-level = <1>;
-			clock-latency-ns = <1400>;
-		};
 		opp02 {
 			opp-hz = /bits/ 64 <453000000>;
 			opp-level = <2>;
+			opp-microvolt = <600000>;
 			clock-latency-ns = <140000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <853000000>;
 			opp-level = <3>;
+			opp-microvolt = <668000>;
 			clock-latency-ns = <110000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <1332000000>;
 			opp-level = <4>;
+			opp-microvolt = <778000>;
 			clock-latency-ns = <110000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <1812000000>;
 			opp-level = <5>;
+			opp-microvolt = <909000>;
 			clock-latency-ns = <125000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <2064000000>;
 			opp-level = <6>;
+			opp-microvolt = <940000>;
 			clock-latency-ns = <130000>;
 		};
 		opp07 {
 			opp-hz = /bits/ 64 <2304000000>;
 			opp-level = <7>;
+			opp-microvolt = <1056000>;
 			clock-latency-ns = <140000>;
 		};
 #if 0
@@ -272,6 +291,7 @@
 		opp08 {
 			opp-hz = /bits/ 64 <2376000000>;
 			opp-level = <8>;
+			opp-microvolt = <1056000>;
 			clock-latency-ns = <140000>;
 			turbo-mode;
 		};
@@ -482,6 +502,19 @@
 			status = "disabled";
 		};
 
+		serial2: serial@22e608000 {
+			compatible = "apple,t8015-uart", "apple,t8010-uart",
+				     "apple,s5l-uart";
+			reg = <0x2 0x2e608000 0x0 0x4000>;
+			reg-io-width = <4>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 284 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>, <&clkref>;
+			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart2>;
+			status = "disabled";
+		};
+
 		bus@230000000 {
 			compatible = "apple,t8015-usb-complex", "simple-pm-bus";
 			#address-cells = <2>;
@@ -592,6 +625,14 @@
 		dsi_bl: backlight@218400000 {
 			compatible = "apple,t8015-dsi-bl", "apple,dsi-bl";
 			reg = <0x2 0x18400000 0x0 0x100>;
+			power-domains = <&ps_mipi_dsi>;
+			status = "disabled";
+		};
+
+		lcd: panel@218400000 {
+			compatible = "apple,t8015-lcd";
+			reg = <0x2 0x18400000 0x0 0x1000>,
+			      <0x2 0x18480000 0x0 0x60>;
 			power-domains = <&ps_mipi_dsi>;
 			status = "disabled";
 		};
@@ -843,6 +884,20 @@
 		};
 
 		/*
+		 * Imagination PVDEC ("VXD") H.264 decoder, ADT vxd@227000000.
+		 * It has its own two-level GART, so no DART.
+		 */
+		vxd: video-codec@227000000 {
+			compatible = "apple,t8015-vxd";
+			reg = <0x2 0x27000000 0x0 0x30000>,
+			      <0x2 0x27030000 0x0 0x1000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 244 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_vdec0>;
+			status = "okay";
+		};
+
+		/*
 		 * The HEVC decoder uses the upper half of the ADT avd range.
 		 * Keep the translation units outside the decoder's resources.
 		 */
@@ -940,6 +995,9 @@
 		spmi: spmi@235180700 {
 			compatible = "apple,t8015-spmi", "apple,t8103-spmi";
 			reg = <0x2 0x35180700 0x0 0x100>;
+			interrupts = <AIC_IRQ 174 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
 			#address-cells = <2>;
 			#size-cells = <0>;
 
@@ -951,9 +1009,12 @@
 
 				rtc@1400 {
 					compatible = "apple,agnes-pmic-rtc", "apple,antigua-pmic-rtc";
-					reg = <0x1400 0x10>;
+					reg = <0x1400 0x100>;
 					nvmem-cells = <&rtc_offset>;
 					nvmem-cell-names = "rtc_offset";
+					/* the alarm, which wakes the system */
+					interrupts = <0x42>;
+					wakeup-source;
 				};
 
 				nvmem@6000 {
@@ -1156,6 +1217,10 @@
 				compatible = "apple,t8015-aop-als";
 			};
 
+			aop_prox: prox {
+				compatible = "apple,t8015-aop-prox";
+			};
+
 			/*
 			 * The audio service: the 24 MHz second master clock of
 			 * the audio codec (ADT function-external_24mhz_mclk,
@@ -1352,8 +1417,8 @@
 
 			trips {
 				soc0_passive: passive {
-					temperature = <80000>;
-					hysteresis = <15000>;
+					temperature = <70000>;
+					hysteresis = <5000>;
 					type = "passive";
 				};
 
@@ -1381,8 +1446,8 @@
 
 			trips {
 				soc1_passive: passive {
-					temperature = <80000>;
-					hysteresis = <15000>;
+					temperature = <70000>;
+					hysteresis = <5000>;
 					type = "passive";
 				};
 
@@ -1410,8 +1475,8 @@
 
 			trips {
 				soc2_passive: passive {
-					temperature = <80000>;
-					hysteresis = <15000>;
+					temperature = <70000>;
+					hysteresis = <5000>;
 					type = "passive";
 				};
 
@@ -1437,8 +1502,8 @@
 
 			trips {
 				soc3_passive: passive {
-					temperature = <80000>;
-					hysteresis = <15000>;
+					temperature = <70000>;
+					hysteresis = <5000>;
 					type = "passive";
 				};
 
@@ -1464,8 +1529,8 @@
 
 			trips {
 				tcc0_passive: passive {
-					temperature = <80000>;
-					hysteresis = <15000>;
+					temperature = <70000>;
+					hysteresis = <5000>;
 					type = "passive";
 				};
 
@@ -1495,8 +1560,8 @@
 
 			trips {
 				tcc1_passive: passive {
-					temperature = <80000>;
-					hysteresis = <15000>;
+					temperature = <70000>;
+					hysteresis = <5000>;
 					type = "passive";
 				};
 
@@ -1524,8 +1589,8 @@
 
 			trips {
 				tcc2_passive: passive {
-					temperature = <80000>;
-					hysteresis = <15000>;
+					temperature = <70000>;
+					hysteresis = <5000>;
 					type = "passive";
 				};
 

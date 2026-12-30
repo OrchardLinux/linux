@@ -577,6 +577,38 @@
 				dr_mode = "peripheral";
 				wakeup-source;
 			};
+
+			usb_role: usb-role-switch {
+				compatible = "apple,t8020-usb-role-switch";
+				#address-cells = <2>;
+				#size-cells = <2>;
+				ranges;
+				nonposted-mmio;
+				phys = <&ausbphy0 PHY_TYPE_USB2>;
+				phy-names = "usb2-phy";
+				apple,usb-device = <&usbdev>;
+				status = "disabled";
+
+				usb@239200000 {
+					compatible = "apple,t8020-ehci", "generic-ehci";
+					reg = <0x2 0x39200000 0x0 0x10000>;
+					interrupt-parent = <&aic>;
+					interrupts = <AIC_IRQ 446 IRQ_TYPE_LEVEL_HIGH>;
+					power-domains = <&ps_usb2host0>;
+					resets = <&ps_usb2host0>;
+					iommus = <&dart_usb 1>;
+				};
+
+				usb@239300000 {
+					compatible = "apple,t8020-ohci", "generic-ohci";
+					reg = <0x2 0x39300000 0x0 0x10000>;
+					interrupt-parent = <&aic>;
+					interrupts = <AIC_IRQ 447 IRQ_TYPE_LEVEL_HIGH>;
+					power-domains = <&ps_usb2host0>;
+					resets = <&ps_usb2host0>;
+					iommus = <&dart_usb 2>;
+				};
+			};
 		};
 
 		aic: interrupt-controller@23b100000 {
@@ -748,6 +780,10 @@
 				compatible = "apple,t8020-aop-als";
 			};
 
+			aop_prox: prox {
+				compatible = "apple,t8015-aop-prox";
+			};
+
 			/*
 			 * The link to the SMC. iBoot reserves the last 8 KiB of
 			 * the AOP's SRAM for its rings (smc-shared-region-base/
@@ -761,6 +797,20 @@
 				apple,smc-doorbell = <0x2 0x3e430000 0x20 0x2d>;
 				apple,aop-doorbell = <0x2 0x4a430000 0x80 0x2f>;
 			};
+		};
+
+		smc_i2c1: i2c@23ed08000 {
+			compatible = "apple,t8020-i2c", "apple,i2c";
+			reg = <0x2 0x3ed08000 0x0 0x1000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 242 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			clock-frequency = <100000>;
+			power-domains = <&ps_smc_i2cm1>;
+			resets = <&ps_smc_i2cm1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
 		};
 
 		/*
@@ -1278,6 +1328,37 @@
 			power-domain-names = "sys", "sens0", "sens1", "sens2", "bus";
 			iommus = <&dart_isp0 0>, <&dart_isp1 0>, <&dart_isp2 0>;
 			status = "disabled";
+		};
+
+		/*
+		 * The video decoder (ADT avd, avd,t8020, avd-version 2), the
+		 * generation Apple calls Clover: the M1's decode block with its
+		 * Cortex-M3 and mailbox at the A12/A12X offsets. The driver
+		 * takes its interrupt by index 1.
+		 */
+		dart_avd: iommu@269010000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x69010000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 324 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_avd_sys>;
+		};
+
+		avd: video-codec@269070000 {
+			compatible = "apple,t8027-avd";
+			reg = <0x2 0x69070000 0x0 0x4000>,
+			      <0x2 0x690a0000 0x0 0x8000>,
+			      <0x2 0x690a8000 0x0 0x8000>,
+			      <0x2 0x690b0000 0x0 0x4000>,
+			      <0x2 0x69100000 0x0 0x10000>;
+			reg-names = "piodma", "code", "sram", "mbox", "ctrl";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 317 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 318 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&dart_avd 0>;
+			power-domains = <&ps_avd_sys>;
+			resets = <&ps_avd_sys>;
 		};
 	};
 

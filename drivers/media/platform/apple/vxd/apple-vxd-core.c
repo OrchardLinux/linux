@@ -5,10 +5,14 @@
  * Copyright (c) 2026 Berkay Kösebay <brkosebay@users.noreply.github.com>
  *
  * Probe powers the vdec domain, maps the 1 MiB register window, reads the
- * core identity and asks for the firmware file (FSA on A7/A8, DEVA later).
+ * core identity and asks for the firmware file (FSA on A6 to A8, DEVA later).
  * The V4L2 decoder is registered once that file is loaded; the firmware
  * boots on demand when a decode job runs and is torn down on runtime
  * suspend (apple-vxd-fw.c).
+ *
+ * The A6 (S5L8950X) has no power domain for the block: its two PMGR ps
+ * gates (HPERF-NRT, then VDEC) are clocks, on while the device is runtime
+ * active, and the FSA firmware file is apple/vxd390-fsa.bin.
  */
 
 #include <linux/delay.h>
@@ -299,20 +303,61 @@ void apple_vxd_watchdog(struct work_struct *work)
 						 watchdog.work);
 	struct apple_vxd_dev *vxd = job->vxd;
 	struct apple_vxd_job copy;
+	u32 base;
 
 	if (!vxd_job_take(vxd, job, false, &copy))
 		return;
 
+	base = vxd_core_off(vxd, vxd_pipe_mbox(vxd, copy.pipe));
 	WRITE_ONCE(vxd->fw_restart, true);
 	dev_warn(vxd->dev,
 		 "decode job timed out: no completion for pipe %u fence %#x in %u ms (TO_MTX rd %u wr %u, TO_HOST rd %u wr %u, 0x200c %#x, irq status %#x)\n",
 		 copy.pipe, copy.fences[copy.nfences - 1]->id, APPLE_VXD_JOB_TIMEOUT_MS,
-		 vxd_read(vxd, vxd->comms->to_mtx_rd),
-		 vxd_read(vxd, vxd->comms->to_mtx_wr),
-		 vxd_read(vxd, vxd->comms->to_host_rd),
-		 vxd_read(vxd, vxd->comms->to_host_wr),
-		 apple_vxd_fw_pc(vxd), vxd_read(vxd, vxd->comms->irq_status));
+		 vxd_read(vxd, base + vxd->comms->to_mtx_rd),
+		 vxd_read(vxd, base + vxd->comms->to_mtx_wr),
+		 vxd_read(vxd, base + vxd->comms->to_host_rd),
+		 vxd_read(vxd, base + vxd->comms->to_host_wr),
+		 apple_vxd_fw_pc(vxd),
+		 vxd_read(vxd, base + vxd->comms->irq_status));
+	/*
+	 * The A6 kext checks the MMU fault bits on a timeout and reboots the
+	 * core (AppleVXD390_recoverMMUFaultAndReboot); the restart above does
+	 * that, through vxd390_shutdown().
+	 */
+	if (vxd_is_vxd390(vxd))
+		dev_warn(vxd->dev,
+			 "VXD390 at timeout: MTX enable %#x status %#x, MMU fault VA %#x, mem req %#x, control %#x\n",
+			 vxd_read(vxd, VXD390_MTX_ENABLE),
+			 vxd_read(vxd, VXD390_MTX_STATUS),
+			 vxd_read(vxd, VXD390_MMU_STATUS),
+			 vxd_read(vxd, VXD390_MMU_MEM_REQ),
+			 vxd_read(vxd, VXD390_CONTROL));
 	vxd_job_complete(vxd, job, &copy, true);
+}
+
+/*
+ * Dual-core MSVDX panic recovery: quiesce the shared IRQ, cancel job
+ * watchdogs, and hard-reset + MMU-pause both cores before failing armed
+ * fences so neither core can DMA into released decode buffers.
+ */
+void apple_vxd_panic_work(struct work_struct *work)
+{
+	struct apple_vxd_dev *vxd = container_of(work, struct apple_vxd_dev,
+						 panic_work);
+
+	mutex_lock(&vxd->power_lock);
+	if (!vxd->fw_loaded || !READ_ONCE(vxd->fw_panicked)) {
+		mutex_unlock(&vxd->power_lock);
+		return;
+	}
+	apple_vxd_mbox_quiesce(vxd);
+	vxd_watchdogs_cancel(vxd);
+	if (vxd->variant->msvdx && !vxd->msvdx_stopped) {
+		apple_vxd_msvdx_stop(vxd);
+		vxd->msvdx_stopped = true;
+	}
+	apple_vxd_mbox_fail_fences(vxd);
+	mutex_unlock(&vxd->power_lock);
 }
 
 /* Power on and read the identity and feature registers.  Read-only. */
@@ -327,6 +372,23 @@ static int apple_vxd_probe_hw(struct apple_vxd_dev *vxd)
 		return ret;
 	}
 
+	if (vxd_is_vxd390(vxd)) {
+		/*
+		 * The A6 kext never reads these (spec section 6): log them, as
+		 * the stage-0 probe does, and decide nothing from them.
+		 */
+		vxd->core_id = vxd_read(vxd, VXD390_CORE_ID);
+		vxd->core_rev = vxd_read(vxd, VXD390_CORE_REV);
+		vxd->num_pipes = 1;
+		dev_info(vxd->dev,
+			 "VXD390: 0x630 %#x, 0x640 %#x, control %#x, irq status %#x, clocks %#x\n",
+			 vxd->core_id, vxd->core_rev, vxd_read(vxd, VXD390_CONTROL),
+			 vxd_read(vxd, VXD390_IRQ_STATUS),
+			 vxd_read(vxd, VXD390_MAN_CLK_ENABLE));
+		pm_runtime_put_autosuspend(vxd->dev);
+		return 0;
+	}
+
 	rev = vxd_read(vxd, VXD_REG_CORE_REV);
 	id = vxd_read(vxd, VXD_REG_CORE_ID);
 	vxd->core_rev = rev;
@@ -334,8 +396,8 @@ static int apple_vxd_probe_hw(struct apple_vxd_dev *vxd)
 
 	if (vxd->variant->msvdx) {
 		ret = apple_vxd_msvdx_probe_hw(vxd);
-		dev_dbg(vxd->dev, "coreId %#x, coreRev %#x, mtx mem %u KiB\n",
-			id, rev, vxd->mtx_mem_size);
+		dev_dbg(vxd->dev, "coreId %#x, coreRev %#x, pipes %u, mtx mem %u KiB\n",
+			id, rev, vxd->num_pipes, vxd->mtx_mem_size);
 		pm_runtime_put_autosuspend(vxd->dev);
 		return ret;
 	}
@@ -409,17 +471,25 @@ void apple_vxd_run_postamble(struct apple_vxd_ctx *ctx,
 /* The domain is on again: enable the core before anything reads it. */
 static void apple_vxd_integ_enable(struct apple_vxd_dev *vxd)
 {
-	if (vxd->integ) {
+	if (vxd->variant->has_integration && vxd->integ) {
 		writel(readl(vxd->integ + VXD_INTEG_CTRL) | VXD_INTEG_CTRL_ENABLE,
 		       vxd->integ + VXD_INTEG_CTRL);
 		udelay(VXD_INTEG_ENABLE_DELAY_US);
 	}
 }
 
-/* Runtime PM stubs: the genpd (ps_vdec) does all the work. */
+/*
+ * Runtime PM: on the A9/A10 the genpd (ps_vdec) does all the work.  On the
+ * A6 the ps gates are clocks, parent first; off loses the firmware, which
+ * is safe after the firmware has shut down in runtime suspend.
+ */
 static int apple_vxd_runtime_resume(struct device *dev)
 {
-	apple_vxd_integ_enable(dev_get_drvdata(dev));
+	struct apple_vxd_dev *vxd = dev_get_drvdata(dev);
+
+	if (vxd->num_clks)
+		return clk_bulk_prepare_enable(vxd->num_clks, vxd->clks);
+	apple_vxd_integ_enable(vxd);
 	return 0;
 }
 
@@ -432,6 +502,9 @@ static int apple_vxd_runtime_suspend(struct device *dev)
 	struct apple_vxd_dev *vxd = dev_get_drvdata(dev);
 
 	apple_vxd_fw_cleanup(vxd);
+	vxd->msvdx_core1_up = false;
+	if (vxd->num_clks)
+		clk_bulk_disable_unprepare(vxd->num_clks, vxd->clks);
 	return 0;
 }
 
@@ -462,6 +535,7 @@ static int apple_vxd_suspend(struct device *dev)
 	flush_work(&vxd->job_done_work);
 	vxd_watchdogs_cancel(vxd);
 	apple_vxd_fw_cleanup(vxd);
+	vxd->msvdx_core1_up = false;
 	return 0;
 }
 
@@ -532,9 +606,26 @@ static const struct apple_vxd_variant t7000_vxd_variant = {
 	.comms		= &msvdx_comms,
 	.fw_name	= APPLE_VXD_FSA_FW_NAME,
 	.vxd_version	= 5,
+	.sg_frames	= true,
 	.msvdx		= true,
 	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	.pipes		= 1,
+};
+
+/*
+ * The A8X core (vxd-version 6): dual-core MSVDX393 (+0x00000 and +0x10000)
+ * with a separate VDEC0_Integration block at 0x207e30000.  Do not set
+ * .has_integration = true because A8X uses BIT(16) solely to power/clock
+ * Core 1 after Core 0 boots, not the A9X/A10 BIT(12) enable bit.
+ */
+static const struct apple_vxd_variant t7001_vxd_variant = {
+	.comms		= &msvdx_comms,
+	.fw_name	= APPLE_VXD_FSA_FW_NAME,
+	.vxd_version	= 6,
+	.sg_frames	= true,
+	.msvdx		= true,
+	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
+	.pipes		= 2,
 };
 
 /*
@@ -543,6 +634,23 @@ static const struct apple_vxd_variant t7000_vxd_variant = {
  * (2 for versions 9 and 10), the 0x7474 pair after each slice structure
  * (versions 7 and 9) and the 0x701c line split base (0x1800 from 10 on).
  */
+/*
+ * A6: one pipe, H.264 4:2:0 8-bit up to level 4.1 (ADT
+ * h264-playback-level 0x29), no HEVC.  The GART backs 0x80 page tables,
+ * and the IORangeAllocator of AppleVXD390_initGART hands out
+ * [0x1000, 0x20000000) [E].
+ */
+static const struct apple_vxd_variant s5l8950x_vxd_variant = {
+	.comms		= &msvdx_comms,
+	.fw_name	= APPLE_VXD390_FW_NAME,
+	.vxd_version	= 3,
+	.vxd390		= true,
+	.num_gart_pts	= 0x80,
+	.va_start	= 0x1000,
+	.va_end		= 0x20000000,
+	.pipes		= 1,
+};
+
 static const struct apple_vxd_variant s8000_vxd_variant = {
 	.comms		= &pvdec_comms,
 	.fw_name	= APPLE_VXD_FW_NAME,
@@ -594,12 +702,31 @@ static const struct apple_vxd_variant t8010_vxd_variant = {
 	},
 };
 
+/*
+ * The T8015 (A11) VXD core handles H.264 (ADT vxd-version 12); HEVC is
+ * handled by the separate apple-avd block. Use scatter-gather GART frames
+ * so multi-stream 1080p decode does not exhaust contiguous CMA memory.
+ */
+static const struct apple_vxd_variant t8015_vxd_variant = {
+	.comms		= &pvdec_comms,
+	.fw_name	= APPLE_VXD_FW_NAME,
+	.vxd_version	= 12,
+	.sg_frames	= true,
+	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
+	.pipes		= 2,
+	.hevc_supported	= false,
+	.has_integration = true,
+};
+
 static const struct of_device_id apple_vxd_of_match[] = {
+	{ .compatible = "apple,s5l8950x-vxd", .data = &s5l8950x_vxd_variant },
 	{ .compatible = "apple,s5l8960x-vxd", .data = &s5l8960x_vxd_variant },
 	{ .compatible = "apple,t7000-vxd", .data = &t7000_vxd_variant },
+	{ .compatible = "apple,t7001-vxd", .data = &t7001_vxd_variant },
 	{ .compatible = "apple,s8000-vxd", .data = &s8000_vxd_variant },
 	{ .compatible = "apple,s8001-vxd", .data = &s8001_vxd_variant },
 	{ .compatible = "apple,t8010-vxd", .data = &t8010_vxd_variant },
+	{ .compatible = "apple,t8015-vxd", .data = &t8015_vxd_variant },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_vxd_of_match);
@@ -640,6 +767,7 @@ static int apple_vxd_probe(struct platform_device *pdev)
 	init_waitqueue_head(&vxd->job_wq);
 	INIT_WORK(&vxd->job_done_work, apple_vxd_job_done);
 	INIT_WORK(&vxd->sched_work, apple_vxd_sched);
+	INIT_WORK(&vxd->panic_work, apple_vxd_panic_work);
 	mutex_init(&vxd->ctx_lock);
 	INIT_LIST_HEAD(&vxd->ctxs);
 
@@ -654,18 +782,41 @@ static int apple_vxd_probe(struct platform_device *pdev)
 		if (IS_ERR(vxd->integ))
 			return dev_err_probe(&pdev->dev, PTR_ERR(vxd->integ),
 					     "failed to map the integration registers\n");
+	} else if (variant->msvdx && variant->pipes > 1) {
+		res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+		if (res) {
+			vxd->integ = devm_ioremap_resource(&pdev->dev, res);
+			if (IS_ERR(vxd->integ))
+				return dev_err_probe(&pdev->dev, PTR_ERR(vxd->integ),
+						     "failed to map the integration registers\n");
+		} else {
+			dev_info(&pdev->dev,
+				 "no integration register block; falling back to single-core MSVDX\n");
+		}
 	}
 
 	/* The block has no DART; DMA addresses are physical and the core's
 	 * own GART translates the low 32 bits into device address space.
 	 * GART entries hold PA >> 8 in 32 bits: 40-bit physical addresses.
+	 * The A6's hold the page address itself: 32 bits.
 	 */
 	ret = dma_set_mask_and_coherent(&pdev->dev,
-					DMA_BIT_MASK(VXD_GART_PA_BITS));
+					DMA_BIT_MASK(variant->vxd390 ?
+						     32 : VXD_GART_PA_BITS));
 	if (ret) {
 		dev_err_probe(&pdev->dev, ret,
 			      "failed to set the DMA mask\n");
 		return ret;
+	}
+
+	if (variant->vxd390) {
+		ret = devm_clk_bulk_get_all(&pdev->dev, &vxd->clks);
+		if (ret < 0)
+			return dev_err_probe(&pdev->dev, ret, "failed to get the ps clocks\n");
+		if (!ret)
+			return dev_err_probe(&pdev->dev, -ENODEV,
+					     "no ps clocks: the core would be read unpowered\n");
+		vxd->num_clks = ret;
 	}
 
 	irq = platform_get_irq(pdev, 0);
@@ -728,6 +879,8 @@ static void apple_vxd_remove(struct platform_device *pdev)
 	flush_work(&vxd->job_done_work);
 	vxd_watchdogs_cancel(vxd);
 	cancel_work_sync(&vxd->sched_work);
+	if (vxd->variant->msvdx)
+		apple_vxd_msvdx_free(vxd);
 	apple_vxd_gart_fini(vxd);
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
@@ -779,5 +932,6 @@ MODULE_DESCRIPTION("Apple VXD (PowerVR MSVDX) video decoder driver");
 MODULE_FIRMWARE(APPLE_VXD_FW_NAME);
 MODULE_FIRMWARE(APPLE_VXD_FSA_FW_NAME);
 MODULE_IMPORT_NS("DMA_BUF");
+MODULE_FIRMWARE(APPLE_VXD390_FW_NAME);
 MODULE_AUTHOR("Berkay Kösebay <brkosebay@users.noreply.github.com>");
 MODULE_LICENSE("GPL");

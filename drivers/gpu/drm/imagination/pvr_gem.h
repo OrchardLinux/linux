@@ -18,6 +18,7 @@
 #include <linux/const.h>
 #include <linux/compiler_attributes.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/refcount.h>
 #include <linux/scatterlist.h>
@@ -130,6 +131,21 @@ struct pvr_gem_range {
 };
 
 /**
+ * struct pvr_idle - How long a VM context or a buffer object has gone unused
+ *
+ * Eviction waits for the fences of the owner's reservation and then for a
+ * quiet time after the last of them (pvr_idle_quiet()).
+ */
+struct pvr_idle {
+	/** @last_retired: Latest use seen: a job's submission or its fence's end. */
+	ktime_t last_retired;
+	/** @evicted_at: Latest eviction. */
+	ktime_t evicted_at;
+	/** @quiet_ms: Quiet time earned by an eviction that was undone too soon. */
+	unsigned int quiet_ms;
+};
+
+/**
  * struct pvr_gem_object - powervr-specific wrapper for &struct drm_gem_object
  */
 struct pvr_gem_object {
@@ -154,6 +170,15 @@ struct pvr_gem_object {
 	 */
 	u64 flags;
 
+	/** @lru: Entry in &pvr_device.gem_reclaim.evictable; moved with the reservation held. */
+	struct list_head lru;
+
+	/** @scan: Entry in the list of a scan over every memcg, under gem_reclaim.scan_lock. */
+	struct list_head scan;
+
+	/** @young_until: Reclaim skips the object until these jiffies: its VM was not quiet. */
+	unsigned long young_until;
+
 	/** @pages_evicted: Backing pages released; protected by the reservation. */
 	bool pages_evicted;
 
@@ -169,6 +194,12 @@ struct pvr_gem_object {
 
 	/** @evicted_bytes: Bytes added to &pvr_device.gem_reclaim.evicted_bytes at eviction. */
 	u64 evicted_bytes;
+
+	/**
+	 * @idle: Use by the jobs that named this object (&drm_pvr_job.bos).
+	 * Protected by the reservation.
+	 */
+	struct pvr_idle idle;
 };
 
 static_assert(offsetof(struct pvr_gem_object, base) == 0,
@@ -192,6 +223,7 @@ struct pvr_gem_object *pvr_gem_object_create(struct pvr_device *pvr_dev,
 struct pvr_gem_object *pvr_gem_object_create_user(struct pvr_device *pvr_dev,
 						 size_t size, u64 flags);
 void pvr_gem_lru_update_locked(struct pvr_gem_object *bo);
+void pvr_gem_lru_remove(struct pvr_gem_object *bo);
 void pvr_gem_shrinker_debugfs_init(struct pvr_device *pvr_dev, struct dentry *root);
 int pvr_gem_shrinker_init(struct pvr_device *pvr_dev);
 void pvr_gem_shrinker_fini(struct pvr_device *pvr_dev);

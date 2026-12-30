@@ -50,6 +50,8 @@ properties:
               - apple,t8027-pmgr-pwrstate
               - apple,t8030-pmgr-pwrstate
               - apple,t8122-pmgr-pwrstate
+              - apple,t8132-pmgr-pwrstate
+              - apple,t8140-pmgr-pwrstate
           - const: apple,t8103-pmgr-pwrstate
 
   reg:
@@ -115,6 +117,13 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 0
     maximum: 15
+
+  apple,no-auto-pm:
+    description:
+      Retains a firmware-inherited power-state word as read-only. The provider
+      may report the state but must not enable auto-PM, change its floor,
+      power or clock gate it, or reset it.
+    type: boolean
 
 required:
   - compatible

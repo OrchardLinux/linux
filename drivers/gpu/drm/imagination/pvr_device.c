@@ -26,6 +26,7 @@
 #include <linux/gfp.h>
 #include <linux/interrupt.h>
 #include <linux/of.h>
+#include <linux/property.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
@@ -544,12 +545,12 @@ pvr_gpu_support_level(const struct pvr_gpu_id *gpu_id)
 	case PVR_PACKED_BVNC(13, 10, 6, 2):	/* Apple A10 (T8010) */
 	case PVR_PACKED_BVNC(13, 7, 12, 2):	/* Apple A10X (T8011) */
 	case PVR_PACKED_BVNC(9, 15, 6, 2):	/* Apple A9 (S8003) */
+	case PVR_PACKED_BVNC(9, 13, 12, 1):	/* Apple A9X (S8001), G5G, 12 clusters */
 	case PVR_PACKED_BVNC(3, 10, 4, 5):	/* Apple A8 (T7000) */
 		return PVR_GPU_SUPPORTED;
 
 	case PVR_PACKED_BVNC(1, 70, 4, 3):	/* Apple A7 (S5L8960X), the J71's */
 	case PVR_PACKED_BVNC(7, 5, 8, 3):	/* Apple A8X (T7001), the J81's: GXA6850, 8 clusters */
-	case PVR_PACKED_BVNC(9, 13, 12, 1):	/* Apple A9X (S8001), G5G, 12 clusters */
 		return PVR_GPU_EXPERIMENTAL;
 
 	default:
@@ -751,25 +752,7 @@ pvr_device_gpu_init(struct pvr_device *pvr_dev)
 	if (err)
 		return err;
 
-	if (pvr_dev->fw_dev.processor_type != PVR_FW_PROCESSOR_TYPE_MIPS) {
-		pvr_dev->kernel_vm_ctx = pvr_vm_create_context(pvr_dev, false);
-		if (IS_ERR(pvr_dev->kernel_vm_ctx))
-			return PTR_ERR(pvr_dev->kernel_vm_ctx);
-	}
-
-	err = pvr_fw_init(pvr_dev);
-	if (err)
-		goto err_vm_ctx_put;
-
-	return 0;
-
-err_vm_ctx_put:
-	if (pvr_dev->fw_dev.processor_type != PVR_FW_PROCESSOR_TYPE_MIPS) {
-		pvr_vm_context_put(pvr_dev->kernel_vm_ctx);
-		pvr_dev->kernel_vm_ctx = NULL;
-	}
-
-	return err;
+	return pvr_fw_init(pvr_dev);
 }
 
 /**
@@ -787,11 +770,6 @@ pvr_device_gpu_fini(struct pvr_device *pvr_dev)
 	}
 
 	pvr_fw_fini(pvr_dev);
-
-	if (pvr_dev->fw_dev.processor_type != PVR_FW_PROCESSOR_TYPE_MIPS) {
-		WARN_ON(!pvr_vm_context_put(pvr_dev->kernel_vm_ctx));
-		pvr_dev->kernel_vm_ctx = NULL;
-	}
 }
 
 /**
@@ -820,6 +798,7 @@ pvr_device_init(struct pvr_device *pvr_dev)
 	struct device *dev = drm_dev->dev;
 	int err;
 
+	spin_lock_init(&pvr_dev->mmu_flush_lock);
 	err = drmm_mutex_init(drm_dev, &pvr_dev->submit_order);
 	if (err)
 		return err;

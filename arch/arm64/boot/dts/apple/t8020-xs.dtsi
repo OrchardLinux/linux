@@ -207,3 +207,5 @@
 		       "0", "1", "0",
 		       "0", "0", "1";
 };
+
+#include "t8020-iphone-lightning.dtsi"

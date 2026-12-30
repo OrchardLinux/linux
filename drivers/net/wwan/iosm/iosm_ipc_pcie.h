@@ -32,6 +32,15 @@
 /* Total number of Maximum IPC IRQ vectors used for IPC */
 #define IPC_IRQ_VECTORS IPC_MSI_VECTORS
 
+/* Flags for differences between the supported modems, from the PCI ID table or
+ * set in probe.
+ *
+ * IPC_PCIE_KEEP_RUNNING: The control channel does not survive a sleep state
+ * which is forced by the host. Leave the modem in D0 and serve it during
+ * suspend-to-idle.
+ */
+#define IPC_PCIE_KEEP_RUNNING BIT(0)
+
 /**
  * enum ipc_pcie_sleep_state - Enum type to different sleep state transitions
  * @IPC_PCIE_D0L12:	Put the sleep state in D0L12
@@ -59,9 +68,13 @@ enum ipc_pcie_sleep_state {
  * @doorbell_reg_offset:	doorbell_reg_offset
  * @doorbell_write:		doorbell write register
  * @doorbell_capture:		doorbell capture resgister
+ * @flags:			Flags of the PCI ID table for this modem
  * @suspend:			S2IDLE sleep/active
+ * @running_in_sleep:		True if the modem was left running for the
+ *				current system sleep
  * @d3l2_support:		Read WWAN RTD3 BIOS setting for D3L2 support
  * @is_apple_ice18:		True for Apple ICE18 (Intel XMM7560) modems
+ * @is_apple_ice16:		True for Apple ICE16 (Intel XMM7360) modems
  */
 struct iosm_pcie {
 	struct pci_dev *pci;
@@ -75,14 +88,27 @@ struct iosm_pcie {
 	u32 doorbell_reg_offset;
 	u32 doorbell_write;
 	u32 doorbell_capture;
+	unsigned long flags;
 	unsigned long suspend;
+	bool running_in_sleep;
 	enum ipc_pcie_sleep_state d3l2_support;
 	bool is_apple_ice18;
+	bool is_apple_ice16;
 };
 
 static inline bool ipc_pcie_is_xmm7480(const struct iosm_pcie *pcie)
 {
 	return pcie->pci->device == INTEL_CP_DEVICE_7480_ID;
+}
+
+static inline bool ipc_pcie_is_apple_ice16(const struct iosm_pcie *pcie)
+{
+	return pcie->is_apple_ice16;
+}
+
+static inline bool ipc_pcie_uses_xmmboot(const struct iosm_pcie *pcie)
+{
+	return ipc_pcie_is_xmm7480(pcie) || pcie->is_apple_ice16;
 }
 
 /**

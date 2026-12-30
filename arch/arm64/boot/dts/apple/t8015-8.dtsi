@@ -16,12 +16,44 @@
 	};
 };
 
+/* Both iPhone 8 models power the force sensor from the Touch ID rails. */
+&aop {
+	mesa-1v8-supply = <&mesa_1v8>;
+	mesa-3v0-supply = <&mesa_3v0>;
+
+	aop-button {
+		compatible = "apple,t8015-aop-button";
+	};
+
+	mesa {
+		compatible = "apple,t8015-aop-mesa";
+	};
+
+	turtle {
+		compatible = "apple,t8015-aop-turtle";
+	};
+};
+
 &dart_isp {
 	status = "okay";
 };
 
 &dart_isp_dapf {
 	status = "okay";
+};
+
+&smc {
+	smc_regulators: regulators {
+		compatible = "apple,t8015-smc-regulator";
+
+		mesa_1v8: mesa-1v8 {
+			regulator-name = "mesa-1v8";
+		};
+
+		mesa_3v0: mesa-3v0 {
+			regulator-name = "mesa-3v0";
+		};
+	};
 };
 
 &dwi_bl {
@@ -42,7 +74,24 @@
 		touch_hv: regulator-touch-hv {
 			compatible = "apple,chestnut-touch-hv-regulator";
 		};
+
+		lcd_ldo: regulator-lcd {
+			compatible = "apple,chestnut-lcd-regulator";
+			regulator-name = "lcd";
+			regulator-boot-on;
+		};
 	};
+};
+
+&lcd {
+	reset-gpios = <&pinctrl_ap 107 GPIO_ACTIVE_LOW>;
+	power-supply = <&lcd_ldo>;
+	backlight = <&dwi_bl>;
+	status = "okay";
+};
+
+&disp0 {
+	apple,panel = <&lcd>;
 };
 
 /*
@@ -123,6 +172,7 @@
 			    <0x31 0x21 0x0 0x2d0 0x1e0 0x0 0x0 0x0>,
 			    <0x2c 0x21 0x0 0xcc 0xac 0x0 0x0 0x0>,
 			    <0x2d 0x21 0x0 0x4b0 0x300 0x0 0x0 0x0>,
+			    <0x2d 0x22 0x0 0x4b0 0x300 0x0 0x0 0x0>,
 			    <0x34 0x21 0x0 0xcc 0xac 0x0 0x0 0x0>,
 			    <0x35 0x21 0x0 0xcc 0xac 0x0 0x0 0x0>;
 	status = "okay";
@@ -143,10 +193,12 @@
 	status = "okay";
 };
 
-/* ADT SPUApp spkamp-config_btmspk */
+/* ADT SPUApp spkamp-config_btmspk and spkamp-config_arc (Taptic Engine) */
 &aop_spuapp {
 	apple,btmspk-config = /bits/ 8 <0x05 0x06 0x00 0x02 0xfd 0x00 0x08 0xf0 0xe8 0x40
 					0x00 0x01 0x3a 0x01 0x00 0x01 0x00 0x00 0x00 0x00>;
+	apple,arc-config = /bits/ 8 <0x02 0x03 0x0a 0x02 0xfd 0x00 0x08 0xf0 0xe8 0x43
+				     0x00 0x01 0x30 0x01 0x01 0x01 0x00 0x00 0x00 0x00>;
 	status = "okay";
 };
 
@@ -211,7 +263,7 @@
 
 		cpu {
 			sound-dai = <&mca 8>, <&mca 0>;
-			dai-tdm-slot-tx-mask = <0 0 0 0 0 0 0 0 0 0 0 0 1 1 0>;
+			dai-tdm-slot-tx-mask = <0 0 0 0 0 0 0 0 0 0 0 0 1 1 1>;
 		};
 
 		codec {

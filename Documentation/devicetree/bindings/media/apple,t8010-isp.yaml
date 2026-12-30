@@ -75,7 +75,9 @@ properties:
   cam-avdd3-supply: true
   cam0-supply: true
   cam1-supply: true
-  focus-supply: true
+  focus-supply:
+    description: the rear camera's lens actuator, on the boards whose
+      autofocus has its own supply
   sphere-svdd-supply: true
 
   rear-shutdown-gpios:
@@ -90,8 +92,9 @@ properties:
   pmu-reset-gpios:
     maxItems: 1
     description: the reset line of the camera PMU that supplies the sensors,
-      on the A11 and A12 boards; the driver takes it out of reset before
-      it powers the sensors
+      on the A11 and A12 phones, or of the iPad 8's camera module controller
+      (ADT minion_reset); the driver takes it out of reset after it powers
+      the sensors
 
   apple,telephoto:
     type: boolean
@@ -102,14 +105,15 @@ properties:
   strobe-gpios:
     maxItems: 1
     description: the flash's supply enable, on the boards that have a flash
-      (the iPhones and iPad Pro 2 models) only; the torch exists only with it
+      (the iPhones and iPad Pro 2 models) only; the torch exists only with
+      it, except on the A11, whose firmware needs no GPIO for the flash
 
   apple,platform-id:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: the board's camera platform, which selects the firmware's
       sensor setup (0x30 on the iPad mini 2, 0x1a on the iPhone 6 Plus, 0x2a on the iPhone 6, 0x38/0x39 on the iPad mini 4, 0x3b on the iPad Air 2, 0x88 on the iPhone 6s, 0x8d on the iPad Pro 9.7-inch Cellular, 0x90 on
       the iPhone 7, 0x91 on the iPhone 7 Plus, 0xa1 on the iPhone 8 Plus, 0x95/0x96/0x9c/0x9d on the A10X
-      iPad Pro 2 models, 0xc4 on the iPhone XR)
+      iPad Pro 2 models, 0xc4 on the iPhone XR, 0x2c on the iPad 8)
 
   firmware-name:
     maxItems: 1
@@ -145,7 +149,6 @@ allOf:
             - const: sens0
             - const: sens1
         cam-avdd3-supply: false
-        focus-supply: false
         sphere-svdd-supply: false
         tele-shutdown-gpios: false
         iommus:
@@ -164,6 +167,17 @@ allOf:
     then:
       properties:
         cam1-supply: false
+  - if:
+      properties:
+        compatible:
+          enum:
+            - apple,s5l8960x-isp
+            - apple,s8001-isp
+            - apple,t7000-isp
+            - apple,t7001-isp
+    then:
+      properties:
+        focus-supply: false
   - if:
       properties:
         compatible:
@@ -258,16 +272,10 @@ allOf:
         iommus:
           description: stream 0 of each of the ISP's three DARTs
           maxItems: 3
-        cam-avdd-supply: false
-        cam-avdd2-supply: false
         cam-avdd3-supply: false
-        cam0-supply: false
-        cam1-supply: false
         focus-supply: false
         sphere-svdd-supply: false
-        rear-shutdown-gpios: false
         tele-shutdown-gpios: false
-        front-shutdown-gpios: false
         strobe-gpios: false
   - if:
       properties:

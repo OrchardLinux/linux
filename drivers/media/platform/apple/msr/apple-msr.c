@@ -296,6 +296,14 @@ static const struct msr_variant msr_t7000 = {
 	.dma_cfg_rot = MSR_DMA_CFG_T7000_ROT,
 };
 
+static const struct msr_variant msr_t7001 = {
+	.init_c00 = MSR_INIT_C00_T7000,
+	.scale_h = MSR_SCALE_H_T7000,
+	.split_filters = true,
+	.dma_cfg = 0,
+	.dma_cfg_rot = 0,
+};
+
 static const struct msr_variant msr_s8000 = {
 	.init_c00 = MSR_INIT_C00_S8000,
 	.scale_h = MSR_SCALE_H_S8000,
@@ -886,7 +894,12 @@ static void msr_fill(struct v4l2_pix_format_mplane *pix, const struct msr_fmt *f
 {
 	u32 w = ALIGN(clamp_t(u32, pix->width, MSR_MIN_SIZE, MSR_MAX_SIZE), 2);
 	u32 h = ALIGN(clamp_t(u32, pix->height, MSR_MIN_SIZE, MSR_MAX_SIZE), 2);
-	u32 bpl = ALIGN(w * f->cpp, MSR_PITCH_ALIGN);
+	u32 min_bpl = ALIGN(w * f->cpp, MSR_PITCH_ALIGN);
+	u32 max_bpl = MSR_MAX_SIZE * f->cpp;
+	u32 bpl = pix->plane_fmt[0].bytesperline;
+
+	if (bpl < min_bpl || bpl > max_bpl || !IS_ALIGNED(bpl, MSR_PITCH_ALIGN))
+		bpl = min_bpl;
 
 	memset(pix->reserved, 0, sizeof(pix->reserved));
 	memset(pix->plane_fmt[0].reserved, 0, sizeof(pix->plane_fmt[0].reserved));
@@ -2682,6 +2695,7 @@ static void msr_remove(struct platform_device *pdev)
 
 static const struct of_device_id msr_of_match[] = {
 	{ .compatible = "apple,t7000-scaler", .data = &msr_t7000 },
+	{ .compatible = "apple,t7001-scaler", .data = &msr_t7001 },
 	{ .compatible = "apple,s8000-scaler", .data = &msr_s8000 },
 	{}
 };

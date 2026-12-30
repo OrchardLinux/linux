@@ -202,10 +202,13 @@
 			gpio-controller;
 			#gpio-cells = <2>;
 			/*
-			 * Only the M8 reset (0) and Bluetooth (2) and Wi-Fi (3)
-			 * REG_ON are used; the other lines stay as iBoot left them.
+			 * Only the M8 reset (0), Bluetooth (2) and Wi-Fi (3)
+			 * REG_ON and the panel supply (17, the ADT displayport's
+			 * function-lcd_ldo) are used; the other lines stay as
+			 * iBoot left them.
 			 */
-			gpio-reserved-ranges = <1 1>, <4 6>, <11 1>, <13 8>;
+			gpio-reserved-ranges = <1 1>, <4 6>, <11 1>, <13 4>,
+					       <18 3>;
 			/* Lines 10 and 12 are the Smart Cover hall sensors. */
 			interrupt-controller;
 			#interrupt-cells = <2>;
@@ -249,9 +252,13 @@
 			reg = <0x5c0 0x10>;
 			nvmem-cells = <&rtc_offset>;
 			nvmem-cell-names = "rtc_offset";
+			/* PMU event 88, the alarm; iOS AppleD2207PMU unmasks it after arming. */
+			interrupt-parent = <&pmu_gpio>;
+			interrupts = <88 IRQ_TYPE_EDGE_RISING>;
+			wakeup-source;
 		};
 
-		backlight@600 {
+		pmic_bl: backlight@600 {
 			compatible = "apple,arabela-pmic-bl", "apple,anya-pmic-bl";
 			reg = <0x600 0x2>;
 		};
@@ -372,18 +379,20 @@
 };
 
 /*
- * The built-in microphones, the same in the J81 and J82 device trees: the
- * headset codec, a CS42L81 on SPI1 (/arm-io/spi1/audio-codec, chip select
- * GPIO 157), sends its two digital microphones to MCA0
- * (/arm-io/mca0/audio-codec, the A7 iPads' iisConfig: I2S, two 16-bit
- * slots, the codec drives the clocks from MCA0's 12 MHz MCLK). Unlike on
- * the A7 iPads the second one is on DMIC2B (dmic1a-intmic "imic",
- * dmic2b-intmic "smic"). The SPI reg is the A7 iPads', so the control
- * port runs at their 100 kHz.
+ * The built-in microphones and the headphones, the same in the J81 and J82
+ * device trees: the headset codec, a CS42L81 on SPI1
+ * (/arm-io/spi1/audio-codec, chip select GPIO 157), sends its two digital
+ * microphones to MCA0 and plays MCA0's stream on its headphone output
+ * (hpout-hp) (/arm-io/mca0/audio-codec, the A7 iPads' iisConfig: I2S, two
+ * 16-bit slots, the codec drives the clocks from MCA0's 12 MHz MCLK).
+ * Unlike on the A7 iPads the second microphone is on DMIC2B (dmic1a-intmic
+ * "imic", dmic2b-intmic "smic"). The SPI reg is the A7 iPads', so the
+ * control port runs at their 100 kHz. The codec interrupt, GPIO 116
+ * (flag 1, level low as on the iPad mini 4), reports headphone plug.
  *
- * The codec drives no speakers (the MAX98721s do), so the card is capture
- * only. The headphone output, the headset microphone, the jack switches
- * and the codec interrupt are not described.
+ * The codec drives no speakers (the MAX98721s do). The headset microphone
+ * (mic2-extmic) and the switches iOS sets for it (function-ext_sw1 and
+ * ext_sw2, GPIO 162 and 166) are not described.
  */
 &spi1 {
 	cs-gpios = <&pinctrl 157 GPIO_ACTIVE_LOW>;
@@ -395,6 +404,7 @@
 		spi-max-frequency = <100000>;
 		clocks = <&mca0>;
 		clock-names = "mclk";
+		interrupts-extended = <&pinctrl 116 IRQ_TYPE_LEVEL_LOW>;
 		cirrus,dmic2b-mic;
 		#sound-dai-cells = <0>;
 	};
@@ -412,11 +422,14 @@
 		simple-audio-card,format = "i2s";
 		simple-audio-card,bitclock-master = <&mics_codec_dai>;
 		simple-audio-card,frame-master = <&mics_codec_dai>;
-		simple-audio-card,widgets = "Microphone", "Internal Mic";
+		simple-audio-card,widgets = "Microphone", "Internal Mic",
+					    "Headphone", "Headphones";
 		simple-audio-card,routing = "DMIC1A", "Internal Mic",
-					    "DMIC2B", "Internal Mic";
-		/* no playback stream: nothing can power the codec's outputs */
-		capture-only;
+					    "DMIC2B", "Internal Mic",
+					    "Headphones", "HPOUT";
+		simple-audio-card,pin-switches = "Headphones";
+		/* the codec's headphone jack */
+		simple-audio-card,aux-devs = <&cs42l81>;
 
 		simple-audio-card,cpu {
 			sound-dai = <&mca0>;
@@ -646,15 +659,20 @@
 };
 
 /*
- * The display pipe takes the 1536x2048 eDP panel over from simpledrm. No
- * panel supply (apple,lcd-ldo-gpios) is given on purpose: with it the
- * driver would drive the DisplayPort transmitter's AUX channel and link
- * training with the A9's register offsets, which are not verified for the
- * A8X's "displayport,t7000", and would power-cycle a panel it sees as dark
- * at boot. Without it the link and the panel stay as iBoot left them, and
- * the panel stays on in system sleep.
+ * The display pipe takes the 1536x2048 eDP panel over from simpledrm. The
+ * panel supply goes off in system sleep and the link is trained again on
+ * wake, as on the A9 iPads. The ADT's displayport ("displayport,t7000")
+ * names it function-lcd_ldo, PMU GPIO 17, the same on the J81 and J82.
+ * The A8X transmitter keeps the A9's registers: as iBoot leaves it, SYS_CTL_3
+ * (0x608) reads hot-plug, 0x684 the four trained lanes (the sink reports
+ * 1.62 Gbps), and its last native AUX read sits with the request in
+ * 0x7a0[7:4] and the byte at 0xc00. The pipe and the transmitter keep their
+ * power domains.
  */
 &disp0 {
+	apple,lcd-ldo-gpios = <&pmu_gpio 17 GPIO_ACTIVE_HIGH>;
+	backlight = <&pmic_bl>;
+	post-init-providers = <&pmu_gpio>, <&pmic_bl>;
 	status = "okay";
 };
 

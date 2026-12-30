@@ -17,9 +17,15 @@
  * The AOP drives the bottom speaker's amplifier ("btmspk") and the Taptic
  * Engine's ("arc"), CS35L25s on its own I2C bus. Each gets its 20-byte
  * configuration from Apple's device tree (the SPUApp node's
- * spkamp-config_btmspk and spkamp-config_arc) before its first state change.
- * A state change answers 0xe00002d5 (busy) while the amplifier ramps, and
- * reading the property back gives the result once it is done.
+ * spkamp-config_btmspk and spkamp-config_arc) when the driver probes. A state
+ * change answers 0xe00002d5 (busy) while the amplifier ramps, and reading the
+ * property back gives the result once it is done.
+ *
+ * The firmware stores a configuration and writes it to the amplifier only when
+ * it switches that amplifier on from "off"; for one that is already on, the
+ * new configuration has no effect. Other services of the AOP switch the
+ * amplifiers on as well: the one of the solid-state Home button holds both in
+ * standby while a finger is on the button.
  *
  * The firmware stops (and the AOP has to be restarted) on an "off" for a
  * line that is not on. The two lines are therefore clocks, whose counts the
@@ -201,6 +207,19 @@ int apple_spuapp_amp_state(struct apple_spuapp *sp, const char *amp, u8 state)
 }
 EXPORT_SYMBOL_GPL(apple_spuapp_amp_state);
 
+/* The AOP uses the amplifiers' bus for their configuration and state changes. */
+void apple_spuapp_i2c_lock(struct apple_spuapp *sp)
+{
+	mutex_lock(&sp->amp_lock);
+}
+EXPORT_SYMBOL_GPL(apple_spuapp_i2c_lock);
+
+void apple_spuapp_i2c_unlock(struct apple_spuapp *sp)
+{
+	mutex_unlock(&sp->amp_lock);
+}
+EXPORT_SYMBOL_GPL(apple_spuapp_i2c_unlock);
+
 static void spuapp_put(void *data)
 {
 	put_device(data);
@@ -265,7 +284,52 @@ static const struct snd_soc_dapm_route spuapp_btm_routes[] = {
 	{ "SPK", NULL, "Bottom Amp" },
 };
 
+/* The actuator shares the codec bus, but must stay off for normal playback. */
+static int spuapp_arc_event(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct apple_spuapp *sp = snd_soc_component_get_drvdata(component);
+
+	if (SND_SOC_DAPM_EVENT_ON(event))
+		return apple_spuapp_amp_state(sp, "arc", APPLE_SPUAPP_AMP_PLAY);
+
+	return apple_spuapp_amp_state(sp, "arc", APPLE_SPUAPP_AMP_OFF);
+}
+
+static const struct snd_kcontrol_new spuapp_arc_switch =
+	SOC_DAPM_SINGLE_VIRT("Switch", 1);
+
+static const struct snd_soc_dapm_widget spuapp_arc_widgets[] = {
+	SND_SOC_DAPM_SWITCH("Haptics", SND_SOC_NOPM, 0, 0, &spuapp_arc_switch),
+	SND_SOC_DAPM_OUT_DRV_E("Haptic Amp", SND_SOC_NOPM, 0, 0, NULL, 0, spuapp_arc_event,
+			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_OUTPUT("HAPTIC"),
+};
+
+static const struct snd_soc_dapm_route spuapp_arc_routes[] = {
+	{ "Haptics", "Switch", "RX" },
+	{ "Haptic Amp", NULL, "Haptics" },
+	{ "HAPTIC", NULL, "Haptic Amp" },
+};
+
+static int spuapp_amp_probe(struct snd_soc_component *component)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+	int ret;
+
+	if (!of_property_present(component->dev->of_node, "apple,arc-config"))
+		return 0;
+
+	ret = snd_soc_dapm_new_controls(dapm, spuapp_arc_widgets, ARRAY_SIZE(spuapp_arc_widgets));
+	if (ret)
+		return ret;
+
+	return snd_soc_dapm_add_routes(dapm, spuapp_arc_routes, ARRAY_SIZE(spuapp_arc_routes));
+}
+
 static const struct snd_soc_component_driver spuapp_btm_component = {
+	.probe = spuapp_amp_probe,
 	.dapm_widgets = spuapp_btm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(spuapp_btm_widgets),
 	.dapm_routes = spuapp_btm_routes,
@@ -336,6 +400,16 @@ static int apple_spuapp_probe(struct platform_device *pdev)
 		if (amp->len <= 0 || amp->len > SPUAPP_AMP_CONFIG_MAX)
 			return dev_err_probe(dev, -EINVAL, "%s\n", amp->prop);
 		of_property_read_u8_array(dev->of_node, amp->prop, amp->cfg, amp->len);
+
+		/*
+		 * Now, before another service of the AOP switches the amplifier
+		 * on. If it fails, the first state change tries again.
+		 */
+		mutex_lock(&sp->amp_lock);
+		ret = spuapp_amp_configure(sp, amp);
+		mutex_unlock(&sp->amp_lock);
+		if (ret)
+			dev_warn(dev, "amplifier %s not configured yet: %d\n", amp->name, ret);
 	}
 
 	sp->clk_data = devm_kzalloc(dev, struct_size(sp->clk_data, hws, ARRAY_SIZE(lines)),

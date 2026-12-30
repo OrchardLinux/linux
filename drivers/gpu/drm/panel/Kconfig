@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config DRM_PANEL
-	bool
+	tristate
 	depends on DRM
+	select DRM_KMS_HELPER
 	help
 	  Panel registration and lookup framework.
 
@@ -28,15 +29,15 @@ config DRM_PANEL_ANBERNIC_TD4310
 	  Vita Pro.
 
 config DRM_PANEL_APPLE_T8010_LCD
-	tristate "Apple A10 iPhone LCD (sleep control)"
+	tristate "Apple A10 and A11 iPhone LCD (sleep control)"
 	depends on OF
 	depends on ARCH_APPLE || COMPILE_TEST
 	help
-	  Puts the LCD of the A10 iPhones to sleep and wakes it up with DCS
-	  commands, on the DSI link that iBoot set up, so that the panel and
-	  its backlight are off while the display is blanked. In system sleep
-	  it also powers the DSI link and the panel down, and on wake it
-	  rebuilds the link from iBoot's settings and starts the panel again.
+	  Puts the LCD of the A10 and A11 iPhones to sleep and wakes it up with
+	  DCS commands, on the DSI link that iBoot set up, so that the panel and
+	  its backlight are off while the display is blanked. It also powers
+	  the DSI link and the panel down, and on wake it rebuilds the link
+	  from iBoot's settings and starts the panel again.
 
 config DRM_PANEL_ARM_VERSATILE
 	tristate "ARM Versatile panel driver"
@@ -308,6 +309,17 @@ config DRM_PANEL_ILITEK_ILI7807S
 	  1080x1920 MIPI DSI panel.
 
 	  If M is selected the module will be called panel-ilitek-ili7807s.
+
+config DRM_PANEL_ILITEK_ILI7836A
+	tristate "Ilitek ILI7836A-based panels"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y if you want to enable support for panels based on the
+	  Ilitek ILI7836A DDIC.
+
+	  If M is selected the module will be called panel-ilitek-ili7836a.
 
 config DRM_PANEL_ILITEK_IL9322
 	tristate "Ilitek ILI9322 320x240 QVGA panels"
@@ -675,11 +687,27 @@ config DRM_PANEL_NOVATEK_NT36523
 	  around the Novatek NT36523 display controller, such as some
 	  Boe panels used in Xiaomi Mi Pad 5 and 5 Pro tablets.
 
+config DRM_PANEL_NOVATEK_NT36532
+	tristate "Novatek NT36532-based MIPI-DSI panels"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
+	select DRM_KMS_HELPER
+	help
+	  Say Y here if you want to enable support for the panels built
+	  around the Novatek NT36532 display controller, such as some
+	  CSOT panels used in OnePlus Pad 2 tablets. These panels are
+	  typically dual-DSI and may use DSC (Display Stream Compression).
+
 config DRM_PANEL_NOVATEK_NT36536
 	tristate "Novatek NT36536 panel driver"
 	depends on OF
 	depends on DRM_MIPI_DSI
 	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
 	select DRM_KMS_HELPER
 	help
 	  Say Y here if you want to enable support for Novatek NT36536-based
@@ -737,6 +765,15 @@ config DRM_PANEL_NOVATEK_NT39016
 	help
 	  Say Y here if you want to enable support for the panels built
 	  around the Novatek NT39016 display controller.
+
+config DRM_PANEL_NOVATEK_NT51021
+	tristate "Novatek NT51021 DSI panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here if you want to enable support for the panels built
+	  around the Novatek NT51021 Display controller.
 
 config DRM_PANEL_OLIMEX_LCD_OLINUXINO
 	tristate "Olimex LCD-OLinuXino panel"
@@ -834,6 +871,21 @@ config DRM_PANEL_RAYDIUM_RM692E5
 	help
 	  Say Y here if you want to enable support for Raydium RM692E5-based
 	  display panels, such as the one found in the Fairphone 5 smartphone.
+
+config DRM_PANEL_RAYDIUM_RM69220
+	tristate "Raydium RM69220-based DSI panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
+	help
+	  Say Y here if you want to enable support for Raydium RM69220-based
+	  display panels, such as the BOE BF068MWM-TD0 which can be found in
+	  the Nothing Phone (3a).
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called panel-raydium-rm69220.
 
 config DRM_PANEL_RAYDIUM_RM69380
 	tristate "Raydium RM69380-based DSI panel"
@@ -1005,6 +1057,17 @@ config DRM_PANEL_SAMSUNG_S6D7AA0
 	depends on BACKLIGHT_CLASS_DEVICE
 	select DRM_MIPI_DSI
 	select VIDEOMODE_HELPERS
+
+config DRM_PANEL_SAMSUNG_S6E3FA2_FULL
+	tristate "Samsung S6E3FA2 DSI command mode panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here if you want to enable support for Samsung Electronics
+	  S6E3FA2 1080x1920 DSI AMOLED command mode panel. It is used in
+	  Samsung mobile phones like Galaxy S5 (klte). This driver supports
+	  both panel variants that are shipped in production devices.
 
 config DRM_PANEL_SAMSUNG_S6E3FC2X01
 	tristate "Samsung S6E3FC2X01 DSI panel controller"

@@ -311,6 +311,30 @@ config MANAGER_SBS
 	  This driver can also be built as a module. If so, the module will be
 	  called sbs-manager.
 
+config BATTERY_APPLE_HDQ
+	tristate "Apple iPad mini 1 battery gauge (bq27540 on HDQ over UART)"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
+	help
+	  The iPad mini 1's bq27540 gas gauge, read over its one-wire HDQ bus
+	  through UART5 as iOS does it: charge, voltage, current, temperature,
+	  capacities and cycle count, as the "battery" power supply.
+
+config CHARGER_APPLE_PMU
+	tristate "Apple Dialog PMU adaptive USB charger (D1881/D1946/D1974/D2018)"
+	depends on MFD_APPLE_PMU_I2C && POWER_SUPPLY
+	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
+	depends on PHY_APPLE_S5L_USB || !PHY_APPLE_S5L_USB
+	help
+	  Adaptive USB input current limit driver for Apple Dialog PMUs
+	  (D1881 on iPhone 4S, D1946 on iPad 2/mini 1, D1974 on iPad 3,
+	  D2018 on iPad 4).  Identifies attached
+	  sources via USB PHY D+/D- monitoring (Apple BrickID, BC1.2 DCP)
+	  and USB device controller vbus_draw (SDP and Apple host current
+	  grants), ramps the input current limit with VBUS sag backoff and
+	  battery thermal derating, and drops back to 100 mA on unplug or
+	  source swaps.  apple_pmu_charger.armed=0 on the kernel command
+	  line disables PMU input-limit writes.
+
 config BATTERY_BQ27XXX
 	tristate "BQ27xxx battery driver"
 	help
@@ -759,6 +783,14 @@ config CHARGER_MAX77693
 	help
 	  Say Y to enable support for the Maxim MAX77693 battery charger.
 
+config CHARGER_MAX77843
+	tristate "Maxim MAX77843 battery charger driver"
+	depends on MFD_MAX77843 && IIO
+	depends on EXTCON || !EXTCON
+	help
+	  Say Y to enable support for the battery charger of the Maxim MAX77843
+	  companion PMIC, found in the Samsung Galaxy S6.
+
 config CHARGER_MAX77705
 	tristate "Maxim MAX77705 battery charger driver"
 	depends on MFD_MAX77705
@@ -973,6 +1005,7 @@ config CHARGER_BQ256XX
 	tristate "TI BQ256XX battery charger driver"
 	depends on I2C
 	depends on GPIOLIB || COMPILE_TEST
+	depends on EXTCON || !EXTCON
 	select REGMAP_I2C
 	help
 	  Say Y to enable support for the TI BQ256XX battery chargers. The
@@ -1267,6 +1300,16 @@ config CHARGER_SURFACE
 	  Say M or Y here to include AC status support for 7th-generation
 	  Microsoft Surface devices, i.e. Surface Pro 7, Surface Laptop 3,
 	  Surface Book 3, and Surface Laptop Go.
+
+config BATTERY_MT6357
+	tristate "MediaTek MT6357 fuel gauge"
+	depends on MFD_MT6397 && IIO
+	select ADC_BATTERY_HELPER
+	help
+	  Battery voltage, current and capacity from the MT6357 PMIC: the
+	  voltage from its AUXADC, the current from its fuel gauge ADC and
+	  the capacity counted by its coulomb counter, started from and
+	  corrected toward the open-circuit voltage.
 
 config BATTERY_UG3105
 	tristate "uPI uG3105 battery monitor driver"

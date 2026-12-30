@@ -100,9 +100,15 @@ struct pvr_device {
 	 */
 	struct mutex submit_order;
 
-	/** @gem_reclaim: GEM residency, using base.gem_lru_mutex for all LRUs. */
+	/** @gem_reclaim: GEM residency. */
 	struct {
-		struct drm_gem_lru evictable;
+		/* Every &struct pvr_gem_object, charged to the memcg that creates it. */
+		struct kmem_cache *bo_cache;
+		/* Objects that eviction may take, one list per memcg, by their @lru. */
+		struct list_lru evictable;
+		/* Sizes of the objects in @evictable. */
+		atomic_long_t evictable_pages;
+		/* Under base.gem_lru_mutex. */
 		struct drm_gem_lru dontneed;
 		struct drm_gem_lru pinned;
 		struct mutex scan_lock;
@@ -112,7 +118,7 @@ struct pvr_device {
 		atomic_long_t requested;
 		atomic64_t evicted_bytes;
 		atomic64_t scans, evicts, purges, restores, restore_fail;
-		atomic64_t skip[12];
+		atomic64_t skip[14];
 		/* Bytes of GEM memory pinned by our backings (whole objects + range pages). */
 		atomic64_t pinned_bytes;
 		/* Range-backed objects (powervr.range_backing): count, sizes, pinned pages. */
@@ -245,6 +251,13 @@ struct pvr_device {
 	 * before submitting the next job.
 	 */
 	atomic_t mmu_flush_cache_flags;
+
+	/**
+	 * @mmu_flush_lock: Held on Apple GPUs from taking
+	 * @mmu_flush_cache_flags until the TLB generation has changed: another
+	 * submission that finds the flags clear must see the change too.
+	 */
+	spinlock_t mmu_flush_lock;
 
 	/**
 	 * @ctx_ids: Array of contexts belonging to this device. Array members

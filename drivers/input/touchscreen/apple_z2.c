@@ -20,6 +20,7 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/jiffies.h>
+#include <linux/kexec.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -79,6 +80,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 
 #define APPLE_Z2_NUM_FINGERS_OFFSET      16
 #define APPLE_Z2_FINGERS_OFFSET          24
+/* Raw units; the highest seen on an iPhone 7 is 1615 */
+#define APPLE_Z2_FORCE_MAX               2047U
 #define APPLE_Z2_TOUCH_STARTED           3
 #define APPLE_Z2_TOUCH_MOVED             4
 #define APPLE_Z2_CMD_READ_INTERRUPT_DATA 0xEB
@@ -182,6 +185,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_CLASSIC_HEADER_MIN      22
 #define APPLE_Z2_CLASSIC_CONTACT_MIN     20
 #define APPLE_Z2_CLASSIC_CONTACT_MAX     64
+/* LE16 contact force at 26 (iOS zPressure); highest seen on an N66: 1569 */
+#define APPLE_Z2_CLASSIC_FORCE_OFFSET    26
 #define APPLE_Z2_CLASSIC_MAX_CONTACTS    32
 
 /* N1 HBPP bootloader (iOS MTSPIBootloader_N1). */
@@ -317,6 +322,7 @@ struct apple_z2_n1_info {
  * @cs_setup_us:	generation-1 chip-select setup delay
  * @cs_hold_us:		generation-1 chip-select hold delay
  * @cs_inactive_us:	generation-1 chip-select inactive delay
+ * @data_hz:		generation-1 report data phase clock (0: 500 kHz)
  * @n1:			N1 bootloader and runtime parameters
  * @recover_control_stall: restart after a sustained control-only runtime loop
  * @shifted_reply_header: accept an interrupt reply whose header arrives one
@@ -335,6 +341,7 @@ struct apple_z2_chip_info {
 	unsigned int cs_setup_us;
 	unsigned int cs_hold_us;
 	unsigned int cs_inactive_us;
+	unsigned int data_hz;
 	const struct apple_z2_n1_info *n1;
 	bool recover_control_stall;
 	bool shifted_reply_header;
@@ -416,6 +423,7 @@ struct apple_z2 {
 	bool irq_type_changed;
 	unsigned int saved_irq_type;
 	bool surface_descriptor_valid;
+	bool has_force;
 	bool j172_sync_pinctrl_active;
 	bool hv_enabled;
 	bool core_enabled;
@@ -438,7 +446,6 @@ struct apple_z2 {
 	u8 *rx_buf;
 	size_t rx_buf_size;
 	u16 max_packet_size;	/* DeviceInfo's runtime window, J171a */
-	bool runtime_resync;	/* J171a: query the result length twice */
 };
 
 static bool apple_z2_uses_ipad_protocol(const struct apple_z2 *z2)
@@ -1133,6 +1140,11 @@ static void apple_z2_parse_touches(struct apple_z2 *z2,
 				 le16_to_cpu(fingers[i].touch_major));
 		input_report_abs(z2->input_dev, ABS_MT_TOUCH_MINOR,
 				 le16_to_cpu(fingers[i].touch_minor));
+		/* User space may take 0 for a finger that hovers */
+		if (z2->has_force)
+			input_report_abs(z2->input_dev, ABS_MT_PRESSURE,
+					 clamp(le16_to_cpu(fingers[i].pressure),
+					       1U, APPLE_Z2_FORCE_MAX));
 	}
 	input_mt_sync_frame(z2->input_dev);
 	input_sync(z2->input_dev);
@@ -1144,13 +1156,14 @@ static void apple_z2_parse_touches(struct apple_z2 *z2,
  * is the header length, LE16 at 14 the image bytes after the header, byte
  * 16 the contact count and byte 17 the contact stride. Each contact holds
  * its ID, its state, signed LE16 X/Y at 4/6 in 0.01 mm, the ellipse radii
- * at 12/14 and the angle at 16.
+ * at 12/14, the angle at 16 and, on panels with a force sensor, the force
+ * at 26.
  */
 static void apple_z2_parse_classic_touches(struct apple_z2 *z2,
 					   const u8 *report, size_t len)
 {
 	DECLARE_BITMAP(ids, 256);
-	unsigned int header_len, offset, stride, count, i, x, y;
+	unsigned int header_len, offset, stride, count, i, x, y, force;
 	const u8 *contact;
 	bool active;
 	int slot;
@@ -1218,6 +1231,14 @@ static void apple_z2_parse_classic_touches(struct apple_z2 *z2,
 				 get_unaligned_le16(contact + 14));
 		input_report_abs(z2->input_dev, ABS_MT_ORIENTATION,
 				 (s16)get_unaligned_le16(contact + 16));
+		if (z2->has_force &&
+		    stride >= APPLE_Z2_CLASSIC_FORCE_OFFSET + 2) {
+			force = get_unaligned_le16(contact +
+						   APPLE_Z2_CLASSIC_FORCE_OFFSET);
+			/* User space may take 0 for a finger that hovers */
+			input_report_abs(z2->input_dev, ABS_MT_PRESSURE,
+					 clamp(force, 1U, APPLE_Z2_FORCE_MAX));
+		}
 	}
 
 	input_mt_sync_frame(z2->input_dev);
@@ -1366,7 +1387,7 @@ static int apple_z2_j171a_result_length(struct apple_z2 *z2, size_t *wire_len)
 static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 {
 	struct spi_transfer xfer = { };
-	unsigned int queries = z2->runtime_resync ? 2 : 1;
+	bool resynced = false;
 	size_t pkt_len;
 	u16 payload_len;
 	u8 counter;
@@ -1375,30 +1396,31 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 	z2->runtime_frame_valid = false;
 	z2->runtime_queue_empty = false;
 	counter = z2->index_parity + 1;
-	do {
-		memset(z2->tx_buf, 0, APPLE_Z2_CMD_SIZE);
-		memset(z2->rx_buf, 0, APPLE_Z2_CMD_SIZE);
-		z2->tx_buf[0] = APPLE_Z2_CMD_READ_INTERRUPT_DATA;
-		z2->tx_buf[1] = counter;
-		apple_z2_z2_checksum(z2->tx_buf, APPLE_Z2_CMD_SIZE);
-		xfer.tx_buf = z2->tx_buf;
-		xfer.rx_buf = z2->rx_buf;
-		xfer.len = APPLE_Z2_CMD_SIZE;
-		error = apple_z2_spi_transfer(z2, &xfer, 1);
-		if (error)
-			return error;
-		apple_z2_post_z2_xfer_delay(z2);
-		error = apple_z2_j171a_result_length(z2, &pkt_len);
-		if (error)
-			return error;
-	} while (--queries);
+	memset(z2->tx_buf, 0, APPLE_Z2_CMD_SIZE);
+	memset(z2->rx_buf, 0, APPLE_Z2_CMD_SIZE);
+	z2->tx_buf[0] = APPLE_Z2_CMD_READ_INTERRUPT_DATA;
+	z2->tx_buf[1] = counter;
+	apple_z2_z2_checksum(z2->tx_buf, APPLE_Z2_CMD_SIZE);
+	xfer.tx_buf = z2->tx_buf;
+	xfer.rx_buf = z2->rx_buf;
+	xfer.len = APPLE_Z2_CMD_SIZE;
+	error = apple_z2_spi_transfer(z2, &xfer, 1);
+	if (error)
+		return error;
+	apple_z2_post_z2_xfer_delay(z2);
+	error = apple_z2_j171a_result_length(z2, &pkt_len);
+	if (error)
+		return error;
 
 	/*
 	 * An idle reply opens a data phase too. Without it the controller
 	 * takes the next length request as that data phase, and stays a
 	 * transfer ahead: it answers the requests after it with zeros or
 	 * with the frame itself, and touch is dead until the next boot.
+	 * Any valid length reply opens its data phase, so never ask for the
+	 * length twice before clocking it.
 	 */
+data_phase:
 	memset(z2->rx_buf, 0xa5, pkt_len);
 	xfer.tx_buf = z2->rx_buf;
 	xfer.rx_buf = z2->rx_buf;
@@ -1406,6 +1428,31 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 	error = apple_z2_spi_transfer(z2, &xfer, 1);
 	if (error)
 		return error;
+	apple_z2_post_z2_xfer_delay(z2);
+
+	/*
+	 * A length header answering the data phase means the controller and
+	 * this driver are a transfer apart. Take it as the next frame's
+	 * header and clock that frame, as the J71b path does. An idle data
+	 * phase is only five bytes, too short to validate as a header.
+	 */
+	if (pkt_len >= APPLE_Z2_CMD_SIZE &&
+	    z2->rx_buf[0] == APPLE_Z2_REPLY_INTERRUPT_DATA &&
+	    apple_z2_z2_checksum_valid(z2->rx_buf, APPLE_Z2_CMD_SIZE)) {
+		u16 pending = get_unaligned_le16(z2->rx_buf + 1);
+		size_t next_len = (size_t)pending + 5;
+
+		if (resynced)
+			return -EPROTO;
+		if (next_len > z2->max_packet_size || next_len > z2->rx_buf_size)
+			return -EMSGSIZE;
+		resynced = true;
+		pkt_len = next_len;
+		dev_dbg(&z2->spidev->dev,
+			"header in the data phase (%u bytes pending): resynchronising\n",
+			pending);
+		goto data_phase;
+	}
 
 	if (pkt_len == 5) {
 		/* iOS accepts an idle reply and moves on to the other tag. */
@@ -1424,7 +1471,7 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 	return 0;
 }
 
-/* iOS retries a rejected result up to five times, asking the length twice. */
+/* iOS retries a rejected result up to five times. */
 static int apple_z2_j171a_read_packet(struct apple_z2 *z2)
 {
 	unsigned int attempt;
@@ -1434,11 +1481,8 @@ static int apple_z2_j171a_read_packet(struct apple_z2 *z2)
 		if (attempt)
 			usleep_range(1000, 1100);
 		error = apple_z2_j171a_read_packet_once(z2);
-		if (!error) {
-			z2->runtime_resync = false;
+		if (!error)
 			return 0;
-		}
-		z2->runtime_resync = true;
 	}
 	dev_warn_ratelimited(&z2->spidev->dev,
 			     "result read failed after %u attempts: %d\n",
@@ -1466,7 +1510,7 @@ static int apple_z2_gen1_exchange(struct apple_z2 *z2, u8 *buf, size_t len)
 	if (!len || len > APPLE_Z2_RX_BUF_SIZE)
 		return -EMSGSIZE;
 	if (apple_z2_uses_gen1_data(z2))
-		xfer.speed_hz = 500000;
+		xfer.speed_hz = z2->info->data_hz ?: 500000;
 	tx = kmemdup(buf, len, GFP_KERNEL);
 	if (!tx)
 		return -ENOMEM;
@@ -1789,7 +1833,6 @@ static void apple_z2_reset_protocol(struct apple_z2 *z2)
 	z2->runtime_frame_valid = false;
 	z2->surface_descriptor_valid = false;
 	z2->control_reads = 0;
-	z2->runtime_resync = false;
 }
 
 static int apple_z2_advance_protocol(struct apple_z2 *z2,
@@ -5338,7 +5381,6 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		 * any report queued after that is a new edge on an armed pin.
 		 * The interrupt thread waits for io_lock meanwhile.
 		 */
-		z2->runtime_resync = true;
 		z2->booted = true;
 		if (z2->upload_irq_masked) {
 			z2->upload_irq_masked = false;
@@ -5667,8 +5709,18 @@ static const struct apple_z2_chip_info apple_z2_j493_info = {
 static const struct apple_z2_chip_info apple_z2_j71b_info = {
 	.name = "iPad7,5 Touchscreen",
 	.variant = APPLE_Z2_VARIANT_J71B,
-	.cs_setup_us = 1000,
-	.cs_inactive_us = 1000,
+	/*
+	 * The iPad7,6 ADT gives spi3/multi-touch a chip-select preamble of
+	 * 5000 ns and a postamble of 10000 ns (reg = <0 0x7c 0x08010301
+	 * 0x1388 0x2710 ...>). At 1000 us each, one report read took longer
+	 * than the 4 ms frame period, the controller's queue overflowed and
+	 * it wedged until the stall recovery restarted it.
+	 */
+	.cs_setup_us = 5,
+	.cs_hold_us = 10,
+	.cs_inactive_us = 10,
+	/* spi-max-frequency; 500 kHz also kept reads behind the frame rate */
+	.data_hz = 4000000,
 	.recover_control_stall = true,
 	.upload_hz = 24000000,
 };
@@ -6299,7 +6351,7 @@ static const struct apple_z2_n1_info apple_z2_j81_n1 = {
 
 /* The iPad 5's N1 runtime, SPI timing and power sequence. */
 static const struct apple_z2_chip_info apple_z2_j81_info = {
-	.name = "iPad5,3 Touchscreen",
+	.name = "iPad Air 2 Touchscreen",
 	.variant = APPLE_Z2_VARIANT_J71T,
 	.cs_setup_us = 10,
 	.cs_hold_us = 10,
@@ -6688,7 +6740,7 @@ static int apple_z2_probe(struct spi_device *spi)
 		return apple_z2_d21_probe(spi, board_variant);
 	}
 
-	z2 = devm_kzalloc(dev, sizeof(*z2), GFP_KERNEL);
+	z2 = devm_kzalloc_obj(dev, *z2);
 	if (!z2)
 		return -ENOMEM;
 
@@ -7005,6 +7057,13 @@ static int apple_z2_probe(struct spi_device *spi)
 	input_set_abs_params(z2->input_dev, ABS_MT_TOUCH_MINOR, 0, 65535, 0, 0);
 	input_set_abs_params(z2->input_dev, ABS_MT_ORIENTATION, -32768, 32767,
 			     0, 0);
+	/* 3D Touch: only panels with the sensor have its calibration */
+	if ((apple_z2_is_iphone7_plus(z2) || apple_z2_is_j71t(z2)) &&
+	    device_property_present(dev, ORB_FORCE_CAL_PROP_NAME)) {
+		z2->has_force = true;
+		input_set_abs_params(z2->input_dev, ABS_MT_PRESSURE, 0,
+				     APPLE_Z2_FORCE_MAX, 0, 0);
+	}
 
 	if (apple_z2_uses_ipad_protocol(z2)) {
 		slots = APPLE_Z2_J172_MAX_CONTACTS;
@@ -7157,8 +7216,11 @@ static void apple_z2_shutdown(struct spi_device *spi)
 
 	if (apple_z2_spi_uses_d21_backend(spi))
 		return;
-	if (apple_z2_is_j72(z2))
+	if (kexec_is_in_progress() || apple_z2_is_j72(z2)) {
+		cancel_work_sync(&z2->resume_work);
+		apple_z2_cancel_runtime_stop(z2);
 		apple_z2_stop(z2);
+	}
 }
 
 static int apple_z2_suspend(struct device *dev)

@@ -97,6 +97,20 @@ static int mt6370_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *data,
 static irqreturn_t mt6370_irq_handler(int irq, void *dev_id)
 {
 	struct mt6370_priv *priv = dev_id;
+	struct regmap *regmap = priv->tcpci_data.regmap;
+	unsigned int fault;
+
+	/*
+	 * FAULT is unmasked in the TCPC's reset ALERT_MASK, and the alert
+	 * comes back until FAULT_STATUS is cleared, which tcpci_irq() does not
+	 * do: the alert line then stayed asserted and no later alert (CC
+	 * change) arrived. Seen on onyx when sourcing VBUS from a GPIO switch:
+	 * I2C interface error, then auto discharge failed on unplug.
+	 */
+	if (!regmap_read(regmap, TCPC_FAULT_STATUS, &fault) && fault) {
+		dev_dbg(priv->dev, "fault status %#x\n", fault);
+		regmap_write(regmap, TCPC_FAULT_STATUS, fault);
+	}
 
 	return tcpci_irq(priv->tcpci);
 }
@@ -129,7 +143,7 @@ static int mt6370_tcpc_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int irq, ret;
 
-	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	priv = devm_kzalloc_obj(dev, *priv);
 	if (!priv)
 		return -ENOMEM;
 
@@ -168,7 +182,7 @@ static int mt6370_tcpc_probe(struct platform_device *pdev)
 	ret = devm_request_threaded_irq(dev, irq, NULL, mt6370_irq_handler,
 					IRQF_ONESHOT, dev_name(dev), priv);
 	if (ret)
-		return dev_err_probe(dev, ret, "Failed to allocate irq\n");
+		return ret;
 
 	device_init_wakeup(dev, true);
 	dev_pm_set_wake_irq(dev, irq);

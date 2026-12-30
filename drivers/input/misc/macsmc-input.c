@@ -12,6 +12,7 @@
 #include <linux/mfd/core.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/reboot.h>
 
 /**
@@ -22,6 +23,7 @@
  * @nb: Notifier block used for incoming events from SMC (e.g. button pressed down)
  * @wakeup_mode: Set to true when system is suspended and power button events should wake it
  * @force_shutdown: True if force reset should shutdown, false if system should restart
+ * @have_home: True if the device has a Home button (apple,home-button), sent as BTN_TOUCHID
  */
 struct macsmc_input {
 	struct device *dev;
@@ -30,6 +32,7 @@ struct macsmc_input {
 	struct notifier_block nb;
 	bool wakeup_mode;
 	bool force_shutdown;
+	bool have_home;
 };
 
 #define SMC_EV_BTN 0x7201
@@ -39,7 +42,7 @@ struct macsmc_input {
 #define BTN_VOLUMEUP		0x02 /* Volume up */
 #define BTN_VOLUMEDOWN		0x03 /* Volume down */
 #define BTN_MUTE		0x04 /* Mute switch */
-#define BTN_TOUCHID		0x06 /* combined TouchID / power button on MacBooks pressed */
+#define BTN_TOUCHID		0x06 /* combined TouchID / power button on MacBooks, Home button on iPads */
 #define BTN_POWER_HELD_SHORT	0xfe /* power button briefly held down */
 #define BTN_POWER_HELD_LONG	0x00 /* power button held down; sent just before forced poweroff */
 
@@ -49,8 +52,19 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 	u8 state = !!(event & 0xff);
 
 	switch (button) {
-	case BTN_POWER:
 	case BTN_TOUCHID:
+		/*
+		 * Devices with a Home button (the A12 iPads: Touch ID in the Home
+		 * button) send it as 0x06 and the power button as 0x01.
+		 */
+		if (smcin->have_home) {
+			pm_wakeup_dev_event(smcin->dev, 0, (smcin->wakeup_mode && state));
+			input_report_key(smcin->input, KEY_HOMEPAGE, state);
+			input_sync(smcin->input);
+			break;
+		}
+		fallthrough;
+	case BTN_POWER:
 		pm_wakeup_dev_event(smcin->dev, 0, (smcin->wakeup_mode && state));
 
 		/*
@@ -129,7 +143,7 @@ static int macsmc_input_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
 	struct macsmc_input *smcin;
-	bool have_lid, have_power, have_volup, have_voldown, have_mute;
+	bool have_lid, have_power, have_volup, have_voldown, have_mute, have_home;
 	int error;
 	bool is_t8012;
 
@@ -144,8 +158,10 @@ static int macsmc_input_probe(struct platform_device *pdev)
 	have_volup = apple_smc_key_exists(smc, SMC_KEY(bVUP));
 	have_voldown = apple_smc_key_exists(smc, SMC_KEY(bVDN));
 	have_mute = apple_smc_key_exists(smc, SMC_KEY(bRIN));
+	have_home = of_property_read_bool(pdev->dev.parent->of_node,
+					  "apple,home-button");
 	if (!have_lid && !have_power && !have_volup && !have_voldown
-	    && !have_mute)
+	    && !have_mute && !have_home)
 		return -ENODEV;
 
 	smcin = devm_kzalloc(&pdev->dev, sizeof(*smcin), GFP_KERNEL);
@@ -154,6 +170,7 @@ static int macsmc_input_probe(struct platform_device *pdev)
 
 	smcin->dev = &pdev->dev;
 	smcin->smc = smc;
+	smcin->have_home = have_home;
 	platform_set_drvdata(pdev, smcin);
 
 	smcin->input = devm_input_allocate_device(&pdev->dev);
@@ -176,6 +193,8 @@ static int macsmc_input_probe(struct platform_device *pdev)
 		input_set_capability(smcin->input, EV_KEY, KEY_VOLUMEDOWN);
 	if (have_mute)
 		input_set_capability(smcin->input, EV_KEY, KEY_MUTE);
+	if (have_home)
+		input_set_capability(smcin->input, EV_KEY, KEY_HOMEPAGE);
 
 	if (have_lid) {
 		u8 val;
@@ -225,6 +244,16 @@ static int macsmc_input_probe(struct platform_device *pdev)
 			dev_warn(&pdev->dev, "Failed to read initial mute switch state\n");
 		else
 			input_report_key(smcin->input, KEY_MUTE, val & 1);
+	}
+
+	if (have_home && apple_smc_key_exists(smc, SMC_KEY(bMEN))) {
+		u32 val;
+
+		error = apple_smc_read_u32(smc, SMC_KEY(bMEN), &val);
+		if (error < 0)
+			dev_warn(&pdev->dev, "Failed to read initial Home button state\n");
+		else
+			input_report_key(smcin->input, KEY_HOMEPAGE, val & 1);
 	}
 
 	error = input_register_device(smcin->input);

@@ -40,6 +40,7 @@ struct touchkey_variant {
 	u8 cmd_led_off;
 	bool no_reg;
 	bool fixed_regulator;
+	bool key_pairs;		/* two bits a key: 1 is pressed, 2 released */
 };
 
 struct tm2_touchkey_data {
@@ -78,6 +79,15 @@ static const struct touchkey_variant tc360_touchkey_variant = {
 	.keycode_reg = 0x00,
 	.base_reg = 0x00,
 	.fixed_regulator = true,
+	.cmd_led_on = TM2_TOUCHKEY_CMD_LED_ON,
+	.cmd_led_off = TM2_TOUCHKEY_CMD_LED_OFF,
+};
+
+static const struct touchkey_variant zero_touchkey_variant = {
+	.keycode_reg = 0x03,
+	.base_reg = 0x00,
+	.fixed_regulator = true,
+	.key_pairs = true,
 	.cmd_led_on = TM2_TOUCHKEY_CMD_LED_ON,
 	.cmd_led_off = TM2_TOUCHKEY_CMD_LED_OFF,
 };
@@ -148,6 +158,18 @@ static irqreturn_t tm2_touchkey_irq_handler(int irq, void *devid)
 		goto out;
 	}
 
+	if (touchkey->variant->key_pairs) {
+		for (i = 0; i < touchkey->num_keycodes; i++) {
+			int state = (data >> (2 * i)) & 3;
+
+			if (state)
+				input_report_key(touchkey->input_dev,
+						 touchkey->keycodes[i], state & 1);
+		}
+		input_sync(touchkey->input_dev);
+		return IRQ_HANDLED;
+	}
+
 	index = (data & TM2_TOUCHKEY_BIT_KEYCODE) - 1;
 	if (index < 0 || index >= touchkey->num_keycodes) {
 		dev_warn(&touchkey->client->dev,
@@ -193,7 +215,7 @@ static int tm2_touchkey_probe(struct i2c_client *client)
 		return -EIO;
 	}
 
-	touchkey = devm_kzalloc(&client->dev, sizeof(*touchkey), GFP_KERNEL);
+	touchkey = devm_kzalloc_obj(&client->dev, *touchkey);
 	if (!touchkey)
 		return -ENOMEM;
 
@@ -277,7 +299,7 @@ static int tm2_touchkey_probe(struct i2c_client *client)
 	}
 
 	/* led device */
-	touchkey->led_dev.name = TM2_TOUCHKEY_DEV_NAME;
+	touchkey->led_dev.name = TM2_TOUCHKEY_DEV_NAME "::" LED_FUNCTION_KBD_BACKLIGHT;
 	touchkey->led_dev.brightness = LED_ON;
 	touchkey->led_dev.max_brightness = LED_ON;
 	touchkey->led_dev.brightness_set_blocking =
@@ -290,8 +312,15 @@ static int tm2_touchkey_probe(struct i2c_client *client)
 		return error;
 	}
 
-	if (touchkey->variant->fixed_regulator)
-		tm2_touchkey_led_brightness_set(&touchkey->led_dev, LED_ON);
+	/*
+	 * The LED is registered as on: send the command, so that the
+	 * controller matches the reported brightness instead of staying in
+	 * whatever state it powered up in.
+	 */
+	error = tm2_touchkey_led_brightness_set(&touchkey->led_dev, LED_ON);
+	if (error)
+		dev_warn(&client->dev, "failed to turn on the LED: %d\n",
+			 error);
 
 	return 0;
 }
@@ -316,10 +345,16 @@ static int tm2_touchkey_resume(struct device *dev)
 	enable_irq(client->irq);
 
 	ret = tm2_touchkey_power_enable(touchkey);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "failed to enable power: %d\n", ret);
+		return ret;
+	}
 
-	return ret;
+	/* The controller lost its LED state while it was powered off. */
+	tm2_touchkey_led_brightness_set(&touchkey->led_dev,
+					touchkey->led_dev.brightness);
+
+	return 0;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(tm2_touchkey_pm_ops,
@@ -344,6 +379,9 @@ static const struct of_device_id tm2_touchkey_of_match[] = {
 	}, {
 		.compatible = "coreriver,tc360-touchkey",
 		.data = &tc360_touchkey_variant,
+	}, {
+		.compatible = "cypress,zero-touchkey",
+		.data = &zero_touchkey_variant,
 	},
 	{ },
 };

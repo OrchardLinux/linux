@@ -70,6 +70,7 @@ struct ausb_usbphy_hw {
 	/* The port is shared with a dwc3 through the "ctl" register. */
 	bool port_ctl;
 	bool sig_device_bits;
+	bool host_relock;
 };
 
 struct ausb_usbphy {
@@ -144,7 +145,7 @@ static void ausb_phy_write_tunables(struct ausb_usbphy *aphy)
 
 /*
  * Role change on a running PHY, as iOS does it in both directions: mode
- * tunables, trim word 0, then a reset pulse. AUSB_SIG is left alone.
+ * tunables, trim word 0, then a reset pulse.
  */
 static int ausb_phy_usb2_set_mode(struct phy *phy, enum phy_mode mode,
 				  int submode)
@@ -192,7 +193,12 @@ static int ausb_phy_usb2_set_mode(struct phy *phy, enum phy_mode mode,
 	usleep_range(20, 40);
 	clear32(aphy->base + AUSB_CTL, AUSB_CTL_RESET);
 	usleep_range(1000, 1500);
-	if (!host && aphy->hw && aphy->hw->sig_device_bits) {
+	/* T8020 drops its device overrides after the tunable reset. */
+	if (host && aphy->hw && aphy->hw->host_relock) {
+		clear32(aphy->base + AUSB_SIG, AUSB_SIG_DEVICE_T8011);
+		clear32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
+	}
+	if (!host && aphy->hw && (aphy->hw->sig_device_bits || aphy->hw->host_relock)) {
 		set32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
 		set32(aphy->base + AUSB_SIG, AUSB_SIG_DEVICE_T8011);
 	}
@@ -643,7 +649,32 @@ static int ausb_usbphy_register_role_sw(struct ausb_usbphy *aphy)
 	return devm_add_action_or_reset(aphy->dev, ausb_role_teardown, aphy);
 }
 
+/* T8020 needs a second reset after the complex selects the host client. */
+static int ausb_phy_usb2_reset(struct phy *phy)
+{
+	struct ausb_usbphy *aphy = phy_get_drvdata(phy);
+
+	guard(mutex)(&aphy->lock);
+
+	if (!aphy->hw || !aphy->hw->host_relock)
+		return 0;
+	if (!aphy->host || !aphy->powered)
+		return -EINVAL;
+	if (readl(aphy->base + AUSB_SIG) &
+	    (AUSB_SIG_DEVICE_T8011 | AUSB_SIG_VBUSDET_FORCE_EN))
+		return -EBUSY;
+
+	writel(0, aphy->base + AUSB_TRIM);
+	set32(aphy->base + AUSB_CTL, AUSB_CTL_RESET);
+	udelay(20);
+	clear32(aphy->base + AUSB_CTL, AUSB_CTL_RESET);
+	usleep_range(1000, 1500);
+	aphy->hw->errata(aphy->base);
+	return 0;
+}
+
 static const struct phy_ops ausb_phy_usb2_ops = {
+	.reset = ausb_phy_usb2_reset,
 	.owner = THIS_MODULE,
 	.set_mode = ausb_phy_usb2_set_mode,
 	.init = ausb_phy_usb2_power_on,
@@ -716,6 +747,7 @@ static int ausb_usbphy_probe(struct platform_device *pdev) {
 
 static const struct ausb_usbphy_hw ausb_usbphy_t8020 = {
 	.errata = ausb_phy_errata_t8020,
+	.host_relock = true,
 };
 
 static const struct ausb_usbphy_hw ausb_usbphy_t8027 = {

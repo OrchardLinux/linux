@@ -55,6 +55,8 @@
 #define SYNCGEN_STATUS_EN	BIT(0)
 #define REG_SYNCGEN_MCLK_SEL	0x104
 #define SYNCGEN_MCLK_SEL	GENMASK(3, 0)
+#define SYNCGEN_MCLK_FE_CLK(n)	((n) + 1)
+#define SYNCGEN_MCLK_BE_CLK(n)	((n) + 7)
 #define REG_SYNCGEN_HI_PERIOD	0x108
 #define REG_SYNCGEN_LO_PERIOD	0x10c
 
@@ -155,6 +157,19 @@ struct mca_hw {
 			   SNDRV_PCM_FMTBIT_S24_LE | \
 			   SNDRV_PCM_FMTBIT_S32_LE)
 
+/*
+ * A12 consumer: a stream's frames start once its DMA runs. gate is the sync
+ * generator held back until then, NULL where the frames are not the stream's
+ * alone.
+ */
+struct mca_frame_start {
+	struct mca_cluster *gate;
+	struct delayed_work work;
+	spinlock_t lock;	/* gate's enable bit, at and armed */
+	unsigned long at;
+	bool armed;
+};
+
 struct mca_cluster {
 	int no;
 	__iomem void *base;
@@ -180,11 +195,7 @@ struct mca_cluster {
 	struct device_link *sync_link[SNDRV_PCM_STREAM_LAST + 1];
 	/* RX A and TX A use the same adapter configuration register. */
 	u32 adapter_config;
-	/* A12 consumer, receiving: the generator starts once the DMA runs */
-	struct delayed_work rx_sync_work;
-	spinlock_t rx_sync_lock;
-	unsigned long rx_sync_at;
-	bool rx_sync_armed;
+	struct mca_frame_start frame_start[SNDRV_PCM_STREAM_LAST + 1];
 
 	unsigned int bclk_ratio;
 
@@ -291,44 +302,91 @@ static struct mca_cluster *mca_sync_cluster(struct mca_cluster *cl, int portmask
  * SmartIO's DMA starts from a work item and gives no sign that it took the
  * transfer, so the frames start a fixed time after the trigger; they take
  * well under a millisecond to follow on the iPhone 8 Plus.
+ *
+ * The A12 sends in this order too, for mca_tx_enable().
  */
-#define MCA_RX_SYNC_DELAY_MS	20
+#define MCA_FRAME_START_DELAY_MS	20
 #define REG_DMA_FIFO_STATUS	0x8
 #define DMA_FIFO_TX_LEVEL	GENMASK(6, 0)
 #define DMA_FIFO_RX_LEVEL	GENMASK(20, 16)
 #define REG_DMA_FIFO_DATA	0xc
 
-static void mca_rx_sync_work(struct work_struct *work)
+static void mca_frame_start_work(struct work_struct *work)
 {
-	struct mca_cluster *cl = container_of(to_delayed_work(work), struct mca_cluster,
-					      rx_sync_work);
-	struct mca_cluster *sc;
+	struct mca_frame_start *fs = container_of(to_delayed_work(work),
+						  struct mca_frame_start, work);
 	unsigned long flags;
 
-	spin_lock_irqsave(&cl->rx_sync_lock, flags);
-	sc = cl->sync_cl[SNDRV_PCM_STREAM_CAPTURE];
-	if (!sc || !cl->rx_sync_armed) {
+	spin_lock_irqsave(&fs->lock, flags);
+	if (!fs->armed) {
 		/* stopped since */
-	} else if (time_before(jiffies, cl->rx_sync_at)) {
+	} else if (time_before(jiffies, fs->at)) {
 		/* a start after the one this run was queued for */
-		mod_delayed_work(system_percpu_wq, &cl->rx_sync_work, cl->rx_sync_at - jiffies);
+		mod_delayed_work(system_percpu_wq, &fs->work, fs->at - jiffies);
 	} else {
-		mca_modify(sc, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, SYNCGEN_STATUS_EN);
+		fs->armed = false;
+		mca_modify(fs->gate, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
+			   SYNCGEN_STATUS_EN);
 	}
-	spin_unlock_irqrestore(&cl->rx_sync_lock, flags);
+	spin_unlock_irqrestore(&fs->lock, flags);
 }
 
 /*
- * The generator a capture holds back: none where the cluster also sends on
- * it, as its frames may be running for the playback.
+ * Stop a stream's frames before it starts, unless the other direction uses
+ * them too, as they may be running for it.
  */
-static struct mca_cluster *mca_rx_gated_sync(struct mca_cluster *cl, bool is_tx)
+static void mca_frames_hold(struct mca_cluster *cl, int stream)
 {
-	struct mca_cluster *sc = cl->sync_cl[SNDRV_PCM_STREAM_CAPTURE];
+	struct mca_frame_start *fs = &cl->frame_start[stream];
+	struct mca_cluster *sc = cl->sync_cl[stream];
+	unsigned long flags;
 
-	if (is_tx || !sc || sc == cl->sync_cl[SNDRV_PCM_STREAM_PLAYBACK])
-		return NULL;
-	return sc;
+	spin_lock_irqsave(&fs->lock, flags);
+	fs->armed = false;
+	fs->gate = NULL;
+	if (sc != cl->sync_cl[!stream] &&
+	    (stream == SNDRV_PCM_STREAM_CAPTURE || cl->host->hw->tx_zero_fill))
+		fs->gate = sc;
+	if (fs->gate)
+		mca_modify(fs->gate, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, 0);
+	spin_unlock_irqrestore(&fs->lock, flags);
+}
+
+/* Start them when the DMA has had its time. */
+static void mca_frames_start(struct mca_cluster *cl, int stream)
+{
+	unsigned long delay = msecs_to_jiffies(MCA_FRAME_START_DELAY_MS);
+	struct mca_frame_start *fs = &cl->frame_start[stream];
+	unsigned long flags;
+
+	if (!fs->gate)
+		return;
+
+	spin_lock_irqsave(&fs->lock, flags);
+	fs->armed = true;
+	fs->at = jiffies + delay;
+	spin_unlock_irqrestore(&fs->lock, flags);
+	mod_delayed_work(system_percpu_wq, &fs->work, delay);
+}
+
+/*
+ * The stream has stopped, or did not start. Its frames run again, for a
+ * stream in the other direction that comes to share them.
+ */
+static void mca_frames_release(struct mca_cluster *cl, int stream)
+{
+	struct mca_frame_start *fs = &cl->frame_start[stream];
+	unsigned long flags;
+
+	if (!fs->gate)
+		return;
+
+	spin_lock_irqsave(&fs->lock, flags);
+	fs->armed = false;
+	mca_modify(fs->gate, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
+		   SYNCGEN_STATUS_EN);
+	spin_unlock_irqrestore(&fs->lock, flags);
+	cancel_delayed_work(&fs->work);
 }
 
 static unsigned int mca_tx_fifo_level(void __iomem *adapter)
@@ -341,8 +399,8 @@ static unsigned int mca_tx_fifo_level(void __iomem *adapter)
  * iOS's fifoZeroFill: before transmit starts, fill the FIFO with zeros, a
  * whole number of frames. Without it the serializer may run on an empty FIFO
  * when the DMA starts late, as SmartIO's does, and the stream's first sample
- * lands in whatever slot comes up: with two channels, left and right swap on
- * some streams.
+ * lands in whatever slot comes up. That is not the only way for left and right
+ * to swap: see mca_tx_enable().
  *
  * A stopped stream leaves up to a millisecond of its last frames in the
  * FIFO, and nothing found so far clears it; iOS expects it empty. Whole
@@ -374,6 +432,35 @@ static void mca_tx_fifo_zero_fill(struct mca_cluster *cl, unsigned int nchans)
 	}
 }
 
+/*
+ * Enabled, the serializer takes the first word from the FIFO at once, before
+ * any slot is due. About one time in a hundred it does not, and every word
+ * then goes out one slot late: left and right are swapped until the stream
+ * stops. With the frames stopped and the DMA not started nothing else moves
+ * the FIFO's level, so look at it, and reset and enable again until the word
+ * is taken.
+ */
+static void mca_tx_enable(struct mca_cluster *cl)
+{
+	void __iomem *adapter = cl->host->switch_base + REG_DMA_ADAPTER_A(cl->no);
+	int status = CLUSTER_TX_OFF + REG_SERDES_STATUS;
+	unsigned int level;
+	int tries;
+
+	for (tries = 0; tries < 10; tries++) {
+		mca_modify(cl, status, SERDES_STATUS_EN | SERDES_STATUS_RST,
+			   SERDES_STATUS_RST);
+		udelay(25);
+		level = mca_tx_fifo_level(adapter);
+		mca_modify(cl, status, SERDES_STATUS_EN | SERDES_STATUS_RST,
+			   SERDES_STATUS_EN);
+		udelay(5);
+		if (mca_tx_fifo_level(adapter) < level)
+			return;
+	}
+	dev_warn_ratelimited(cl->host->dev, "cluster %d: the serializer takes no data\n", cl->no);
+}
+
 /* called before PCM trigger */
 static void mca_fe_early_trigger(struct snd_pcm_substream *substream, int cmd,
 				 struct snd_soc_dai *dai)
@@ -383,7 +470,6 @@ static void mca_fe_early_trigger(struct snd_pcm_substream *substream, int cmd,
 	int serdes_unit = is_tx ? CLUSTER_TX_OFF : CLUSTER_RX_OFF;
 	int serdes_conf =
 		serdes_unit + (is_tx ? REG_TX_SERDES_CONF : REG_RX_SERDES_CONF);
-	struct mca_cluster *gated;
 	int sync;
 
 	switch (cmd) {
@@ -417,21 +503,21 @@ static void mca_fe_early_trigger(struct snd_pcm_substream *substream, int cmd,
 		 * clock is stable?
 		 */
 		udelay(100);
-		gated = mca_rx_gated_sync(cl, is_tx);
-		if (gated) {
-			unsigned long flags;
-			u32 level;
+		mca_frames_hold(cl, substream->stream);
+		if (!is_tx && cl->frame_start[substream->stream].gate) {
+			u32 level = readl_relaxed(cl->host->switch_base +
+						  REG_DMA_ADAPTER_A(cl->no) +
+						  REG_DMA_FIFO_STATUS);
 
-			spin_lock_irqsave(&cl->rx_sync_lock, flags);
-			cl->rx_sync_armed = false;
-			mca_modify(gated, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, 0);
-			spin_unlock_irqrestore(&cl->rx_sync_lock, flags);
-			level = readl_relaxed(cl->host->switch_base + REG_DMA_ADAPTER_A(cl->no) +
-					      REG_DMA_FIFO_STATUS);
 			if (FIELD_GET(DMA_FIFO_RX_LEVEL, level))
 				dev_warn_ratelimited(cl->host->dev,
 						     "cluster %d: RX FIFO not empty (%#x)\n",
 						     cl->no, level);
+		}
+		if (is_tx && cl->frame_start[substream->stream].gate) {
+			/* Give the generator time to stop: a frame is 21 us at 48 kHz */
+			udelay(150);
+			mca_tx_enable(cl);
 		}
 		break;
 	default:
@@ -450,19 +536,12 @@ static int mca_fe_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		mca_modify(cl, serdes_unit + REG_SERDES_STATUS,
-			   SERDES_STATUS_EN | SERDES_STATUS_RST,
-			   SERDES_STATUS_EN);
-		if (mca_rx_gated_sync(cl, is_tx)) {
-			unsigned long delay = msecs_to_jiffies(MCA_RX_SYNC_DELAY_MS);
-			unsigned long flags;
-
-			spin_lock_irqsave(&cl->rx_sync_lock, flags);
-			cl->rx_sync_armed = true;
-			cl->rx_sync_at = jiffies + delay;
-			spin_unlock_irqrestore(&cl->rx_sync_lock, flags);
-			mod_delayed_work(system_percpu_wq, &cl->rx_sync_work, delay);
-		}
+		/* mca_tx_enable() has done it where playback's frames wait */
+		if (!is_tx || !cl->frame_start[substream->stream].gate)
+			mca_modify(cl, serdes_unit + REG_SERDES_STATUS,
+				   SERDES_STATUS_EN | SERDES_STATUS_RST,
+				   SERDES_STATUS_EN);
+		mca_frames_start(cl, substream->stream);
 		break;
 
 	case SNDRV_PCM_TRIGGER_STOP:
@@ -470,17 +549,11 @@ static int mca_fe_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		mca_modify(cl, serdes_unit + REG_SERDES_STATUS,
 			   SERDES_STATUS_EN, 0);
-		if (mca_rx_gated_sync(cl, is_tx)) {
-			unsigned long flags;
-
-			/* iOS: off, reset, and the frames stopped last */
-			spin_lock_irqsave(&cl->rx_sync_lock, flags);
-			cl->rx_sync_armed = false;
-			spin_unlock_irqrestore(&cl->rx_sync_lock, flags);
-			cancel_delayed_work(&cl->rx_sync_work);
+		mca_frames_release(cl, substream->stream);
+		/* iOS leaves the receiver in reset */
+		if (!is_tx && cl->frame_start[substream->stream].gate)
 			mca_modify(cl, serdes_unit + REG_SERDES_STATUS,
 				   SERDES_STATUS_EN | SERDES_STATUS_RST, SERDES_STATUS_RST);
-		}
 		break;
 
 	default:
@@ -551,7 +624,8 @@ static int mca_fe_enable_clocks(struct mca_cluster *cl)
 		return -EINVAL;
 	}
 
-	writel_relaxed(cl->no + 1, cl->base + REG_SYNCGEN_MCLK_SEL);
+	writel_relaxed(SYNCGEN_MCLK_FE_CLK(cl->no),
+		       cl->base + REG_SYNCGEN_MCLK_SEL);
 	mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
 		   SYNCGEN_STATUS_EN);
 	mca_modify(cl, REG_STATUS, STATUS_MCLK_EN, STATUS_MCLK_EN);
@@ -655,7 +729,7 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 
 	/* Turn on the cluster power domain if not already in use */
 	if (!cl->syncgen_in_use) {
-		int port = ffs(mca_fe_get_portmask(substream));
+		int port = ffs(mca_fe_get_portmask(substream)) - 1;
 
 		cl->pd_link = device_link_add(mca->dev, cl->pd_dev,
 					      DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
@@ -666,7 +740,8 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 			return -EINVAL;
 		}
 
-		mca_modify(cl, REG_SYNCGEN_MCLK_SEL, SYNCGEN_MCLK_SEL, BIT(port));
+		mca_modify(cl, REG_SYNCGEN_MCLK_SEL, SYNCGEN_MCLK_SEL,
+			   SYNCGEN_MCLK_BE_CLK(port));
 		mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
 			   SYNCGEN_STATUS_EN);
 	}
@@ -688,14 +763,9 @@ static int mca_fe_hw_free(struct snd_pcm_substream *substream,
 
 		if (!cl->sync_cl[stream])
 			return 0;
-		if (stream == SNDRV_PCM_STREAM_CAPTURE) {
-			unsigned long flags;
-
-			spin_lock_irqsave(&cl->rx_sync_lock, flags);
-			cl->rx_sync_armed = false;
-			spin_unlock_irqrestore(&cl->rx_sync_lock, flags);
-			cancel_delayed_work_sync(&cl->rx_sync_work);
-		}
+		mca_frames_release(cl, stream);
+		cancel_delayed_work_sync(&cl->frame_start[stream].work);
+		cl->frame_start[stream].gate = NULL;
 		/* Both streams may use the same external clock. */
 		if (cl->sync_cl[!stream] != cl->sync_cl[stream])
 			mca_modify(cl->sync_cl[stream], REG_SYNCGEN_STATUS,
@@ -809,21 +879,39 @@ static int mca_fe_startup(struct snd_pcm_substream *substream,
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	unsigned int mask, nchannels;
+	int ret;
 
 	if (cl->tdm_slots) {
-		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 			mask = cl->tdm_tx_mask;
-		else
+		} else {
 			mask = cl->tdm_rx_mask;
+			/* A wider container cannot add bits to a TDM slot. */
+			if (cl->tdm_slot_width > 0 && cl->tdm_slot_width < 32) {
+				ret = snd_pcm_hw_constraint_msbits(substream->runtime, 0,
+								   32, cl->tdm_slot_width);
+				if (ret < 0)
+					return ret;
+			}
+		}
 
 		nchannels = hweight32(mask);
 	} else {
 		nchannels = 2;
 	}
 
-	return snd_pcm_hw_constraint_minmax(substream->runtime,
-					    SNDRV_PCM_HW_PARAM_CHANNELS,
-					    1, nchannels);
+	ret = snd_pcm_hw_constraint_minmax(substream->runtime,
+					   SNDRV_PCM_HW_PARAM_CHANNELS,
+					   1, nchannels);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * ASoC only marks the DAI as started when .startup() returns 0.
+	 * Since snd_pcm_hw_constraint_minmax() may return 1, explicitly
+	 * return 0 to ensure the DAI is correctly marked as started.
+	 */
+	return 0;
 }
 
 static int mca_fe_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
@@ -1357,6 +1445,7 @@ static int mca_trigger(struct snd_soc_component *component,
 		       struct snd_pcm_substream *substream, int cmd)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	int ret;
 
 	if (rtd->dai_link->no_pcm)
 		return 0;
@@ -1367,7 +1456,28 @@ static int mca_trigger(struct snd_soc_component *component,
 	 */
 	mca_fe_early_trigger(substream, cmd, snd_soc_rtd_to_cpu(rtd, 0));
 
-	return snd_dmaengine_pcm_trigger(substream, cmd);
+	ret = snd_dmaengine_pcm_trigger(substream, cmd);
+	/* The DAI's trigger is not called then. */
+	if (ret) {
+		struct mca_cluster *cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(rtd, 0));
+
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+			mca_modify(cl, CLUSTER_TX_OFF + REG_SERDES_STATUS,
+				   SERDES_STATUS_EN, 0);
+		mca_frames_release(cl, substream->stream);
+	}
+	return ret;
+}
+
+static int mca_sync_stop(struct snd_soc_component *component,
+			 struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+
+	if (rtd->dai_link->no_pcm)
+		return 0;
+
+	return snd_dmaengine_pcm_sync_stop(substream);
 }
 
 static snd_pcm_uframes_t mca_pointer(struct snd_soc_component *component,
@@ -1462,6 +1572,7 @@ static const struct snd_soc_component_driver mca_component = {
 	.close = mca_close,
 	.hw_params = mca_hw_params,
 	.trigger = mca_trigger,
+	.sync_stop = mca_sync_stop,
 	.pointer = mca_pointer,
 	.pcm_new = mca_pcm_new,
 	.pcm_free = mca_pcm_free,
@@ -1698,8 +1809,7 @@ static int apple_mca_probe(struct platform_device *pdev)
 		return -EINVAL;
 	nclusters = (resource_size(res) - stride) / stride + 1;
 
-	mca = devm_kzalloc(&pdev->dev, struct_size(mca, clusters, nclusters),
-			   GFP_KERNEL);
+	mca = devm_kzalloc_flex(&pdev->dev, *mca, clusters, nclusters);
 	if (!mca)
 		return -ENOMEM;
 	mca->dev = &pdev->dev;
@@ -1745,6 +1855,7 @@ static int apple_mca_probe(struct platform_device *pdev)
 		struct snd_soc_dai_driver *fe =
 			&dai_drivers[mca->nclusters + i];
 		struct snd_soc_dai_driver *be = &dai_drivers[i];
+		int stream;
 
 		cl->host = mca;
 		cl->no = i;
@@ -1757,8 +1868,11 @@ static int apple_mca_probe(struct platform_device *pdev)
 			ret = PTR_ERR(cl->clk_parent);
 			goto err_release;
 		}
-		INIT_DELAYED_WORK(&cl->rx_sync_work, mca_rx_sync_work);
-		spin_lock_init(&cl->rx_sync_lock);
+		for_each_pcm_streams(stream) {
+			INIT_DELAYED_WORK(&cl->frame_start[stream].work,
+					  mca_frame_start_work);
+			spin_lock_init(&cl->frame_start[stream].lock);
+		}
 		cl->pd_dev = dev_pm_domain_attach_by_id(&pdev->dev, i + 1);
 		if (IS_ERR(cl->pd_dev)) {
 			dev_err(&pdev->dev,

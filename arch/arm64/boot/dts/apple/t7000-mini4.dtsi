@@ -248,12 +248,33 @@
 };
 
 /*
+ * The display pipe's scanout buffers and the fbdev console buffer come
+ * from CMA (12 MiB each at 1536x2048 XRGB8888), and the VXD video
+ * decoder also allocates contiguous buffers from CMA. The 16 MiB default
+ * holds only the console buffer, leaving labwc with no scanout buffer
+ * ("no wl_output"). 64 MiB holds the console buffer, scanout buffers in
+ * bypass mode, and VXD/camera headroom; with the default display DART
+ * scanout most of it stays free and reusable. A cma= on the command line
+ * overrides this node.
+ */
+&{/reserved-memory} {
+	cma: linux,cma {
+		compatible = "shared-dma-pool";
+		reusable;
+		size = <0x0 0x4000000>;
+		alignment = <0x0 0x2000000>;
+		linux,cma-default;
+	};
+};
+
+/*
  * ADT displayport ("displayport,t7000", embedded, four lanes): the panel
  * link is eDP, so the pipe holds the dp domain instead of mipi_dsi and
- * gets the transmitter's window. Kept disabled for now: when apple_adbe_drm
- * binds on J96, wlroots cannot modeset its eDP connector ("no wl_output")
- * and the desktop never starts. Leaving disp0 disabled keeps simpledrm
- * active (with PowerVR rendering) until adbe modesetting works here.
+ * gets the transmitter's window. The panel supply goes off in system
+ * sleep and the link is trained again on wake, as on the iPad Air 2: the
+ * J96 ADT's displayport names it function-lcd_ldo, PMU GPIO 17, the same
+ * line as on the J81 and J82. The backlight is DWI with the LP8559 below.
+ * The pipe and the transmitter keep their power domains.
  */
 &disp0 {
 	reg = <0x2 0x06200000 0x0 0x100000>,
@@ -262,7 +283,19 @@
 	      <0x2 0x06700000 0x0 0x1000>;
 	reg-names = "adp", "dart0", "dart1", "dp";
 	power-domains = <&ps_disp0>, <&ps_dp>;
-	status = "disabled";
+	apple,lcd-ldo-gpios = <&pmu_gpio 17 GPIO_ACTIVE_HIGH>;
+	backlight = <&dwi_bl>;
+	post-init-providers = <&pmu_gpio>, <&dwi_bl>;
+	status = "okay";
+};
+
+/*
+ * ADT /backlight: function-backlight_update is DWI, and
+ * function-backlight_enable ("bklE") is the LP8559 on i2c0, which the DWI
+ * driver switches off with the backlight.
+ */
+&dwi_bl {
+	apple,led-driver = <&backlight_led>;
 };
 
 &gpu {
@@ -286,6 +319,12 @@
 		reg = <0x1a>;
 	};
 
+	/* The backlight LED driver, from the ADT i2c0/lp8559 node. */
+	backlight_led: backlight@26 {
+		compatible = "ti,lp8559";
+		reg = <0x26>;
+	};
+
 	pmic@3c {
 		compatible = "apple,arabela-pmic", "apple,i2c-pmic";
 		reg = <0x3c>;
@@ -297,6 +336,10 @@
 			reg = <0x5c0 0x10>;
 			nvmem-cells = <&rtc_offset>;
 			nvmem-cell-names = "rtc_offset";
+			/* PMU event 88, the alarm; iOS AppleD2207PMU unmasks it after arming. */
+			interrupt-parent = <&pmu_gpio>;
+			interrupts = <88 IRQ_TYPE_EDGE_RISING>;
+			wakeup-source;
 		};
 
 		nvmem@4000 {
@@ -336,11 +379,12 @@
 		};
 
 		/*
-		 * The Touch ID sensor's supply (ADT spi3/mesa function-mesa_pwr).
-		 * Linux cannot use the sensor, so nothing claims this and the
-		 * regulator core switches it off after boot.
+		 * The Touch ID sensor's supply (ADT spi3/mesa function-mesa_pwr,
+		 * D2207 LDO5). With mesa_a9 disabled by default, the regulator
+		 * core switches this rail off after boot; with mesa_a9.enable=1
+		 * the Touch ID driver controls it directly.
 		 */
-		regulator-touch-id {
+		mesa_3v0: regulator-touch-id {
 			compatible = "apple,d2207-ldo5-regulator";
 			regulator-name = "touch-id";
 		};
@@ -351,9 +395,12 @@
 			#gpio-cells = <2>;
 			/*
 			 * Lines 0, 2 and 3 are the M8 reset and the Bluetooth and
-			 * Wi-Fi REG_ON; the reserved ones stay as iBoot left them.
+			 * Wi-Fi REG_ON, and line 17 is the panel supply (the ADT
+			 * displayport's function-lcd_ldo); the reserved ones stay
+			 * as iBoot left them.
 			 */
-			gpio-reserved-ranges = <1 1>, <4 6>, <11 1>, <13 8>;
+			gpio-reserved-ranges = <1 1>, <4 6>, <11 1>, <13 4>,
+					       <18 3>;
 			/* Lines 10 and 12 are the Smart Cover hall sensors. */
 			interrupt-controller;
 			#interrupt-cells = <2>;
@@ -657,4 +704,22 @@
 
 &dart_isp {
 	status = "okay";
+};
+
+/* ADT /arm-io/spi3/mesa: Navajo 0x3350 Touch ID sensor, inert without mesa_a9.enable=1. */
+&spi3 {
+	/* ADT function-spi_cs0 is null: the controller drives CS0 natively. */
+	status = "okay";
+
+	mesa: biosensor@0 {
+		compatible = "apple,t7000-mesa";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		spi-cpha;
+		apple,s8000-spi-clock-phase = <3>;
+		spi-cs-setup-delay-ns = <1000>;
+		spi-cs-hold-delay-ns = <1000>;
+		vdd-3v0-supply = <&mesa_3v0>;
+		interrupts-extended = <&pinctrl 125 IRQ_TYPE_EDGE_BOTH>;
+	};
 };

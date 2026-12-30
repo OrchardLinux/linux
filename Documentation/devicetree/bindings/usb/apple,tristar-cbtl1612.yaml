@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/usb/apple,tristar-cbtl1612.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Tristar CBTL1612 Lightning port controller
+
+maintainers:
+  - Pavel <8691256+smbdsbrain@users.noreply.github.com>
+
+description: |
+  The CBTL1612 manages accessory identification on IDBus and routes the
+  data and accessory pins. The controller is accessed over an I2C bus
+  shared with the system management controller.
+
+properties:
+  compatible:
+    const: apple,tristar-cbtl1612
+
+  reg:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+...

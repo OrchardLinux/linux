@@ -1009,7 +1009,7 @@ static int madera_pin_probe(struct platform_device *pdev)
 
 	device_set_node(&pdev->dev, dev_fwnode(pdev->dev.parent));
 
-	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+	priv = devm_kzalloc_obj(&pdev->dev, *priv);
 	if (!priv)
 		return -ENOMEM;
 
@@ -1094,3 +1094,4 @@ module_platform_driver(madera_pin_driver);
 MODULE_DESCRIPTION("Madera pinctrl driver");
 MODULE_AUTHOR("Richard Fitzgerald <rf@opensource.cirrus.com>");
 MODULE_LICENSE("GPL v2");
+MODULE_ALIAS("platform:madera-pinctrl");

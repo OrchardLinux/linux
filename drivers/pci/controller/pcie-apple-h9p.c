@@ -27,6 +27,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/msi.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/kexec.h>
 #include <linux/of_address.h>
@@ -37,6 +38,7 @@
 #include <linux/pci.h>
 #include <linux/pci-ecam.h>
 #include <linux/pci-pwrctrl.h>
+#include <linux/pci_hotplug.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -935,6 +937,11 @@ enum apple_h9p_port_result {
  *                  and before (re)initializing the NVMMU, in iOS's S8003 order
  * @nvmmu_optional: an NVMMU that can't be set up only disables storage
  * @j172_bridge_quirk: replay J172 firmware's bridge transactions on port 3
+ * @l1ss_enable: use the L1 PM substates and clock PM on the endpoint ports
+ * @ltr_max_latency: LTR Max Snoop and No-Snoop Latency of the endpoints, in the
+ *                   format of the register (optional)
+ * @ltr_l1_2_threshold: LTR_L1.2_THRESHOLD of the links, as in L1 PM Substates
+ *                      Control 1 (optional)
  */
 struct apple_s800x_regs {
 	u32 stat;
@@ -977,6 +984,8 @@ struct apple_h9p_hw {
 	bool nvmmu_optional;
 	bool j172_bridge_quirk;
 	bool l1ss_enable;
+	u16 ltr_max_latency;
+	u32 ltr_l1_2_threshold;
 };
 
 struct apple_h9p_pcie {
@@ -1028,9 +1037,17 @@ struct apple_h9p_pcie {
 	/* System sleep: the ports are down; the ports that were up before */
 	bool asleep;
 	u32 sleep_ports;
+	/* Ports kept up during system sleep because a child is on the awake path */
+	u32 awake_ports;
 	/* Endpoint ports that need their endpoint power cycled after resume */
 	u32 lost_ports;
 	struct work_struct recover_work;
+	/* Endpoint ports userspace can power off and on (PCI hotplug slots) */
+	struct apple_h9p_slot *slots[H9P_MAX_PORTS];
+	/* Endpoint ports left off at probe until userspace switches them on */
+	u32 on_demand_ports;
+	/* Serialises the slots' power changes and the recovery of lost ports */
+	struct mutex slot_lock;
 
 	struct apple_h9p_nvmmu nvmmu;
 
@@ -2301,9 +2318,9 @@ static bool apple_h9p_link_up(struct apple_h9p_pcie *pcie, unsigned int port)
 }
 
 static int apple_h9p_wait_link(struct apple_h9p_pcie *pcie, unsigned int port,
-			       u32 *last_linksts)
+			       u32 timeout_us, u32 *last_linksts)
 {
-	ktime_t timeout = ktime_add_us(ktime_get(), 500000);
+	ktime_t timeout = ktime_add_us(ktime_get(), timeout_us);
 
 	do {
 		u32 linksts = readl(pcie->base_port[port] + H9P_PORT_LINKSTS);
@@ -2633,10 +2650,12 @@ static int apple_t8010_setup_port(struct apple_h9p_pcie *pcie, unsigned int port
 	}
 	if (port == 3) {
 		linksts = readl(pcie->base_port[port] + H9P_PORT_LINKSTS);
-		if (linksts & H9P_PORT_LINKSTS_LINK_PRESENT) {
+		if (pcie->hw->j172_bridge_quirk &&
+		    (linksts & H9P_PORT_LINKSTS_LINK_PRESENT)) {
 			ret = -ETIMEDOUT;
 			goto disable_port;
 		}
+		dev_dbg(dev, "port 3: linksts %#x before training\n", linksts);
 	}
 	if (port != 3)
 		apple_h9p_restore_bridge_header(config, bridge_header);
@@ -2655,7 +2674,12 @@ static int apple_t8010_setup_port(struct apple_h9p_pcie *pcie, unsigned int port
 
 	h9p_rmw(pcie->base_port[port] + H9P_PORT_LTSSMCTL, 0,
 		H9P_PORT_LTSSM_ENABLE);
-	ret = apple_h9p_wait_link(pcie, port, &linksts);
+	/*
+	 * The XMM7360 baseband on port 3 takes ~1 s to bring up its PCIe
+	 * block after sw_sdn is released, longer than 500 ms.
+	 */
+	ret = apple_h9p_wait_link(pcie, port,
+				  port == 3 ? 2000000 : 500000, &linksts);
 	if (ret) {
 		dev_warn(dev,
 			 "port %u link did not reach L0 (linksts=%#x)\n",
@@ -2738,16 +2762,27 @@ static int apple_h9p_recover_port(struct apple_h9p_pcie *pcie,
 	if (ret)
 		return ret;
 
-	if (pcie->pwrctrl_powered) {
-		pci_pwrctrl_power_off_devices(pcie->dev);
-		pcie->pwrctrl_powered = false;
-		msleep(100);
-	}
+	if (pcie->port_nodes[port]) {
+		if (pcie->pwrctrl_powered) {
+			pci_pwrctrl_power_off_port(pcie->port_nodes[port]);
+			msleep(100);
+		}
 
-	ret = pci_pwrctrl_power_on_devices(pcie->dev);
-	if (ret)
-		return ret;
-	pcie->pwrctrl_powered = true;
+		ret = pci_pwrctrl_power_on_port(pcie->port_nodes[port]);
+		if (ret)
+			return ret;
+	} else {
+		if (pcie->pwrctrl_powered) {
+			pci_pwrctrl_power_off_devices(pcie->dev);
+			pcie->pwrctrl_powered = false;
+			msleep(100);
+		}
+
+		ret = pci_pwrctrl_power_on_devices(pcie->dev);
+		if (ret)
+			return ret;
+		pcie->pwrctrl_powered = true;
+	}
 
 	return apple_h9p_resume_port(pcie, port);
 }
@@ -2881,7 +2916,7 @@ static int apple_t8011_setup_port(struct apple_h9p_pcie *pcie, unsigned int port
 		return ret;
 
 	h9p_rmw(base + H9P_PORT_LTSSMCTL, 0, H9P_PORT_LTSSM_ENABLE);
-	ret = apple_h9p_wait_link(pcie, port, &linksts);
+	ret = apple_h9p_wait_link(pcie, port, 500000, &linksts);
 	if (ret) {
 		dev_warn(dev, "port %u link did not reach L0 (linksts=%#x)\n",
 			 port, linksts);
@@ -3174,6 +3209,13 @@ static int apple_t8015_setup_port(struct apple_h9p_pcie *pcie, unsigned int port
 	if (pcie->manual_dart[port]) {
 		ret = apple_dart_reload_configuration(pcie->manual_dart[port],
 						      pcie->manual_dart_sid[port]);
+		/*
+		 * -EBUSY: a device is attached to the stream, so this isn't
+		 * the probe. Its translation is rebuilt by the DART driver's
+		 * resume, or by the next attach.
+		 */
+		if (ret == -EBUSY)
+			ret = 0;
 		if (ret)
 			return dev_err_probe(dev, ret,
 					     "failed to reload port %u DART\n",
@@ -3235,7 +3277,7 @@ static int apple_t8015_setup_port(struct apple_h9p_pcie *pcie, unsigned int port
 				     port);
 
 	h9p_rmw(base + H9P_PORT_LTSSMCTL, 0, H9P_PORT_LTSSM_ENABLE);
-	ret = apple_h9p_wait_link(pcie, port, &linksts);
+	ret = apple_h9p_wait_link(pcie, port, 500000, &linksts);
 	if (ret) {
 		dev_warn(dev,
 			 "port %u link did not reach L0 (linksts=%#x)\n",
@@ -3256,6 +3298,34 @@ disable_port:
 		 port, ret, linksts);
 	*result = APPLE_H9P_PORT_DISABLED;
 	return 0;
+}
+
+/*
+ * System sleep on T8015: assert PERST#, stop LTSSM, and reverse
+ * apple_t8015_enable_rc_port() so the port REFCLK and RC hardware go down
+ * over s2idle instead of keeping the Wi-Fi link and endpoint powered.
+ */
+static void apple_t8015_port_down(struct apple_h9p_pcie *pcie,
+				  unsigned int port)
+{
+	void __iomem *pb = pcie->base_port[port];
+	void __iomem *rc = pcie->base_rc;
+
+	if (pb) {
+		if (port == 3)
+			apple_h9p_disable_port_irq(pcie, port);
+		writel(H9P_PORT_IRQMASK_ALL, pb + H9P_PORT_IRQMASK);
+		gpiod_direction_output(pcie->perst[port], 1);
+		h9p_rmw(pb + H9P_PORT_LTSSMCTL, H9P_PORT_LTSSM_ENABLE, 0);
+		readl(pb + H9P_PORT_LTSSMCTL);
+		fsleep(H9P_PERST_TO_REFCLK_US);
+	}
+
+	h9p_rmw(rc + T8015_RC_PORT_CTL3(port), T8015_RC_PORT_CTL3_ENABLE, 0);
+	h9p_rmw(rc + T8015_RC_PORT_CTL0(port), T8015_RC_PORT_CTL0_ENABLE, 0);
+	h9p_rmw(rc + T8015_RC_PORT_CTL2(port), 0, T8015_RC_PORT_CTL2_PIPE_RESET);
+	h9p_rmw(rc + T8015_RC_PORT_CTL0(port), 0, T8015_RC_PORT_CTL0_REFCLK);
+	h9p_rmw(rc + T8015_RC_PORT_CTL1(port), T8015_RC_PORT_CTL1_ENABLE, 0);
 }
 
 /* Read-modify-write every entry, as iOS does, even when it already matches. */
@@ -4174,6 +4244,44 @@ static int apple_h9p_prepare_phy_ports(struct apple_h9p_pcie *pcie)
 	return 0;
 }
 
+static bool apple_h9p_has_slots(struct apple_h9p_pcie *pcie)
+{
+	return IS_ENABLED(CONFIG_HOTPLUG_PCI) && pcie->hw->recover_port &&
+	       pcie->hw->port_down;
+}
+
+static bool apple_h9p_storage_port(struct apple_h9p_pcie *pcie,
+				   unsigned int port)
+{
+	return (pcie->hw->nvme_mode_ports & BIT(port)) ||
+	       (pcie->hw->has_nvmmu && port == 0);
+}
+
+/*
+ * An endpoint powered on demand (pci-pwrctrl's on_demand, a modem) is left
+ * off with its port, and its port becomes a hotplug slot that is off: the
+ * endpoint is powered and enumerated when userspace switches the slot on.
+ * Without hotplug slots it is powered like any other endpoint.
+ */
+static int apple_h9p_on_demand_port(struct apple_h9p_pcie *pcie,
+				    unsigned int port)
+{
+	struct device_node *np = pcie->port_nodes[port];
+
+	if (!np || apple_h9p_storage_port(pcie, port) ||
+	    !pci_pwrctrl_port_on_demand(np))
+		return 0;
+
+	if (!apple_h9p_has_slots(pcie))
+		return pci_pwrctrl_power_on_port(np);
+
+	pcie->enabled_ports &= ~BIT(port);
+	pcie->on_demand_ports |= BIT(port);
+	dev_info(pcie->dev, "port %u: endpoint left off until its slot is powered\n",
+		 port);
+	return 0;
+}
+
 static int apple_h9p_setup_ports(struct apple_h9p_pcie *pcie)
 {
 	unsigned int port;
@@ -4182,6 +4290,14 @@ static int apple_h9p_setup_ports(struct apple_h9p_pcie *pcie)
 	for (port = 0; port < pcie->num_ports; port++) {
 		enum apple_h9p_port_result result;
 
+		if (!(pcie->enabled_ports & BIT(port)))
+			continue;
+
+		ret = apple_h9p_on_demand_port(pcie, port);
+		if (ret)
+			return dev_err_probe(pcie->dev, ret,
+					     "failed to power port %u endpoint\n",
+					     port);
 		if (!(pcie->enabled_ports & BIT(port)))
 			continue;
 
@@ -4276,6 +4392,43 @@ struct apple_h9p_aspm_ctx {
 	int only_port;
 };
 
+/*
+ * The PCI core derives the threshold from the time the link needs to enter
+ * and leave L1.2. iOS uses a longer one, so that an endpoint in use stays out
+ * of L1.2. L1.2 has to be off while the threshold changes, in the endpoint
+ * first (PCIe r6.0, sec 5.5.4).
+ */
+static void apple_h9p_set_l1_2_threshold(struct pci_dev *rp,
+					 struct pci_dev *pdev, u32 threshold)
+{
+	const u32 mask = PCI_L1SS_CTL1_LTR_L12_TH_VALUE |
+			 PCI_L1SS_CTL1_LTR_L12_TH_SCALE;
+	u32 rp_ctl1, ep_ctl1;
+
+	if (!threshold || !rp->l1ss || !pdev->l1ss)
+		return;
+
+	pci_read_config_dword(rp, rp->l1ss + PCI_L1SS_CTL1, &rp_ctl1);
+	pci_read_config_dword(pdev, pdev->l1ss + PCI_L1SS_CTL1, &ep_ctl1);
+
+	pci_write_config_dword(pdev, pdev->l1ss + PCI_L1SS_CTL1,
+			       ep_ctl1 & ~PCI_L1SS_CTL1_L1_2_MASK);
+	pci_write_config_dword(rp, rp->l1ss + PCI_L1SS_CTL1,
+			       rp_ctl1 & ~PCI_L1SS_CTL1_L1_2_MASK);
+
+	rp_ctl1 = (rp_ctl1 & ~mask) | threshold;
+	ep_ctl1 = (ep_ctl1 & ~mask) | threshold;
+	pci_write_config_dword(rp, rp->l1ss + PCI_L1SS_CTL1,
+			       rp_ctl1 & ~PCI_L1SS_CTL1_L1_2_MASK);
+	pci_write_config_dword(pdev, pdev->l1ss + PCI_L1SS_CTL1,
+			       ep_ctl1 & ~PCI_L1SS_CTL1_L1_2_MASK);
+
+	if ((rp_ctl1 | ep_ctl1) & PCI_L1SS_CTL1_L1_2_MASK) {
+		pci_write_config_dword(rp, rp->l1ss + PCI_L1SS_CTL1, rp_ctl1);
+		pci_write_config_dword(pdev, pdev->l1ss + PCI_L1SS_CTL1, ep_ctl1);
+	}
+}
+
 static int apple_h9p_enable_aspm(struct pci_dev *pdev, void *data)
 {
 	struct apple_h9p_aspm_ctx *ctx = data;
@@ -4311,6 +4464,7 @@ static int apple_h9p_enable_aspm(struct pci_dev *pdev, void *data)
 	 */
 	if (pci_set_power_state_locked(pdev, PCI_D0))
 		return 0;
+	apple_h9p_set_l1_2_threshold(rp, pdev, pcie->hw->ltr_l1_2_threshold);
 	pci_enable_link_state_locked(pdev, PCIE_LINK_STATE_ALL);
 	return 0;
 }
@@ -4337,9 +4491,11 @@ static void apple_h9p_recover_ports_work(struct work_struct *work)
 {
 	struct apple_h9p_pcie *pcie = container_of(work, struct apple_h9p_pcie,
 						   recover_work);
-	unsigned long ports = pcie->lost_ports;
+	unsigned long ports;
 	unsigned int port;
 
+	guard(mutex)(&pcie->slot_lock);
+	ports = pcie->lost_ports;
 	pcie->lost_ports = 0;
 	for_each_set_bit(port, &ports, pcie->num_ports) {
 		struct pci_dev *rp, *child;
@@ -4382,6 +4538,177 @@ static void apple_h9p_recover_ports_work(struct work_struct *work)
 		dev_info(pcie->dev, "port %u back after an endpoint power cycle\n",
 			 port);
 	}
+}
+
+/*
+ * Endpoint ports are PCI hotplug slots, so that userspace can power off an
+ * endpoint it has no use for and power it on again when it needs it
+ * (/sys/bus/pci/slots/<port>/power). The reason is the baseband: it draws
+ * about 42 mA as soon as it is powered, before its firmware is even loaded
+ * (measured on the iPhone 7, OrchardLinux/linux#510), and whether
+ * it is of any use, that is whether a SIM is in the tray, only its own
+ * firmware can tell: the Apple Device Tree gives the AP no SIM signal. So
+ * the modem's port is left off at probe (apple_h9p_on_demand_port()), and
+ * the userspace that talks to the modem switches it on when it wants it, and
+ * off again when it finds no SIM.
+ *
+ * Off is the sleep take-down of one port: its devices are removed, the port
+ * is taken down and the endpoint's power is cut. On is the recovery of a
+ * port lost over sleep: the endpoint is powered, the port trained and
+ * enumerated afresh. A port that is off stays off over system sleep.
+ */
+struct apple_h9p_slot {
+	struct hotplug_slot hp;
+	struct apple_h9p_pcie *pcie;
+	unsigned int port;
+};
+
+static struct apple_h9p_slot *to_apple_h9p_slot(struct hotplug_slot *hp)
+{
+	return container_of(hp, struct apple_h9p_slot, hp);
+}
+
+static void apple_h9p_endpoint_power_off(struct apple_h9p_pcie *pcie,
+					 unsigned int port)
+{
+	if (pcie->pwrctrl_powered)
+		pci_pwrctrl_power_off_port(pcie->port_nodes[port]);
+	else
+		apple_s8003_endpoint_power_off(pcie, port);
+}
+
+static int apple_h9p_enable_slot(struct hotplug_slot *hp)
+{
+	struct apple_h9p_slot *slot = to_apple_h9p_slot(hp);
+	struct apple_h9p_pcie *pcie = slot->pcie;
+	unsigned int port = slot->port;
+	struct pci_dev *rp;
+	int ret;
+
+	guard(mutex)(&pcie->slot_lock);
+	if (READ_ONCE(pcie->enabled_ports) & BIT(port))
+		return 0;
+
+	ret = pcie->hw->recover_port(pcie, port);
+	if (ret) {
+		dev_err(pcie->dev, "port %u: endpoint did not come up: %d\n",
+			port, ret);
+		pcie->hw->port_down(pcie, port);
+		apple_h9p_endpoint_power_off(pcie, port);
+		return ret;
+	}
+
+	/* PCIe r6.0 sec 6.6.1: 100 ms after link-up before configuration */
+	msleep(PCIE_RESET_CONFIG_WAIT_MS);
+	WRITE_ONCE(pcie->enabled_ports, pcie->enabled_ports | BIT(port));
+
+	pci_lock_rescan_remove();
+	/* A port cut off after sleep still has its stale devices */
+	rp = pci_get_slot(pcie->bridge->bus, PCI_DEVFN(port, 0));
+	if (rp) {
+		pci_stop_and_remove_bus_device(rp);
+		pci_dev_put(rp);
+	}
+	pci_rescan_bus(pcie->bridge->bus);
+	apple_h9p_configure_aspm(pcie, port);
+	pci_unlock_rescan_remove();
+	dev_info(pcie->dev, "port %u: endpoint powered on\n", port);
+	return 0;
+}
+
+static int apple_h9p_disable_slot(struct hotplug_slot *hp)
+{
+	struct apple_h9p_slot *slot = to_apple_h9p_slot(hp);
+	struct apple_h9p_pcie *pcie = slot->pcie;
+	unsigned int port = slot->port;
+	struct pci_dev *rp;
+
+	guard(mutex)(&pcie->slot_lock);
+	if (!(READ_ONCE(pcie->enabled_ports) & BIT(port)))
+		return 0;
+
+	pci_lock_rescan_remove();
+	rp = pci_get_slot(pcie->bridge->bus, PCI_DEVFN(port, 0));
+	if (rp) {
+		pci_stop_and_remove_bus_device(rp);
+		pci_dev_put(rp);
+	}
+	pci_unlock_rescan_remove();
+
+	WRITE_ONCE(pcie->enabled_ports, pcie->enabled_ports & ~BIT(port));
+	pcie->hw->port_down(pcie, port);
+	apple_h9p_endpoint_power_off(pcie, port);
+	dev_info(pcie->dev, "port %u: endpoint powered off\n", port);
+	return 0;
+}
+
+static int apple_h9p_get_power_status(struct hotplug_slot *hp, u8 *value)
+{
+	struct apple_h9p_slot *slot = to_apple_h9p_slot(hp);
+
+	*value = !!(READ_ONCE(slot->pcie->enabled_ports) & BIT(slot->port));
+	return 0;
+}
+
+static const struct hotplug_slot_ops apple_h9p_slot_ops = {
+	.enable_slot = apple_h9p_enable_slot,
+	.disable_slot = apple_h9p_disable_slot,
+	.get_power_status = apple_h9p_get_power_status,
+};
+
+static void apple_h9p_remove_slots(void *data)
+{
+	struct apple_h9p_pcie *pcie = data;
+	unsigned int port;
+
+	for (port = 0; port < pcie->num_ports; port++) {
+		if (pcie->slots[port]) {
+			pci_hp_deregister(&pcie->slots[port]->hp);
+			pcie->slots[port] = NULL;
+		}
+	}
+}
+
+/*
+ * A slot for every port that is up with an endpoint described in the device
+ * tree, storage excepted: the system runs from it. And for every port left
+ * off until its endpoint is wanted.
+ */
+static int apple_h9p_add_slots(struct apple_h9p_pcie *pcie)
+{
+	u32 ports = pcie->enabled_ports | pcie->on_demand_ports;
+	unsigned int port;
+	int ret;
+
+	if (!apple_h9p_has_slots(pcie))
+		return 0;
+
+	for (port = 0; port < pcie->num_ports; port++) {
+		struct apple_h9p_slot *slot;
+		char name[4];
+
+		if (!(ports & BIT(port)) || apple_h9p_storage_port(pcie, port) ||
+		    !pcie->port_nodes[port])
+			continue;
+
+		slot = devm_kzalloc(pcie->dev, sizeof(*slot), GFP_KERNEL);
+		if (!slot)
+			return -ENOMEM;
+		slot->hp.ops = &apple_h9p_slot_ops;
+		slot->pcie = pcie;
+		slot->port = port;
+
+		snprintf(name, sizeof(name), "%u", port);
+		ret = pci_hp_register(&slot->hp, pcie->bridge->bus, port, name);
+		if (ret) {
+			dev_warn(pcie->dev, "port %u: no hotplug slot: %d\n",
+				 port, ret);
+			continue;
+		}
+		pcie->slots[port] = slot;
+	}
+
+	return devm_add_action_or_reset(pcie->dev, apple_h9p_remove_slots, pcie);
 }
 
 /*
@@ -4431,10 +4758,36 @@ static void apple_h9p_pcie_complete(struct device *dev)
 				      msecs_to_jiffies(S8003_LATE_PORT_RETRY_MS));
 }
 
+static u32 apple_h9p_awake_ports(struct apple_h9p_pcie *pcie)
+{
+	u32 awake = 0;
+	unsigned int port;
+
+	if (!pcie->bridge || !pcie->bridge->bus)
+		return 0;
+
+	for (port = 0; port < pcie->num_ports; port++) {
+		struct pci_dev *rp;
+
+		if (!(pcie->enabled_ports & BIT(port)))
+			continue;
+		rp = pci_get_slot(pcie->bridge->bus, PCI_DEVFN(port, 0));
+		if (!rp)
+			continue;
+		if (device_awake_path(&rp->dev))
+			awake |= BIT(port);
+		pci_dev_put(rp);
+	}
+
+	return awake;
+}
+
 static int apple_h9p_pcie_suspend_noirq(struct device *dev)
 {
 	struct apple_h9p_pcie *pcie = apple_h9p_pcie_lookup(dev);
 	unsigned int port;
+	u32 awake;
+	u32 down_ports;
 
 	if (!pcie || !pcie->hw->port_down)
 		return 0;
@@ -4451,16 +4804,27 @@ static int apple_h9p_pcie_suspend_noirq(struct device *dev)
 		return 0;
 	}
 
-	pcie->sleep_ports = pcie->enabled_ports;
-	WRITE_ONCE(pcie->enabled_ports, 0);
-	pcie->nvmmu.ready = false;
+	awake = apple_h9p_awake_ports(pcie);
+	pcie->awake_ports = awake;
+	pcie->sleep_ports = pcie->enabled_ports & ~awake;
+	WRITE_ONCE(pcie->enabled_ports, awake);
+	if (pcie->sleep_ports & BIT(0))
+		pcie->nvmmu.ready = false;
+
+	/*
+	 * Keep preinit PHY ports and controller clocks up when any port stays
+	 * awake so the shared root-complex and PHY state survives sleep.
+	 */
+	down_ports = pcie->sleep_ports;
+	if (!awake)
+		down_ports |= pcie->preinit_phy_ports;
 
 	/* The reverse of the bring-up: the storage port goes last */
 	for (port = pcie->num_ports; port-- > 0;)
-		if ((pcie->sleep_ports | pcie->preinit_phy_ports) & BIT(port))
+		if (down_ports & BIT(port))
 			pcie->hw->port_down(pcie, port);
 
-	if (pcie->hw->has_clocks)
+	if (!awake && pcie->hw->has_clocks)
 		clk_bulk_disable_unprepare(ARRAY_SIZE(pcie->clks), pcie->clks);
 
 	pcie->asleep = true;
@@ -4473,25 +4837,30 @@ static int apple_h9p_pcie_resume_noirq(struct device *dev)
 	struct apple_h9p_nvmmu *nvmmu;
 	unsigned long ports;
 	unsigned int port;
+	bool kept_up;
 	int ret = 0;
 
 	if (!pcie || !pcie->asleep)
 		return 0;
 
+	kept_up = pcie->awake_ports != 0;
 	pcie->asleep = false;
+	pcie->awake_ports = 0;
 	nvmmu = &pcie->nvmmu;
 	ports = pcie->sleep_ports;
 
-	if (pcie->hw->has_clocks) {
-		ret = clk_bulk_prepare_enable(ARRAY_SIZE(pcie->clks),
-					      pcie->clks);
-		if (ret)
-			pcie->clks_enabled = 0;
+	if (!kept_up) {
+		if (pcie->hw->has_clocks) {
+			ret = clk_bulk_prepare_enable(ARRAY_SIZE(pcie->clks),
+						      pcie->clks);
+			if (ret)
+				pcie->clks_enabled = 0;
+		}
+		if (!ret && pcie->hw->setup_common)
+			ret = pcie->hw->setup_common(pcie);
+		if (!ret)
+			ret = apple_h9p_prepare_phy_ports(pcie);
 	}
-	if (!ret && pcie->hw->setup_common)
-		ret = pcie->hw->setup_common(pcie);
-	if (!ret)
-		ret = apple_h9p_prepare_phy_ports(pcie);
 
 	for_each_set_bit(port, &ports, pcie->num_ports) {
 		int err = ret ?: pcie->hw->resume_port(pcie, port);
@@ -4505,11 +4874,12 @@ static int apple_h9p_pcie_resume_noirq(struct device *dev)
 	}
 
 	/* PCIe r6.0 sec 6.6.1: 100 ms after link-up before configuration */
-	if (pcie->hw->link_settle_ms && pcie->enabled_ports)
+	if (pcie->hw->link_settle_ms && (pcie->enabled_ports & ports))
 		msleep(pcie->hw->link_settle_ms);
 
 	/* Storage needs its NVMMU as the probe set it up, on zeroed tables */
-	if (nvmmu->tcb_sgl && (pcie->enabled_ports & BIT(0))) {
+	if (nvmmu->tcb_sgl && (ports & BIT(0)) &&
+	    (pcie->enabled_ports & BIT(0))) {
 		memset(nvmmu->tcb, 0, nvmmu->tcb_size);
 		memset(nvmmu->tcb_table, 0, nvmmu->tcb_table_size);
 		memset(nvmmu->tcb_sgl, 0, nvmmu->tcb_sgl_size);
@@ -4577,6 +4947,37 @@ static const struct pci_ecam_ops apple_h9p_pcie_ecam_ops = {
 		.write = apple_h9p_pcie_config_write,
 	},
 };
+
+/*
+ * No firmware tells the endpoints how much latency the platform puts up with.
+ * Left at zero, an endpoint may not report that it tolerates any, although
+ * L1.2 depends on these reports, and a quirk keeps the Intel modems out of
+ * L1.2. Give the endpoints what iOS gives them, before the PCI core enables
+ * LTR.
+ */
+static void apple_h9p_set_ltr_max_latency(struct pci_dev *pdev)
+{
+	struct apple_h9p_pcie *pcie;
+	struct pci_config_window *cfg;
+	u16 ltr;
+
+	if (pdev->bus->ops != &apple_h9p_pcie_ecam_ops.pci_ops ||
+	    pci_pcie_type(pdev) != PCI_EXP_TYPE_ENDPOINT)
+		return;
+
+	cfg = pdev->bus->sysdata;
+	pcie = apple_h9p_pcie_lookup(cfg->parent);
+	if (!pcie || !pcie->hw->ltr_max_latency)
+		return;
+
+	/* One dword, max snoop below max no-snoop latency */
+	ltr = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_LTR);
+	if (ltr)
+		pci_write_config_dword(pdev, ltr + PCI_LTR_MAX_SNOOP_LAT,
+				       (u32)pcie->hw->ltr_max_latency << 16 |
+				       pcie->hw->ltr_max_latency);
+}
+DECLARE_PCI_FIXUP_EARLY(PCI_ANY_ID, PCI_ANY_ID, apple_h9p_set_ltr_max_latency);
 
 static int apple_h9p_pcie_map_resources(struct platform_device *pdev,
 					struct apple_h9p_pcie *pcie)
@@ -4814,6 +5215,9 @@ static int apple_h9p_pcie_probe(struct platform_device *pdev)
 	pcie->pdev = pdev;
 	pcie->bridge = bridge;
 	spin_lock_init(&pcie->used_msi_lock);
+	ret = devm_mutex_init(dev, &pcie->slot_lock);
+	if (ret)
+		return ret;
 	pcie->hw = of_device_get_match_data(dev);
 	if (!pcie->hw)
 		return -ENODEV;
@@ -4963,6 +5367,10 @@ static int apple_h9p_pcie_probe(struct platform_device *pdev)
 
 	apple_h9p_configure_aspm(pcie, -1);
 
+	ret = apple_h9p_add_slots(pcie);
+	if (ret)
+		return ret;
+
 	if (pcie->late_ports)
 		schedule_delayed_work(&pcie->late_work,
 				      msecs_to_jiffies(S8003_LATE_PORT_RETRY_MS));
@@ -5033,11 +5441,20 @@ static const struct apple_h9p_hw apple_h9p_hw_j172 = {
 static const struct apple_h9p_hw apple_h9p_hw_t8015 = {
 	.setup_common = apple_t8015_setup_common,
 	.setup_port = apple_t8015_setup_port,
+	.port_down = apple_t8015_port_down,
+	.resume_port = apple_h9p_resume_port,
+	.recover_port = apple_h9p_recover_port,
+	.link_settle_ms = 100,
 	.default_link_speed = H9P_LINK_SPEED_2_5GT,
 	.has_clocks = true,
 	.has_phy = true,
 	.has_phy_ip = true,
 	.l1ss_enable = true,
+	/* The ADT's pci-max-latency and pci-l1pm-control, modem and Wi-Fi alike */
+	.ltr_max_latency = 0x1008,	/* 8 x 1048576 ns */
+	.ltr_l1_2_threshold =
+		FIELD_PREP_CONST(PCI_L1SS_CTL1_LTR_L12_TH_SCALE, 2) |
+		FIELD_PREP_CONST(PCI_L1SS_CTL1_LTR_L12_TH_VALUE, 85), /* x 1024 ns */
 	.phy_tunables = H9P_TUNABLES(t8015_phy_tunables),
 	.common_tunables = H9P_TUNABLES(t8015_rc_common_tunables),
 	.config_tunables = H9P_TUNABLES(t8015_config_tunables),
@@ -5158,35 +5575,53 @@ static const struct of_device_id apple_h9p_pcie_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_h9p_pcie_of_match);
 
+static bool apple_t7000_port_is_on(struct apple_h9p_pcie *pcie,
+				   unsigned int port)
+{
+	return readl(pcie->base_rc + T7000_RC_PORT_LINK_EN(port)) &
+	       T7000_RC_PORT_LINK_EN_BIT;
+}
+
 /*
- * kexec on S8000/S8003: hand the next kernel the controller as close to a
- * cold boot as possible. Without this the ports stay trained and powered
- * (the baseband link up, its modem running SBL) and the next kernel's probe
- * hangs in the host setup. Every port goes down the way suspend takes it
- * (PME_Turn_Off, PERST#, LTSSM stop, port off) with root routing blocked
- * first, and the endpoints lose power, so the next probe powers them up
- * fresh. There is no storage handover: the warm profile runs without NVMe.
+ * kexec on S8000/S8001/S8003 and T7000/T7001: hand the next kernel the
+ * controller as close to a cold boot as possible. Without this the ports stay
+ * trained and powered (and endpoints stay running) and the next kernel's probe
+ * hangs or fails link training. Every port goes down the way suspend takes it
+ * with root routing blocked first, and the endpoints lose power, so the next
+ * probe powers them up fresh. There is no storage handover: the warm profile
+ * runs without NVMe on S8000/S8003, and T7000/T7001 storage is on ASP.
  */
 static void apple_h9p_pcie_shutdown(struct platform_device *pdev)
 {
 	struct apple_h9p_pcie *pcie = apple_h9p_pcie_lookup(&pdev->dev);
+	bool is_s8003, is_t7000;
 	unsigned int port;
+	u32 ports;
 
-	if (!kexec_in_progress || !pcie ||
-	    pcie->hw->setup_ports != apple_s8003_setup_ports)
+	if (!kexec_in_progress || !pcie)
 		return;
 
+	is_s8003 = pcie->hw->setup_ports == apple_s8003_setup_ports;
+	is_t7000 = pcie->hw->port_down == apple_t7000_port_down;
+	if (!is_s8003 && !is_t7000)
+		return;
+
+	flush_work(&pcie->recover_work);
 	cancel_delayed_work_sync(&pcie->late_work);
+	guard(mutex)(&pcie->slot_lock);
+	ports = pcie->enabled_ports;
+	WRITE_ONCE(pcie->enabled_ports, 0);
 	for (port = 0; port < pcie->num_ports; port++) {
 		void __iomem *cfg = pcie->base_config + port * H9P_CFG_PORT_STRIDE;
 
-		if (!(pcie->enabled_ports & BIT(port)))
+		if (!(ports & BIT(port)))
 			continue;
-		if (apple_s8003_port_is_on(pcie, port)) {
+		if (is_s8003 ? apple_s8003_port_is_on(pcie, port) :
+			       apple_t7000_port_is_on(pcie, port)) {
 			writew(0, cfg + PCI_COMMAND);
 			h9p_rmw(cfg + PCI_PRIMARY_BUS, GENMASK(23, 8), 0);
 		}
-		apple_s8003_port_down(pcie, port);
+		pcie->hw->port_down(pcie, port);
 	}
 	apple_h9p_pcie_pwrctrl_power_off(pcie);
 	dev_info(pcie->dev, "kexec: ports down, endpoints off\n");

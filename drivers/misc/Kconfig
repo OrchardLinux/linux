@@ -5,6 +5,42 @@
 
 menu "Misc devices"
 
+config MTK_RAM_CONSOLE
+	bool "Mediatek RAM console"
+	help
+	  Do it again 'cause we're mindless pissants
+	  Do it again 'cause we haven't learned sense
+	  Do it again so we auto-cremate
+	  Don't do it again because it isn't safe
+
+config MTK_RAM_CONSOLE_USING_SRAM
+	bool "Using SRAM as ram console storage"
+	depends on MTK_RAM_CONSOLE
+
+config MTK_RAM_CONSOLE_USING_DRAM
+	bool "Using DRAM as ram console storage"
+	depends on MTK_RAM_CONSOLE
+
+config MTK_RAM_CONSOLE_SIZE
+	hex "MTK RAM console  SIZE!!!"
+	default 0
+	depends on MTK_RAM_CONSOLE
+
+config MTK_RAM_CONSOLE_ADDR
+	hex "MTK RAM console buffer ADDRESS!!!"
+	default 0
+	depends on MTK_RAM_CONSOLE
+
+config MTK_RAM_CONSOLE_DRAM_SIZE
+	hex "MTK RAM console dram SIZE!!!"
+	default 0
+	depends on MTK_RAM_CONSOLE
+
+config MTK_RAM_CONSOLE_DRAM_ADDR
+	hex "MTK RAM console dram ADDRESS!!!"
+	default 0
+	depends on MTK_RAM_CONSOLE
+
 config SENSORS_LIS3LV02D
 	tristate
 	depends on INPUT
@@ -256,6 +292,8 @@ config HP_ILO
 config QCOM_COINCELL
 	tristate "Qualcomm coincell charger support"
 	depends on MFD_SPMI_PMIC || COMPILE_TEST
+	depends on SPMI
+	select REGMAP_SPMI
 	help
 	  This driver supports the coincell block found inside of
 	  Qualcomm PMICs.  The coincell charger provides a means to
@@ -568,6 +606,19 @@ config MCHP_LAN966X_PCI
 	    - lan966x-miim (MDIO_MSCC_MIIM)
 	    - lan966x-switch (LAN966X_SWITCH)
 
+config TC9564_PCI
+	tristate "Toshiba TC9564 PCI function support"
+	depends on PCI_DYNAMIC_OF_NODES
+	depends on PCI_QUIRKS
+	default m
+	help
+	  This enables support for two PCI functions implemented by the
+	  embedded PCIe endpoint in the Toshiba TC9564 SoC.  A platform
+	  driver uses a pci-ep-bus node in devicetree to provide MMIO
+	  access to other SoC devices through PCI function BARs.  A PCI
+	  quirk causes the ranges property in the endpoint's devicetree
+	  node to be updated dynamically.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
@@ -586,4 +637,20 @@ source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
+config APPLE_H2FMI_RO
+	bool "Apple S5L8945X H2FMI / PPN NAND"
+	depends on ARCH_APPLE_S5L
+	depends on ARM && OF && MTD=y
+	help
+	  A driver for the flash controller of the Apple A5X (S5L8945X) and
+	  its PPN NAND, as measured on a 32 GB iPad3,3.  It registers
+	  read-only MTDs per lane and, with CONFIG_MTD_APPLE_SFTL, a page
+	  provider for the Apple SFTL, so that the iPad's own flash can be
+	  used as a disk.  The provider programs and erases only packages
+	  whose sequences are measured (64 GB PPN 1.3), only for the SFTL,
+	  and verifies every program and erase by reading it back; the other
+	  packages are read-only.
+
+	  If unsure, say N.
+
 endmenu

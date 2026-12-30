@@ -213,6 +213,13 @@ properties:
               - samsung,exynos7-espresso        # Samsung Exynos7 Espresso
           - const: samsung,exynos7
 
+      - description: Exynos7420 based boards
+        items:
+          - enum:
+              - samsung,zeroflte                # Samsung Galaxy S6 (SM-G920F)
+          - const: samsung,exynos7420
+          - const: samsung,exynos7
+
       - description: Exynos7870 based boards
         items:
           - enum:
@@ -232,6 +239,7 @@ properties:
       - description: Exynos850 based boards
         items:
           - enum:
+              - samsung,a217f                   # Samsung Galaxy A21s (SM-A217F)
               - winlink,e850-96                 # WinLink E850-96
           - const: samsung,exynos850
 

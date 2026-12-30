@@ -71,10 +71,6 @@ static int apple_z2_d21_smc_rw(struct apple_smc *smc, smc_key key,
 #define APPLE_Z2_D21_FINGERS_OFFSET          24
 #define APPLE_Z2_D21_TOUCH_STARTED           3
 #define APPLE_Z2_D21_TOUCH_MOVED             4
-/* D21 tap onset: contacts tracked by controller finger id below this. */
-#define APPLE_Z2_D21_ONSET_IDS               32
-/* D21 tap onset: consecutive rising frames that make a ramp. */
-#define APPLE_Z2_D21_ONSET_STEPS             3
 #define APPLE_Z2_D21_CMD_READ_INTERRUPT_DATA 0xEB
 #define APPLE_Z2_D21_REPLY_INTERRUPT_DATA    0xE1
 #define APPLE_Z2_D21_FRAME_INPUT_REPORT      0x90
@@ -125,6 +121,15 @@ static int apple_z2_d21_smc_rw(struct apple_smc *smc, smc_key key,
 #define APPLE_Z2_D21_ORB_FORCE_CAL_PROP_NAME          "apple,z2-orb-force-cal-blob"
 #define APPLE_Z2_D21_SHAPE_ACCEL_CAL_PROP_NAME        "apple,z2-shape-accel-cal-blob"
 #define APPLE_Z2_D21_PROX_CAL_PROP_NAME               "apple,z2-prox-cal-blob"
+#define APPLE_Z2_D21_PROX_CAL_ADDR                    0x00400180
+#define APPLE_Z2_D21_PROX_CAL_MAX_SIZE                0x400
+/* "4b c1" on the wire: the boot ROM took a data block */
+#define APPLE_Z2_D21_HBPP_ACK_DATA                    0xc14b
+
+/* Timing of a report read, see apple_z2_d21_fast_read_begin(). */
+#define APPLE_Z2_D21_READ_HZ                 3000000
+#define APPLE_Z2_D21_READ_CS_US              10
+#define APPLE_Z2_D21_READ_GAP_US             125
 
 #define APPLE_Z2_D21_FW_CONFIG_WORDS         11
 #define APPLE_Z2_D21_FW_CONFIG_MIN_DMA       BIT(0)
@@ -162,19 +167,6 @@ struct apple_z2_d21_chip_info {
 	enum apple_z2_d21_variant variant;
 };
 
-/*
- * D21: how one contact's pressure started, for apple_z2_d21_onset_step().
- * Kept per controller finger id, not per MT slot: a contact that has not
- * been reported yet holds no slot of its own.
- */
-struct apple_z2_d21_onset {
-	u16 last;	/* pressure in the previous frame */
-	u16 base;	/* pressure where the current rise started */
-	u8 frames;	/* frames since the contact appeared (saturates) */
-	u8 rising;	/* consecutive frames of rising pressure (saturates) */
-	bool tap;	/* the contact rose like a tap: live until it lifts */
-};
-
 struct apple_z2_d21 {
 	struct spi_device *spidev;
 	struct gpio_desc *reset_gpio;
@@ -192,6 +184,8 @@ struct apple_z2_d21 {
 	struct input_dev *input_dev;
 	struct completion boot_irq;
 	struct mutex io_lock; /* Serializes command and IRQ transfers. */
+	bool d21_fast_read;	/* under io_lock */
+	unsigned int d21_saved_gap_us;
 	enum apple_z2_d21_variant variant;
 	bool no_init_ack;
 	bool booted;
@@ -232,8 +226,6 @@ struct apple_z2_d21 {
 	DECLARE_BITMAP(d21_palm_latch, 10);
 	/* Consecutive oversized frames per slot (sustained-palm filter). */
 	u8 d21_big_frames[10];
-	/* Pressure onset of each contact, by controller finger id. */
-	struct apple_z2_d21_onset d21_onset[APPLE_Z2_D21_ONSET_IDS];
 	/*
 	 * D21 runtime recovery (Orchard 79f5e69/45784d7 port): the rearm
 	 * ladder, the no-frames watchdog, and the IRQ-enabled tracker.
@@ -537,77 +529,6 @@ module_param_named(d21_verbose, z2_verbose, bool, 0644);
 MODULE_PARM_DESC(d21_verbose, "Per-frame IRQ/packet/touch-parse logging (diagnostic)");
 
 /*
- * D21: minimum pressure (+26) for a 0x44 record to count as an active
- * contact.  Hover/rest/blips sit at 0-59 (occasional one-frame flickers to
- * ~86) while every deliberate press ramps past 100 (taps peak ~338, holds to
- * 1382), so 128 rejects the hover band without losing a tap (a real press's
- * first 1-2 onset frames can dip below 128, but the next frame is well past
- * it).  1 accepts any nonzero pressure; 0 passes everything (raw A/B).
- */
-static unsigned int d21_pres_min = 64;
-module_param_named(d21_pres_min, d21_pres_min, uint, 0644);
-MODULE_PARM_DESC(d21_pres_min,
-		 "D21: minimum 0x44 pressure for an active contact (64=default, 0=raw)");
-
-/*
- * D21: a light tap never reaches d21_pres_min, and no lower level works on
- * every panel.  Raw 0x44 records from a bare-glass D211 (orchard#576,
- * 2026-12-08, 60 frames/s): very light taps peak at 3-35, normal taps at
- * 2-119 (7 of 32 reach 64), while a finger resting on the glass stays at
- * 0-4 for 16.8 s; on the D21 a resting finger reads 12-16 with one-frame
- * flickers to 59.  What does separate them is how a contact starts: every
- * tap rises from 0 frame after frame (0, 3, 9, 16, 22, ...) and peaks
- * within 4-6 frames, while the resting finger never rose in two
- * consecutive frames and a flicker is one frame up and back.
- *
- * So a contact also counts as a touch, for the rest of its life, when
- * within its first d21_ramp_frames frames its pressure rises in
- * APPLE_Z2_D21_ONSET_STEPS consecutive frames by d21_ramp_min in total.
- * On that capture 6 accepts 9 of 12 very light taps (the three left out
- * peak at 3-5) and 30 of 32 normal taps (left out: peaks 2 and 4), by
- * their third or fourth frame, and never the resting finger; it also stays
- * above the D21's 4-wide rest band.  The level gate works as before.  0
- * for ramp_min turns the onset check off.
- */
-static unsigned int d21_ramp_min = 6;
-module_param_named(d21_ramp_min, d21_ramp_min, uint, 0644);
-MODULE_PARM_DESC(d21_ramp_min,
-		 "D21: pressure rise over 3 rising frames that makes a contact a tap (0=off)");
-static unsigned int d21_ramp_frames = 8;
-module_param_named(d21_ramp_frames, d21_ramp_frames, uint, 0644);
-MODULE_PARM_DESC(d21_ramp_frames,
-		 "D21: frames from a contact's start in which its pressure must rise");
-
-/*
- * Feed one frame's pressure of a contact into its onset state.  Returns
- * whether the frame is an active touch: at or above pres_min, or part of a
- * contact that started like a tap (see d21_ramp_min).
- */
-static bool apple_z2_d21_onset_step(struct apple_z2_d21_onset *o, u16 pressure,
-				    unsigned int pres_min, unsigned int ramp_min,
-				    unsigned int ramp_frames)
-{
-	if (o->frames && pressure > o->last) {
-		if (!o->rising)
-			o->base = o->last;
-		if (o->rising < 255)
-			o->rising++;
-	} else {
-		o->rising = 0;
-	}
-	if (o->frames < 255)
-		o->frames++;
-	o->last = pressure;
-
-	if (ramp_min && o->frames <= ramp_frames &&
-	    o->rising >= APPLE_Z2_D21_ONSET_STEPS &&
-	    pressure - o->base >= ramp_min)
-		o->tap = true;
-
-	return pressure >= pres_min || o->tap;
-}
-
-/*
  * D21: palm rejection by contact size.  tool_major (+12) measured on the
  * 2026-10-31 omarchy-a install: a real finger (drag) reads 662-757, a flat
  * pressed palm reads 3000-4360 (median 3319, 205 records) with a 4-record
@@ -625,9 +546,7 @@ static bool apple_z2_d21_onset_step(struct apple_z2_d21_onset *o, u16 pressure,
  * every observed palm frame is 2.84M-8.0M, every observed finger <= 2.2M.
  * d21_tool_area_max latches a contact whose record area reaches it; the
  * latches OR together.  Palm fragments (657x555, 1763x549 strips) can
- * still flash a single frame - a resting palm (pressure 0) never reaches
- * the filter at all, so the fragment blips only occur under deliberate
- * mashing.  0 disables the area check.
+ * still flash a single frame.  0 disables the area check.
  */
 static unsigned int d21_tool_max = 3000;
 module_param_named(d21_tool_max, d21_tool_max, uint, 0644);
@@ -783,8 +702,6 @@ static void apple_z2_d21_parse_touches(struct apple_z2_d21 *z2,
 	fingers = (struct apple_z2_d21_finger *)(msg + APPLE_Z2_D21_FINGERS_OFFSET);
 	/* D21 palm latch: slots seen in THIS frame (vanish sweep below). */
 	unsigned long d21_seen = 0;
-	/* D21 tap onset: finger ids still down in THIS frame. */
-	u32 d21_ids_seen = 0;
 	for (i = 0; i < nfingers; i++) {
 		slot = input_mt_get_slot_by_key(z2->input_dev, fingers[i].finger);
 		if (slot < 0) {
@@ -793,25 +710,13 @@ static void apple_z2_d21_parse_touches(struct apple_z2_d21 *z2,
 		}
 		if (apple_z2_d21_is_d21(z2)) {
 			/*
-			 * D21 0x44, measured 2026-10-30 with labeled seqtest
-			 * runs: the state byte does NOT separate touch from
-			 * hover (its meaning even varies with fw state).  A
-			 * deliberate sustained press reads state=4 with real
-			 * pressure (393-1382), a resting finger reads state=4
-			 * pressure=0, newly detected contacts read 3 for one
-			 * frame, light contacts read 1/2, lifts read 0.  The
-			 * "Touch bit" (bit0) marks the transient edge events,
-			 * so filtering on it passes phantom/hand blinks while
-			 * dropping every continuous-press record - the driver
-			 * literally discarded the user's finger.
-			 *
-			 * Pressure (+26) is the invariant discriminator.  Measured landscape
-			 * (seqtest, 229 contact runs): hover/rest/blips sit at 0-59
-			 * (rest band 12-16, one-frame flickers to 59), every deliberate
-			 * press and corner tap ramps >= 100 (taps peak ~338, holds to
-			 * 1382) - so the default threshold is 64.  state==0
-			 * is the explicit lift.  d21_pres_min=0 restores the
-			 * raw pass-everything behavior for A/B.
+			 * The state byte says where the contact is: 3 when it
+			 * makes touch and 4 while it stays on the glass; 1, 2,
+			 * 5, 6 and 7 are the approach and the way out; 0 is the
+			 * lift.  Pressure does not tell a tap from a hover: 490
+			 * taps typed on a D211 peak at 18 (median), and asking
+			 * for 64, or for a rise of 6 over three frames, drops
+			 * 35 % of them and delays the rest by 50 ms.
 			 */
 			unsigned int f_area = (unsigned int)
 				le16_to_cpu(fingers[i].tool_major) *
@@ -827,42 +732,25 @@ static void apple_z2_d21_parse_touches(struct apple_z2_d21 *z2,
 				z2->d21_big_frames[slot] = 0;
 			}
 			/*
-			 * big_frames must only count frames that would
-			 * forward: a slow-onset strong touch ramps its tool
-			 * size while the pressure is still below pres_min,
-			 * and counting those frames latched the whole tap
-			 * before its pressure ever crossed the gate
-			 * (measured 2026-11-04: top taps tool_major
-			 * 3797-4332 with the pressure ramping, latched after
-			 * 8 frames with zero evdev events, while the one
-			 * finger-scale tap, tool 736, forwarded instantly).
-			 * Hold the counter on sub-gate frames instead of
-			 * resetting it, or a long ramp would never reach
-			 * latch_frames.  The giant-blob class still
-			 * hard-latches on tool_area_hard, whose pressure is
-			 * irrelevant.
+			 * big_frames only counts frames in which the contact
+			 * touches.  The giant-blob class still latches at once
+			 * on tool_area_hard.
 			 */
 			bool big = (d21_tool_max &&
 				    le16_to_cpu(fingers[i].tool_major) >=
 					    d21_tool_max) ||
 				   (d21_tool_area_max &&
 				    f_area >= d21_tool_area_max);
-			struct apple_z2_d21_onset *onset =
-				fingers[i].finger < APPLE_Z2_D21_ONSET_IDS ?
-				&z2->d21_onset[fingers[i].finger] : NULL;
-			bool forwards = onset ?
-				apple_z2_d21_onset_step(onset,
-						le16_to_cpu(fingers[i].pressure),
-						d21_pres_min, d21_ramp_min,
-						d21_ramp_frames) :
-				le16_to_cpu(fingers[i].pressure) >= d21_pres_min;
+			bool touching =
+				fingers[i].state == APPLE_Z2_D21_TOUCH_STARTED ||
+				fingers[i].state == APPLE_Z2_D21_TOUCH_MOVED;
 
 			if (d21_tool_area_hard &&
 			    f_area >= d21_tool_area_hard) {
 				/* Unambiguous giant blob: latch now. */
 				set_bit(slot, z2->d21_palm_latch);
 				z2->d21_big_frames[slot] = 255;
-			} else if (big && forwards) {
+			} else if (big && touching) {
 				if (z2->d21_big_frames[slot] < 255)
 					z2->d21_big_frames[slot]++;
 				if (z2->d21_big_frames[slot] >=
@@ -874,13 +762,9 @@ static void apple_z2_d21_parse_touches(struct apple_z2_d21 *z2,
 			if (fingers[i].state == 0) {
 				clear_bit(slot, z2->d21_palm_latch);
 				z2->d21_big_frames[slot] = 0;
-				if (onset)
-					*onset = (struct apple_z2_d21_onset){};
 			}
 			__set_bit(slot, &d21_seen);
-			if (onset && fingers[i].state != 0)
-				d21_ids_seen |= BIT(fingers[i].finger);
-			slot_valid = fingers[i].state != 0 && forwards &&
+			slot_valid = touching &&
 				     !test_bit(slot, z2->d21_palm_latch);
 		} else {
 			slot_valid = fingers[i].state == APPLE_Z2_D21_TOUCH_STARTED ||
@@ -971,10 +855,6 @@ static void apple_z2_d21_parse_touches(struct apple_z2_d21 *z2,
 				clear_bit(i, z2->d21_palm_latch);
 				z2->d21_big_frames[i] = 0;
 			}
-		/* Contacts that lifted or vanished start their onset anew. */
-		for (i = 0; i < APPLE_Z2_D21_ONSET_IDS; i++)
-			if (!(d21_ids_seen & BIT(i)))
-				z2->d21_onset[i] = (struct apple_z2_d21_onset){};
 		/*
 		 * Remember whether this frame carried a contact: the
 		 * watchdog uses it to tell "the controller owes us a frame"
@@ -1120,8 +1000,8 @@ static int apple_z2_d21_gen1_read_frame(struct apple_z2_d21 *z2, u8 *buf, size_t
 
 /*
  * Run the data phase of a D21 read: transmit the acknowledgement frame from
- * tx_buf while receiving into rx_buf, at the reduced clock the controller
- * expects once a transfer spans more than one command frame.
+ * tx_buf while receiving into rx_buf.  D21 report reads run it faster, see
+ * apple_z2_d21_fast_read_begin().
  */
 static int apple_z2_d21_gen1_exchange(struct apple_z2_d21 *z2, size_t len)
 {
@@ -1130,7 +1010,7 @@ static int apple_z2_d21_gen1_exchange(struct apple_z2_d21 *z2, size_t len)
 		.rx_buf = z2->rx_buf,
 		.len = len,
 		.bits_per_word = 8,
-		.speed_hz = 500000,
+		.speed_hz = z2->d21_fast_read ? APPLE_Z2_D21_READ_HZ : 500000,
 	};
 	u32 saved_mode = z2->spidev->mode;
 	bool changed = len > APPLE_Z2_D21_CMD_SIZE;
@@ -2003,6 +1883,31 @@ static int apple_z2_d21_j172_init_writes_locked(struct apple_z2_d21 *z2)
 					 APPLE_Z2_D21_STATE_REPORTS_READY);
 }
 
+/*
+ * D21: the bootloader and the control reports keep the long delays, a report
+ * read does not need them.  With them one read takes 10 to 16 ms of the 16.6 ms
+ * between two scans, and the controller overwrites reports before they are
+ * fetched: 967 in one minute of typing by its own count (report 0xf8).  Apple's
+ * device tree gives this controller 5 us from chip select to the first clock
+ * and 10 us from the last one to its release.  Call with io_lock held.
+ */
+static void apple_z2_d21_fast_read_begin(struct apple_z2_d21 *z2)
+{
+	z2->d21_fast_read = true;
+	z2->d21_saved_gap_us = z2->z2_inter_packet_delay_us;
+	z2->z2_inter_packet_delay_us = APPLE_Z2_D21_READ_GAP_US;
+	apple_z2_d21_set_spi_delay(&z2->spidev->cs_setup, APPLE_Z2_D21_READ_CS_US);
+	apple_z2_d21_set_spi_delay(&z2->spidev->cs_hold, APPLE_Z2_D21_READ_CS_US);
+	apple_z2_d21_set_spi_delay(&z2->spidev->cs_inactive, APPLE_Z2_D21_READ_CS_US);
+}
+
+static void apple_z2_d21_fast_read_end(struct apple_z2_d21 *z2)
+{
+	z2->d21_fast_read = false;
+	z2->z2_inter_packet_delay_us = z2->d21_saved_gap_us;
+	apple_z2_d21_apply_z2_delays(z2);
+}
+
 static irqreturn_t apple_z2_d21_irq(int irq, void *data)
 {
 	struct apple_z2_d21 *z2 = data;
@@ -2011,8 +1916,7 @@ static irqreturn_t apple_z2_d21_irq(int irq, void *data)
 
 	/*
 	 * Every edge satisfies a pending wait, including the one the
-	 * controller raises after the boot sequence to ask for its
-	 * calibration.
+	 * controller raises after the boot sequence.
 	 */
 	complete(&z2->boot_irq);
 	dev_dbg_ratelimited(&z2->spidev->dev, "D21: touch IRQ edge, booted=%d\n",
@@ -2078,6 +1982,7 @@ static irqreturn_t apple_z2_d21_irq(int irq, void *data)
 		 * (apple_z2_d21_rearm_work): release contacts, mask the
 		 * IRQ, bounded resync x3, then a full in-driver restart.
 		 */
+		apple_z2_d21_fast_read_begin(z2);
 		for (attempt = 0; attempt < 3; attempt++) {
 			if (attempt)
 				usleep_range(1000, 2000);
@@ -2085,6 +1990,7 @@ static irqreturn_t apple_z2_d21_irq(int irq, void *data)
 			if (!error)
 				break;
 		}
+		apple_z2_d21_fast_read_end(z2);
 		mutex_unlock(&z2->io_lock);
 		if (error) {
 			dev_warn_ratelimited(&z2->spidev->dev,
@@ -3255,11 +3161,8 @@ static bool apple_z2_d21_wait_firmware_irq(struct apple_z2_d21 *z2, u32 timeout_
 
 	/*
 	 * Re-arm before waiting. The controller raises an edge for each phase
-	 * it wants serviced, and Apple's loader for this part waits for the
-	 * one that follows the boot sequence before it hands over calibration.
-	 * Without re-arming, a completion left over from an earlier phase
-	 * satisfies the wait immediately and the calibration goes out before
-	 * the controller asked for it.
+	 * it wants serviced. Without re-arming, a completion left over from an
+	 * earlier phase satisfies the wait immediately.
 	 */
 	reinit_completion(&z2->boot_irq);
 
@@ -3276,14 +3179,13 @@ static int apple_z2_d21_wait_ready_irq(struct apple_z2_d21 *z2, u32 timeout_ms)
 {
 	if (!apple_z2_d21_wait_firmware_irq(z2, timeout_ms)) {
 		/*
-		 * Missing the edge does not abort an otherwise completed boot,
-		 * but it does mean the calibration that follows was not asked
-		 * for, so say so rather than failing silently.
+		 * Missing the edge does not abort an otherwise completed boot
+		 * on D21, so say so rather than failing silently.
 		 */
 		if (!apple_z2_d21_is_d21(z2))
 			return -ETIMEDOUT;
 		dev_warn(&z2->spidev->dev,
-			 "calibration request IRQ not seen within %u ms\n",
+			 "boot sequence IRQ not seen within %u ms\n",
 			 timeout_ms);
 	}
 	if (!apple_z2_d21_is_j172(z2) && !apple_z2_d21_uses_iphone_protocol(z2))
@@ -3483,7 +3385,11 @@ MODULE_PARM_DESC(d21_poll, "Poll the interrupt-data queue after init (probe_time
 static char *d21_watch_ids;
 module_param_named(d21_watch_ids, d21_watch_ids, charp, 0444);
 MODULE_PARM_DESC(d21_watch_ids, "Comma-separated hex report ids to watch with full-payload dumps");
-static char *d21_write = "70:08";
+/*
+ * 0x70 bit 0 lets the controller repair a baseline it took with a finger on the
+ * glass.  With 08 that spot stays dead after the finger lifts.
+ */
+static char *d21_write = "70:09";
 module_param_named(d21_write, d21_write, charp, 0444);
 MODULE_PARM_DESC(d21_write,
 		 "D21: comma-separated id:hexpayload report writes applied after the whole init (e.g. write=c8:01,9d:0200)");
@@ -3536,7 +3442,7 @@ module_param_named(d21_irq_level, d21_irq_level, bool, 0444);
 MODULE_PARM_DESC(d21_irq_level, "D21: switch the touch IRQ to level-low at runtime");
 static int d21_ip_delay = -1;
 module_param_named(d21_ip_delay, d21_ip_delay, int, 0444);
-MODULE_PARM_DESC(d21_ip_delay, "D21: inter-packet delay us (Apple profile: 125), -1 keeps");
+MODULE_PARM_DESC(d21_ip_delay, "D21: inter-packet delay us, except for report reads (Apple profile: 125), -1 keeps");
 static int d21_dma_min = -1;
 module_param_named(d21_dma_min, d21_dma_min, int, 0444);
 MODULE_PARM_DESC(d21_dma_min, "D21: minimum DMA transfer size (Apple profile: 16), -1 keeps");
@@ -3575,12 +3481,12 @@ static char *d21_poke =
 	"10003060:17d3,1000305c:2,10003058:6,10003000:3,10003518:1";
 module_param_named(d21_poke, d21_poke, charp, 0444);
 MODULE_PARM_DESC(d21_poke,
-		 "D21: pre-calibration memory pokes 'addr:val[,addr:val]' (hex), blob path. "
+		 "D21: memory pokes after the firmware started, 'addr:val[,addr:val]' (hex), blob path. "
 		 "C1F5E,4 fwconfig Boot Sequence: 10003060:17d3,1000305c:2,10003058:6,10003000:3,10003458:1");
 static char *d21_poke_after = "10003458:1";
 module_param_named(d21_poke_after, d21_poke_after, charp, 0444);
 MODULE_PARM_DESC(d21_poke_after,
-		 "D21: post-calibration memory pokes, same format as poke= (C1F5E,4: 10003300:1)");
+		 "D21: second list of memory pokes, same format as poke= (C1F5E,4: 10003300:1)");
 
 /*
  * Settle delay in ms before each poke list.  The container's readiness
@@ -4573,7 +4479,8 @@ static int apple_z2_d21_probe_tail(struct apple_z2_d21 *z2)
 
 /*
  * Write one 32-bit word to controller memory via the HBPP blob path, framed
- * exactly like the calibration packets (see apple_z2_d21_build_iphone7_cal):
+ * like the calibration packets of apple_z2_d21_build_iphone7_cal(), but with
+ * the word count of HBPP 0x104:
  * 12-byte header, one payload word byte-swapped for the 16-bit SPI word
  * order (bpw16_min_len is 1 on D21), trailing checksum.
  */
@@ -4743,150 +4650,58 @@ static int apple_z2_d21_poke_list(struct apple_z2_d21 *z2, const char *spec,
 	return error;
 }
 
-/*
- * Send the container's calibration blobs, but only after the rest of it.
- *
- * The container lists calibration before the boot sequence. The boot sequence is
- * what asks for it though: it ends with a RequestCalibration action that puts
- * the controller into the state where it accepts and retains calibration data.
- * Sending the blobs first, as replaying the container in its written order does,
- * leaves the controller uncalibrated - and an uncalibrated controller does not
- * report contacts. Apple's own configuration for this personality (the
- * C1F5E,3 entry of D21.mtprops, which is what iOS feeds the same controller)
- * lists the boot sequence first and the calibration sequence after it, so match
- * that ordering here.
- */
-static int apple_z2_d21_send_late_calibration(struct apple_z2_d21 *z2,
-					  const struct firmware *fw)
+static void apple_z2_d21_check_cal_ack(struct apple_z2_d21 *z2,
+				       const char *property)
 {
-	size_t fw_idx = sizeof(struct apple_z2_d21_fw_hdr);
-	u32 load_cmd;
-	u32 size;
+	if (apple_z2_d21_is_d21(z2) &&
+	    z2->last_blob_ack != APPLE_Z2_D21_HBPP_ACK_DATA)
+		dev_warn(&z2->spidev->dev,
+			 "controller refused %s (ack %*ph)\n",
+			 property, 2, z2->ack_buf);
+}
 
-	while (fw_idx < fw->size) {
-		if (fw->size - fw_idx < 2 * sizeof(__le32))
-			return -EINVAL;
-		if (z2->stopping || time_after(jiffies, z2->boot_deadline)) {
-			dev_warn(&z2->spidev->dev,
-				 "firmware load aborted (%s at %u/%u)\n",
-				 z2->stopping ? "stopping" : "boot deadline",
-				 (unsigned int)fw_idx, (unsigned int)fw->size);
-			return -ETIMEDOUT;
-		}
+/*
+ * D21: iOS also loads the in-pocket prox calibration (syscfg PxCl), which the
+ * container does not list.  Its address is a default in Apple's driver; the
+ * device tree does not override it.  Like the other calibration blocks it has
+ * to arrive before the firmware starts.  Optional and non-fatal.
+ */
+static void apple_z2_d21_send_prox_cal(struct apple_z2_d21 *z2)
+{
+	const char *property = APPLE_Z2_D21_PROX_CAL_PROP_NAME;
+	const u8 *data __free(kfree) = NULL;
+	size_t size;
+	int error;
 
-		load_cmd = get_unaligned_le32(fw->data + fw_idx);
-		fw_idx += sizeof(__le32);
-		size = get_unaligned_le32(fw->data + fw_idx);
-		fw_idx += sizeof(__le32);
+	if (!device_property_present(&z2->spidev->dev, property)) {
+		const struct firmware *fw __free(firmware) = NULL;
 
-		if (load_cmd == APPLE_Z2_D21_LOAD_COMMAND_SEND_CALIBRATION_V2) {
-			const u8 *data __free(kfree) = NULL;
-			const char *property;
-			u32 address, max_size, provider;
-			size_t len;
-			int error;
-
-			if (size != sizeof(struct apple_z2_d21_fw_calibration) ||
-			    size > fw->size - fw_idx)
-				return -EINVAL;
-
-			address = get_unaligned_le32(fw->data + fw_idx);
-			max_size = get_unaligned_le32(fw->data + fw_idx +
-						      sizeof(__le32));
-			provider = get_unaligned_le32(fw->data + fw_idx +
-						      2 * sizeof(__le32));
-			property = apple_z2_d21_calibration_property(provider);
-			if (!property || !max_size)
-				return -EINVAL;
-
-			data = apple_z2_d21_build_iphone7_cal(z2, property, address,
-							  max_size, &len);
-			if (IS_ERR(data))
-				return PTR_ERR(data);
-
-			dev_info(&z2->spidev->dev,
-				 "D21: calibration %s -> 0x%08x after boot sequence\n",
-				 property, address);
-			error = apple_z2_d21_send_firmware_blob(z2, data, len, false,
-							    false);
-			if (error)
-				return error;
-		}
-
-		fw_idx = round_up(fw_idx + size, 4);
-	}
-
-	/*
-	 * D21: iOS's AppleMultitouchZ2SPI also bootloads the in-pocket prox
-	 * calibration (syscfg PxCl, 144 B on this unit) to controller SRAM.
-	 * The target address comes from the kext's Z2 defaults initializer
-	 * (kernelcache 20H392, MTSPI defaults fn): prox_cal_addr = 0x00400180
-	 * (in DTCM's calibration region, below orb-gap-cal at 0x400568),
-	 * alongside cal_dl_addr = 0x00400200 and fw_execute_addr =
-	 * 0x10001800.  The DT properties that could override these
-	 * (fll-mval, fll-mval-addr, cal-dl-addr, fw-execute-addr,
-	 * prox-cal-addr) are ABSENT from the D21 ADT, so iOS on this unit
-	 * runs the defaults, and the container (C1F5E,3) declares no prox
-	 * provider - the fw-loop never carries it.  The kext sends PxCl as
-	 * HBPP DATA packets (hdr 0xe118, <= 0x3f0 chunks, status 0x4bc1)
-	 * BEFORE the EXECUTE packet; post-boot is our proven equivalent
-	 * (the four cals land and take effect through the same path).
-	 * The earlier target 0x10009600 (the makez2fw GEN_1 slot guess)
-	 * acked e1 0e but is a region the firmware never reads - three
-	 * fully-calibrated boots still rolled the bottom-region-deaf
-	 * mode lottery with the in-pocket baseline effectively absent.
-	 * Without PxCl the firmware's in-pocket baseline subsystem runs
-	 * on absent data - the lead suspect for the phantom/guard boot
-	 * modes and the bottom-region (pocket-gradient) delivery loss
-	 * (docs/phantom-pocketguard-research.md).  Optional and non-fatal:
-	 * with neither the DT property nor apple/z2-proxcal.bin present,
-	 * or on a rejected send, the boot proceeds exactly as before.
-	 * Never zero-fills blind into controller SRAM.  A pre-fw attempt
-	 * (GEN_1 ordering) acked 1f 01 but derailed the firmware download
-	 * (-EPROTO, 2026-11-04), so this must stay after the fw.
-	 */
-	if (apple_z2_d21_is_d21(z2) && d21_prox_cal) {
-		const u8 *px __free(kfree) = NULL;
-		bool have = device_property_present(&z2->spidev->dev,
-						    APPLE_Z2_D21_PROX_CAL_PROP_NAME);
-		size_t pxlen = 0;
-		int perr;
-
-		if (!have) {
-			const struct firmware *pxfw __free(firmware) = NULL;
-
-			have = !request_firmware(&pxfw, "apple/z2-proxcal.bin",
-						 &z2->spidev->dev);
-		}
-		if (!have) {
-			dev_warn(&z2->spidev->dev,
-				 "D21: no prox calibration (apple,z2-prox-cal-blob / apple/z2-proxcal.bin), in-pocket baseline not programmed\n");
-		} else {
-			px = apple_z2_d21_build_iphone7_cal(z2,
-							APPLE_Z2_D21_PROX_CAL_PROP_NAME,
-							0x00400180, 0x400,
-							&pxlen);
-			if (IS_ERR(px)) {
-				dev_warn(&z2->spidev->dev,
-					 "D21: prox calibration build failed (%ld), skipping\n",
-					 PTR_ERR(px));
-			} else {
-				perr = apple_z2_d21_send_firmware_blob(z2, px,
-								   pxlen, false,
-								   false);
-				if (perr)
-					dev_warn(&z2->spidev->dev,
-						 "D21: prox calibration send failed (%d), continuing\n",
-						 perr);
-				else
-					dev_info(&z2->spidev->dev,
-						 "D21: prox calibration -> 0x00400180 (%zu bytes)\n",
-						 pxlen);
-			}
+		/* Without data the block builder would send zeroes. */
+		if (request_firmware(&fw, apple_z2_d21_cal_firmware_name(property),
+				     &z2->spidev->dev)) {
+			dev_warn(&z2->spidev->dev, "no %s, skipping\n",
+				 property);
+			return;
 		}
 	}
 
-	return 0;
+	data = apple_z2_d21_build_iphone7_cal(z2, property,
+					      APPLE_Z2_D21_PROX_CAL_ADDR,
+					      APPLE_Z2_D21_PROX_CAL_MAX_SIZE,
+					      &size);
+	if (IS_ERR(data)) {
+		dev_warn(&z2->spidev->dev, "cannot build %s (%pe), skipping\n",
+			 property, data);
+		return;
+	}
+
+	error = apple_z2_d21_send_firmware_blob(z2, data, size, false, false);
+	if (error) {
+		dev_warn(&z2->spidev->dev, "cannot send %s (%d), continuing\n",
+			 property, error);
+		return;
+	}
+	apple_z2_d21_check_cal_ack(z2, property);
 }
 
 static int apple_z2_d21_upload_firmware(struct apple_z2_d21 *z2)
@@ -5003,11 +4818,6 @@ static int apple_z2_d21_upload_firmware(struct apple_z2_d21 *z2)
 				return -EINVAL;
 			fw_idx += size;
 
-			if (apple_z2_d21_is_d21(z2)) {
-				/* Sent after the boot sequence requests it. */
-				break;
-			}
-
 			data = apple_z2_d21_build_iphone7_cal(z2, property, address,
 							  max_size, &size);
 			if (IS_ERR(data)) {
@@ -5028,6 +4838,16 @@ static int apple_z2_d21_upload_firmware(struct apple_z2_d21 *z2)
 							    false, false);
 			if (error)
 				return error;
+			apple_z2_d21_check_cal_ack(z2, property);
+
+			/* The prox block follows the container's last one. */
+			next_idx = round_up(fw_idx, 4);
+			if (apple_z2_d21_is_d21(z2) && d21_prox_cal &&
+			    (next_idx > fw->size ||
+			     fw->size - next_idx < 2 * sizeof(__le32) ||
+			     get_unaligned_le32(fw->data + next_idx) !=
+				     APPLE_Z2_D21_LOAD_COMMAND_SEND_CALIBRATION_V2))
+				apple_z2_d21_send_prox_cal(z2);
 			break;
 		}
 		case APPLE_Z2_D21_LOAD_COMMAND_WAIT_IRQ:
@@ -5060,12 +4880,10 @@ static int apple_z2_d21_upload_firmware(struct apple_z2_d21 *z2)
 
 	if (apple_z2_d21_is_d21(z2)) {
 		mutex_lock(&z2->io_lock);
-		error = apple_z2_d21_poke_list(z2, d21_poke, "pre-cal");
-		if (!error)
-			error = apple_z2_d21_send_late_calibration(z2, fw);
+		error = apple_z2_d21_poke_list(z2, d21_poke, "first");
 		if (!error)
 			error = apple_z2_d21_poke_list(z2, d21_poke_after,
-						       "post-cal");
+						       "second");
 		mutex_unlock(&z2->io_lock);
 		if (error)
 			return error;
@@ -5459,6 +5277,13 @@ static int apple_z2_d21_probe(struct spi_device *spi,
 		z2->boot_timeout_ms = 500;
 	}
 	if (apple_z2_d21_is_d21(z2)) {
+		/*
+		 * The D21 container declares no version either, but its own
+		 * firmware blocks carry the full word count.  With one word
+		 * less in a calibration block, the controller takes the last
+		 * data word for the checksum and refuses the block.
+		 */
+		z2->hbpp_version = 0x103;
 		/*
 		 * Apple's configuration for this personality allows five
 		 * seconds for the first boot after a reset, well beyond the

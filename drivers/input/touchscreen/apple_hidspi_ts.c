@@ -188,6 +188,9 @@ struct apple_hidspi_finger {
  * @replaced_hz: if the bootloader does not answer in @hbpp_mode, try SPI
  *	mode 0 at this clock; a replacement screen's controller that answers
  *	there gets this clock for all transfers and @idle_packet
+ * @unbooted_hz: if the firmware sends no boot message after a load in
+ *	@hbpp_mode, load it again as on a replacement screen: SPI mode 0 at
+ *	this clock, for the bootloader and all transfers after it
  * @min_sx: left edge of the sensor, if the firmware sends no surface descriptor
  * @max_sx: right edge; equal to @min_sx if the descriptor is required
  * @min_sy: bottom edge
@@ -214,6 +217,7 @@ struct ahts_variant {
 	bool retained_sleep;
 	unsigned int max_x, max_y;
 	u32 replaced_hz;
+	u32 unbooted_hz;
 	s16 min_sx, max_sx, min_sy, max_sy;
 };
 
@@ -1560,6 +1564,53 @@ static void ahts_fill_idle(struct apple_hidspi_ts *ts)
 	put_unaligned_le16(crc16(0, pkt, HIDSPI_PKT - 2), pkt + HIDSPI_PKT - 2);
 }
 
+/*
+ * On some iPhone X units the bootloader answers in SPI mode 3 and takes the
+ * firmware, but the controller then sends the bootloader's words (1f 01 48
+ * 79) in place of packets, empty packet or not, and no boot message. A
+ * replacement XR screen's controller gives the same words to the 2-byte
+ * acknowledge poll and runs its firmware only when loaded in mode 0 at a
+ * lower clock. Load the firmware again as on that screen, in mode 0 at the
+ * variant's lower clock; if that fails, load it as before.
+ */
+static int ahts_boot_unbooted(struct apple_hidspi_ts *ts)
+{
+	const struct ahts_variant *v = ts->variant;
+	struct device *dev = &ts->spi->dev;
+	int ret;
+
+	dev_info(dev, "no boot message after loading in SPI mode %u at %u Hz: loading again as a replacement screen, SPI mode 0 at %u Hz\n",
+		 v->hbpp_mode, ts->hbpp_hz, v->unbooted_hz);
+	ahts_stop_reports(ts);
+	ahts_power_off(ts);
+	reinit_completion(&ts->booted);
+	ts->bootloader_seen = 0;
+	ts->replaced = true;
+	ts->hbpp_mode = SPI_MODE_0;
+	ts->spi->max_speed_hz = v->unbooted_hz;
+	ret = ahts_boot(ts);
+	if (ret) {
+		dev_warn(dev, "replacement-screen load in SPI mode 0 at %u Hz failed (%d); loading in SPI mode %u at %u Hz again\n",
+			 v->unbooted_hz, ret, v->hbpp_mode, ts->hbpp_hz);
+		ts->replaced = false;
+		ts->hbpp_mode = v->hbpp_mode;
+		ts->spi->max_speed_hz = ts->hbpp_hz;
+		ret = ahts_boot(ts);
+		if (ret)
+			return ret;
+	}
+	ahts_fill_idle(ts);
+	enable_irq(ts->spi->irq);
+	ts->irq_on = true;
+	if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000))) {
+		dev_warn(dev, "no boot message from the firmware\n");
+		return 0;
+	}
+	dev_info(dev, "boot message after loading in SPI mode %u at %u Hz\n",
+		 ts->replaced ? SPI_MODE_0 : v->hbpp_mode, ts->spi->max_speed_hz);
+	return 0;
+}
+
 static int ahts_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -1685,8 +1736,15 @@ static int ahts_probe(struct spi_device *spi)
 		input_set_capability(input, EV_KEY, KEY_WAKEUP);
 	}
 
-	if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000)))
-		dev_warn(dev, "no boot message from the firmware\n");
+	if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000))) {
+		if (v->unbooted_hz && !ts->replaced && !ts->polled) {
+			ret = ahts_boot_unbooted(ts);
+			if (ret)
+				return ret;
+		} else {
+			dev_warn(dev, "no boot message from the firmware\n");
+		}
+	}
 	if (ahts_request_surface(ts) ||
 	    !wait_for_completion_timeout(&ts->surface, msecs_to_jiffies(500))) {
 		if (ts->max_x <= ts->min_x)
@@ -1833,9 +1891,10 @@ static void ahts_resume_work(struct work_struct *work)
 	/*
 	 * A replacement screen's controller loaded at resume straight in
 	 * mode 0 has come up without scanning, while every load as at probe
-	 * scanned. Detect it from the start again, as at probe.
+	 * scanned. Detect it from the start again, as at probe. One loaded
+	 * so after no boot message (@unbooted_hz) stays in mode 0.
 	 */
-	if (replaced) {
+	if (replaced && !ts->variant->unbooted_hz) {
 		ts->replaced = false;
 		ts->hbpp_mode = ts->variant->hbpp_mode;
 		ts->spi->max_speed_hz = ts->hbpp_hz;
@@ -1931,6 +1990,9 @@ static const struct dev_pm_ops ahts_pm_ops = {
  * The controller of an iPhone X with a replaced screen answers constant 0x00
  * with its bootloader's words and constant 0xff with empty packets, also while
  * touched; it hands out its touch reports when the host sends an empty packet.
+ * One whose controller still sends the bootloader's words after the firmware
+ * load, and no boot message, gets the firmware again in SPI mode 0 at half
+ * the device tree's 4 MHz.
  */
 static const struct ahts_variant ahts_d221 = {
 	.name = "Apple iPhone X Touchscreen",
@@ -1941,6 +2003,7 @@ static const struct ahts_variant ahts_d221 = {
 	.cs_delay_us = 200,
 	.idle_packet = true,
 	.retained_sleep = true,
+	.unbooted_hz = 2000000,
 	.max_x = 1124,
 	.max_y = 2435,
 	.min_sx = -218,

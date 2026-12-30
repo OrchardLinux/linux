@@ -29,7 +29,9 @@
 #define SCLK_CC_PLL_A			19
 #define ACLK_CCORE_133			20
 #define ACLK_PERIS_66			21
-#define TOPC_NR_CLK			22
+#define MOUT_SCLK_BUS0_PLL_ATLAS	22
+#define MOUT_SCLK_BUS0_PLL_APOLLO	23
+#define TOPC_NR_CLK			24
 
 /* TOP0 */
 #define DOUT_ACLK_PERIC1		1
@@ -48,7 +50,10 @@
 #define CLK_SCLK_I2S1			14
 #define CLK_ACLK_PERIC0_66		15
 #define CLK_ACLK_PERIC1_66		16
-#define TOP0_NR_CLK			17
+#define CLK_ACLK_DISP_400		17
+#define CLK_SCLK_DECON_INT_ECLK		18
+#define CLK_SCLK_DECON_VCLK		19
+#define TOP0_NR_CLK			20
 
 /* TOP1 */
 #define DOUT_ACLK_FSYS1_200		1
@@ -125,7 +130,8 @@
 #define PCLK_WDT			3
 #define PCLK_TMU			4
 #define SCLK_TMU			5
-#define PERIS_NR_CLK			6
+#define PCLK_MCT			6
+#define PERIS_NR_CLK			7
 
 /* FSYS0 */
 #define ACLK_MMC2			1
@@ -200,5 +206,30 @@
 #define PCLK_I2S			3
 #define PCLK_PCM			4
 #define ACLK_ADMA			5
-#define AUD_NR_CLK			6
+#define SCLK_AUD_UART			6
+#define PCLK_AUD_UART			7
+#define AUD_NR_CLK			8
+
+/* G3D */
+#define FOUT_G3D_PLL			1
+#define MOUT_G3D			2
+#define ACLK_G3D			3
+
+/* ATLAS */
+#define MOUT_ATLAS_PLL			1
+#define MOUT_BUS0_PLL_ATLAS_USER	2
+#define CLK_ATLAS			3
+
+/* APOLLO */
+#define MOUT_APOLLO_PLL			1
+#define MOUT_BUS0_PLL_APOLLO_USER	2
+#define CLK_APOLLO			3
+
+/* DISP */
+#define CLK_ACLK_DECON0			1
+#define CLK_ACLK_XIU_DISP_RW		2
+#define CLK_PCLK_DECON0			3
+#define CLK_PCLK_DSIM0			4
+#define CLK_SCLK_DECON0_ECLK		5
+#define CLK_SCLK_DECON0_VCLK		6
 #endif /* _DT_BINDINGS_CLOCK_EXYNOS7_H */

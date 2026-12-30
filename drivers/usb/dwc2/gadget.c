@@ -564,7 +564,7 @@ static int dwc2_hsotg_write_fifo(struct dwc2_hsotg *hsotg,
 		}
 	} else if (hsotg->dedicated_fifos && hs_ep->index != 0) {
 		can_write = dwc2_readl(hsotg,
-				       DTXFSTS(hs_ep->fifo_index));
+				       DTXFSTS(hs_ep->index));
 
 		can_write &= 0xffff;
 		can_write *= 4;
@@ -660,7 +660,7 @@ static int dwc2_hsotg_write_fifo(struct dwc2_hsotg *hsotg,
 }
 
 /**
- * get_ep_limit - get the maximum data legnth for this endpoint
+ * get_ep_limit - get the maximum data length for this endpoint
  * @hs_ep: The endpoint
  *
  * Return the maximum data that can be queued in one go on a given endpoint
@@ -1584,7 +1584,7 @@ static struct dwc2_hsotg_ep *ep_from_windex(struct dwc2_hsotg *hsotg,
 	if (windex >= 0x100)
 		return NULL;
 
-	if (idx > hsotg->num_of_eps)
+	if (idx >= hsotg->num_of_eps)
 		return NULL;
 
 	return index_to_ep(hsotg, idx, dir);
@@ -1795,6 +1795,7 @@ static int dwc2_hsotg_process_req_feature(struct dwc2_hsotg *hsotg,
 	struct dwc2_hsotg_ep *ep;
 	int ret;
 	bool halted;
+	u32 otgctl;
 	u32 recip;
 	u32 wValue;
 	u32 wIndex;
@@ -1823,6 +1824,36 @@ static int dwc2_hsotg_process_req_feature(struct dwc2_hsotg *hsotg,
 				return -EINVAL;
 
 			hsotg->test_mode = wIndex >> 8;
+			break;
+		case USB_DEVICE_B_HNP_ENABLE:
+			if (!hsotg->params.otg_caps.hnp_support)
+				return -ENOENT;
+			if (!set)
+				return -EINVAL;
+
+			otgctl = dwc2_readl(hsotg, GOTGCTL);
+			otgctl |= GOTGCTL_DEVHNPEN;
+			dwc2_writel(hsotg, otgctl, GOTGCTL);
+			hsotg->gadget.b_hnp_enable = 1;
+			dev_dbg(hsotg->dev, "HNP enabled\n");
+			break;
+		case USB_DEVICE_A_HNP_SUPPORT:
+			if (!hsotg->params.otg_caps.hnp_support)
+				return -ENOENT;
+			if (!set)
+				return -EINVAL;
+
+			hsotg->gadget.a_hnp_support = 1;
+			dev_dbg(hsotg->dev, "a_hnp_support set\n");
+			break;
+		case USB_DEVICE_A_ALT_HNP_SUPPORT:
+			if (!hsotg->params.otg_caps.hnp_support)
+				return -ENOENT;
+			if (!set)
+				return -EINVAL;
+
+			hsotg->gadget.a_alt_hnp_support = 1;
+			dev_dbg(hsotg->dev, "a_alt_hnp_support set\n");
 			break;
 		default:
 			return -ENOENT;
@@ -2151,6 +2182,14 @@ static void dwc2_hsotg_complete_request(struct dwc2_hsotg *hsotg,
 	if (hs_req->req.status == -EINPROGRESS)
 		hs_req->req.status = result;
 
+	/*
+	 * NAK the OUT endpoint before unmapping DMA or releasing hsotg->lock
+	 * for giveback, so back-to-back host packets cannot enter the shared
+	 * RX FIFO while no transfer is programmed. Starting the next request
+	 * clears NAK with DXEPCTL_CNAK.
+	 */
+	dwc2_hsotg_nak_idle_out(hsotg, hs_ep);
+
 	if (using_dma(hsotg))
 		dwc2_hsotg_unmap_dma(hsotg, hs_ep, hs_req);
 
@@ -2282,6 +2321,7 @@ static void dwc2_hsotg_rx_data(struct dwc2_hsotg *hsotg, int ep_idx, int size)
 	int to_read;
 	int max_req;
 	int read_ptr;
+	u32 drain;
 
 	if (!hs_req) {
 		u32 epctl = dwc2_readl(hsotg, DOEPCTL(ep_idx));
@@ -2301,30 +2341,46 @@ static void dwc2_hsotg_rx_data(struct dwc2_hsotg *hsotg, int ep_idx, int size)
 	to_read = size;
 	read_ptr = hs_req->req.actual;
 	max_req = hs_req->req.length - read_ptr;
+	drain = 0;
 
 	dev_dbg(hsotg->dev, "%s: read %d/%d, done %d/%d\n",
 		__func__, to_read, max_req, read_ptr, hs_req->req.length);
 
 	if (to_read > max_req) {
 		/*
-		 * more data appeared than we where willing
-		 * to deal with in this request.
+		 * More data appeared than we were willing to deal with in
+		 * this request.  Keep only what fits in the request buffer
+		 * and discard the rest from the FIFO, instead of overwriting
+		 * bytes past the request buffer (a 64-byte packet into a
+		 * request with one byte left used to over-write 63 bytes past
+		 * its end).
 		 */
-
-		/* currently we don't deal this */
-		WARN_ON_ONCE(1);
+		dev_dbg(hsotg->dev, "%s: packet %d > request space %d, dropping %d\n",
+			__func__, to_read, max_req, to_read - max_req);
+		drain = DIV_ROUND_UP(to_read - max_req, 4);
+		to_read = max_req;
 	}
 
 	hs_ep->total_data += to_read;
 	hs_req->req.actual += to_read;
-	to_read = DIV_ROUND_UP(to_read, 4);
 
 	/*
-	 * note, we might over-write the buffer end by 3 bytes depending on
-	 * alignment of the data.
+	 * Copy word-at-a-time so the request buffer is exactly filled and
+	 * never over-run by the 4-byte rounding of the previous FIFO bulk
+	 * read (which could also emit up to 3 bytes past the buffer end).
 	 */
-	dwc2_readl_rep(hsotg, EPFIFO(ep_idx),
-		       hs_req->req.buf + read_ptr, to_read);
+	while (to_read > 0) {
+		u32 word = dwc2_readl(hsotg, EPFIFO(ep_idx));
+		unsigned int chunk = min_t(unsigned int, to_read, 4);
+
+		memcpy(hs_req->req.buf + read_ptr, &word, chunk);
+		read_ptr += chunk;
+		to_read -= chunk;
+	}
+
+	/* drain the discarded bytes so the next FIFO event is a fresh packet */
+	while (drain-- > 0)
+		(void)dwc2_readl(hsotg, EPFIFO(ep_idx));
 }
 
 /**
@@ -3314,7 +3370,7 @@ static void kill_all_requests(struct dwc2_hsotg *hsotg,
 
 	if (!hsotg->dedicated_fifos)
 		return;
-	size = (dwc2_readl(hsotg, DTXFSTS(ep->fifo_index)) & 0xffff) * 4;
+	size = (dwc2_readl(hsotg, DTXFSTS(ep->index)) & 0xffff) * 4;
 	if (size < ep->fifo_size)
 		dwc2_hsotg_txfifo_flush(hsotg, ep->fifo_index);
 }
@@ -3338,6 +3394,13 @@ void dwc2_hsotg_disconnect(struct dwc2_hsotg *hsotg)
 
 	hsotg->connected = 0;
 	hsotg->test_mode = 0;
+
+	if (hsotg->params.otg_caps.hnp_support) {
+		hsotg->gadget.b_hnp_enable = 0;
+		hsotg->gadget.a_hnp_support = 0;
+		hsotg->gadget.a_alt_hnp_support = 0;
+		dwc2_clear_bit(hsotg, GOTGCTL, GOTGCTL_DEVHNPEN);
+	}
 
 	/* all endpoints should be shutdown */
 	for (ep = 0; ep < hsotg->num_of_eps; ep++) {
@@ -3433,13 +3496,20 @@ void dwc2_hsotg_core_init_disconnected(struct dwc2_hsotg *hsotg,
 	usbcfg &= ~GUSBCFG_TOUTCAL_MASK;
 	usbcfg |= GUSBCFG_TOUTCAL(7);
 
-	/* remove the HNP/SRP and set the PHY */
+	/*
+	 * Configure HNP/SRP capability from params (same idea as
+	 * dwc2_gusbcfg_init() for host). Unconditionally clearing these
+	 * bits leaves an HNP-capable OTG gadget unable to negotiate.
+	 */
 	usbcfg &= ~(GUSBCFG_SRPCAP | GUSBCFG_HNPCAP);
-        dwc2_writel(hsotg, usbcfg, GUSBCFG);
+	if (hsotg->params.otg_caps.hnp_support &&
+	    hsotg->params.otg_caps.srp_support)
+		usbcfg |= GUSBCFG_HNPCAP;
+	if (hsotg->params.otg_caps.srp_support)
+		usbcfg |= GUSBCFG_SRPCAP;
+	dwc2_writel(hsotg, usbcfg, GUSBCFG);
 
 	dwc2_phy_init(hsotg, true);
-
-	dwc2_hsotg_init_fifo(hsotg);
 
 	if (!is_usb_reset) {
 		dwc2_set_bit(hsotg, DCTL, DCTL_SFTDISCON);
@@ -3466,7 +3536,24 @@ void dwc2_hsotg_core_init_disconnected(struct dwc2_hsotg *hsotg,
 	if (hsotg->params.ipg_isoc_en)
 		dcfg |= DCFG_IPG_ISOC_SUPPORDED;
 
+	/*
+	 * WA for Device Flushes Ongoing ISOC IN Packet at End-of-Periodic-Frame Boundary.
+	 * Once passed the end of periodic frame, and the controller is transmitting an
+	 * ISOC IN packet, the device flushes the transmit FIFO. Tune periodic frame
+	 * interval to 95% instead of 80% to avoid it.
+	 */
+	if (using_desc_dma(hsotg) &&
+	    ((hsotg->hw_params.snpsid >= DWC2_CORE_REV_2_70a &&
+	      hsotg->hw_params.snpsid <= DWC2_CORE_REV_4_00a) ||
+	     hsotg->hw_params.snpsid == DWC2_FS_IOT_REV_1_00a ||
+	     hsotg->hw_params.snpsid == DWC2_HS_IOT_REV_1_00a)) {
+		dcfg &= ~DCFG_PERFRINT_MASK;
+		dcfg |= DCFG_PERFRINT(DCFG_PERFRINT_LIMIT);
+	}
+
 	dwc2_writel(hsotg, dcfg,  DCFG);
+
+	dwc2_hsotg_init_fifo(hsotg);
 
 	/* Clear any pending OTG interrupts */
 	dwc2_writel(hsotg, 0xffffffff, GOTGINT);
@@ -3479,6 +3566,19 @@ void dwc2_hsotg_core_init_disconnected(struct dwc2_hsotg *hsotg,
 		GINTSTS_ENUMDONE | GINTSTS_OTGINT |
 		GINTSTS_USBSUSP | GINTSTS_WKUPINT |
 		GINTSTS_LPMTRANRCVD;
+
+#ifdef CONFIG_ARCH_APPLE_S5L
+	/* The 125 us Start-of-Frame was P105AP's only tick until the AIC's own
+	 * timer turned up (drivers/irqchip/irq-apple-aic1.c).  It is only a
+	 * fallback now, and it costs 8000 interrupts a second, so ask first --
+	 * see arch/arm/mach-apple/apple_sof_clkevt.c. */
+	{
+		bool apple_s5l_usb_sof_wanted(void);
+
+		if (apple_s5l_usb_sof_wanted())
+			intmsk |= GINTSTS_SOF;
+	}
+#endif
 
 	if (!using_desc_dma(hsotg))
 		intmsk |= GINTSTS_INCOMPL_SOIN | GINTSTS_INCOMPL_SOOUT;
@@ -3616,6 +3716,9 @@ void dwc2_hsotg_core_disconnect(struct dwc2_hsotg *hsotg)
 
 void dwc2_hsotg_core_connect(struct dwc2_hsotg *hsotg)
 {
+	/* A held soft role switch keeps the pull-up off until USB_ROLE_DEVICE */
+	if (hsotg->role_sw_hold)
+		return;
 	/* remove the soft-disconnect and let's go */
 	if (!hsotg->role_sw || (dwc2_readl(hsotg, GOTGCTL) & GOTGCTL_BSESVLD))
 		dwc2_clear_bit(hsotg, DCTL, DCTL_SFTDISCON);
@@ -3717,6 +3820,37 @@ static void dwc2_gadget_handle_incomplete_isoc_out(struct dwc2_hsotg *hsotg)
 	dwc2_writel(hsotg, GINTSTS_INCOMPL_SOOUT, GINTSTS);
 }
 
+#ifdef CONFIG_ARCH_APPLE_S5L
+/*
+ * Cascadia: start a new session, as dwc2_hsotg_vbus_session(1) does when a
+ * VBUS detector reports the cable -- P105AP has no such detector, so nothing
+ * ever did.  After the cable was out the core stayed out of L0 (session end,
+ * or suspend with clock gating), every SETUP was refused with -EAGAIN
+ * ("failed queue (-11)"), and the host never got the gadget back (GitHub
+ * issue #1).  Called with hsotg->lock held: from the session request
+ * interrupt when VBUS comes back, and from a USB reset that still finds the
+ * core out of L0.
+ */
+void dwc2_s5l_new_session(struct dwc2_hsotg *hsotg);
+void dwc2_s5l_new_session(struct dwc2_hsotg *hsotg)
+{
+	dev_info(hsotg->dev, "new session (L%d, %s, GOTGCTL %08x)\n", hsotg->lx_state,
+		 hsotg->bus_suspended ? "suspended" : "not suspended",
+		 dwc2_readl(hsotg, GOTGCTL));
+	if (hsotg->bus_suspended &&
+	    hsotg->params.power_down == DWC2_POWER_DOWN_PARAM_NONE &&
+	    !hsotg->params.no_clock_gating)
+		dwc2_gadget_exit_clock_gating(hsotg, 0);
+	dwc2_hsotg_disconnect(hsotg);
+	hsotg->op_state = OTG_STATE_B_PERIPHERAL;
+	dwc2_hsotg_core_init_disconnected(hsotg, false);
+	if (hsotg->enabled) {
+		dwc2_enable_acg(hsotg);
+		dwc2_hsotg_core_connect(hsotg);
+	}
+}
+#endif
+
 /**
  * dwc2_hsotg_irq - handle device interrupt
  * @irq: The IRQ number triggered
@@ -3731,6 +3865,22 @@ static irqreturn_t dwc2_hsotg_irq(int irq, void *pw)
 
 	if (!dwc2_is_device_mode(hsotg))
 		return IRQ_NONE;
+
+#ifdef CONFIG_ARCH_APPLE_S5L
+	/* Handle SOF before taking hsotg->lock on purpose: this walks into the
+	 * clockevent handler, and from there into the timer and scheduler code.
+	 * Holding a USB driver lock across that is asking for a lock-order
+	 * surprise, and the tick path touches nothing in this driver. */
+	{
+		void apple_s5l_usb_sof_tick(void);
+		u32 sof = dwc2_readl(hsotg, GINTSTS) & dwc2_readl(hsotg, GINTMSK);
+
+		if (sof & GINTSTS_SOF) {
+			dwc2_writel(hsotg, GINTSTS_SOF, GINTSTS);
+			apple_s5l_usb_sof_tick();
+		}
+	}
+#endif
 
 	spin_lock(&hsotg->lock);
 irq_retry:
@@ -3764,6 +3914,21 @@ irq_retry:
 		u32 usb_status = dwc2_readl(hsotg, GOTGCTL);
 		u32 connected = hsotg->connected;
 		enum dwc2_lx_state lx = hsotg->lx_state;
+
+#ifdef CONFIG_ARCH_APPLE_S5L
+		/* The session request was missed: start the session now.  The
+		 * host sees a disconnect and a connect and enumerates again --
+		 * with the core in L0 this time.  The rest of this pass belongs
+		 * to the core as it was before the reinit; drop it. */
+		if (hsotg->lx_state != DWC2_L0) {
+			dev_info(hsotg->dev, "USB reset out of L0: the session request was missed\n");
+			dwc2_writel(hsotg, GINTSTS_USBRST | GINTSTS_RESETDET |
+				    GINTSTS_ENUMDONE, GINTSTS);
+			dwc2_s5l_new_session(hsotg);
+			spin_unlock(&hsotg->lock);
+			return IRQ_HANDLED;
+		}
+#endif
 
 		dev_dbg(hsotg->dev, "%s: USBRst\n", __func__);
 		dev_dbg(hsotg->dev, "GNPTXSTS=%08x\n",
@@ -5012,9 +5177,7 @@ static int dwc2_hsotg_hw_cfg(struct dwc2_hsotg *hsotg)
 	/* Add ep0 */
 	hsotg->num_of_eps++;
 
-	hsotg->eps_in[0] = devm_kzalloc(hsotg->dev,
-					sizeof(struct dwc2_hsotg_ep),
-					GFP_KERNEL);
+	hsotg->eps_in[0] = devm_kzalloc_obj(hsotg->dev, struct dwc2_hsotg_ep);
 	if (!hsotg->eps_in[0])
 		return -ENOMEM;
 	/* Same dwc2_hsotg_ep is used in both directions for ep0 */
@@ -5025,15 +5188,15 @@ static int dwc2_hsotg_hw_cfg(struct dwc2_hsotg *hsotg)
 		ep_type = cfg & 3;
 		/* Direction in or both */
 		if (!(ep_type & 2)) {
-			hsotg->eps_in[i] = devm_kzalloc(hsotg->dev,
-				sizeof(struct dwc2_hsotg_ep), GFP_KERNEL);
+			hsotg->eps_in[i] = devm_kzalloc_obj(hsotg->dev,
+							    struct dwc2_hsotg_ep);
 			if (!hsotg->eps_in[i])
 				return -ENOMEM;
 		}
 		/* Direction out or both */
 		if (!(ep_type & 1)) {
-			hsotg->eps_out[i] = devm_kzalloc(hsotg->dev,
-				sizeof(struct dwc2_hsotg_ep), GFP_KERNEL);
+			hsotg->eps_out[i] = devm_kzalloc_obj(hsotg->dev,
+							     struct dwc2_hsotg_ep);
 			if (!hsotg->eps_out[i])
 				return -ENOMEM;
 		}
@@ -5139,6 +5302,14 @@ int dwc2_gadget_init(struct dwc2_hsotg *hsotg)
 	if (hsotg->params.lpm)
 		hsotg->gadget.lpm_capable = true;
 
+	/*
+	 * DWC2 AMBA DMA requires 32-bit aligned buffers; avoiding NET_IP_ALIGN
+	 * skb_reserve() in u_ether prevents per-packet GFP_ATOMIC bounce-buffer
+	 * allocations and copies on CDC/NCM RX paths.
+	 */
+	if (using_dma(hsotg))
+		hsotg->gadget.quirk_avoids_skb_reserve = 1;
+
 	if (hsotg->dr_mode == USB_DR_MODE_OTG)
 		hsotg->gadget.is_otg = 1;
 	else if (hsotg->dr_mode == USB_DR_MODE_PERIPHERAL)
@@ -5168,10 +5339,8 @@ int dwc2_gadget_init(struct dwc2_hsotg *hsotg)
 
 	ret = devm_request_irq(hsotg->dev, hsotg->irq, dwc2_hsotg_irq,
 			       IRQF_SHARED, dev_name(hsotg->dev), hsotg);
-	if (ret < 0) {
-		dev_err(dev, "cannot claim IRQ for gadget\n");
+	if (ret < 0)
 		return ret;
-	}
 
 	/* hsotg->num_of_eps holds number of EPs other than ep0 */
 
@@ -5640,7 +5809,7 @@ int dwc2_gadget_exit_hibernation(struct dwc2_hsotg *hsotg,
 	dwc2_hib_restore_common(hsotg, rem_wakeup, 0);
 
 	if (!reset) {
-		/* Clear all pending interupts */
+		/* Clear all pending interrupts */
 		dwc2_writel(hsotg, 0xffffffff, GINTSTS);
 	}
 
@@ -5689,7 +5858,7 @@ int dwc2_gadget_exit_hibernation(struct dwc2_hsotg *hsotg,
 	}
 	/* Wait for interrupts which must be cleared */
 	mdelay(2);
-	/* Clear all pending interupts */
+	/* Clear all pending interrupts */
 	dwc2_writel(hsotg, 0xffffffff, GINTSTS);
 
 	/* Restore global registers */

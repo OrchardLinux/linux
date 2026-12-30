@@ -21,12 +21,12 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_bridge_connector.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_of.h>
 #include <drm/drm_panel.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
-#include <drm/drm_simple_kms_helper.h>
 
 #include "mtk_ddp_comp.h"
 #include "mtk_disp_drv.h"
@@ -165,6 +165,10 @@
 	(type == MIPI_DSI_GENERIC_READ_REQUEST_2_PARAM) || \
 	(type == MIPI_DSI_DCS_READ))
 
+#define MTK_DSI_IS_LONG_RESP(type) \
+	(((type) == MIPI_DSI_RX_GENERIC_LONG_READ_RESPONSE) || \
+	((type) == MIPI_DSI_RX_DCS_LONG_READ_RESPONSE))
+
 struct mtk_phy_timing {
 	u32 lpx;
 	u32 da_hs_prepare;
@@ -218,8 +222,11 @@ struct mtk_dsi {
 	unsigned int lanes;
 	struct videomode vm;
 	struct mtk_phy_timing phy_timing;
+	struct mtk_phy_timing phy_timing_override;
 	int refcount;
 	bool enabled;
+	bool has_phy_timing_override;
+	bool per_line_lp_clock;
 	bool lanes_ready;
 	u32 irq_data;
 	wait_queue_head_t irq_wait_queue;
@@ -265,6 +272,9 @@ static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
 	timing->clk_hs_trail = timing->clk_hs_prepare;
 	timing->clk_hs_zero = timing->clk_hs_trail * 4;
 	timing->clk_hs_exit = 2 * timing->clk_hs_trail;
+
+	if (dsi->has_phy_timing_override)
+		dsi->phy_timing = dsi->phy_timing_override;
 
 	timcon0 = FIELD_PREP(LPX, timing->lpx) |
 		  FIELD_PREP(HS_PREP, timing->da_hs_prepare) |
@@ -526,6 +536,28 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
 		horizontal_backporch_byte = (vm->hback_porch + vm->hsync_len) *
 					    dsi_tmp_buf_bpp - 10;
 
+	/*
+	 * Panels that request per-line clock-lane LP expect both clock
+	 * transitions inside HFP, keeping HBP intact, as in the MT8168
+	 * sync-event mode.
+	 */
+	if (dsi->per_line_lp_clock) {
+		u32 start = (timing->clk_hs_exit + timing->lpx +
+			     timing->clk_hs_prepare + timing->clk_hs_zero) *
+			    dsi->lanes;
+		u32 end = (timing->clk_hs_post + timing->clk_hs_trail) *
+			  dsi->lanes;
+
+		horizontal_sync_active_byte =
+			ALIGN(vm->hsync_len * dsi_tmp_buf_bpp - 4, 4);
+		horizontal_backporch_byte = ALIGN(horizontal_backporch_byte, 4);
+		horizontal_frontporch_byte = start + end + 16;
+		writel(horizontal_backporch_byte + horizontal_frontporch_byte +
+		       vm->hactive * dsi_tmp_buf_bpp + 26 - start,
+		       dsi->regs + DSI_HSTX_CKL_WC);
+		goto write_counts;
+	}
+
 	data_phy_cycles = timing->lpx + timing->da_hs_prepare +
 			  timing->da_hs_zero + timing->da_hs_exit + 3;
 
@@ -560,6 +592,7 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
 			(vm->hactive * dsi_tmp_buf_bpp + 2) % dsi->lanes;
 	}
 
+write_counts:
 	writel(horizontal_sync_active_byte, dsi->regs + DSI_HSA_WC);
 	writel(horizontal_backporch_byte, dsi->regs + DSI_HBP_WC);
 	writel(horizontal_frontporch_byte, dsi->regs + DSI_HFP_WC);
@@ -627,9 +660,8 @@ static s32 mtk_dsi_wait_for_irq_done(struct mtk_dsi *dsi, u32 irq_flag,
 	unsigned long jiffies = msecs_to_jiffies(timeout);
 	struct drm_device *drm = dsi->bridge.dev;
 
-	ret = wait_event_interruptible_timeout(dsi->irq_wait_queue,
-					       dsi->irq_data & irq_flag,
-					       jiffies);
+	ret = wait_event_timeout(dsi->irq_wait_queue,
+				 dsi->irq_data & irq_flag, jiffies);
 	if (ret == 0) {
 		drm_warn(drm, "Wait DSI IRQ(0x%08x) Timeout\n", irq_flag);
 
@@ -656,7 +688,7 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
 
 		mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
 		mtk_dsi_irq_data_set(dsi, status);
-		wake_up_interruptible(&dsi->irq_wait_queue);
+		wake_up(&dsi->irq_wait_queue);
 	}
 
 	return IRQ_HANDLED;
@@ -737,6 +769,12 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
 
 	mtk_dsi_reset_engine(dsi);
+	/*
+	 * The bootloader may have left the DSI in video mode. Commands sent
+	 * before mtk_output_dsi_enable() would then wait for a VM_DONE
+	 * interrupt that never comes, as the engine is stopped.
+	 */
+	mtk_dsi_set_cmd_mode(dsi);
 	mtk_dsi_phy_timconfig(dsi);
 
 	mtk_dsi_ps_control(dsi, true);
@@ -794,6 +832,8 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 		return;
 
 	mtk_dsi_set_mode(dsi);
+	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
+		mtk_dsi_clk_hs_mode(dsi, 1);
 	mtk_dsi_start(dsi);
 
 	dsi->enabled = true;
@@ -858,7 +898,8 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 		drm_err(drm, "failed to power on dsi\n");
 
 	mtk_dsi_lane_ready(dsi);
-	mtk_dsi_clk_hs_mode(dsi, 1);
+	if (!(dsi->mode_flags & MIPI_DSI_MODE_LPM))
+		mtk_dsi_clk_hs_mode(dsi, 1);
 }
 
 static void mtk_dsi_bridge_atomic_post_disable(struct drm_bridge *bridge,
@@ -914,12 +955,16 @@ void mtk_dsi_ddp_stop(struct device *dev)
 	mtk_dsi_poweroff(dsi);
 }
 
+static const struct drm_encoder_funcs mtk_dsi_encoder_funcs = {
+	.destroy = drm_encoder_cleanup,
+};
+
 static int mtk_dsi_encoder_init(struct drm_device *drm, struct mtk_dsi *dsi)
 {
 	int ret;
 
-	ret = drm_simple_encoder_init(drm, &dsi->encoder,
-				      DRM_MODE_ENCODER_DSI);
+	ret = drm_encoder_init(drm, &dsi->encoder, &mtk_dsi_encoder_funcs,
+			       DRM_MODE_ENCODER_DSI, NULL);
 	if (ret) {
 		drm_err(drm, "Failed to encoder init to drm\n");
 		return ret;
@@ -1152,7 +1197,7 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 		goto restore_dsi_mode;
 
 	if (!MTK_DSI_HOST_IS_READ(msg->type)) {
-		recv_cnt = 0;
+		recv_cnt = msg->tx_len;
 		goto restore_dsi_mode;
 	}
 
@@ -1167,7 +1212,7 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 
 	recv_cnt = mtk_dsi_recv_cnt(read_data[0], read_data);
 
-	if (recv_cnt > 2)
+	if (MTK_DSI_IS_LONG_RESP(read_data[0]))
 		src_addr = &read_data[4];
 	else
 		src_addr = &read_data[1];
@@ -1198,6 +1243,54 @@ static const struct mipi_dsi_host_ops mtk_dsi_ops = {
 	.detach = mtk_dsi_host_detach,
 	.transfer = mtk_dsi_host_transfer,
 };
+
+static int mtk_dsi_parse_dt(struct mtk_dsi *dsi)
+{
+	struct device_node *np = dsi->host.dev->of_node;
+	u32 values[13];
+	int i, ret;
+
+	dsi->per_line_lp_clock =
+		of_property_read_bool(np, "mediatek,dsi-per-line-lp-clock");
+	if (!of_property_present(np, "mediatek,dsi-phy-timings"))
+		return 0;
+
+	ret = of_property_read_u32_array(np, "mediatek,dsi-phy-timings",
+					 values, ARRAY_SIZE(values));
+	if (ret) {
+		dev_err(dsi->host.dev,
+			"mediatek,dsi-phy-timings requires 13 values\n");
+		return ret;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(values); i++) {
+		if (values[i] > 0xff) {
+			dev_err(dsi->host.dev,
+				"mediatek,dsi-phy-timings[%d] is out of range\n", i);
+			return -EINVAL;
+		}
+	}
+
+	/* Order matches "mediatek,dsi-phy-timings" in the DT binding. */
+	dsi->phy_timing_override = (struct mtk_phy_timing) {
+		.lpx = values[0],
+		.da_hs_prepare = values[1],
+		.da_hs_zero = values[2],
+		.da_hs_trail = values[3],
+		.ta_go = values[4],
+		.ta_sure = values[5],
+		.ta_get = values[6],
+		.da_hs_exit = values[7],
+		.clk_hs_zero = values[8],
+		.clk_hs_trail = values[9],
+		.clk_hs_prepare = values[10],
+		.clk_hs_post = values[11],
+		.clk_hs_exit = values[12],
+	};
+	dsi->has_phy_timing_override = true;
+
+	return 0;
+}
 
 static int mtk_dsi_probe(struct platform_device *pdev)
 {
@@ -1242,6 +1335,10 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 
 	dsi->host.ops = &mtk_dsi_ops;
 	dsi->host.dev = dev;
+
+	ret = mtk_dsi_parse_dt(dsi);
+	if (ret)
+		return ret;
 
 	init_waitqueue_head(&dsi->irq_wait_queue);
 

@@ -737,11 +737,10 @@ static struct snd_soc_dai_driver cs42l75_dai = {
 		.channels_min = 1,
 		.channels_max = 4,
 		.rates = SNDRV_PCM_RATE_48000,
-		/*
-		 * The codec sends 24 bits; the A12's MCA receives only their top 16
-		 * correctly so far (24 and 32-bit captures came out as garbage).
-		 */
-		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		/* ASP2 sends 24 bits per slot. The receiver may take fewer. */
+		.sig_bits = 24,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
+			   SNDRV_PCM_FMTBIT_S32_LE,
 	},
 };
 
@@ -828,14 +827,25 @@ static int cs42l75_suspend(struct device *dev)
 
 	if (cs->reset)
 		gpiod_set_value_cansleep(cs->reset, 1);
+	if (cs->mclk2_on) {
+		clk_disable_unprepare(cs->mclk2);
+		cs->mclk2_on = false;
+	}
+	clk_disable_unprepare(cs->mclk);
 	return 0;
 }
 
 static int cs42l75_resume(struct device *dev)
 {
 	struct cs42l75 *cs = dev_get_drvdata(dev);
-	int ret = cs42l75_start(cs);
+	int ret;
 
+	ret = clk_prepare_enable(cs->mclk);
+	if (ret) {
+		dev_err(dev, "MCLK after resume: %d\n", ret);
+		return 0;
+	}
+	ret = cs42l75_start(cs);
 	if (ret)
 		dev_err(dev, "codec start after resume: %d\n", ret);
 	return 0;

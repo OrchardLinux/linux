@@ -33,6 +33,26 @@
 		clock-output-names = "nco-ref";
 	};
 
+	/* ADT arm-io clock-frequencies[0x2e] for spi1 clock-id 0x12e. */
+	spi1_nclk: clock-spi1-nclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <61538461>;
+		clock-output-names = "spi1-nclk";
+	};
+
+	/*
+	 * ADT spi2 clock-id 0x12f. iBoot fills arm-io clock-frequencies in at
+	 * boot, so the IPSW's device tree has no value: taken to be the rate of
+	 * spi1 (0x12e) and spi3 (0x130) on either side of it.
+	 */
+	spi2_nclk: clock-spi2-nclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <61538461>;
+		clock-output-names = "spi2-nclk";
+	};
+
 	/* ADT arm-io clock-frequencies[0x30] for spi3 clock-id 0x130. */
 	spi3_nclk: clock-spi3-nclk {
 		compatible = "fixed-clock";
@@ -204,6 +224,7 @@
 				iommus = <&disp0_dart 0>, <&disp0_dart 1>,
 					 <&disp0_dart 2>, <&disp0_dart 3>;
 				apple,dart-deferred-attach;
+				apple,dart-scanout-default;
 			};
 		};
 
@@ -330,6 +351,31 @@
 			reg = <0x2 0x0a003000 0x0 0x1000>;
 		};
 
+		spi1: spi@20a084000 {
+			compatible = "apple,s8000-spi", "apple,spi";
+			reg = <0x2 0x0a084000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 215 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&spi1_nclk>;
+			power-domains = <&ps_spi1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/* ADT /arm-io/spi2: the Touch ID sensor's bus on every A9X iPad. */
+		spi2: spi@20a088000 {
+			compatible = "apple,s8000-spi", "apple,spi";
+			reg = <0x2 0x0a088000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 216 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&spi2_nclk>;
+			power-domains = <&ps_spi2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		spi3: spi@20a08c000 {
 			compatible = "apple,s8000-spi", "apple,spi";
 			reg = <0x2 0x0a08c000 0x0 0x4000>;
@@ -358,6 +404,28 @@
 			#clock-cells = <0>;
 			clock-output-names = "mca0-mclk";
 			#sound-dai-cells = <0>;
+		};
+
+		/*
+		 * ADT /arm-io/mca1, SmartIO endpoints 0x2a (tx) and 0x2b (rx). Its
+		 * link setup is the board's (the audio-data node below it), so the
+		 * board that wires it sets the compatible's link, its i2s-switch
+		 * route and its SmartIO shim, and enables it.
+		 */
+		mca1: mca@20a0a4000 {
+			compatible = "apple,s8000-mca";
+			reg = <0x2 0x0a0a4000 0x0 0x4000>,
+			      <0x2 0x0a002004 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 228 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca1>;
+			dmas = <&sio 0x2a>, <&sio 0x2b>;
+			dma-names = "tx", "rx";
+			#clock-cells = <0>;
+			clock-output-names = "mca1-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
 		};
 
 		/* ADT /arm-io/mca2: quad-speaker TDM link, SmartIO endpoint 0x2c. */
@@ -586,6 +654,25 @@
 				power-domains = <&ps_usb2host2>;
 			};
 #endif
+		};
+
+		/*
+		 * Secure Enclave (ADT /arm-io/sep: iop,s8000, the A9's register
+		 * window and mailbox). TZ0 range registers sit at arm-io+0x480
+		 * and AP fuse word 1 at 0x2102bc004. The driver stays inert
+		 * unless sep_a9.enable=1 is passed.
+		 */
+		sep: sep@20da00000 {
+			compatible = "apple,s8001-sep", "apple,s8000-sep";
+			reg = <0x2 0x0da00000 0x0 0x10000>,
+			      <0x2 0x00000480 0x0 0x18>,
+			      <0x2 0x102bc004 0x0 0x4>;
+			reg-names = "sep", "tz", "fuse-lock";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 115 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 114 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 117 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 116 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
 		pmgr: power-management@20e000000 {

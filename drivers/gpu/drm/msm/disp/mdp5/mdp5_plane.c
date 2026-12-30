@@ -80,19 +80,15 @@ mdp5_plane_atomic_print_state(struct drm_printer *p,
 	drm_printf(p, "\tstage=%s\n", stage2name(pstate->stage));
 }
 
-static void mdp5_plane_reset(struct drm_plane *plane)
+static struct drm_plane_state *mdp5_plane_create_state(struct drm_plane *plane)
 {
 	struct mdp5_plane_state *mdp5_state;
-
-	if (plane->state)
-		__drm_atomic_helper_plane_destroy_state(plane->state);
-
-	kfree(to_mdp5_plane_state(plane->state));
-	plane->state = NULL;
 	mdp5_state = kzalloc_obj(*mdp5_state);
 	if (!mdp5_state)
-		return;
-	__drm_atomic_helper_plane_reset(plane, &mdp5_state->base);
+		return ERR_PTR(-ENOMEM);
+	__drm_atomic_helper_plane_state_init(&mdp5_state->base, plane);
+
+	return &mdp5_state->base;
 }
 
 static struct drm_plane_state *
@@ -126,7 +122,7 @@ static void mdp5_plane_destroy_state(struct drm_plane *plane,
 static const struct drm_plane_funcs mdp5_plane_funcs = {
 		.update_plane = drm_atomic_helper_update_plane,
 		.disable_plane = drm_atomic_helper_disable_plane,
-		.reset = mdp5_plane_reset,
+		.atomic_create_state = mdp5_plane_create_state,
 		.atomic_duplicate_state = mdp5_plane_duplicate_state,
 		.atomic_destroy_state = mdp5_plane_destroy_state,
 		.atomic_print_state = mdp5_plane_atomic_print_state,
@@ -175,6 +171,21 @@ static int mdp5_plane_atomic_check_with_state(struct drm_crtc_state *crtc_state,
 
 	DBG("%s: check (%d -> %d)", plane->name,
 			plane_enabled(old_state), plane_enabled(state));
+
+	/*
+	 * The hwpipes a plane holds are recorded in the global state, which
+	 * only follows the plane states that were duplicated from the current
+	 * one. drm_atomic_helper_resume() instead commits the plane state saved
+	 * at suspend, after drm_mode_config_reset(): it still names the hwpipes
+	 * the plane held before suspend, which the global state released when
+	 * the planes were disabled for suspend. Start from the hwpipes the
+	 * current state holds, so that they are assigned again below.
+	 */
+	if (mdp5_state->hwpipe != to_mdp5_plane_state(old_state)->hwpipe ||
+	    mdp5_state->r_hwpipe != to_mdp5_plane_state(old_state)->r_hwpipe) {
+		mdp5_state->hwpipe = to_mdp5_plane_state(old_state)->hwpipe;
+		mdp5_state->r_hwpipe = to_mdp5_plane_state(old_state)->r_hwpipe;
+	}
 
 	max_width = config->hw->lm.max_width << 16;
 	max_height = config->hw->lm.max_height << 16;

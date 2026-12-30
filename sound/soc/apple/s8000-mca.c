@@ -33,6 +33,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -41,6 +42,8 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/soc/apple/sio.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <sound/dmaengine_pcm.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -259,6 +262,12 @@ struct s8000_mca_hw {
 	unsigned int dai_format;	/* SND_SOC_DAIFMT_* */
 	u32 v1_ctl;			/* version 1: TX/RX_CTL word */
 	unsigned int channels;
+	/*
+	 * A TX mask from the board with one slot more than the speakers'
+	 * puts an actuator on the link: the padded haptics layout below.
+	 */
+	bool haptic_layout;
+	u16 haptic_max;		/* bound of the actuator's samples, 0: attenuation alone */
 	unsigned int slots;
 	unsigned int frame_bits;	/* 0: slots x slot width, no pad */
 	u32 tx_slots;
@@ -266,6 +275,7 @@ struct s8000_mca_hw {
 	u32 rx_cfg;
 	u32 rx_slots;
 	u64 formats;
+	unsigned int rates;		/* optional mask for externally clocked links */
 	u32 frame_flags;		/* FRAME bits 6:2 */
 	unsigned int sync_bits;		/* 0: half a frame */
 	u32 stream_irqs;		/* error causes open while TX is prepared */
@@ -285,6 +295,12 @@ struct s8000_mca_hw {
 	 * client can bypass it; the PCM then has no mmap access.
 	 */
 	unsigned int attenuation;
+	/*
+	 * Only the MCLK output: no link, so no DAI, PCM, DMA or interrupt.
+	 * For an MCA whose MCLK pin feeds a codec whose samples another MCA
+	 * carries.
+	 */
+	bool mclk_only;
 	/* AppleAE2MCA _getMCLKClkCon: nclk / 2 (0x18) | output enable (0x40) */
 	u32 mclk_ctl;
 	unsigned long mclk_rate;
@@ -335,6 +351,23 @@ struct s8000_mca {
 	struct apple_sio_dma_config sio_cfg[2];	/* per SNDRV_PCM_STREAM_* */
 	u32 sio_fifo, sio_trigger;	/* hw defaults or apple,sio-fifo */
 	u32 tdm_tx_mask, tdm_rx_mask;	/* from set_tdm_slot; 0 = hw default */
+
+	/* haptic_layout: the padded layout and the actuator's limits */
+	unsigned int wide_channels;	/* 0: no actuator on the link */
+	bool haptics_on;		/* "Haptics Switch": offer the layout */
+	unsigned int chan_vals[2];
+	struct snd_pcm_hw_constraint_list chan_list;
+	spinlock_t act_lock;		/* the fields below */
+	struct snd_pcm_substream *act_ss;	/* running in the wide layout */
+	struct delayed_work act_work;
+	unsigned int act_frames;	/* in the current block */
+	unsigned int act_peak;		/* of the current block */
+	unsigned int act_run, act_gap;	/* frames */
+	/* the last frames mca_attenuate() passed, until the core queues them */
+	snd_pcm_uframes_t act_chunk_pos, act_chunk_n;
+	bool act_blocked;
+	s64 act_budget;			/* frames x 100 */
+	ktime_t act_at;			/* the budget's last update */
 
 	/* computed in hw_params, written in prepare */
 	u32 sample, frame, pad, tx_cfg, tx_fifo_cfg, tx_slots, rx_slots;
@@ -524,6 +557,237 @@ static u32 mca_tx_depth(struct s8000_mca *mca, unsigned int rate,
 	return max_t(u32, depth, 4);
 }
 
+/*
+ * The padded haptics layout (haptic_layout links: the A9 iPhones' speaker
+ * link and its Taptic Engine)
+ *
+ * The actuator's CS35L19 sits on the speaker's pad and TDM frame. The
+ * board says so with a TX mask of two slots: the lower one is the
+ * speaker's, the upper one the actuator's. A mono stream reaches the
+ * speaker alone, as on a link without an actuator. A stream with one
+ * channel per slot up to the actuator's reaches both: for slots 1 and 3
+ * that is four channels, a pad, the speaker, a pad and the actuator. The
+ * card advertises that layout as cfg-haptic-pcm:N, as the A12 iPhones do,
+ * so that UCM gives the speaker a sink of its own and leaves the last
+ * channel to a force-feedback daemon. The layout is offered only while the
+ * card's "Haptics Switch" is on, which the UCM profile does: a sound
+ * server without one sees the mono speaker it always saw, instead of a
+ * four-channel device it would take for surround speakers.
+ *
+ * Nothing protects the actuator in hardware (iOS reads the amp's voltage
+ * and current sense back; Linux does not), and a sound server keeps the
+ * stream open and running for as long as anything plays. So the limits act
+ * on the actuator's signal, not on the stream. Every sample passes through
+ * mca_attenuate() (no mmap), which follows the actuator channel in 5 ms
+ * blocks:
+ *
+ *  - run: at most 1 s of uninterrupted signal; the channel then stays
+ *    silent until its input has paused for 100 ms;
+ *  - duty: signal may take 60 % of the time, from a budget that refills at
+ *    that rate up to 1 s; when it is spent, the same pause is needed;
+ *  - old data: while the stream runs, a watch clears the actuator's
+ *    samples in the part of the buffer that holds no new data, so that a
+ *    client that stops writing without stopping the stream does not have
+ *    the hardware play the last effect around again.
+ *
+ * On the iPhone 7 the speakers take slots 0 and 1 and the actuator slot 2.
+ * There is no slot to pad: the layout is cfg-haptic-pcm:3.
+ *
+ * The level is bounded by the attenuation here, haptic_max, and the amplifier
+ * driver's own cap. The link runs at 48 kHz only, so the limits count frames.
+ */
+#define MCA_ACT_BLOCK		240		/* frames: 5 ms */
+#define MCA_ACT_QUIET		256		/* |sample| up to this: no signal */
+#define MCA_ACT_RUN		(1000 * 48)	/* frames */
+#define MCA_ACT_PAUSE		(100 * 48)
+#define MCA_ACT_DUTY_PCT	60
+#define MCA_ACT_BUDGET		(1000 * 48 * 100LL)	/* frames x 100 */
+#define MCA_ACT_WATCH_MS	20
+
+/* Called with act_lock held */
+static void mca_act_refill(struct s8000_mca *mca, s64 frames)
+{
+	mca->act_budget = min(mca->act_budget + frames * MCA_ACT_DUTY_PCT,
+			      MCA_ACT_BUDGET);
+}
+
+/* Called with act_lock held, at the end of each block */
+static void mca_act_block(struct s8000_mca *mca)
+{
+	unsigned int n = mca->act_frames;
+	bool signal = mca->act_peak > MCA_ACT_QUIET;
+
+	mca_act_refill(mca, n);
+	if (mca->act_blocked) {
+		mca->act_gap = signal ? 0 : mca->act_gap + n;
+		if (mca->act_gap >= MCA_ACT_PAUSE &&
+		    mca->act_budget >= MCA_ACT_PAUSE * 100LL) {
+			mca->act_blocked = false;
+			mca->act_run = 0;
+		}
+	} else if (signal) {
+		mca->act_run += n;
+		mca->act_budget -= n * 100LL;
+		if (mca->act_run >= MCA_ACT_RUN || mca->act_budget <= 0) {
+			dev_warn_ratelimited(mca->dev,
+					     "actuator %s limit reached: silent until its input pauses\n",
+					     mca->act_run >= MCA_ACT_RUN ? "run" : "duty");
+			mca->act_blocked = true;
+			mca->act_gap = 0;
+		}
+	} else {
+		mca->act_run = 0;
+	}
+	mca->act_frames = 0;
+	mca->act_peak = 0;
+	mca->act_at = ktime_get();
+}
+
+/*
+ * Called with act_lock held: clear the actuator channel where the buffer
+ * holds no data that is still to be played, from the application pointer
+ * on to the hardware pointer one buffer later. Data written there later
+ * passes through mca_attenuate() again. A write that is copied in but not
+ * processed yet can lose its actuator samples here: a dropped effect,
+ * never an extra one.
+ */
+static void mca_act_clear_old(struct s8000_mca *mca)
+{
+	struct snd_pcm_runtime *rt = mca->act_ss->runtime;
+	snd_pcm_uframes_t appl = READ_ONCE(rt->control->appl_ptr);
+	snd_pcm_uframes_t hw = READ_ONCE(rt->status->hw_ptr);
+	snd_pcm_uframes_t size = rt->buffer_size, queued, pos, n;
+	unsigned int chans = rt->channels;
+	s16 *buf = (s16 *)rt->dma_area;
+
+	queued = appl >= hw ? appl - hw : appl + rt->boundary - hw;
+	if (queued > size)
+		queued = 0;	/* an underrun: nothing is new */
+	pos = appl % size;
+	n = size - queued;
+	/* passed by mca_attenuate(), but not yet queued by the core */
+	if (mca->act_chunk_n && mca->act_chunk_pos == pos &&
+	    mca->act_chunk_n <= n) {
+		pos = (pos + mca->act_chunk_n) % size;
+		n -= mca->act_chunk_n;
+	} else {
+		mca->act_chunk_n = 0;
+	}
+	for (; n; n--) {
+		buf[pos * chans + chans - 1] = 0;
+		if (++pos == size)
+			pos = 0;
+	}
+}
+
+static void mca_act_watch(struct work_struct *work)
+{
+	struct s8000_mca *mca = container_of(to_delayed_work(work),
+					     struct s8000_mca, act_work);
+	unsigned long flags;
+	bool running;
+
+	spin_lock_irqsave(&mca->act_lock, flags);
+	running = mca->act_ss;
+	if (running)
+		mca_act_clear_old(mca);
+	spin_unlock_irqrestore(&mca->act_lock, flags);
+	if (running)
+		schedule_delayed_work(&mca->act_work,
+				      msecs_to_jiffies(MCA_ACT_WATCH_MS));
+}
+
+/* At trigger start of a wide stream: credit the time the link stood idle. */
+static void mca_act_start(struct s8000_mca *mca,
+			  struct snd_pcm_substream *substream)
+{
+	unsigned long flags;
+	s64 idle;
+
+	spin_lock_irqsave(&mca->act_lock, flags);
+	idle = ktime_us_delta(ktime_get(), mca->act_at) * 48 / 1000;
+	if (idle > 0) {
+		mca_act_refill(mca, idle);
+		if (mca->act_blocked && idle >= MCA_ACT_PAUSE &&
+		    mca->act_budget >= MCA_ACT_PAUSE * 100LL) {
+			mca->act_blocked = false;
+			mca->act_run = 0;
+		}
+	}
+	mca->act_at = ktime_get();
+	mca->act_ss = substream;
+	spin_unlock_irqrestore(&mca->act_lock, flags);
+	schedule_delayed_work(&mca->act_work, msecs_to_jiffies(MCA_ACT_WATCH_MS));
+}
+
+static void mca_act_stop(struct s8000_mca *mca)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mca->act_lock, flags);
+	mca->act_ss = NULL;
+	mca->act_at = ktime_get();
+	spin_unlock_irqrestore(&mca->act_lock, flags);
+}
+
+static void mca_act_cancel(void *data)
+{
+	struct s8000_mca *mca = data;
+
+	cancel_delayed_work_sync(&mca->act_work);
+}
+
+static bool mca_is_wide(struct s8000_mca *mca,
+			struct snd_pcm_substream *substream)
+{
+	return substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	       mca->wide_channels &&
+	       substream->runtime->channels == mca->wide_channels;
+}
+
+static int mca_startup(struct snd_pcm_substream *substream,
+		       struct snd_soc_dai *dai)
+{
+	struct s8000_mca *mca = snd_soc_dai_get_drvdata(dai);
+
+	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK ||
+	    !mca->hw->haptic_layout)
+		return 0;
+	/* the speakers, or with the switch on the padded layout; nothing in between */
+	mca->chan_list.count = mca->wide_channels && READ_ONCE(mca->haptics_on) ?
+			       2 : 1;
+	return snd_pcm_hw_constraint_list(substream->runtime, 0,
+					  SNDRV_PCM_HW_PARAM_CHANNELS,
+					  &mca->chan_list);
+}
+
+static int mca_haptics_get(struct snd_kcontrol *kcontrol,
+			   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct s8000_mca *mca = snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = READ_ONCE(mca->haptics_on);
+	return 0;
+}
+
+static int mca_haptics_put(struct snd_kcontrol *kcontrol,
+			   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct s8000_mca *mca = snd_soc_component_get_drvdata(component);
+	bool on = ucontrol->value.integer.value[0];
+
+	if (on == READ_ONCE(mca->haptics_on))
+		return 0;
+	WRITE_ONCE(mca->haptics_on, on);
+	return 1;
+}
+
+static const struct snd_kcontrol_new mca_haptics_switch =
+	SOC_SINGLE_BOOL_EXT("Haptics Switch", 0, mca_haptics_get,
+			    mca_haptics_put);
+
 static int mca_hw_params(struct snd_pcm_substream *substream,
 			 struct snd_pcm_hw_params *params,
 			 struct snd_soc_dai *dai)
@@ -538,11 +802,23 @@ static int mca_hw_params(struct snd_pcm_substream *substream,
 	unsigned int slots = mca->hw->slots, depth;
 	unsigned int frame_bits = mca->hw->frame_bits ?: slot * slots;
 	unsigned int expected_channels = mca->hw->channels;
+	unsigned int tx_channels = mca->hw->channels;
 	unsigned int sync_bits = mca->hw->sync_bits ?: frame_bits / 2;
-	u32 width_code;
+	u32 width_code, tx_slots = mca->tdm_tx_mask ?: mca->hw->tx_slots;
 
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE && mca->hw->capture_channels)
 		expected_channels = mca->hw->capture_channels;
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && mca->wide_channels) {
+		if (channels == mca->wide_channels && READ_ONCE(mca->haptics_on)) {
+			/* the padded layout: channel n in slot n */
+			tx_slots = GENMASK(channels - 1, 0);
+			expected_channels = channels;
+			tx_channels = channels;
+		} else {
+			/* the speakers' slots alone, without the actuator's */
+			tx_slots &= ~BIT(fls(tx_slots) - 1);
+		}
+	}
 	if (channels != expected_channels)
 		return -EINVAL;
 	/* Qualify one clock family first; no unverified v5 capture or TDM. */
@@ -572,9 +848,9 @@ static int mca_hw_params(struct snd_pcm_substream *substream,
 	mca->pad = frame_bits - slot * slots;
 	if (!mca->hw->sync_bits && slots == 2)
 		mca->pad = (mca->pad / 2) << 16 | mca->pad / 2;
-	depth = mca_tx_depth(mca, params_rate(params), mca->hw->channels);
+	depth = mca_tx_depth(mca, params_rate(params), tx_channels);
 	mca->tx_fifo_cfg = depth | (depth - 1) << 16;
-	mca->tx_slots = mca->tdm_tx_mask ?: mca->hw->tx_slots;
+	mca->tx_slots = tx_slots;
 	mca->rx_slots = mca->tdm_rx_mask ?: mca->hw->rx_slots;
 	/* bits 15:8 = data delay (1); 0x33 base; 0x4 for iisConfig[1] bit 4 clear */
 	mca->tx_cfg = mca->hw->tx_cfg;
@@ -775,7 +1051,12 @@ static int mca_prepare(struct snd_pcm_substream *substream,
 		mca->irq_mask &= ~(tx ? MCA_IRQ_TX_CAUSES | mca->hw->stream_irqs :
 				   MCA_IRQ_RX_CAUSES);
 	mca_irq_set_mask(mca, mca->irq_mask);
-	if (first && tx && mca->hw->clocks_at_prepare)
+	/*
+	 * The MCA only drives SCLK while TX is enabled, so a capture-only
+	 * stream must enable TX too; otherwise the codec has no SCLK and its
+	 * PLL never locks.
+	 */
+	if (first && mca->hw->clocks_at_prepare)
 		mca_write(mca, mca->regs->tx_cfg, mca->tx_cfg | MCA_XX_CFG_EN);
 	if (first)
 		mca_write(mca, mca->regs->frame, mca->frame |
@@ -853,6 +1134,8 @@ static int mca_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		if (mca_is_wide(mca, substream))
+			mca_act_start(mca, substream);
 		spin_lock_irqsave(&mca->hw_lock, flags);
 		/* the other direction's pending causes are not ours to clear */
 		mca_irq_ack(mca, !mca->run_mask ? MCA_IRQ_ALL :
@@ -870,6 +1153,8 @@ static int mca_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+		if (mca_is_wide(mca, substream))
+			mca_act_stop(mca);
 		spin_lock_irqsave(&mca->hw_lock, flags);
 		mca->run_mask &= ~BIT(dir);
 		if (tx && mca->hw->clocks_at_prepare) {
@@ -926,11 +1211,37 @@ static int mca_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
 
 	mca->tdm_tx_mask = tx_mask;
 	mca->tdm_rx_mask = rx_mask;
+
+	if (!mca->hw->haptic_layout)
+		return 0;
+	mca->wide_channels = 0;
+	mca->chan_vals[0] = mca->hw->channels;
+	mca->chan_list.list = mca->chan_vals;
+	mca->chan_list.count = 1;
+	if (hweight32(tx_mask) == mca->hw->channels + 1) {
+		struct snd_card *card = dai->component->card->snd_card;
+		char hint[24];
+		int ret;
+
+		mca->wide_channels = fls(tx_mask);
+		mca->chan_vals[1] = mca->wide_channels;
+		ret = snd_soc_add_component_controls(dai->component,
+						     &mca_haptics_switch, 1);
+		if (ret)
+			return ret;
+		/* the A12 iPhones' name for it (t8020-speakers) */
+		snprintf(hint, sizeof(hint), "cfg-haptic-pcm:%u",
+			 mca->wide_channels);
+		ret = snd_component_add(card, hint);
+		if (ret < 0)
+			return ret;
+	}
 	return 0;
 }
 
 static const struct snd_soc_dai_ops mca_dai_ops = {
 	.probe = mca_dai_probe,
+	.startup = mca_startup,
 	.set_fmt = mca_set_fmt,
 	.set_tdm_slot = mca_set_tdm_slot,
 	.hw_params = mca_hw_params,
@@ -1023,6 +1334,12 @@ static int mca_prepare_slave_config(struct snd_pcm_substream *substream,
 		.trigger = mca->sio_trigger,
 		.limit = bytes * per_ms,
 	};
+	/*
+	 * The shim FIFO and trigger are the endpoint's own share of the
+	 * SmartIO buffers, from the board's ADT, whatever the channel count:
+	 * on an N66 a padded haptics stream with four times MCA2's FIFO
+	 * (0x180 for 0x60) stopped the SmartIO firmware altogether.
+	 */
 	if (hw->capture_channels) {
 		unsigned int max_depth = substream->stream == SNDRV_PCM_STREAM_PLAYBACK ?
 					 mca->sio_fifo : mca->sio_trigger;
@@ -1043,10 +1360,37 @@ static int mca_attenuate(struct snd_pcm_substream *substream, int channel,
 	struct s8000_mca *mca =
 		snd_soc_dai_get_drvdata(snd_soc_rtd_to_cpu(rtd, 0));
 	s16 *sample = (s16 *)(substream->runtime->dma_area + hwoff);
-	unsigned long i;
+	unsigned long i, n = bytes / sizeof(*sample);
+	unsigned int chans, act, mag;
+	int div = mca->hw->attenuation, max = mca->hw->haptic_max;
+	unsigned long flags;
 
-	for (i = 0; i < bytes / sizeof(*sample); i++)
-		sample[i] /= (int)mca->hw->attenuation;
+	if (!mca_is_wide(mca, substream)) {
+		for (i = 0; i < n; i++)
+			sample[i] /= div;
+		return 0;
+	}
+
+	/* interleaved, from a frame boundary on: the actuator's is the last */
+	chans = substream->runtime->channels;
+	act = chans - 1;
+	spin_lock_irqsave(&mca->act_lock, flags);
+	mca->act_chunk_pos = bytes_to_frames(substream->runtime, hwoff);
+	mca->act_chunk_n = n / chans;
+	for (i = 0; i < n; i++) {
+		if (i % chans == act) {
+			mag = abs(sample[i]);
+			mca->act_peak = max(mca->act_peak, mag);
+			if (mca->act_blocked)
+				sample[i] = 0;
+			if (++mca->act_frames == MCA_ACT_BLOCK)
+				mca_act_block(mca);
+		}
+		sample[i] /= div;
+		if (i % chans == act && max)
+			sample[i] = clamp(sample[i], -max, max);
+	}
+	spin_unlock_irqrestore(&mca->act_lock, flags);
 	return 0;
 }
 
@@ -1098,6 +1442,11 @@ static irqreturn_t mca_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static bool mca_has_irq(const struct s8000_mca *mca)
+{
+	return !mca->hw->no_irq && !mca->hw->mclk_only;
+}
+
 /*
  * The IRQ is only enabled while the block is powered: the handler reads
  * MCA registers, and an MMIO access to a power-gated Apple block can hang
@@ -1107,7 +1456,7 @@ static int mca_runtime_suspend(struct device *dev)
 {
 	struct s8000_mca *mca = dev_get_drvdata(dev);
 
-	if (!mca->hw->no_irq)
+	if (mca_has_irq(mca))
 		disable_irq(mca->irq);
 	mca_irq_set_mask(mca, MCA_IRQ_ALL);
 	return 0;
@@ -1126,7 +1475,7 @@ static int mca_runtime_resume(struct device *dev)
 	mca->irq_mask = MCA_IRQ_ALL;
 	mca_irq_set_mask(mca, MCA_IRQ_ALL);
 	mca_irq_ack(mca, MCA_IRQ_ALL);
-	if (!mca->hw->no_irq)
+	if (mca_has_irq(mca))
 		enable_irq(mca->irq);
 	return 0;
 }
@@ -1281,6 +1630,19 @@ static int s8000_mca_probe(struct platform_device *pdev)
 	mca->irq_mask = MCA_IRQ_ALL;
 	platform_set_drvdata(pdev, mca);
 
+	if (mca->hw->haptic_layout) {
+		mca->chan_vals[0] = mca->hw->channels;
+		mca->chan_list.list = mca->chan_vals;
+		mca->chan_list.count = 1;
+		spin_lock_init(&mca->act_lock);
+		INIT_DELAYED_WORK(&mca->act_work, mca_act_watch);
+		ret = devm_add_action(dev, mca_act_cancel, mca);
+		if (ret)
+			return ret;
+		mca->act_budget = MCA_ACT_BUDGET;
+		mca->act_at = ktime_get();
+	}
+
 	mca->base = devm_platform_ioremap_resource_byname(pdev, "mca");
 	if (IS_ERR(mca->base))
 		return PTR_ERR(mca->base);
@@ -1303,7 +1665,7 @@ static int s8000_mca_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (!mca->hw->no_irq) {
+	if (mca_has_irq(mca)) {
 		mca->irq = platform_get_irq(pdev, 0);
 		if (mca->irq < 0)
 			return mca->irq;
@@ -1353,9 +1715,17 @@ static int s8000_mca_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to add MCLK provider\n");
 
+	if (mca->hw->mclk_only)
+		return 0;
+
 	mca->dai_drv = mca_dai;
+	if (mca->hw->rates) {
+		mca->dai_drv.playback.rates = mca->hw->rates;
+		mca->dai_drv.capture.rates = mca->hw->rates;
+	}
 	mca->dai_drv.playback.channels_min = mca->hw->channels;
-	mca->dai_drv.playback.channels_max = mca->hw->channels;
+	mca->dai_drv.playback.channels_max = mca->hw->haptic_layout ?
+					     mca->hw->slots : mca->hw->channels;
 	mca->dai_drv.playback.formats = mca->hw->formats;
 	if (mca->hw->clock_provider)
 		mca->dai_drv.playback.rates = SNDRV_PCM_RATE_48000;
@@ -1377,8 +1747,12 @@ static int s8000_mca_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to register component\n");
 
 	mca->pcm_hw = mca_dma_hw;
+	if (mca->hw->rates)
+		mca->pcm_hw.rates = mca->hw->rates;
 	mca->pcm_hw.channels_min = mca->hw->channels;
 	mca->pcm_hw.channels_max = mca->hw->capture_channels ?: mca->hw->channels;
+	if (mca->hw->haptic_layout)
+		mca->pcm_hw.channels_max = mca->hw->slots;
 	mca->pcm_hw.formats = mca->hw->formats;
 	mca->pcm_config = mca_dma_config;
 	mca->pcm_config.pcm_hardware = &mca->pcm_hw;
@@ -1415,6 +1789,34 @@ static const struct s8000_mca_hw s8000_mca_hw = {
 	.sio_timeout = 0,
 	.sio_fifo = 0x300,
 	.sio_trigger = 0x180,
+};
+
+/*
+ * N66 (iPhone 6s Plus) MCA3 to the Mav13 baseband's voice port, from the
+ * ADT's /arm-io/mca3/audio-baseband-voice iisConfig: a consumer stereo I2S
+ * link, 2 x 16-bit slots, with no MCLK output, clocked by the modem. The
+ * SmartIO shim words are the ADT's dma-channels for endpoints 0x2e (TX)
+ * and 0x2f (RX), FIFO 0xcc and trigger 0xac. The card limits the rate to
+ * the vocoder's 8, 16 and 24 kHz.
+ */
+static const struct s8000_mca_hw s8000_baseband_mca_hw = {
+	.version = 4,
+	.regs = &mca_v4_regs,
+	.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_24000,
+	.dai_format = SND_SOC_DAIFMT_I2S,
+	.channels = 2,
+	.slots = 2,
+	.tx_slots = 0x3,
+	.tx_cfg = MCA_TX_CFG_I2S,
+	.rx_cfg = MCA_RX_CFG_I2S,
+	.rx_slots = 0x3,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.frame_flags = MCA_FRAME_DUTY | MCA_FRAME_FMT,
+	.sio_xfer16 = 0x21,
+	.sio_xfer32 = 0x22,
+	.sio_timeout = 0,
+	.sio_fifo = 0xcc,
+	.sio_trigger = 0xac,
 };
 
 /*
@@ -1499,12 +1901,18 @@ static const struct s8000_mca_hw t8010_codec_mca_hw = {
  *
  * As on N66, the output is capped at -12 dB until there is speaker
  * protection.
+ *
+ * Slot 2 is the Taptic Engine's (ADT virtual-mca1b/maggie-arc): Maggie moves
+ * the actuator to the position each sample gives. haptic_max is the largest
+ * one tried on a D111; its position followed all of them.
  */
 static const struct s8000_mca_hw t8010_maggie_mca_hw = {
 	.version = 5,
 	.regs = &mca_v4_regs,
 	.dai_format = SND_SOC_DAIFMT_DSP_A,
 	.channels = 2,
+	.haptic_layout = true,
+	.haptic_max = 2912,
 	.slots = 15,
 	.frame_bits = 250,
 	.tx_slots = 0x3,
@@ -1535,6 +1943,10 @@ static const struct s8000_mca_hw t8010_maggie_mca_hw = {
  * for flags 0x12 in that role (as on J81). The SmartIO shim words are the
  * ADT's dma-channels for endpoint 0x2c (FIFO 0x60, trigger 0x30).
  *
+ * The Taptic Engine's CS35L19 sits on the same pad and frame. iOS feeds it
+ * from MCA1, which the i2s-switch merges onto the pad; Linux gives it a slot
+ * of this link instead, in the padded haptics layout (haptic_layout).
+ *
  * The output is capped at -12 dB (attenuation 4), unconditionally: there is
  * no speaker protection yet. iOS reads the amplifier's voltage and current
  * sense back and keeps the speaker in its limits; Linux does not. The cap
@@ -1547,6 +1959,7 @@ static const struct s8000_mca_hw s8000_tdm_mca_hw = {
 	.clock_provider = true,
 	.dai_format = SND_SOC_DAIFMT_DSP_A,
 	.channels = 1,
+	.haptic_layout = true,
 	.slots = 8,
 	.tx_slots = 0x2,
 	.tx_cfg = 0x133,
@@ -1850,6 +2263,20 @@ static const struct s8000_mca_hw s8001_i2s_mca_hw = {
 };
 
 /*
+ * S8001 (A9X) MCA0 on the 12.9-inch iPad Pro (J98a/J99a): only its MCLK
+ * output, which feeds the CS42L81's MCLK pin (the ADT's spi1/audio-codec
+ * function-mclk_control names mca0) while MCA1 carries the codec's samples.
+ * MCLK word 0x58: nclk / 2, output on, 12 MHz, as on the A9's MCA0.
+ */
+static const struct s8000_mca_hw s8001_mclk_mca_hw = {
+	.version = 4,
+	.regs = &mca_v4_regs,
+	.mclk_only = true,
+	.mclk_ctl = 0x58,
+	.mclk_rate = 12000000,
+};
+
+/*
  * S8001 (A9X) quad-speaker TDM link (MCA2 -> 4x MAX98721): MCA version 4,
  * clock provider from AP NCO 2, 8 x 16-bit slots padded to a 256-BCLK frame
  * (MAX98721 M98925_DAI_BSEL_256), slots 0..3 active (ADT rx mask 0xf).
@@ -1884,9 +2311,11 @@ static const struct of_device_id s8000_mca_of_match[] = {
 	{ .compatible = "apple,s5l8960x-mca-provider", .data = &s5l8960x_provider_mca_hw },
 	{ .compatible = "apple,s5l8960x-mca-tdm", .data = &s5l8960x_tdm_mca_hw },
 	{ .compatible = "apple,s8000-mca", .data = &s8000_mca_hw },
+	{ .compatible = "apple,s8000-mca-baseband", .data = &s8000_baseband_mca_hw },
 	{ .compatible = "apple,s8000-mca-codec", .data = &s8000_codec_mca_hw },
 	{ .compatible = "apple,s8000-mca-tdm", .data = &s8000_tdm_mca_hw },
 	{ .compatible = "apple,s8001-mca-i2s", .data = &s8001_i2s_mca_hw },
+	{ .compatible = "apple,s8001-mca-mclk", .data = &s8001_mclk_mca_hw },
 	{ .compatible = "apple,s8001-mca-tdm", .data = &s8001_tdm_mca_hw },
 	{ .compatible = "apple,t7000-mca-tdm", .data = &t7000_tdm_mca_hw },
 	{ .compatible = "apple,t7001-mca", .data = &t7001_mca_hw },

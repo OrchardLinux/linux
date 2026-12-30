@@ -6,6 +6,7 @@ USB support
     :maxdepth: 1
 
     acm
+    apple-t8020
     authorization
     chipidea
     dwc3
