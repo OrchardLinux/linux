@@ -129,13 +129,15 @@
  * loader's buffer as linear light in Apple's extended range (black at 384,
  * white at 895; iOS runs it linear to the panel behind a degamma iBoot leaves
  * off), and simpledrm converts into that (apple,extended-range-linear).
- * Flipping applications' buffers onto that path shows wrong colours, and
- * what iOS programs to make 8-bit buffers right there is not known yet.
+ * Flipping applications' buffers onto that path as they are shows wrong
+ * colours.
  *
  * T8027 leaves the same 10-bit word, and its panel is linear too (with every
  * color stage bypassed, a 50% checkerboard matches gray 128). There the plane
  * is switched to 8-bit XRGB, 0x057c8000, with its degamma stage decoding sRGB,
- * which shows sRGB content right (measured on J417).
+ * which shows sRGB content right (measured on J417). The A12 iPhones get the
+ * same: on the iPhone XS Max a 1-pixel black and white checkerboard matches
+ * gray 188, half the light in sRGB.
  */
 struct apple_h11p_boot_format {
 	u32 word;
@@ -166,6 +168,7 @@ struct apple_h11p_soc {
 
 static const struct apple_h11p_boot_format apple_h11p_t8020_formats[] = {
 	{ 0x055c8000, "x8r8g8b8", 4, 0x055c8000, DRM_FORMAT_XRGB8888, false },
+	{ 0x03dc8000, "x2r10g10b10", 4, 0x057c8000, DRM_FORMAT_XRGB8888, true },
 };
 
 static const struct apple_h11p_soc apple_h11p_t8020 = {
