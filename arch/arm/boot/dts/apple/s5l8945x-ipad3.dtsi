@@ -424,22 +424,31 @@
 		};
 
 		/* The second USB complex's power states (the Wi-Fi's EHCI):
-		 * USB1-REG, the PHY's parent, and USB1-EHCI. iBoot leaves both
-		 * off (0x200). The PHY driver turns them on in this order. */
+		 * UPERF1 (index 0x21, parent of USB1-REG and USB1-EHCI in the
+		 * A5X PMGR device-clocks table), USB1-REG, and USB1-EHCI.
+		 * iBoot leaves them off (0x200). */
+		uperf1_ps: uperf1-ps@f101084 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101084 0x4>;
+			clocks = <&uart_clk>;
+			clock-output-names = "uperf1-ps";
+		};
+
 		usb1_reg_ps: usb1-reg-ps@f1010b4 {
 			compatible = "apple,s5l8940x-pmgr-clk-gate";
 			#clock-cells = <0>;
 			reg = <0xf1010b4 0x4>;
-			clocks = <&uart_clk>;
-			clock-output-names = "usb1_reg_ps";
+			clocks = <&uperf1_ps>;
+			clock-output-names = "usb1-reg-ps";
 		};
 
 		usb1_ehci_ps: usb1-ehci-ps@f1010a4 {
 			compatible = "apple,s5l8940x-pmgr-clk-gate";
 			#clock-cells = <0>;
 			reg = <0xf1010a4 0x4>;
-			clocks = <&uart_clk>;
-			clock-output-names = "usb1_ehci_ps";
+			clocks = <&uperf1_ps>;
+			clock-output-names = "usb1-ehci-ps";
 		};
 
 		/* The audio power states: AUDIO (on as iBoot leaves it) and
@@ -851,7 +860,7 @@
 			compatible = "apple,s5l8945x-usb1-phy";
 			reg = <0x6800000 0x1000>,
 			      <0xf109000 0x4>;
-			clocks = <&usb1_reg_ps>, <&usb1_ehci_ps>;
+			clocks = <&uperf1_ps>, <&usb1_reg_ps>, <&audio_ps>, <&usb1_ehci_ps>;
 			hsic-supply = <&wlan_reg_on>;
 			#phy-cells = <0>;
 			status = "okay";
