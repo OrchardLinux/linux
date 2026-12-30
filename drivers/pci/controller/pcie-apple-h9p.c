@@ -1037,7 +1037,7 @@ struct apple_h9p_pcie {
 	/* System sleep: the ports are down; the ports that were up before */
 	bool asleep;
 	u32 sleep_ports;
-	/* Ports kept up during system sleep because a child is on the awake path */
+	/* Ports kept up during system sleep for an endpoint that stays in D0 */
 	u32 awake_ports;
 	/* Endpoint ports that need their endpoint power cycled after resume */
 	u32 lost_ports;
@@ -4758,6 +4758,30 @@ static void apple_h9p_pcie_complete(struct device *dev)
 				      msecs_to_jiffies(S8003_LATE_PORT_RETRY_MS));
 }
 
+static int apple_h9p_in_d0(struct pci_dev *pdev, void *data)
+{
+	bool *in_d0 = data;
+
+	*in_d0 = pdev->current_state == PCI_D0;
+
+	return *in_d0;
+}
+
+/*
+ * The PM core also puts devices on the awake path that may merely wake up the
+ * system. Such an endpoint sleeps in D3 and its port goes down as usual: only an
+ * endpoint its driver left in D0 needs the link.
+ */
+static bool apple_h9p_port_stays_awake(struct pci_dev *rp)
+{
+	bool in_d0 = false;
+
+	if (device_awake_path(&rp->dev) && rp->subordinate)
+		pci_walk_bus(rp->subordinate, apple_h9p_in_d0, &in_d0);
+
+	return in_d0;
+}
+
 static u32 apple_h9p_awake_ports(struct apple_h9p_pcie *pcie)
 {
 	u32 awake = 0;
@@ -4774,7 +4798,7 @@ static u32 apple_h9p_awake_ports(struct apple_h9p_pcie *pcie)
 		rp = pci_get_slot(pcie->bridge->bus, PCI_DEVFN(port, 0));
 		if (!rp)
 			continue;
-		if (device_awake_path(&rp->dev))
+		if (apple_h9p_port_stays_awake(rp))
 			awake |= BIT(port);
 		pci_dev_put(rp);
 	}
