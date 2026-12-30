@@ -283,6 +283,41 @@ static const struct sftl_geometry sftl_64gb_8k = {
 };
 
 /*
+ * 16 GB PPN 1.3 with 13G37 (iOS 9.3.6) on the media, an iPad3,3: two
+ * packages of two CAUs (CE0 on both buses, ce-bitmap 0x101), 4 lanes,
+ * 2064 blocks of 256 pages of 8 KiB (two 4 KiB logical pages per physical
+ * page). 2048 superblocks of 2048 slots; VFL in blocks 2061 and 2060 of
+ * lanes 0-3 (128 SLC pages); 3906250 exported and 16 hidden logical pages.
+ * Fenced writer behind LwVM, using 12H321/13G37 one-site checkpoints.
+ */
+static const struct sftl_geometry sftl_16gb_8k = {
+	.buses = 2, .caus = 2, .lanes = 4, .blocks = 2064, .pages = 256,
+	.subblocks = APPLE_SFTL_16GB_8K_SUBBLOCKS,
+	.vfl_pages = 128, .vfl_first = APPLE_SFTL_16GB_8K_VFL_FIRST,
+	.bootstrap = { 2061, 2060 }, .nr_bootstrap = 2,
+	.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH,
+	.disk_pages = 3906250, .lpages = 3906266,
+	.writer = true,
+	.fenced_write = true,
+	.blank_dirty_first = true,
+	.summary_sequences = true, .degrade_remnants = true,
+	.hidden_tail_type2 = true, .lpp = 2,
+	.footer_chunks = 8,
+	.cut_summaries = true,
+	.reused_names = true, .moved_epochs = true,
+	.older_epoch_subtype1 = true,
+	.torn_in_place = true,
+	.stale_context_role = true,
+	.type_lba_records = true,
+	.blank_vfl_bank = true,
+	.torn_context_loses = true,
+	.targeted_reload = true,
+	.retire_tokens = true,
+	.checkpoint = &apple_sftl_12h321_checkpoint_ops,
+	.gc_reserve = 6,
+};
+
+/*
  * iPhone 5 (N42) 16 GB SanDisk PPN, 12H321 (iOS 8.4.1) on the media: the
  * P105 16 GB layout (same 12H321 FTL) with 1056 instead of 1064 blocks per
  * CAU, as measured on the device: 2 buses of 2 CAUs (4 lanes), 256 MLC and
@@ -401,6 +436,7 @@ static const struct sftl_geometry *const sftl_geometries[] = {
 	&sftl_16gb,
 	&sftl_32gb,
 	&sftl_64gb_8k,
+	&sftl_16gb_8k,
 	&sftl_16gb_n42,
 	&sftl_16gb_n41,
 };
