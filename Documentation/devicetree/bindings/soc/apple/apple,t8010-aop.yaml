@@ -237,6 +237,8 @@ properties:
             enum:
               - apple,t8020-aop-mic
               - apple,t8027-aop-mic
+              # the 2018 iPad Pros: no low-power input
+              - apple,j317-aop-mic
           apple,pmgr:
             $ref: /schemas/types.yaml#/definitions/phandle
             description: The mini PMGR with the LEAP block's clock and power words.

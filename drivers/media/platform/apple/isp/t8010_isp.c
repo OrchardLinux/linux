@@ -510,7 +510,7 @@ struct t8010_isp {
 	struct device *dev;
 	const struct isp_soc *soc;
 	void __iomem *lo, *hi, *refclk;
-	struct regulator_bulk_data rails[6];
+	struct regulator_bulk_data rails[8];
 	unsigned int n_rails;
 	struct gpio_desc *shutdown[3];		/* rear, tele, front */
 	struct gpio_desc *strobe;
@@ -523,6 +523,7 @@ struct t8010_isp {
 	struct notifier_block bus_nb;
 	struct completion bus_off;
 	u32 platform_id;
+	u32 rotation;			/* apple,sensor-rotation */
 	const struct isp_board *board;	/* by the platform id, or none */
 	const char *fw_default;
 	struct isp_boot_seq boot_seq[MAX_CAM_CHANS];
@@ -2969,6 +2970,14 @@ static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 		ret = isp_set_rate(isp, v);
 	if (!ret)
 		ret = isp_apply_controls(isp, v);
+	/* a lens and no focus control yet: continuous autofocus */
+	if (!ret && v->cam->af && !v->focus_auto) {
+		u32 af_en[2] = { ch, 1 };
+
+		if (isp_cmd_simple(isp, CMD_CH_AF_CONTINUOUS, 0x10, af_en, 2, NULL) ||
+		    isp_cmd_simple(isp, CMD_CH_AF_ONE_SHOT, 0xc, &ch, 1, NULL))
+			dev_warn(isp->dev, "channel %u: continuous AF not taken\n", ch);
+	}
 	if (ret)
 		return ret;
 	return isp_stream_bufs(isp, v);
@@ -4362,7 +4371,8 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 	 * upright after 270 degrees (front unmirrored). Not only where the 3A
 	 * controls are known: userspace needs it to turn the picture.
 	 */
-	v4l2_ctrl_new_std(&v->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION, 270, 270, 1, 270);
+	v4l2_ctrl_new_std(&v->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION,
+			  isp->rotation, isp->rotation, 1, isp->rotation);
 	if (isp->soc->controls) {
 		ret = isp_video_ctrls(v);
 	} else if (isp->soc->has_3a) {
@@ -4960,6 +4970,11 @@ static int isp_probe(struct platform_device *pdev)
 
 	/* the board, by its camera platform */
 	of_property_read_u32(dev->of_node, "apple,platform-id", &isp->platform_id);
+	isp->rotation = 270;
+	of_property_read_u32(dev->of_node, "apple,sensor-rotation", &isp->rotation);
+	if (isp->rotation % 90 || isp->rotation > 270)
+		return dev_err_probe(dev, -EINVAL, "bad apple,sensor-rotation %u\n",
+				     isp->rotation);
 	for (i = 0; i < isp->soc->n_boards; i++)
 		if (isp->soc->boards[i].platform_id == isp->platform_id)
 			isp->board = &isp->soc->boards[i];
@@ -6025,6 +6040,23 @@ static const struct isp_reg_val isp_j171a_power_on[] = {
 	{ 0x1aa8004, 0x41 },
 };
 
+/*
+ * The iPad Pro 11-inch of 2018 (platform 0xa7): the SMC switches the
+ * sensors' supplies, and both sensors need PLL1 / 5 as their clock.
+ */
+static const char * const isp_j317_rails[] = {
+	"cam-avdd", "cam-avdd2", "cam-avdd3", "cam-avdd4", "cam0", "cam1", "cam2",
+	"rcam-enable",
+};
+
+static const struct isp_cam isp_j317_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
+	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
+	  .boot_file = "apple/isp-t8027-yonkers.dat",
+	  .modes = isp_t8020_front_modes, .n_modes = ARRAY_SIZE(isp_t8020_front_modes) },
+};
+
 static const struct isp_board isp_t8020_boards[] = {
 	{ 0x2c, isp_j171a_cams, ARRAY_SIZE(isp_j171a_cams),	/* J171a, iPad 8 */
 	  .refclk = { 0x8200001e, 0x8200001e, 0x83000001 },
@@ -6032,6 +6064,9 @@ static const struct isp_board isp_t8020_boards[] = {
 	  .pad_off = 0x1aa8004,
 	  .rails = isp_j171a_rails, .n_rails = ARRAY_SIZE(isp_j171a_rails),
 	  .fabric_drain = true },
+	{ 0xa7, isp_j317_cams, ARRAY_SIZE(isp_j317_cams),	/* J317 */
+	  .refclk = { 0x8200001e, 0x8200001e, 0x8200001e },
+	  .rails = isp_j317_rails, .n_rails = ARRAY_SIZE(isp_j317_rails) },
 };
 
 static const struct isp_soc isp_t8020 = {

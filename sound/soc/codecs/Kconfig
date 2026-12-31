@@ -158,6 +158,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_MAX98520
 	imply SND_SOC_MAX9867
 	imply SND_SOC_MAX98721
+	imply SND_SOC_MAX98728
 	imply SND_SOC_MAX98925
 	imply SND_SOC_MAX98926
 	imply SND_SOC_MAX98927
@@ -1570,6 +1571,17 @@ config SND_SOC_MAX98721
 	  Enable support for the Maxim MAX98721 boosted class-D speaker
 	  amplifier, as used in the Apple iPad Air 2. It is driven as a TDM
 	  consumer with the register map of the MAX98925.
+
+config SND_SOC_MAX98728
+	tristate "Maxim MAX98728 speaker amplifier"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  The speaker amplifiers of the 2018 iPad Pro, each playing one TDM
+	  slot, driven with Apple's register sequence and the board's
+	  records from the device tree.
+
+	  Say Y or M here if you have a 2018 iPad Pro.
 
 config SND_SOC_MAX98925
 	tristate
