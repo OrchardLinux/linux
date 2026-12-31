@@ -711,7 +711,7 @@
 			status = "disabled";
 		};
 
-		bus@20c000000 {
+		bus@20c900000 {
 			compatible = "apple,t7000-usb-complex", "apple,s5l8960x-usb-complex", "simple-pm-bus";
 			#address-cells = <2>;
 			#size-cells = <2>;

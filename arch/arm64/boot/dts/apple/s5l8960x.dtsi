@@ -532,7 +532,7 @@
 			#dma-cells = <1>;
 		};
 
-		bus@20c000000 {
+		bus@20c900000 {
 			compatible = "apple,s5l8960x-usb-complex", "simple-pm-bus";
 			#address-cells = <2>;
 			#size-cells = <2>;
