@@ -2356,6 +2356,44 @@ static void bcm4377_hci_unregister_dev(void *data)
 	hci_unregister_dev(data);
 }
 
+static void bcm4377_reset_function(struct pci_dev *pdev)
+{
+	struct pci_dev *sibling = NULL;
+	int ret;
+
+	/*
+	 * On multi-function BCM4377 combos, issuing FLR on function 1 while
+	 * sibling function 0 (Wi-Fi) is probing or accessing config space can
+	 * disrupt function 0 during the reset and post-FLR settle window.
+	 * Serialize against function 0 via its PCI device lock.
+	 */
+	if (PCI_FUNC(pdev->devfn) != 0) {
+		sibling = pci_get_slot(pdev->bus,
+				       PCI_DEVFN(PCI_SLOT(pdev->devfn), 0));
+		if (sibling)
+			pci_dev_lock(sibling);
+	}
+
+	ret = pci_reset_function_locked(pdev);
+	if (ret)
+		dev_warn(&pdev->dev,
+			 "function level reset failed with %d; trying to continue anyway\n",
+			 ret);
+
+	/*
+	 * If this number is too low and we try to access any BAR too
+	 * early the device will crash. Experiments have shown that
+	 * approximately 50 msec is the minimum amount we have to wait.
+	 * Let's double that to be safe.
+	 */
+	msleep(100);
+
+	if (sibling) {
+		pci_dev_unlock(sibling);
+		pci_dev_put(sibling);
+	}
+}
+
 static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct bcm4377_data *bcm4377;
@@ -2396,20 +2434,7 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (bcm4377->hw->disable_aspm)
 		bcm4377_disable_aspm(bcm4377);
 
-	ret = pci_reset_function_locked(pdev);
-	if (ret)
-		dev_warn(
-			&pdev->dev,
-			"function level reset failed with %d; trying to continue anyway\n",
-			ret);
-
-	/*
-	 * If this number is too low and we try to access any BAR too
-	 * early the device will crash. Experiments have shown that
-	 * approximately 50 msec is the minimum amount we have to wait.
-	 * Let's double that to be safe.
-	 */
-	msleep(100);
+	bcm4377_reset_function(pdev);
 
 	ret = pcim_enable_device(pdev);
 	if (ret)
