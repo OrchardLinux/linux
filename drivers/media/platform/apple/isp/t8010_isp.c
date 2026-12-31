@@ -141,6 +141,8 @@
 #define CMD_CH_RECYCLE_MODE	0x10e	/* CH_BUFFER_RECYCLE_MODE_SET */
 #define CMD_CH_RECYCLE_START	0x10f	/* CH_BUFFER_RECYCLE_START */
 #define CMD_CH_CROP		0x801	/* CH_CROP_SET: x, y, width, height in the preset */
+#define CMD_CH_FES_CROP		0x900	/* CH_FES_CROP_SET: the same, in the front end */
+#define CMD_CH_FES_SIZE		0x901	/* CH_FES_OUTPUT_SIZE_SET: width, height */
 #define CMD_CH_SIF_PIXEL_FORMAT	0x115	/* u8 format, u8: {1, 0} = raw buffers 10-bit packed */
 #define CMD_CH_INFO_GET		0x10d
 #define CMD_CH_POOL_CONFIG_GET	0x116	/* CH_BUFFER_POOL_CONFIG_GET */
@@ -351,6 +353,7 @@ struct isp_soc {
 	 * accepted while streaming, with their own set-files and metadata
 	 */
 	bool has_3a;
+	bool back_crop;			/* the front end can't crop, see isp_start_crop() */
 	/* the torch's top level (the rear's flash controls, the torch LED); 0: none */
 	u32 torch_max;
 	/* the firmware's level for each step 1..torch_max; NULL: the step itself */
@@ -442,6 +445,7 @@ struct isp_video {
 	unsigned int n_modes;
 	struct v4l2_pix_format fmt;
 	struct v4l2_rect crop;		/* what of the preset is scaled to fmt */
+	bool front_crop;		/* the running stream's front end makes the crop */
 	unsigned int fps;		/* AE's frame-rate cap */
 	unsigned int want_fps;		/* the rate asked for (it picks the sensor mode) */
 	bool hfr;			/* "High Frame Rate": rates above 60 fps offered */
@@ -2970,7 +2974,48 @@ static int isp_set_crop(struct t8010_isp *isp, struct isp_video *v)
 	u32 crop[5] = { v->ch, v->crop.left / bin + m->view_x, v->crop.top / bin + m->view_y,
 			v->crop.width / bin, v->crop.height / bin };
 
-	return isp_cmd_simple(isp, CMD_CH_CROP, 0x1c, crop, 5, NULL);
+	if (!v->front_crop)
+		return isp_cmd_simple(isp, CMD_CH_CROP, 0x1c, crop, 5, NULL);
+	/*
+	 * A crop of the frame's size at 0,0 comes from another place, with the
+	 * A10's front camera. 4 pixels off, it is right.
+	 */
+	if (!crop[1] && !crop[2] && crop[3] == m->width && crop[4] == m->height)
+		crop[1] = 4;
+	return isp_cmd_simple(isp, CMD_CH_FES_CROP, 0x1c, crop, 5, NULL);
+}
+
+/*
+ * The crop of a stream that starts; under isp->lock, after the preset, which
+ * resets it.
+ *
+ * The front end can crop and scale before the raw buffers, the back end after
+ * them: with its crop the whole picture goes to memory and back. So a stream
+ * that starts with a crop takes the front end's, with raw buffers of the
+ * frame's size. A crop is never smaller than the frame, so it can still move
+ * and change its size while streaming.
+ *
+ * At 4K the crop stays with the back end, whose limits isp_fit_crop() has, and
+ * on the A7 too: its firmware takes the front end's commands, but the picture
+ * is the same stretched strip wherever the crop is.
+ */
+static int isp_start_crop(struct t8010_isp *isp, struct isp_video *v)
+{
+	const struct isp_mode *m = v->mode;
+	struct v4l2_rect all = isp_crop_bounds(v);
+	u32 size[3] = { v->ch, m->width, m->height };
+	u32 raw[5] = { v->ch, 0, 0, m->width, m->height };
+	int ret;
+
+	v->front_crop = !isp->soc->back_crop && !m->uhd && !v4l2_rect_equal(&v->crop, &all);
+	if (!v->front_crop)
+		return isp_set_crop(isp, v);
+	ret = isp_set_crop(isp, v);
+	if (!ret)
+		ret = isp_cmd_simple(isp, CMD_CH_FES_SIZE, 0x14, size, 3, NULL);
+	if (!ret)
+		ret = isp_cmd_simple(isp, CMD_CH_CROP, 0x1c, raw, 5, NULL);
+	return ret;
 }
 
 /*
@@ -3042,8 +3087,9 @@ static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 
 	ret = isp_cmd_simple(isp, CMD_CH_CONFIG_SELECT, 0x10, sel, 2, NULL);
 	/* the preset comes with the crop it has by default */
+	v->front_crop = false;
 	if (!ret && !v4l2_rect_equal(&v->crop, &all))
-		ret = isp_set_crop(isp, v);
+		ret = isp_start_crop(isp, v);
 	if (!ret)
 		ret = isp_cmd_simple(isp, CMD_CH_OUTPUT_CONFIG, 0x38, out, 12, NULL);
 	if (!ret)
@@ -3102,7 +3148,7 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 	if (!ret)
 		ret = isp_cmd_simple(isp, CMD_CH_RECYCLE_START, 0xc, &ch, 1, NULL);
 	if (!ret)
-		ret = isp_set_crop(isp, v);
+		ret = isp_start_crop(isp, v);
 	if (!ret)
 		ret = isp_cmd_simple(isp, CMD_CH_OUTPUT_CONFIG, 0x38, out, 7, NULL);
 	if (!ret)
@@ -5656,6 +5702,7 @@ static const struct isp_soc isp_s5l8960x = {
 	.version = 3,
 	.pre_boot = isp_s5l8960x_pre_boot,
 	.n_pre_boot = ARRAY_SIZE(isp_s5l8960x_pre_boot),
+	.back_crop = true,
 	.stop_drain = 0x10081c,
 	.model = "S5L8960X",
 	.cams = isp_s5l8960x_cams,
