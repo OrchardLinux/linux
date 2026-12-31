@@ -235,6 +235,7 @@ struct apple_hidspi_ts {
 	u8 *rx;
 	u8 *irq_tx;
 	u8 *irq_rx;
+	u8 *fix;		/* a one-bit-shifted packet, shifted back */
 	u8 *last;		/* the transfer before, where the host polls */
 	u8 *status;
 	u8 *pkt;
@@ -827,6 +828,24 @@ static bool ahts_packet_ok(struct apple_hidspi_ts *ts, const u8 *p)
 }
 
 /*
+ * Some controllers' data arrives shifted left by one bit at some clocks. Shift
+ * it back, trying both possible first bits, and see whether a packet results.
+ */
+static bool ahts_unshift(struct apple_hidspi_ts *ts, const u8 *rx)
+{
+	int i, msb;
+
+	for (msb = 1; msb >= 0; msb--) {
+		ts->fix[0] = (msb << 7) | (rx[0] >> 1);
+		for (i = 1; i < HIDSPI_PKT; i++)
+			ts->fix[i] = ((rx[i - 1] & 1) << 7) | (rx[i] >> 1);
+		if (ahts_packet_ok(ts, ts->fix))
+			return true;
+	}
+	return false;
+}
+
+/*
  * A packet each way, then the status stage in the same chip-select window:
  * the host's word says whether the device's packet arrived whole.
  */
@@ -878,6 +897,29 @@ static int ahts_k1_write(struct apple_hidspi_ts *ts)
 }
 
 /*
+ * A K1 controller's status word can arrive shifted left by one bit at some
+ * clocks too: shift it back and take the pad word and status if they are valid.
+ */
+static bool ahts_unshift_status(const u8 *rx, u32 *word0, u32 *status)
+{
+	u8 fix[8];
+	int i, msb;
+
+	for (msb = 0; msb <= 1; msb++) {
+		fix[0] = (msb << 7) | (rx[0] >> 1);
+		for (i = 1; i < sizeof(fix); i++)
+			fix[i] = ((rx[i - 1] & 1) << 7) | (rx[i] >> 1);
+		if (get_unaligned_le32(fix) != HIDSPI_PAD_WORD ||
+		    get_unaligned_le32(fix + 4) != HIDSPI_STATUS_OK)
+			continue;
+		*word0 = get_unaligned_le32(fix);
+		*status = get_unaligned_le32(fix + 4);
+		return true;
+	}
+	return false;
+}
+
+/*
  * Send a host packet and return the controller's two status words. Controllers
  * with status_stage (N841) run a second transfer via ahts_exchange(); K1
  * controllers clock the status out while CS stays asserted.
@@ -906,6 +948,8 @@ static int ahts_write_status(struct apple_hidspi_ts *ts, u32 *word0,
 		return ret;
 	*word0 = get_unaligned_le32(ts->rx);
 	*status = get_unaligned_le32(ts->rx + HIDSPI_PAD);
+	if (*status != HIDSPI_STATUS_OK)
+		ahts_unshift_status(ts->rx, word0, status);
 	return 0;
 }
 
@@ -1276,6 +1320,12 @@ static int ahts_read(struct apple_hidspi_ts *ts, bool *ok)
 			return ret;
 		usleep_range(HIDSPI_GAP_US, HIDSPI_GAP_US + 50);
 		*ok = ahts_packet_ok(ts, ts->irq_rx + HIDSPI_PAD);
+		if (!*ok && ahts_unshift(ts, ts->irq_rx + HIDSPI_PAD)) {
+			memcpy(ts->irq_rx + HIDSPI_PAD, ts->fix, HIDSPI_PKT);
+			/* the shifted stream garbles the echoed pad word too */
+			put_unaligned_le32(HIDSPI_PAD_WORD, ts->irq_rx);
+			*ok = true;
+		}
 		return 0;
 	}
 
@@ -1677,10 +1727,11 @@ static int ahts_probe(struct spi_device *spi)
 	ts->rx = devm_kzalloc(dev, HIDSPI_XFER + 16, GFP_KERNEL);
 	ts->irq_tx = devm_kzalloc(dev, HIDSPI_XFER, GFP_KERNEL);
 	ts->irq_rx = devm_kzalloc(dev, HIDSPI_XFER, GFP_KERNEL);
+	ts->fix = devm_kzalloc(dev, HIDSPI_XFER, GFP_KERNEL);
 	ts->last = devm_kzalloc(dev, HIDSPI_XFER, GFP_KERNEL);
 	ts->status = devm_kzalloc(dev, 2 * HIDSPI_STATUS_LEN, GFP_KERNEL);
-	if (!ts->tx || !ts->rx || !ts->irq_tx || !ts->irq_rx || !ts->last ||
-	    !ts->status)
+	if (!ts->tx || !ts->rx || !ts->irq_tx || !ts->irq_rx || !ts->fix ||
+	    !ts->last || !ts->status)
 		return -ENOMEM;
 
 	for (i = 0; i < MAX_SUPPLIES && v->supplies[i]; i++) {
