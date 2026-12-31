@@ -408,6 +408,19 @@ properties:
       - compatible
     additionalProperties: false
 
+  wireless-chrg:
+    type: object
+    description:
+      The AOP wireless_chrg SPU HID service for Apple Pencil 2 inductive
+      charging and out-of-band pairing.
+    properties:
+      compatible:
+        const: apple,t8027-awcs
+
+    required:
+      - compatible
+    additionalProperties: false
+
 patternProperties:
   "^(accel|gyro|compass|pressure|als|als2)$":
     type: object
