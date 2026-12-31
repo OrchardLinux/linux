@@ -87,6 +87,7 @@
 #define SLOT_SIZE		0x40
 #define MAX_CHANS		32
 #define MAX_SMALLOC		32
+#define IO_KEEP			8	/* the last commands, whose memory stays */
 #define SHARED_ORDER		6		/* 64-byte granules */
 
 enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
@@ -1206,20 +1207,6 @@ static void service_return(struct ave_hw *hw, struct ave_chan *c)
 	}
 }
 
-/* commands whose slot came back: their memory is free */
-static void service_io(struct ave_hw *hw)
-{
-	struct ave_chan *c = hw->io;
-	unsigned int i;
-
-	for (i = 0; c && i < c->num; i++) {
-		if (c->posted[i] && (READ_ONCE(ring_slot(c, i)[0]) & 1)) {
-			ave_free(hw, &hw->shared, c->posted[i], c->posted_len[i]);
-			c->posted[i] = 0;
-		}
-	}
-}
-
 struct ave_answer {
 	u16 id;
 	u32 client, plane, status;
@@ -1280,7 +1267,6 @@ static void ave_service(struct ave_hw *hw)
 		service_terminal(hw);
 		service_smalloc(hw);
 		service_return(hw, hw->buf_t2h);
-		service_io(hw);
 		n = service_answers(hw, a, ARRAY_SIZE(a));
 		mutex_unlock(&hw->ipc_lock);
 
@@ -1345,23 +1331,29 @@ static void ave_poll_work(struct work_struct *work)
 }
 
 /*
- * Post a command on IO: copied into shared memory (the firmware copies it
- * before it hands the slot back, so the memory goes then).
+ * Post a command on IO: copied into shared memory. The firmware hands the slot
+ * back before it is done with the command, so the slot does not tell when the
+ * memory is free. The last IO_KEEP commands keep theirs; those before them are
+ * long answered, as at most two are in flight.
  */
 static int ave_post(struct ave_hw *hw, const void *cmd, u32 len)
 {
 	struct ave_chan *c = hw->io;
-	u32 *s, rel;
+	u32 *s, rel, old;
 	void *p;
 	int ret = 0;
 
 	mutex_lock(&hw->ipc_lock);
-	service_io(hw);
 	s = ring_slot(c, c->cursor);
 	if (!(READ_ONCE(s[0]) & 1)) {
 		dev_err(hw->dev, "IO slot %u busy\n", c->cursor);
 		ret = -EBUSY;
 		goto out;
+	}
+	old = (c->cursor + c->num - min(c->num, IO_KEEP)) % c->num;
+	if (c->posted[old]) {
+		ave_free(hw, &hw->shared, c->posted[old], c->posted_len[old]);
+		c->posted[old] = 0;
 	}
 	p = ave_alloc(hw, &hw->shared, len, &rel);
 	if (!p) {
