@@ -20,7 +20,8 @@ description:
   mini 4's M8 (on the mini 4 the M8's core runs from the D2207's LDO14,
   apple,d2207-ldo14-regulator). The D2207's LDO5 powers the Touch ID sensor
   of the iPad Air 2 and iPad mini 4, and the D2257's LDO8 and LDO16 power the
-  Touch ID sensor of the 9.7-inch iPad Pro.
+  Touch ID sensor of the 9.7-inch iPad Pro. The Antigua's LDO13 and LDO15
+  power the Touch ID sensor of the iPhone SE.
 
 allOf:
   - $ref: regulator.yaml#
@@ -44,6 +45,8 @@ properties:
       - apple,angel-touch-analog-regulator
       - apple,antigua-cam-avdd-regulator
       - apple,antigua-cam0-regulator
+      - apple,antigua-ldo13-regulator
+      - apple,antigua-ldo15-regulator
       - apple,antigua-touch-core-regulator
       - apple,aria-cam1-regulator
       - apple,august-touch-analog-regulator
