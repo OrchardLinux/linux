@@ -182,6 +182,14 @@ struct sftl_geometry {
 	 * its journal, whatever the provider can do.
 	 */
 	bool save_gap;
+	/*
+	 * The journal may go on at the save's first sequence + skip_after_save
+	 * instead of at the next sequence, once, where the save has
+	 * skip_save_records records: this FTL's own numbering (see
+	 * sftl_32gb_2064), with nothing missing in between. Zero: never.
+	 */
+	u16 skip_after_save;
+	u8 skip_save_records;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -326,6 +334,34 @@ static const struct sftl_geometry sftl_64gb_8k = {
  * the missing sequences held is not known, so the gap is taken on this
  * layout only, and a disk loaded over it is read-only.
  *
+ * That first record is the save's first sequence + 0x1001, and that is the
+ * FTL's numbering, not a loss. Three saves of that phone, each of 40
+ * records, were read on 2026-12-30 (two whole-flash metadata reads and the
+ * load in between):
+ *
+ * - from 826404288: no record up to 826408384, then 826408385 at slot 0
+ *   of block 362;
+ * - ending at 826521750: 120 records right behind it at that load; in the
+ *   later read the save and those are erased, and block 1098 starts at slot
+ *   0 with 826525808, which is 4058 behind the save's last sequence as in
+ *   the other two;
+ * - from 826551024: no record up to 826555120, then 826555121 at slot 0
+ *   of block 1424.
+ *
+ * Each time the record at + 0x1001 is a moved one (type 1, flag 1) that
+ * opens a block, no lane has a record with a skipped sequence, and iOS went
+ * on from the first two states. Of the 386 block openings in the two reads
+ * no other follows a save. No word of the saves holds a sequence near the
+ * skip. So a journal that goes on at exactly the save's first sequence
+ * + 0x1001, after any records that follow the save in order, is whole
+ * (skip_after_save), for a save of 40 records: with that count, + 0x1001
+ * from the first and + 4058 from the last are the same, and no save of
+ * another size was seen. Any other gap after the save is still taken
+ * degraded (save_gap). What makes the FTL skip is not shown; that it does
+ * so when it starts, from the save it loaded, fits all three. An older
+ * skip of 4094 between block 172's last record and block 262's first
+ * (825605326) has no save left near it.
+ *
  * The VFL's other pages are SLC and were not read: the loader checks them as
  * on every layout and refuses what differs.
  *
@@ -349,6 +385,8 @@ static const struct sftl_geometry sftl_32gb_2064 = {
 	.blank_vfl_bank = true,
 	.vfl_words_unset = true,
 	.save_gap = true,
+	.skip_after_save = 0x1001,
+	.skip_save_records = 40,
 };
 
 /*
@@ -2759,6 +2797,7 @@ static void sftl_order_equal(const struct apple_sftl *sftl, const u8 *heads,
 static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_records *journal)
 {
 	u64 floor = sftl->checkpoint_sequence, expected = floor + 1;
+	bool skipped = false;	/* geo->skip_after_save was taken */
 	u32 nr_context = journal->count;
 	u32 block, position, i, pages, stride = sftl_stride(sftl);
 	unsigned int chunk;
@@ -2923,11 +2962,29 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			sftl->nr_equal++;
 		} else if (sequence == expected) {
 			expected++;
+		} else if (sftl->geo->skip_after_save && !skipped && sftl->checkpoint_start &&
+			   sftl->checkpoint_sequence - sftl->checkpoint_start + 1 ==
+			   sftl->geo->skip_save_records &&
+			   sequence == sftl->checkpoint_start + sftl->geo->skip_after_save) {
+			/* The FTL's own skip: nothing was written in between. */
+			dev_info(sftl->ppn->dev,
+				 "the journal goes on at %llu, the save's first sequence %llu + %#x, %llu records after the save\n",
+				 sequence, sftl->checkpoint_start, sftl->geo->skip_after_save,
+				 expected - sftl->checkpoint_sequence - 1);
+			skipped = true;
+			expected = sequence + 1;
 		} else if (sftl->geo->save_gap &&
 			 expected == sftl->checkpoint_sequence + 1 && sequence > expected) {
 			dev_warn(sftl->ppn->dev,
 				 "no record for the %llu sequences after the save at %llu; replaying from %llu\n",
 				 sequence - expected, sftl->checkpoint_sequence, sequence);
+			/* Where the save starts, when it is the only one read. */
+			if (sftl->checkpoint_start)
+				dev_info(sftl->ppn->dev,
+					 "the save has %llu records from %llu; the first record after it is that + %#llx\n",
+					 sftl->checkpoint_sequence - sftl->checkpoint_start + 1,
+					 sftl->checkpoint_start,
+					 sequence - sftl->checkpoint_start);
 			/* Nothing here says where a writer would have to go on. */
 			sftl->context_degraded = true;
 			expected = sequence + 1;
