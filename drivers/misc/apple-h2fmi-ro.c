@@ -264,6 +264,7 @@ struct ro_geom {
 	u8 row_bytes;
 	u8 full_bytes;
 	bool mutable;		/* program and erase sequences are measured */
+	bool clean_by_status;	/* status 49 means erased (ro_clean_by_status()) */
 };
 
 struct apple_ppn_read;
@@ -298,6 +299,7 @@ struct ro {
 	u32 ce_bitmap;
 	const struct ro_geom *geom;
 	atomic_t failed;
+	atomic_t clean_logged;
 	struct mutex lock;	/* protects init/ro->res */
 	struct mutex fmiss_lock;
 	struct ro_fmiss_job fmiss_jobs[RO_BUSES];
@@ -1076,10 +1078,12 @@ static int ro_do_get(struct ro *ro, unsigned int bus, unsigned int ce, u8 op, u8
  * the VFL and FTL context use. lane = bus + 2 * (caus * ce + cau).
  */
 static const struct ro_geom ro_geoms[] = {
-	{ /* 32 GB PPN 1.6 */
+	{ /* 32 GB PPN 1.0.6 (020076P, 23 row bits -> 3-byte row, 7-byte SDR full addr) */
 		.caus = 2, .cau_bits = 3, .blocks = 2048, .block_bits = 11,
 		.pages = 256, .slc_pages = 128, .page_bits = 8, .lanes = 8,
-		.row_bytes = 4, .full_bytes = 8,
+		.row_bytes = 3, .full_bytes = 7,
+		.mutable = true,
+		.clean_by_status = true,
 	},
 	{ /* 64 GB PPN 1.3 */
 		.caus = 4, .cau_bits = 2, .blocks = 2064, .block_bits = 12,
@@ -1224,22 +1228,80 @@ static void ro_split(const u8 *raw, u8 *data, u8 *oob)
 	}
 }
 
-/* 0x40 good, 0x42 wants refresh (one notional bitflip), 0x49 erased (data must be blank),
- * anything else (0x45 retired, errors) is an I/O error with no data returned. */
+/*
+ * Bounded disturb tolerance for packages whose status 49 (erased) pages can
+ * show isolated bit flips (measured on 32 GB Hynix PPN 1.0.6 during MLC
+ * programming: 1 non-FF byte, 1 zero bit on an unprogrammed page). Matches
+ * H2FMI_CLEAN_MAX_* in mtd-apple-h2fmi.h so a programmed or torn page that
+ * falsely reports 49 is still refused before programming or after erase.
+ */
+#define RO_CLEAN_MAX_NON_FF_BYTES	8U
+#define RO_CLEAN_MAX_ZERO_BITS		16U
+
+static bool ro_page_erased(const struct ro *ro, u8 st, const u8 *raw)
+{
+	unsigned int i, non_ff = 0, zero_bits = 0;
+
+	if (st != PPN_ST_ERASED)
+		return false;
+	if (!ro->geom->clean_by_status)
+		return !memchr_inv(raw, 0xff, J2A_RAW);
+	for (i = 0; i < J2A_RAW; i++) {
+		if (raw[i] == 0xff)
+			continue;
+		if (++non_ff > RO_CLEAN_MAX_NON_FF_BYTES)
+			return false;
+		zero_bits += hweight8((u8)~raw[i]);
+		if (zero_bits > RO_CLEAN_MAX_ZERO_BITS)
+			return false;
+	}
+	return true;
+}
+
+static bool ro_clean_by_status(struct ro *ro, u8 *raw, unsigned int lane,
+			       bool slc, u32 block, u32 page)
+{
+	unsigned int i, non_ff = 0, zero_bits = 0;
+	int logged;
+
+	if (!ro->geom->clean_by_status)
+		return false;
+	logged = atomic_inc_return(&ro->clean_logged);
+	if (logged <= 8) {
+		for (i = 0; i < J2A_RAW; i++) {
+			if (raw[i] == 0xff)
+				continue;
+			non_ff++;
+			zero_bits += hweight8((u8)~raw[i]);
+		}
+		dev_dbg(ro->dev,
+			"lane %u%s blk %u pg %u: status 49 with %u non-FF bytes (%u zero bits); taken as erased (%d/8)\n",
+			lane, slc ? " (SLC)" : "", block, page,
+			non_ff, zero_bits, logged);
+	}
+	memset(raw, 0xff, J2A_RAW);
+	return true;
+}
+
+/* 0x40 good, 0x42 wants refresh (one notional bitflip), 0x49 erased (data must be blank
+ * unless clean_by_status), anything else (0x45 retired, errors) is an I/O error. */
 static int ro_mtd_read_page(struct ro_lane_mtd *m, loff_t ofs, u8 *data, u8 *oob)
 {
 	const struct ro_geom *g = m->ro->geom;
 	struct ro_bus *b = &m->ro->bus[m->lane & 1];
 	u32 pages = m->slc ? g->slc_pages : g->pages;
 	u32 index = (u32)(ofs >> 13);	/* J2A_DATA = 8192 */
+	u32 block = index / pages, page = index % pages;
 	u8 st = 0;
 	int ret;
 
 	mutex_lock(&b->lock);
-	ret = ro_lane_page(m->ro, m->lane, m->slc, index / pages, index % pages, b->raw, &st);
+	ret = ro_lane_page(m->ro, m->lane, m->slc, block, page, b->raw, &st);
 	if (!ret) {
 		if (st == PPN_ST_GOOD || st == PPN_ST_REFRESH ||
-		    (st == PPN_ST_ERASED && !memchr_inv(b->raw, 0xff, J2A_RAW)))
+		    (st == PPN_ST_ERASED &&
+		     (!memchr_inv(b->raw, 0xff, J2A_RAW) ||
+		      ro_clean_by_status(m->ro, b->raw, m->lane, m->slc, block, page))))
 			ro_split(b->raw, data, oob);
 		else
 			ret = -EIO;
@@ -1474,12 +1536,18 @@ static int ro_ppn_read(void *priv, unsigned int bus, unsigned int cau, unsigned 
 	ret = ro_lane_page(ro, bus + 2 * cau, context, block, page, b->raw, status);
 	if (!ret) {
 		if (*status == PPN_ST_GOOD || *status == PPN_ST_REFRESH ||
-		    (*status == PPN_ST_ERASED && !memchr_inv(b->raw, 0xff, J2A_RAW))) {
+		    (*status == PPN_ST_ERASED &&
+		     (!memchr_inv(b->raw, 0xff, J2A_RAW) ||
+		      ro_clean_by_status(ro, b->raw, bus + 2 * cau, context, block, page)))) {
 			ro_split(b->raw, data, oob);
 		} else if (*status == 0x45) {
 			memset(data, 0, J2A_DATA);
 			memset(oob, 0, J2A_OOB);
 		} else {
+			dev_warn_ratelimited(ro->dev,
+					     "bus %u CAU %u block %u page %u%s: page status %#04x\n",
+					     bus, cau, block, page, context ? " (SLC)" : "",
+					     *status);
 			memset(data, 0, J2A_DATA);
 			memset(oob, 0, J2A_OOB);
 			ret = -EIO;
@@ -1529,7 +1597,10 @@ static void ro_read_bus_rows(struct ro *ro, struct apple_ppn_read *pages,
 		r->status = st;
 		if (!ret) {
 			if (st == PPN_ST_GOOD || st == PPN_ST_REFRESH ||
-			    (st == PPN_ST_ERASED && !memchr_inv(b->raw, 0xff, J2A_RAW))) {
+			    (st == PPN_ST_ERASED &&
+			     (!memchr_inv(b->raw, 0xff, J2A_RAW) ||
+			      ro_clean_by_status(ro, b->raw, bus + 2 * r->cau, false,
+						 r->block, r->page)))) {
 				ro_split(b->raw, r->data, r->oob);
 				r->ret = 0;
 			} else if (st == 0x45) {
@@ -2112,8 +2183,16 @@ unmap:
 			} else if (ro_row_has_target(p)) {
 				p->ret = -EAGAIN;
 			} else if (p->status == PPN_ST_ERASED) {
-				p->ret = (!memchr_inv(p->data, 0xff, J2A_DATA) &&
-					  !memchr_inv(p->oob, 0xff, J2A_OOB)) ? 0 : -EIO;
+				if (!memchr_inv(p->data, 0xff, J2A_DATA) &&
+				    !memchr_inv(p->oob, 0xff, J2A_OOB)) {
+					p->ret = 0;
+				} else if (ro->geom->clean_by_status) {
+					memset(p->data, 0xff, J2A_DATA);
+					memset(p->oob, 0xff, J2A_OOB);
+					p->ret = 0;
+				} else {
+					p->ret = -EIO;
+				}
 			} else if (p->status == 0x45) {
 				memset(p->data, 0, J2A_DATA);
 				memset(p->oob, 0, J2A_OOB);
@@ -2429,11 +2508,11 @@ static int ro_lane_program(struct ro *ro, unsigned int lane, u32 block, u32 page
 	if (block >= g->blocks || page >= g->pages || !ro_ce_ok(ro, bus, ce))
 		return -EINVAL;
 
-	/* Verify target page is truly erased before putting 0x8a on the bus. */
+	/* Verify target page is erased before putting 0x8a on the bus. */
 	ret = ro_lane_page(ro, lane, false, block, page, b->raw, &st);
 	if (ret)
 		return ret;
-	if (st != PPN_ST_ERASED || memchr_inv(b->raw, 0xff, J2A_RAW))
+	if (!ro_page_erased(ro, st, b->raw))
 		return -EEXIST;
 
 	row = page | block << g->page_bits | cau << (g->page_bits + g->block_bits);
@@ -2604,10 +2683,10 @@ static int ro_lane_erase(struct ro *ro, unsigned int lane, u32 block, bool verif
 	if (!verify)
 		return 0;
 
-	/* Verify every page of the erased block reads back erased (0x49 + all 0xff). */
+	/* Verify every page of the erased block reads back erased. */
 	for (page = 0; page < g->pages; page++) {
 		ret = ro_lane_page(ro, lane, false, block, page, b->raw, &st);
-		if (ret || st != PPN_ST_ERASED || memchr_inv(b->raw, 0xff, J2A_RAW)) {
+		if (ret || !ro_page_erased(ro, st, b->raw)) {
 			atomic_set(&ro->failed, 1);
 			ret = ret ? ret : -EIO;
 			dev_err(ro->dev, "PPN erase readback lane %u blk %u pg %u: st 0x%02x err %d\n",
@@ -2719,6 +2798,7 @@ static int ro_sftl_init(struct ro *ro)
 		.dev = ro->dev, .ops = &ro_ppn_ops, .priv = ro, .access = &ro_ppn_access,
 		.buses = 2, .caus = ro->geom->lanes / 2, .blocks = ro->geom->blocks,
 		.pages = ro->geom->pages, .page_size = J2A_DATA, .oob_size = J2A_OOB,
+		.clean_by_status = ro->geom->clean_by_status,
 	};
 	struct platform_device *pdev;
 
