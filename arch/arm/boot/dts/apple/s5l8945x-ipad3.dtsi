@@ -932,7 +932,12 @@
 		      <0x1300000 0x1000>,	/* FMI1 */
 		      <0x1340000 0x1000>,	/* FMC1 */
 		      <0x1380000 0x1000>,	/* ECC1 */
-		      <0xf1010e0 0x10>;		/* PMGR PS FMI0..FMI1-BCH */
+		      <0xf1010e0 0x10>,		/* PMGR PS FMI0..FMI1-BCH */
+		      <0x7000000 0x2d000>,	/* CDMA (shared with audio) */
+		      <0x12c0000 0x4000>,	/* FMISS0 sequencer */
+		      <0x13c0000 0x4000>;	/* FMISS1 sequencer */
+		interrupts = <33>, <34>, <55>, <56>, <57>, <58>;
+		apple,dma-channels = <5 0>, <7 2>;
 		apple,ce-bitmap = <0x303>;
 		status = "okay";
 	};
