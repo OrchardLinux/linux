@@ -57,6 +57,15 @@ properties:
       loader. Without it the driver loads the file from iOS's Hardware volume.
     maxItems: 65532
 
+  apple,modulation-ratio:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    description:
+      The ADT property modulation-ratio, unchanged. Its first two bytes are a
+      little-endian ratio in units of 1/1024 that the Secure Enclave gets
+      before the calibration. Added by the boot loader.
+    minItems: 8
+    maxItems: 8
+
   apple,power-on-1v8-3v0-delay-ms:
     description: Time between enabling the 1.8 V and 3 V rails.
     minimum: 1
