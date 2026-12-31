@@ -238,7 +238,8 @@ static const struct sftl_geometry sftl_16gb = {
  * (lane = bus + 2 * (2 * CE + CAU)), 2048 blocks of 256 pages of 8 KiB, so two
  * logical pages per physical page. 2032 superblocks; the VFL in block 2041 of
  * every lane (group 0 lanes 0-3, group 1 lanes 4-7); the native context
- * sections round to whole 2-record pages; 64-record map batches; 7812500
+ * sections round to whole 2-record pages; 16-record map batches (measured on
+ * a 32 GB iPad3,1 running 11B554a / iOS 7.0.4 with 208 map records); 7812500
  * exported and 16 hidden logical pages; footers of 2-10 chunks. iOS names the
  * previous context block after a checkpoint and may already have reused it for
  * user data. Its garbage collector also moves user data after a checkpoint
@@ -251,7 +252,7 @@ static const struct sftl_geometry sftl_32gb = {
 	.buses = 2, .caus = 4, .lanes = 8, .blocks = 2048, .pages = 256,
 	.subblocks = 2032, .vfl_pages = 128, .vfl_first = 2032,
 	.bootstrap = { 2041 }, .nr_bootstrap = 1,
-	.map_batch = APPLE_SFTL_NATIVE_MAP_BATCH,
+	.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH,
 	.disk_pages = 7812500, .lpages = 7812516, .hidden_tail_type2 = true,
 	.degrade_remnants = true, .lpp = 2, .reused_names = true, .moved_epochs = true,
 };
