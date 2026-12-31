@@ -38,6 +38,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -794,6 +795,18 @@ struct ave_session {
 #define H7_PD_ME1		3
 
 /*
+ * The power state registers in the "pmgr" page, 8 bytes apart in the order of
+ * the domains, the first pipe's at ave_hw_info.ps_pipe4
+ */
+#define PS_AUTO_ENABLE		BIT(28)
+#define PS_WAS_GATED		GENMASK(9, 8)	/* write 1 to clear */
+#define PS_ACTUAL		GENMASK(7, 4)
+#define PS_TARGET		GENMASK(3, 0)
+#define PS_ACTIVE		0xf
+#define PS_CLKGATE		0x4
+#define PS_OFF			0x0
+
+/*
  * What differs between the chips beside the firmware: H7 (A8/A8X) is H.264
  * only with packed KF registers, +4 shifted SVE mailbox registers, compact IPC
  * structs, and 4 power domains (no pipe5); A10/A11 (AVE2) differ in two CPU
@@ -811,6 +824,7 @@ struct ave_hw_info {
 	u16 mb_status;
 	u16 mb_scratch;
 	u16 mb_idle;
+	u16 ps_pipe4;
 	u32 fw_size;
 	u32 win_cpu_max;
 	u8 pd_count;
@@ -867,6 +881,7 @@ static const struct ave_hw_info ave_t8015_info = {
 	.mb_status = MB_STATUS,
 	.mb_scratch = MB_SCRATCH_BASE,
 	.mb_idle = MB_IDLE,
+	.ps_pipe4 = 0x10,
 	.fw_size = FW_SIZE,
 	.win_cpu_max = WIN_CPU_MAX,
 	.pd_count = 5,
@@ -879,7 +894,7 @@ static const struct ave_hw_info ave_t8015_info = {
 struct ave_hw {
 	struct ave_dev *ave;
 	struct device *dev;
-	void __iomem *cpu, *mbox, *smmu;
+	void __iomem *cpu, *mbox, *smmu, *ps;
 	phys_addr_t pmgr_phys;
 	size_t pmgr_size;
 	struct dev_pm_domain_list *pds;
@@ -893,6 +908,8 @@ struct ave_hw {
 	bool mbox_ok;			/* the mailbox answers reads: once the CPU runs */
 	bool irq_on;			/* after the handshake, which polls the status */
 	unsigned int pipes;		/* which of the domains are on (bit per index) */
+	bool resting;			/* the pipes, between pictures */
+	bool no_rest;			/* that went wrong once */
 
 	void *win;
 	dma_addr_t win_iova;
@@ -1355,6 +1372,63 @@ static void ave_poll_work(struct work_struct *work)
 }
 
 /*
+ * The pipes between pictures, as in iOS 14.5's kext: before every command the
+ * pipe and the motion estimators go on, and once no picture is at the firmware
+ * the estimators go off and the pipe is clock-gated, its controllers keep
+ * their code. iOS gates only the codec's own pipe. PIPE5 stays on here, since
+ * H.264 needs it too (ave_power_on()).
+ *
+ * The PMGR driver has no clock-gated state, so its domains stay on and only
+ * the registers change; ave_power_on() brings them all up again. All under
+ * hw->lock.
+ */
+static int ave_ps_set(struct ave_hw *hw, unsigned int pd, u32 state)
+{
+	void __iomem *reg = hw->ps + hw->info->ps_pipe4 + 8 * (pd - PD_PIPE4);
+	u32 v = readl(reg) & ~(PS_AUTO_ENABLE | PS_WAS_GATED | PS_TARGET);
+	int ret;
+
+	writel(v | state, reg);
+	ret = readl_poll_timeout(reg, v, FIELD_GET(PS_ACTUAL, v) == state, 1, 1000);
+	if (ret) {
+		dev_err(hw->dev, "power domain %u: state %#x, not %#x\n", pd, v, state);
+		hw->no_rest = true;
+	} else if (state == PS_ACTIVE) {	/* as the PMGR driver leaves it */
+		writel((v & ~PS_WAS_GATED) | PS_AUTO_ENABLE, reg);
+	}
+	return ret;
+}
+
+static int ave_pipes_up(struct ave_hw *hw)
+{
+	unsigned int me0 = hw->info->h7 ? H7_PD_ME0 : PD_ME0;
+	int ret;
+
+	if (!hw->resting)
+		return 0;
+	ret = ave_ps_set(hw, PD_PIPE4, PS_ACTIVE);
+	if (!ret)
+		ret = ave_ps_set(hw, me0, PS_ACTIVE);
+	if (!ret)
+		ret = ave_ps_set(hw, me0 + 1, PS_ACTIVE);
+	if (!ret)
+		hw->resting = false;
+	return ret;
+}
+
+/* no picture is at the firmware, and no command: its sender holds hw->lock */
+static void ave_pipes_rest(struct ave_hw *hw)
+{
+	unsigned int me0 = hw->info->h7 ? H7_PD_ME0 : PD_ME0;
+
+	if (!hw->booted || hw->no_rest)
+		return;
+	hw->resting = true;
+	if (!ave_ps_set(hw, me0 + 1, PS_OFF) && !ave_ps_set(hw, me0, PS_OFF))
+		ave_ps_set(hw, PD_PIPE4, PS_CLKGATE);
+}
+
+/*
  * Post a command on IO: copied into shared memory (the firmware copies it
  * before it hands the slot back, so the memory goes then).
  */
@@ -1363,8 +1437,11 @@ static int ave_post(struct ave_hw *hw, const void *cmd, u32 len)
 	struct ave_chan *c = hw->io;
 	u32 *s, rel;
 	void *p;
-	int ret = 0;
+	int ret;
 
+	ret = ave_pipes_up(hw);
+	if (ret)
+		return ret;
 	mutex_lock(&hw->ipc_lock);
 	service_io(hw);
 	s = ring_slot(c, c->cursor);
@@ -1481,6 +1558,7 @@ static int ave_power_on(struct ave_hw *hw)
 		}
 		hw->pipes |= BIT(d);
 	}
+	hw->resting = false;
 	WRITE_ONCE(hw->powered, true);
 	/* iOS votes right after VENC_SYS, before the firmware boots */
 	return 0;
@@ -4239,6 +4317,8 @@ static void ave_enc_done(struct ave_hw *hw, u32 client, u32 plane, u32 status, u
 	} else {
 		s->fail_next = false;
 		rc_update(s, s->params, bytes, type);
+		if (!ave_others_inflight(hw, NULL))
+			ave_pipes_rest(hw);
 	}
 	mutex_unlock(&hw->lock);
 	ave_frame_done(hw->ave, ok ? au : 0, type, ok);
@@ -4297,12 +4377,18 @@ void ave_hw_timeout(struct ave_dev *ave)
 		s->fail_next = false;
 		s->have_ref = false;
 	}
+	hw->no_rest = true;	/* in case that was why */
 	/* the firmware may still write the buffers: stop it; the next picture boots it again */
 	ave_reset(hw);
 	mutex_unlock(&hw->lock);
 }
 
 /* probe */
+
+static void ave_ps_unmap(void *ps)
+{
+	iounmap((void __iomem *)ps);
+}
 
 int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 {
@@ -4345,12 +4431,22 @@ int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 		if (IS_ERR(hw->smmu))
 			return PTR_ERR(hw->smmu);
 	}
-	/* the PMGR's page: the PMGR driver has it; only its address goes to the firmware */
+	/*
+	 * The PMGR's page, whose address goes to the firmware too. Mapped
+	 * without a request: the PMGR driver has the region.
+	 */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pmgr");
 	if (!res)
 		return -EINVAL;
 	hw->pmgr_phys = res->start;
 	hw->pmgr_size = resource_size(res);
+	hw->ps = of_iomap(dev->of_node, of_property_match_string(dev->of_node, "reg-names",
+								 "pmgr"));
+	if (!hw->ps)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, ave_ps_unmap, hw->ps);
+	if (ret)
+		return ret;
 	if (of_property_read_string(dev->of_node, "firmware-name", &hw->fw_name))
 		hw->fw_name = hw->info->fw_name;
 
