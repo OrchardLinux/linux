@@ -302,6 +302,75 @@
 		};
 
 		/*
+		 * ADT jpeg ("jpeg,s8000", "jpeg,s5l8920x", hw-type "a0102"): the
+		 * JPEG codec, one core in a 0x2000 window, through dart-jpeg
+		 * stream 0.
+		 */
+		jpeg: jpeg@207b00000 {
+			compatible = "apple,s8000-jpeg";
+			reg = <0x2 0x07b00000 0x0 0x2000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 175 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			iommus = <&dart_jpeg 0>;
+		};
+
+		/*
+		 * ADT dart-jpeg: a DART with no SMMU in front of it, on the
+		 * codec's power state. The ADT lists the interrupts 0xb0 and
+		 * 0xb1; the first is the DART's, as on the A8.
+		 */
+		dart_jpeg: iommu@207b04000 {
+			compatible = "apple,s8000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07b04000 0x0 0x2000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 176 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20fffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+		};
+
+		/* ADT dart-ave: the video encoder's DART and SMMU */
+		dart_ave: iommu@207c30000 {
+			compatible = "apple,s8000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07c30000 0x0 0x4000>,
+			      <0x2 0x07c20000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 164 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 163 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_venc>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20fffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+		};
+
+		/*
+		 * ADT ave ("ave,s8000"): the H.264 encoder. Apple's firmware on
+		 * a 32-bit ARM CPU of its own drives it, and reaches memory and
+		 * the PMGR's page through dart-ave.
+		 */
+		ave: video-encoder@207c80000 {
+			compatible = "apple,s8000-ave";
+			reg = <0x2 0x07c80000 0x0 0x80000>,
+			      <0x2 0x0e088000 0x0 0x4000>;
+			reg-names = "cpu", "pmgr";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 166 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_venc>, <&ps_venc_pipe>,
+					<&ps_venc_me0>, <&ps_venc_me1>;
+			power-domain-names = "sys", "pipe4", "me0", "me1";
+			iommus = <&dart_ave 0>;
+			firmware-name = "apple/ave-s8000.bin";
+		};
+
+		/*
 		 * Imagination MSVDX ("VXD") H.264 decoder, ADT vxd@7F00000. It
 		 * has its own two-level GART, so no DART.
 		 */
