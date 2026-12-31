@@ -12,6 +12,7 @@
  * buffer. ave_hw.c does that, ave_v4l2.c the V4L2 side.
  */
 
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -51,23 +52,42 @@ static void ave_remove(struct platform_device *pdev)
 	ave_hw_remove(ave);
 }
 
-static void ave_shutdown(struct platform_device *pdev)
+static bool ave_busy(struct ave_dev *ave)
 {
-	struct ave_dev *ave = platform_get_drvdata(pdev);
+	bool busy;
 
+	spin_lock_irq(&ave->irq_lock);
+	busy = ave->running;
+	spin_unlock_irq(&ave->irq_lock);
+	return busy;
+}
+
+static void ave_quiesce(struct ave_dev *ave)
+{
+	bool busy;
+
+	/*
+	 * No new picture, those the firmware has done, then the encoder off.
+	 * The mem2mem core waits for the job, which ends with the oldest
+	 * picture; the firmware may still have a later one. It finishes, or
+	 * the watchdog fails it.
+	 */
 	v4l2_m2m_suspend(ave->m2m);
+	if (read_poll_timeout(ave_busy, busy, !busy, 1000,
+			      2 * AVE_TIMEOUT_MS * USEC_PER_MSEC, false, ave))
+		dev_warn(ave->dev, "still encoding\n");
 	cancel_delayed_work_sync(&ave->watchdog);
 	ave_hw_suspend(ave);
 }
 
+static void ave_shutdown(struct platform_device *pdev)
+{
+	ave_quiesce(platform_get_drvdata(pdev));
+}
+
 static int ave_suspend(struct device *dev)
 {
-	struct ave_dev *ave = dev_get_drvdata(dev);
-
-	/* no new picture, the one running done, then the encoder off */
-	v4l2_m2m_suspend(ave->m2m);
-	cancel_delayed_work_sync(&ave->watchdog);
-	ave_hw_suspend(ave);
+	ave_quiesce(dev_get_drvdata(dev));
 	return 0;
 }
 
