@@ -10,11 +10,14 @@ Description:
 		must already be online. This does not start a scan, load
 		identities, or enrol a finger.
 
-		For calibrated Navajo start ("1"), the firmware loader expects
-		apple/mesa/FSCl.bin, the signed factory calibration of this
-		unit. Keep it root-only and out of distributable images. The
-		driver checks the sensor serial before submitting calibration
-		and erases its temporary copy after use.
+		A calibrated Navajo start ("1") needs the signed factory
+		calibration of this unit. The driver takes it from the
+		device tree property apple,calibration-blob if the boot loader
+		added it. Otherwise the firmware loader expects it as
+		apple/mesa/FSCl.bin. Keep that file root-only and out of
+		distributable images. The driver checks the sensor serial
+		before submitting calibration and erases its temporary copy
+		after use.
 
 		An offline service or missing file prevents power-on without
 		consuming the attempt. After power-on begins, a subsequent
