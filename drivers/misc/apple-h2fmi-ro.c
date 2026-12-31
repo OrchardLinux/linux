@@ -33,9 +33,11 @@
  * refused, because on the P105 that wedges the FMC.
  */
 
+#include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -45,6 +47,7 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #define RO_BUSES		2
 #define RO_RESULT_MAX		16448
@@ -114,6 +117,11 @@ struct ro_bus {
 	void __iomem *fmi, *fmc, *ecc;
 	enum ro_mode mode;
 	u32 if_ctrl;		/* SDR timing */
+	struct mutex lock;
+	u8 *raw;		/* J2A_RAW per-bus scratch buffer */
+	bool set_power_ok;
+	bool program_ok;
+	bool erase_ok;
 };
 
 struct ro_geom {
@@ -136,11 +144,9 @@ struct ro {
 	void __iomem *ps;	/* four PMGR power-state registers */
 	u32 ce_bitmap;
 	const struct ro_geom *geom;
-	bool set_power_ok;
-	bool program_ok;
-	bool erase_ok;
-	bool failed;
-	struct mutex lock;
+	atomic_t failed;
+	struct mutex lock;	/* protects init/ro->res */
+	struct workqueue_struct *wq;
 	u8 *res;
 	size_t res_len;
 };
@@ -163,13 +169,13 @@ static int ro_cmd_write(struct ro *ro, struct ro_bus *b, u8 op, u8 op2)
 {
 	int i;
 
-	if (op == 0xef && !ro->set_power_ok)
+	if (op == 0xef && !b->set_power_ok)
 		goto refuse;
-	if ((op == 0x8a || op == 0x17) && !ro->program_ok)
+	if ((op == 0x8a || op == 0x17) && !b->program_ok)
 		goto refuse;
-	if (op == 0x6a && !ro->erase_ok)
+	if (op == 0x6a && !b->erase_ok)
 		goto refuse;
-	if (op == 0x79 && !ro->program_ok && !ro->erase_ok)
+	if (op == 0x79 && !b->program_ok && !b->erase_ok)
 		goto refuse;
 	for (i = 0; i < ARRAY_SIZE(ro_ops); i++)
 		if (ro_ops[i][0] == op && ro_ops[i][1] == op2) {
@@ -272,8 +278,14 @@ static int ro_pio_read(struct ro *ro, struct ro_bus *b, u8 *dst, u32 bytes)
 		dev_err(ro->dev, "PIO timeout: FMI+0x1c = 0x%08x\n", v);
 		return ret;
 	}
-	for (i = 0; i < bytes; i += 4)
-		put_unaligned_le32(readl(b->fmi + FMI_DATA), dst + i);
+	if (IS_ALIGNED((unsigned long)dst, 4)) {
+		readsl(b->fmi + FMI_DATA, dst, bytes >> 2);
+	} else {
+		for (i = 0; i < bytes; i += 4)
+			put_unaligned_le32(readl_relaxed(b->fmi + FMI_DATA), dst + i);
+	}
+	/* Order MMIO FIFO reads before caller accesses dst/buf. */
+	rmb();
 	return 0;
 }
 
@@ -406,8 +418,14 @@ static int ro_sdr_receive(struct ro *ro, struct ro_bus *b, u8 *raw, u32 len)
 		ret = ro_sdr_fifo(ro, b);
 		if (ret)
 			return ret;
-		for (word = 0; word < RO_SDR_SECTOR; word += 4)
-			put_unaligned_le32(readl(b->fmi + FMI_DATA), p + word);
+		if (IS_ALIGNED((unsigned long)p, 4)) {
+			readsl(b->fmi + FMI_DATA, p, RO_SDR_SECTOR >> 2);
+		} else {
+			for (word = 0; word < RO_SDR_SECTOR; word += 4)
+				put_unaligned_le32(readl_relaxed(b->fmi + FMI_DATA), p + word);
+		}
+		/* Order MMIO FIFO reads before caller accesses raw buffer. */
+		rmb();
 	}
 	return 0;
 }
@@ -424,8 +442,14 @@ static int ro_sdr_burst_in(struct ro *ro, struct ro_bus *b, u8 *buf, u32 bytes)
 	ret = ro_sdr_fifo(ro, b);
 	if (ret)
 		return ret;
-	for (word = 0; word < bytes; word += 4)
-		put_unaligned_le32(readl(b->fmi + FMI_DATA), buf + word);
+	if (IS_ALIGNED((unsigned long)buf, 4)) {
+		readsl(b->fmi + FMI_DATA, buf, bytes >> 2);
+	} else {
+		for (word = 0; word < bytes; word += 4)
+			put_unaligned_le32(readl_relaxed(b->fmi + FMI_DATA), buf + word);
+	}
+	/* Order MMIO FIFO reads before caller accesses dst/buf. */
+	rmb();
 	return 0;
 }
 
@@ -506,9 +530,9 @@ static int ro_sdr_set_power(struct ro *ro, struct ro_bus *b, unsigned int ce)
 
 	writel(1u << ce, b->fmc + FMC_CE_CTRL);
 	writel(6, b->fmi + FMI_CONTROL);
-	ro->set_power_ok = true;
+	b->set_power_ok = true;
 	ret = ro_cmd_addr(ro, b, 0xef, FEATURE_POWER, 2);
-	ro->set_power_ok = false;
+	b->set_power_ok = false;
 	if (!ret) {
 		ro_sdr_clear(b);
 		writel(5, b->fmi + FMI_CONFIG);
@@ -765,7 +789,6 @@ struct ro_lane_mtd {
 };
 
 static struct ro_lane_mtd *ro_mtds;
-static u8 *ro_mtd_raw;
 
 static const struct ro_geom *ro_match_params(const u8 *p, int *err)
 {
@@ -817,21 +840,22 @@ static void ro_split(const u8 *raw, u8 *data, u8 *oob)
 static int ro_mtd_read_page(struct ro_lane_mtd *m, loff_t ofs, u8 *data, u8 *oob)
 {
 	const struct ro_geom *g = m->ro->geom;
+	struct ro_bus *b = &m->ro->bus[m->lane & 1];
 	u32 pages = m->slc ? g->slc_pages : g->pages;
 	u32 index = (u32)(ofs >> 13);	/* J2A_DATA = 8192 */
 	u8 st = 0;
 	int ret;
 
-	mutex_lock(&m->ro->lock);
-	ret = ro_lane_page(m->ro, m->lane, m->slc, index / pages, index % pages, ro_mtd_raw, &st);
+	mutex_lock(&b->lock);
+	ret = ro_lane_page(m->ro, m->lane, m->slc, index / pages, index % pages, b->raw, &st);
 	if (!ret) {
 		if (st == PPN_ST_GOOD || st == PPN_ST_REFRESH ||
-		    (st == PPN_ST_ERASED && !memchr_inv(ro_mtd_raw, 0xff, J2A_RAW)))
-			ro_split(ro_mtd_raw, data, oob);
+		    (st == PPN_ST_ERASED && !memchr_inv(b->raw, 0xff, J2A_RAW)))
+			ro_split(b->raw, data, oob);
 		else
 			ret = -EIO;
 	}
-	mutex_unlock(&m->ro->lock);
+	mutex_unlock(&b->lock);
 	if (ret)
 		dev_dbg(m->ro->dev, "%s: page %u status 0x%02x: %d\n", m->mtd.name, index, st, ret);
 	return ret ? ret : st == PPN_ST_REFRESH;
@@ -942,9 +966,13 @@ static int ro_mtd_init(struct ro *ro)
 		return -ENODEV;
 	ro->geom = geom;
 
-	ro_mtd_raw = devm_kmalloc(ro->dev, J2A_RAW, GFP_KERNEL);
+	for (bus = 0; bus < RO_BUSES; bus++) {
+		ro->bus[bus].raw = devm_kmalloc(ro->dev, J2A_RAW, GFP_KERNEL);
+		if (!ro->bus[bus].raw)
+			return -ENOMEM;
+	}
 	ro_mtds = devm_kcalloc(ro->dev, 2 * geom->lanes, sizeof(*ro_mtds), GFP_KERNEL);
-	if (!ro_mtd_raw || !ro_mtds)
+	if (!ro_mtds)
 		return -ENOMEM;
 	for (i = 0; i < 2 * geom->lanes; i++) {
 		struct ro_lane_mtd *m = &ro_mtds[i];
@@ -1002,23 +1030,124 @@ static int ro_ppn_read(void *priv, unsigned int bus, unsigned int cau, unsigned 
 		       unsigned int page, bool context, u8 *data, u8 *oob, u8 *status)
 {
 	struct ro *ro = priv;
+	struct ro_bus *b;
 	int ret;
 
 	if (!ro->geom || bus > 1 || cau >= ro->geom->lanes / 2 || !data || !oob || !status)
 		return -EINVAL;
-	memset(data, 0, J2A_DATA);
-	memset(oob, 0, J2A_OOB);
-	mutex_lock(&ro->lock);
-	ret = ro_lane_page(ro, bus + 2 * cau, context, block, page, ro_mtd_raw, status);
+	b = &ro->bus[bus];
+	mutex_lock(&b->lock);
+	ret = ro_lane_page(ro, bus + 2 * cau, context, block, page, b->raw, status);
 	if (!ret) {
 		if (*status == PPN_ST_GOOD || *status == PPN_ST_REFRESH ||
-		    (*status == PPN_ST_ERASED && !memchr_inv(ro_mtd_raw, 0xff, J2A_RAW)))
-			ro_split(ro_mtd_raw, data, oob);
-		else if (*status != 0x45)
+		    (*status == PPN_ST_ERASED && !memchr_inv(b->raw, 0xff, J2A_RAW))) {
+			ro_split(b->raw, data, oob);
+		} else if (*status == 0x45) {
+			memset(data, 0, J2A_DATA);
+			memset(oob, 0, J2A_OOB);
+		} else {
+			memset(data, 0, J2A_DATA);
+			memset(oob, 0, J2A_OOB);
 			ret = -EIO;
+		}
+	} else {
+		memset(data, 0, J2A_DATA);
+		memset(oob, 0, J2A_OOB);
 	}
-	mutex_unlock(&ro->lock);
+	mutex_unlock(&b->lock);
 	return ret;
+}
+
+struct ro_bus_read_work {
+	struct work_struct work;
+	struct ro *ro;
+	struct apple_ppn_read *pages;
+	unsigned int n;
+	unsigned int bus;
+};
+
+static void ro_read_bus_rows(struct ro *ro, struct apple_ppn_read *pages,
+			     unsigned int n, unsigned int bus)
+{
+	struct ro_bus *b = &ro->bus[bus];
+	unsigned int i;
+
+	mutex_lock(&b->lock);
+	for (i = 0; i < n; i++) {
+		struct apple_ppn_read *r = &pages[i];
+		u8 st = 0;
+		int ret;
+
+		if (r->bus != bus)
+			continue;
+		if (!r->data || !r->oob || r->cau >= ro->geom->lanes / 2) {
+			r->status = 0;
+			r->ret = -EINVAL;
+			continue;
+		}
+		ret = ro_lane_page(ro, bus + 2 * r->cau, false, r->block, r->page,
+				   b->raw, &st);
+		r->status = st;
+		if (!ret) {
+			if (st == PPN_ST_GOOD || st == PPN_ST_REFRESH ||
+			    (st == PPN_ST_ERASED && !memchr_inv(b->raw, 0xff, J2A_RAW))) {
+				ro_split(b->raw, r->data, r->oob);
+				r->ret = 0;
+			} else if (st == 0x45) {
+				memset(r->data, 0, J2A_DATA);
+				memset(r->oob, 0, J2A_OOB);
+				r->ret = 0;
+			} else {
+				r->ret = -EIO;
+			}
+		} else {
+			r->ret = ret;
+		}
+	}
+	mutex_unlock(&b->lock);
+}
+
+static void ro_read_bus_worker(struct work_struct *w)
+{
+	struct ro_bus_read_work *rw = container_of(w, struct ro_bus_read_work, work);
+
+	ro_read_bus_rows(rw->ro, rw->pages, rw->n, rw->bus);
+}
+
+static int ro_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsigned int n)
+{
+	struct ro *ro = priv;
+	struct ro_bus_read_work b1;
+	bool has_b0 = false, has_b1 = false;
+	unsigned int i;
+
+	if (!ro->geom || !pages || !n)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		if (pages[i].bus == 0)
+			has_b0 = true;
+		else if (pages[i].bus == 1)
+			has_b1 = true;
+		else
+			return -EINVAL;
+	}
+	if (has_b0 && has_b1 && ro->wq) {
+		INIT_WORK_ONSTACK(&b1.work, ro_read_bus_worker);
+		b1.ro = ro;
+		b1.pages = pages;
+		b1.n = n;
+		b1.bus = 1;
+		queue_work(ro->wq, &b1.work);
+		ro_read_bus_rows(ro, pages, n, 0);
+		flush_work(&b1.work);
+		destroy_work_on_stack(&b1.work);
+	} else {
+		if (has_b0)
+			ro_read_bus_rows(ro, pages, n, 0);
+		if (has_b1)
+			ro_read_bus_rows(ro, pages, n, 1);
+	}
+	return 0;
 }
 
 static void ro_join(u8 *raw, const u8 *data, const u8 *oob)
@@ -1053,8 +1182,14 @@ static int ro_sdr_transmit(struct ro *ro, struct ro_bus *b, const u8 *raw, u32 l
 		ret = ro_sdr_fifo(ro, b);
 		if (ret)
 			return ret;
-		for (word = 0; word < RO_SDR_SECTOR; word += 4)
-			writel(get_unaligned_le32(p + word), b->fmi + FMI_DATA);
+		/* Order caller writes to raw buffer before MMIO FIFO writes. */
+		wmb();
+		if (IS_ALIGNED((unsigned long)p, 4)) {
+			writesl(b->fmi + FMI_DATA, p, RO_SDR_SECTOR >> 2);
+		} else {
+			for (word = 0; word < RO_SDR_SECTOR; word += 4)
+				writel_relaxed(get_unaligned_le32(p + word), b->fmi + FMI_DATA);
+		}
 		if (sector % 4 == 3) {
 			ret = ro_wait(ro, b->fmi, FMI_STATUS, 2, 2);
 			if (ret)
@@ -1080,8 +1215,15 @@ static int ro_ddr_data_in(struct ro *ro, struct ro_bus *b, const u8 *buf, u32 le
 		ret = readl_poll_timeout(b->fmi + FMI_DMA_STATUS, v, v & 0x18, 0, 100000);
 		if (ret)
 			return ret;
-		for (i = 0; i < bytes; i += 4)
-			writel(get_unaligned_le32(buf + off + i), b->fmi + FMI_DATA);
+		/* Order caller writes to buf before MMIO FIFO writes. */
+		wmb();
+		if (IS_ALIGNED((unsigned long)(buf + off), 4)) {
+			writesl(b->fmi + FMI_DATA, buf + off, bytes >> 2);
+		} else {
+			for (i = 0; i < bytes; i += 4)
+				writel_relaxed(get_unaligned_le32(buf + off + i),
+					       b->fmi + FMI_DATA);
+		}
 		ret = ro_wait(ro, b->fmi, FMI_STATUS, 2, 2);
 		if (ret)
 			return ret;
@@ -1097,7 +1239,7 @@ static int ro_program_status(u8 st)
 	return 0;
 }
 
-/* One 64 GB PPN 1.3 page program; caller holds ro->lock. */
+/* One 64 GB PPN 1.3 page program; caller holds b->lock. */
 static int ro_lane_program(struct ro *ro, unsigned int lane, u32 block, u32 page,
 			   const u8 *expected)
 {
@@ -1109,7 +1251,7 @@ static int ro_lane_program(struct ro *ro, unsigned int lane, u32 block, u32 page
 	u8 st = 0;
 	int ret;
 
-	if (ro->failed)
+	if (atomic_read(&ro->failed))
 		return -EIO;
 	if (!g->mutable || lane >= g->lanes)
 		return -EINVAL;
@@ -1120,14 +1262,14 @@ static int ro_lane_program(struct ro *ro, unsigned int lane, u32 block, u32 page
 		return -EINVAL;
 
 	/* Verify target page is truly erased before putting 0x8a on the bus. */
-	ret = ro_lane_page(ro, lane, false, block, page, ro_mtd_raw, &st);
+	ret = ro_lane_page(ro, lane, false, block, page, b->raw, &st);
 	if (ret)
 		return ret;
-	if (st != PPN_ST_ERASED || memchr_inv(ro_mtd_raw, 0xff, J2A_RAW))
+	if (st != PPN_ST_ERASED || memchr_inv(b->raw, 0xff, J2A_RAW))
 		return -EEXIST;
 
 	row = page | block << g->page_bits | cau << (g->page_bits + g->block_bits);
-	ro->program_ok = true;
+	b->program_ok = true;
 	if (b->mode == RO_SDR) {
 		ro_sdr_reset(b);
 		writel(1u << ce, b->fmc + FMC_CE_CTRL);
@@ -1172,18 +1314,18 @@ static int ro_lane_program(struct ro *ro, unsigned int lane, u32 block, u32 page
 	} else {
 		ret = -ENODEV;
 	}
-	ro->program_ok = false;
+	b->program_ok = false;
 	if (ret) {
-		ro->failed = true;
+		atomic_set(&ro->failed, 1);
 		dev_err(ro->dev, "PPN program lane %u blk %u pg %u row 0x%06x: st 0x%02x err %d\n",
 			lane, block, page, row, st, ret);
 		return ret;
 	}
 
 	/* Mandatory byte-for-byte readback verification. */
-	ret = ro_lane_page(ro, lane, false, block, page, ro_mtd_raw, &st);
-	if (ret || st != PPN_ST_GOOD || memcmp(ro_mtd_raw, expected, J2A_RAW)) {
-		ro->failed = true;
+	ret = ro_lane_page(ro, lane, false, block, page, b->raw, &st);
+	if (ret || st != PPN_ST_GOOD || memcmp(b->raw, expected, J2A_RAW)) {
+		atomic_set(&ro->failed, 1);
 		ret = ret ? ret : -EIO;
 		dev_err(ro->dev, "PPN readback lane %u blk %u pg %u: st 0x%02x err %d\n",
 			lane, block, page, st, ret);
@@ -1207,15 +1349,15 @@ static int ro_ppn_program(void *priv, unsigned int bus, unsigned int cau,
 	if (!expected)
 		return -ENOMEM;
 	ro_join(expected, data, oob);
-	mutex_lock(&ro->lock);
+	mutex_lock(&ro->bus[bus].lock);
 	ret = ro_lane_program(ro, bus + 2 * cau, block, page, expected);
-	mutex_unlock(&ro->lock);
+	mutex_unlock(&ro->bus[bus].lock);
 	kfree(expected);
 	return ret;
 }
 
-/* One 64 GB PPN 1.3 block erase; caller holds ro->lock. */
-static int ro_lane_erase(struct ro *ro, unsigned int lane, u32 block)
+/* One 64 GB PPN 1.3 block erase; caller holds b->lock. */
+static int ro_lane_erase(struct ro *ro, unsigned int lane, u32 block, bool verify)
 {
 	const struct ro_geom *g = ro->geom;
 	unsigned int bus = lane & 1, idx = lane >> 1;
@@ -1225,7 +1367,7 @@ static int ro_lane_erase(struct ro *ro, unsigned int lane, u32 block)
 	u8 queued = 0, completed = 0, st = 0;
 	int ret;
 
-	if (ro->failed)
+	if (atomic_read(&ro->failed))
 		return -EIO;
 	if (!g->mutable || lane >= g->lanes)
 		return -EINVAL;
@@ -1235,7 +1377,7 @@ static int ro_lane_erase(struct ro *ro, unsigned int lane, u32 block)
 		return -EINVAL;
 
 	row = block << g->page_bits | cau << (g->page_bits + g->block_bits);
-	ro->erase_ok = true;
+	b->erase_ok = true;
 	if (b->mode == RO_SDR) {
 		ro_sdr_reset(b);
 		writel(1u << ce, b->fmc + FMC_CE_CTRL);
@@ -1276,7 +1418,7 @@ static int ro_lane_erase(struct ro *ro, unsigned int lane, u32 block)
 	} else {
 		ret = -ENODEV;
 	}
-	ro->erase_ok = false;
+	b->erase_ok = false;
 	/*
 	 * CMD 79 returns NAND mutation/queue status: on PPN 1.3 (64 GB j2a),
 	 * erase queue status returns 0x64 (BIT(6) ready, BIT(0)|BIT(4) clear),
@@ -1285,17 +1427,20 @@ static int ro_lane_erase(struct ro *ro, unsigned int lane, u32 block)
 	if (!ret && (ro_program_status(queued) || completed != PPN_ST_GOOD))
 		ret = -EIO;
 	if (ret) {
-		ro->failed = true;
+		atomic_set(&ro->failed, 1);
 		dev_err(ro->dev, "PPN erase lane %u blk %u row 0x%06x: q 0x%02x c 0x%02x err %d\n",
 			lane, block, row, queued, completed, ret);
 		return ret;
 	}
 
+	if (!verify)
+		return 0;
+
 	/* Verify every page of the erased block reads back erased (0x49 + all 0xff). */
 	for (page = 0; page < g->pages; page++) {
-		ret = ro_lane_page(ro, lane, false, block, page, ro_mtd_raw, &st);
-		if (ret || st != PPN_ST_ERASED || memchr_inv(ro_mtd_raw, 0xff, J2A_RAW)) {
-			ro->failed = true;
+		ret = ro_lane_page(ro, lane, false, block, page, b->raw, &st);
+		if (ret || st != PPN_ST_ERASED || memchr_inv(b->raw, 0xff, J2A_RAW)) {
+			atomic_set(&ro->failed, 1);
 			ret = ret ? ret : -EIO;
 			dev_err(ro->dev, "PPN erase readback lane %u blk %u pg %u: st 0x%02x err %d\n",
 				lane, block, page, st, ret);
@@ -1314,10 +1459,90 @@ static int ro_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	if (!ro->geom || !ro->geom->mutable || bus > 1 ||
 	    cau >= ro->geom->lanes / 2)
 		return -EINVAL;
-	mutex_lock(&ro->lock);
-	ret = ro_lane_erase(ro, bus + 2 * cau, block);
-	mutex_unlock(&ro->lock);
+	mutex_lock(&ro->bus[bus].lock);
+	ret = ro_lane_erase(ro, bus + 2 * cau, block, true);
+	mutex_unlock(&ro->bus[bus].lock);
 	return ret;
+}
+
+struct ro_bus_erase_work {
+	struct work_struct work;
+	struct ro *ro;
+	unsigned int block;
+	unsigned int bus;
+	u16 lanes;
+	unsigned long deadline;
+	int ret;
+};
+
+static int ro_erase_bus_lanes(struct ro *ro, unsigned int block, u16 lanes,
+			      unsigned int bus, unsigned long deadline)
+{
+	struct ro_bus *b = &ro->bus[bus];
+	unsigned int lane;
+	int ret = 0;
+
+	mutex_lock(&b->lock);
+	for (lane = bus; lane < ro->geom->lanes; lane += 2) {
+		if (!(lanes & BIT(lane)))
+			continue;
+		if (time_after_eq(jiffies, deadline)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		/*
+		 * sftl_erase_verified() reads back all 4096 pages via dual-bus
+		 * sftl_block_blank() right after erase_lanes() returns, so do
+		 * not read back every page a second time here.
+		 */
+		ret = ro_lane_erase(ro, lane, block, false);
+		if (ret)
+			break;
+	}
+	mutex_unlock(&b->lock);
+	return ret;
+}
+
+static void ro_erase_bus_worker(struct work_struct *w)
+{
+	struct ro_bus_erase_work *ew = container_of(w, struct ro_bus_erase_work, work);
+
+	ew->ret = ro_erase_bus_lanes(ew->ro, ew->block, ew->lanes, ew->bus, ew->deadline);
+}
+
+static int ro_ppn_erase_lanes(void *priv, unsigned int block, u16 lanes,
+			      unsigned long deadline)
+{
+	struct ro *ro = priv;
+	struct ro_bus_erase_work b1;
+	bool has_b0, has_b1;
+	int ret0 = 0, ret1 = 0;
+
+	if (!ro->geom || !ro->geom->mutable || !lanes ||
+	    (lanes & ~((1u << ro->geom->lanes) - 1)))
+		return -EINVAL;
+	has_b0 = (lanes & 0x5555u) != 0;
+	has_b1 = (lanes & 0xaaaau) != 0;
+	if (has_b0 && has_b1 && ro->wq) {
+		INIT_WORK_ONSTACK(&b1.work, ro_erase_bus_worker);
+		b1.ro = ro;
+		b1.block = block;
+		b1.bus = 1;
+		b1.lanes = lanes;
+		b1.deadline = deadline;
+		b1.ret = 0;
+		queue_work(ro->wq, &b1.work);
+		ret0 = ro_erase_bus_lanes(ro, block, lanes, 0, deadline);
+		flush_work(&b1.work);
+		ret1 = b1.ret;
+		destroy_work_on_stack(&b1.work);
+	} else {
+		if (has_b0)
+			ret0 = ro_erase_bus_lanes(ro, block, lanes, 0, deadline);
+		if (!ret0 && has_b1)
+			ret1 = ro_erase_bus_lanes(ro, block, lanes, 1, deadline);
+	}
+	return ret0 ? ret0 : ret1;
 }
 
 static int ro_sftl_init(struct ro *ro)
@@ -1331,18 +1556,22 @@ static int ro_sftl_init(struct ro *ro)
 
 	apple_ppn_access_init(&ro_ppn_access);
 	ro_ppn_ops.read_page = ro_ppn_read;
+	ro_ppn_ops.read_pages = ro_ppn_read_pages;
 	ro_ppn_ops.program_page = NULL;
 	ro_ppn_ops.erase_block = NULL;
+	ro_ppn_ops.erase_lanes = NULL;
 	if (ro->geom->mutable) {
 		ro_ppn_ops.program_page = ro_ppn_program;
 		ro_ppn_ops.erase_block = ro_ppn_erase;
+		ro_ppn_ops.erase_lanes = ro_ppn_erase_lanes;
 	}
 	pdev = platform_device_register_data(ro->dev, "apple-sftl", PLATFORM_DEVID_AUTO,
 					     &provider, sizeof(provider));
 	if (IS_ERR(pdev))
 		return PTR_ERR(pdev);
-	dev_info(ro->dev, "%s PPN provider registered for the SFTL\n",
-		 ro_ppn_ops.program_page ? "program and erase" : "read-only");
+	dev_info(ro->dev, "%s PPN provider registered for the SFTL (dual-bus read_pages%s)\n",
+		 ro_ppn_ops.program_page ? "program and erase" : "read-only",
+		 ro_ppn_ops.erase_lanes ? " + erase_lanes" : "");
 	return 0;
 }
 #else
@@ -1351,6 +1580,11 @@ static int ro_sftl_init(struct ro *ro)
 	return 0;	/* no SFTL disk without CONFIG_MTD_APPLE_SFTL; the MTDs stay */
 }
 #endif
+
+static void ro_destroy_wq(void *wq)
+{
+	destroy_workqueue(wq);
+}
 
 static int ro_probe(struct platform_device *pdev)
 {
@@ -1363,6 +1597,15 @@ static int ro_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	ro->dev = &pdev->dev;
 	mutex_init(&ro->lock);
+	for (i = 0; i < RO_BUSES; i++)
+		mutex_init(&ro->bus[i].lock);
+	ro->wq = alloc_workqueue("apple-h2fmi-ro",
+				 WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI, 2);
+	if (!ro->wq)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(&pdev->dev, ro_destroy_wq, ro->wq);
+	if (ret)
+		return ret;
 	ro->res = devm_kzalloc(&pdev->dev, RO_RESULT_MAX, GFP_KERNEL);
 	if (!ro->res)
 		return -ENOMEM;
@@ -1411,16 +1654,16 @@ static void ro_shutdown(struct platform_device *pdev)
 
 	if (!ro)
 		return;
-	mutex_lock(&ro->lock);
 	for (i = 0; i < RO_BUSES; i++) {
 		struct ro_bus *b = &ro->bus[i];
 
+		/* Held through shutdown so no worker starts another transfer. */
+		mutex_lock(&b->lock);
 		if (b->mode == RO_SDR)
 			ro_sdr_clear(b);
 		else if (b->mode == RO_DDR)
 			ro_clear_irqs(b);
 	}
-	mutex_unlock(&ro->lock);
 }
 
 static const struct of_device_id ro_of_match[] = {
