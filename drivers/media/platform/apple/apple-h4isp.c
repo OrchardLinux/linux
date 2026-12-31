@@ -287,7 +287,7 @@ static const struct h4isp_sensor h4isp_sensor_table[] = {
 	{ 0x7739, ISP_MIPI_DEFAULT, h4isp_7739_sizes, ARRAY_SIZE(h4isp_7739_sizes) },
 	{ 0x5690, 0xe01, h4isp_5690_sizes, ARRAY_SIZE(h4isp_5690_sizes) },
 	{ 0x9760, 0xe01, h4isp_9760_sizes, ARRAY_SIZE(h4isp_9760_sizes) },
-	{ 0x5651, ISP_MIPI_DEFAULT, h4isp_5651_sizes, ARRAY_SIZE(h4isp_5651_sizes) },
+	{ 0x5651, 0xb01, h4isp_5651_sizes, ARRAY_SIZE(h4isp_5651_sizes) },
 };
 
 /* the iPad 2's, for a device tree without apple,sensors */
