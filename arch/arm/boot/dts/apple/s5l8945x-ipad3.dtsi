@@ -802,11 +802,66 @@
 		 * static at 0x00000004 on A5X, so without window 2 every
 		 * direct-scanout flip falls back to a ~16.9 ms timeout.
 		 */
+		/* Display power states (ADT device-clocks): HPERF-RT (ps 0x12,
+		 * 0x17), CLCD (ps 0x15, 0x19), and EDPLINK (ps 0x18). */
+		hperf_rt0_ps: hperf-rt0-ps@f101048 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101048 0x4>;
+			clocks = <&uart_clk>;
+			clock-output-names = "hperf-rt0-ps";
+		};
+
+		hperf_rt1_ps: hperf-rt1-ps@f10105c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10105c 0x4>;
+			clocks = <&hperf_rt0_ps>;
+			clock-output-names = "hperf-rt1-ps";
+		};
+
+		clcd0_ps: clcd0-ps@f101054 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101054 0x4>;
+			clocks = <&hperf_rt1_ps>;
+			clock-output-names = "clcd0-ps";
+		};
+
+		clcd1_ps: clcd1-ps@f101064 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101064 0x4>;
+			clocks = <&clcd0_ps>;
+			clock-output-names = "clcd1-ps";
+		};
+
+		edp_ps: edp-ps@f101060 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101060 0x4>;
+			clocks = <&uart_clk>;
+			clock-output-names = "edp-ps";
+		};
+
 		clcd: display-controller@a104000 {
 			compatible = "apple,s5l8945x-clcd", "apple,s5l8940x-clcd";
-			reg = <0xa104000 0x1000>, <0x9200000 0x1000>,
-			      <0xa101000 0x1000>;
+			reg = <0xa104000 0x1000>, <0x9200000 0x2000>,
+			      <0xa101000 0x6000>, <0x9300000 0x1000>,
+			      <0x9900000 0x1000>;
 			interrupts = <43 42>;
+			clocks = <&clcd0_ps>, <&clcd1_ps>;
+			backlight = <&backlight>;
+		};
+
+		/* Analogix eDP transmitter (ADT /arm-io/edp, "edp,s5l8945x"):
+		 * panel 3.3V supply on SoC GPIO 169 (ADT function-lcd_ldo 0x1501).
+		 */
+		edp: edp@9500000 {
+			compatible = "apple,s5l8945x-edp";
+			reg = <0x9500000 0x2000>;
+			clocks = <&edp_ps>;
+			apple,lcd-ldo-gpios = <&gpio 169 0>;
 		};
 
 		otgphy: phy@6000000 {
