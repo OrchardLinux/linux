@@ -87,6 +87,12 @@ properties:
       The dock's usb_hs_enable line (T8011), pulsed for 1 ms before the
       Tristar routes the USB data lanes to the host.
 
+  apple,usb-hs-disable-gpios:
+    maxItems: 1
+    description:
+      The dock's usb_hs_disable line (T8011), the counterpart of
+      usb_hs_enable. Pulsed for 1 ms to set the port to ordinary USB.
+
 patternProperties:
   "^usb@[0-9a-f]+$":
     type: object
@@ -112,6 +118,7 @@ allOf:
         - phy-names
       properties:
         apple,usb-hs-enable-gpios: false
+        apple,usb-hs-disable-gpios: false
     else:
       properties:
         reg: false
