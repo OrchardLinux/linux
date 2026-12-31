@@ -684,6 +684,24 @@
 #endif
 		};
 
+		/*
+		 * Secure Enclave (ADT /arm-io/sep). TZ0 range registers sit at
+		 * arm-io+0x480 and AP fuse word 1 at 0x2102bc004. The driver
+		 * stays inert unless sep_a9.enable=1 is passed.
+		 */
+		sep: sep@20da00000 {
+			compatible = "apple,s8000-sep";
+			reg = <0x2 0x0da00000 0x0 0x10000>,
+			      <0x2 0x00000480 0x0 0x18>,
+			      <0x2 0x102bc004 0x0 0x4>;
+			reg-names = "sep", "tz", "fuse-lock";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 99 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 98 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 101 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 100 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
 		pmgr: power-management@20e000000 {
 			compatible = "apple,s8000-pmgr", "apple,pmgr", "syscon", "simple-mfd";
 			#address-cells = <1>;
