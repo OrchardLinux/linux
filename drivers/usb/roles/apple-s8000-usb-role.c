@@ -1016,6 +1016,7 @@ static void apple_usb_role_teardown(void *data)
 static int apple_usb_role_probe(struct platform_device *pdev)
 {
 	struct usb_role_switch_desc desc = {};
+	struct gpio_desc *hs_disable = NULL;
 	struct device *dev = &pdev->dev;
 	struct apple_usb_role *ur;
 	int ret;
@@ -1047,6 +1048,10 @@ static int apple_usb_role_probe(struct platform_device *pdev)
 							GPIOD_OUT_LOW);
 		if (IS_ERR(ur->hs_enable))
 			return dev_err_probe(dev, PTR_ERR(ur->hs_enable), "usb_hs_enable\n");
+		hs_disable = devm_gpiod_get_optional(dev, "apple,usb-hs-disable",
+						     GPIOD_OUT_LOW);
+		if (IS_ERR(hs_disable))
+			return dev_err_probe(dev, PTR_ERR(hs_disable), "usb_hs_disable\n");
 	}
 
 	ret = apple_usb_role_get_udc(ur);
@@ -1061,6 +1066,17 @@ static int apple_usb_role_probe(struct platform_device *pdev)
 	ret = apple_usb_role_get_tristar(ur);
 	if (ret)
 		return dev_err_probe(dev, ret, "Tristar\n");
+
+	/*
+	 * The boot chain can leave this line high: seen on an iPad Pro
+	 * 10.5-inch started from DFU, whose gadget then lost full-size packets.
+	 * Pulse it once, as iOS does when it sets the port to ordinary USB.
+	 */
+	if (hs_disable) {
+		gpiod_set_value_cansleep(hs_disable, 1);
+		usleep_range(1000, 1500);
+		gpiod_set_value_cansleep(hs_disable, 0);
+	}
 
 	/* No register access here: device mode must work as without the switch. */
 	desc.fwnode = dev_fwnode(dev);
