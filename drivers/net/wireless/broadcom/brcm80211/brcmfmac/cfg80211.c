@@ -969,9 +969,10 @@ static int brcmf_mon_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev)
 
 	ndev->netdev_ops->ndo_stop(ndev);
 
-	brcmf_net_detach(ndev, true);
+	/* no new packets for it before it goes away */
+	WRITE_ONCE(cfg->pub->mon_if, NULL);
 
-	cfg->pub->mon_if = NULL;
+	brcmf_net_detach(ndev, true);
 
 	return 0;
 }
@@ -7808,7 +7809,8 @@ static int brcmf_setup_ifmodes(struct wiphy *wiphy, struct brcmf_if *ifp)
 	bool mon_flag, mbss, p2p, rsdb, mchan;
 	int i, c, n_combos, n_limits;
 
-	mon_flag = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MONITOR_FLAG);
+	mon_flag = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MONITOR_FLAG) ||
+		   brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MONITOR_NO_FLAG);
 	mbss = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MBSS);
 	p2p = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_P2P);
 	rsdb = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_RSDB);

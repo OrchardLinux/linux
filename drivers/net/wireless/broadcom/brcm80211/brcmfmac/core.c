@@ -3,11 +3,13 @@
  * Copyright (c) 2010 Broadcom Corporation
  */
 
+#include <linux/crc32.h>
 #include <linux/kernel.h>
 #include <linux/etherdevice.h>
 #include <linux/module.h>
 #include <linux/inetdevice.h>
 #include <linux/property.h>
+#include <linux/unaligned.h>
 #include <net/cfg80211.h>
 #include <net/rtnetlink.h>
 #include <net/addrconf.h>
@@ -478,6 +480,78 @@ void brcmf_netif_mon_rx(struct brcmf_if *ifp, struct sk_buff *skb)
 	skb->protocol = htons(ETH_P_802_2);
 
 	brcmf_netif_rx(ifp, skb);
+}
+
+/* Does an 802.11 frame end with its FCS? ACK and CTS are the shortest ones. */
+static bool brcmf_netif_has_fcs(struct sk_buff *skb)
+{
+	unsigned int len = skb->len;
+
+	if (len < 10 + FCS_LEN)
+		return false;
+
+	return ~crc32_le(~0, skb->data, len - FCS_LEN) ==
+	       get_unaligned_le32(skb->data + len - FCS_LEN);
+}
+
+/**
+ * brcmf_netif_mon_rx_no_flag() - take a monitor packet that has no flag
+ *
+ * @ifp: interface the firmware passed the packet for.
+ * @skb: the packet.
+ *
+ * Some firmware passes monitor packets like the Ethernet packets of
+ * interface 0. They are complete 802.11 frames with their FCS, except for the
+ * data frames of the own connection: those are cut after about 90 bytes.
+ *
+ * The first two bits of an 802.11 frame are 0, so it never looks like an
+ * Ethernet packet to a group address. A station gets no Ethernet packets to
+ * the unicast address of someone else, so what looks like one is a cut frame.
+ *
+ * Return: true if this was a monitor packet, which is consumed then.
+ */
+bool brcmf_netif_mon_rx_no_flag(struct brcmf_if *ifp, struct sk_buff *skb)
+{
+	struct {
+		struct ieee80211_radiotap_header_fixed hdr;
+		u8 flags;
+	} __packed *radiotap;
+	struct brcmf_if *mon_if;
+	bool has_fcs;
+
+	/* Unregistering the monitor interface waits for this section. */
+	guard(rcu)();
+
+	mon_if = READ_ONCE(ifp->drvr->mon_if);
+	if (!mon_if || skb->len < ETH_HLEN || (skb->data[0] & 0x3))
+		return false;
+
+	has_fcs = brcmf_netif_has_fcs(skb);
+	if (!has_fcs &&
+	    (ifp->vif->wdev.iftype != NL80211_IFTYPE_STATION ||
+	     ether_addr_equal_unaligned(skb->data, ifp->ndev->dev_addr)))
+		return false;
+
+	if (skb_cow_head(skb, sizeof(*radiotap))) {
+		brcmu_pkt_buf_free_skb(skb);
+		return true;
+	}
+
+	radiotap = skb_push(skb, sizeof(*radiotap));
+	memset(radiotap, 0, sizeof(*radiotap));
+	radiotap->hdr.it_len = cpu_to_le16(sizeof(*radiotap));
+	radiotap->hdr.it_present =
+		cpu_to_le32(BIT(IEEE80211_RADIOTAP_FLAGS));
+	if (has_fcs)
+		radiotap->flags = IEEE80211_RADIOTAP_F_FCS;
+
+	skb->dev = mon_if->ndev;
+	skb_reset_mac_header(skb);
+	skb->pkt_type = PACKET_OTHERHOST;
+	skb->protocol = htons(ETH_P_802_2);
+
+	brcmf_netif_rx(mon_if, skb);
+	return true;
 }
 
 static int brcmf_rx_hdrpull(struct brcmf_pub *drvr, struct sk_buff *skb,
