@@ -128,6 +128,8 @@
 #define IPC_SIZE		0x18000
 #define FW_WINDOW		0x10000000	/* what the firmware can address */
 #define WIN_MB			192	/* the window's size in MB, unless a mode needs more */
+#define H11_MBNR_MB		16	/* H11ISP MBNR pyramid scratch window pad (MB) */
+#define H11_MBNR_MIN_MB		12	/* minimum free heap above spare buffers to enable MBNR */
 #define SLOT_SIZE		0x40
 #define MAX_CHANS		32
 #define MAX_SMALLOC		256	/* the A12 firmware holds over 64 (AMDP: 4 KB each) */
@@ -165,6 +167,9 @@
 #define CMD_CH_FOCUS_POSITION	0x702	/* u8 0-255; u32 tag */
 #define CMD_CH_AF_CONTINUOUS	0x840f	/* u8 enable, u8 mode */
 #define CMD_CH_SET_FILE_LOAD	0x111
+#define CMD_CH_CNR_START	0x0a2f
+#define CMD_CH_MBNR_ENABLE	0x0a3a
+#define CMD_CH_SNF_START	0xc400
 #define CMD_CH_DATA_FILE_LOAD	0x118
 #define DATA_FILE_BOOT_SEQ	5
 #define BOOT_SEQ_HEADER_SIZE	0x20
@@ -2953,6 +2958,47 @@ static int isp_stream_bufs(struct t8010_isp *isp, struct isp_video *v)
 	return isp_queue_bufs(isp, idx, META_BUFS);
 }
 
+/*
+ * H11ISP (version >= 9) leaves SNF, CNR and MBNR off at channel start.
+ * SNF and CNR take no host memory; MBNR allocates internal pyramid scratch
+ * buffers from isp->heap, so only enable it when room remains for the
+ * metadata and spare frame buffers that isp_stream_bufs() allocates next.
+ */
+static void isp_h11_enable_nr(struct t8010_isp *isp, struct isp_video *v)
+{
+	u32 ch = v->ch;
+	u32 mbnr[4] = { ch, 0, 1, 1 };
+	size_t meta_sz = ALIGN(isp->soc->chan_pools ? isp_meta_size(isp, ch) : META_SIZE,
+			       PAGE_SIZE);
+	size_t spare_kb = ((size_t)SPARE_BUFS * PAGE_ALIGN(v->fmt.sizeimage) +
+			   (size_t)META_BUFS * meta_sz) >> 10;
+	unsigned int free_kb;
+	int r_snf, r_cnr, r_mbnr = -ENOMEM;
+
+	r_snf = isp_cmd_simple(isp, CMD_CH_SNF_START, 0xc, &ch, 1, NULL);
+	if (r_snf)
+		dev_warn_once(isp->dev, "channel %u: SNF start failed (%d)\n", ch, r_snf);
+
+	r_cnr = isp_cmd_simple(isp, CMD_CH_CNR_START, 0xc, &ch, 1, NULL);
+	if (r_cnr)
+		dev_warn_once(isp->dev, "channel %u: CNR start failed (%d)\n", ch, r_cnr);
+
+	free_kb = isp_heap_free_kb(&isp->heap);
+	if (free_kb >= spare_kb + (H11_MBNR_MIN_MB << 10)) {
+		r_mbnr = isp_cmd_simple(isp, CMD_CH_MBNR_ENABLE, 0x18, mbnr, 4, NULL);
+		if (r_mbnr)
+			dev_warn_once(isp->dev, "channel %u: MBNR enable failed (%d)\n",
+				      ch, r_mbnr);
+	} else {
+		dev_warn_once(isp->dev,
+			      "channel %u: skipping MBNR (%u KB free, need %zu KB)\n",
+			      ch, free_kb, spare_kb + (H11_MBNR_MIN_MB << 10));
+	}
+
+	dev_dbg(isp->dev, "channel %u: HW NR (SNF=%d CNR=%d MBNR=%d)\n",
+		ch, r_snf, r_cnr, r_mbnr);
+}
+
 /* under isp->lock */
 static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 {
@@ -2991,6 +3037,8 @@ static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 		ret = isp_set_rate(isp, v);
 	if (!ret)
 		ret = isp_apply_controls(isp, v);
+	if (!ret && isp->soc->version >= 9)
+		isp_h11_enable_nr(isp, v);
 	if (ret)
 		return ret;
 	return isp_stream_bufs(isp, v);
@@ -3515,9 +3563,12 @@ static int isp_queue_setup(struct vb2_queue *q, unsigned int *nbuffers, unsigned
 	mutex_unlock(&isp->lock);
 	/*
 	 * leave room for the raw buffers the firmware asks for at the start (a
-	 * failed allocation hangs it) and for the spare frame buffer
+	 * failed allocation hangs it), H11ISP MBNR scratch buffers, and the
+	 * spare frame buffers
 	 */
 	reserve = ((unsigned long)v->mode->raw_mb << 20) + SPARE_BUFS * fmt_size;
+	if (isp->soc->version >= 9)
+		reserve += (unsigned long)H11_MBNR_MB << 20;
 	max = avail > reserve ? (avail - reserve) / buf_size : 0;
 	max = min_t(unsigned long, max, MAX_FRAMES - min(existing, MAX_FRAMES));
 	if (*nplanes) {
@@ -6124,10 +6175,13 @@ static const struct isp_soc isp_t8020 = {
 	 * more, sized for the largest preset (4224x3176): five 'YRYP' 4.3 MB,
 	 * five 'URYP' 8.6 MB, twelve 3 MB raw buffers and a 22 MB 'CPF' (fails
 	 * in 224 MB: ASSERT CImageFlowH11.cpp:5445 icFPCBufferMem != 0).
-	 * Preset 8 (12 MP) takes 224 MB: a 448 MB window leaves 64 MB for its
-	 * 18 MB frames.
+	 * Preset 8 (12 MP) takes 224 MB: 448 MB leaves 64 MB for its 18 MB
+	 * frames, plus H11_MBNR_MB (16 MB) for MBNR pyramid scratch buffers
+	 * (~9 MB measured) so 1080p, 4K and 12 MP streams keep room for spare
+	 * frame buffers (464 MB total window, shared with T8027 via
+	 * apple,t8020-isp).
 	 */
-	.win_pad_mb = 256,
+	.win_pad_mb = 256 + H11_MBNR_MB,
 	/*
 	 * Restarting the CPU while ISP_SYS stays on times out at GPIO7.
 	 * The three DARTs use runtime PM and can now suspend with the ISP.
