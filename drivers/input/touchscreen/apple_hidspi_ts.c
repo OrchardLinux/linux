@@ -250,6 +250,7 @@ struct apple_hidspi_ts {
 	u32 hbpp_hz;		/* the device tree's SPI clock */
 	bool kept;		/* replaced: left running over suspend */
 	bool input_ready;
+	bool empty_surface;	/* the GET_REPORT reply had no descriptor */
 	struct task_struct *thread;
 	unsigned int fingers;	/* down in the last report */
 	DECLARE_BITMAP(prev, 256);	/* finger ids of the last report */
@@ -1029,6 +1030,9 @@ static int ahts_set_feature(struct apple_hidspi_ts *ts, u8 id, const u8 *buf,
 	return 0;
 }
 
+/* iOS mode On, using the default word when no orientation is supplied. */
+static const u8 ahts_touch_on[] = { 0x9d, 0x81, 0x09, 0x00, 0x00, 0x10, 0x00, 0x00 };
+
 static void ahts_arm_touch_mode(struct apple_hidspi_ts *ts)
 {
 	static const u8 wake_on_touch[] = { 0x00, 0x10, 0x09, 0x00, 0x00, 0x10, 0x00, 0x00 };
@@ -1053,19 +1057,33 @@ static void ahts_arm_touch_mode(struct apple_hidspi_ts *ts)
 
 static int ahts_restore_touch_mode(struct apple_hidspi_ts *ts)
 {
-	/* iOS mode On, using the default word when no orientation is supplied. */
-	static const u8 touch_on[] = { 0x9d, 0x81, 0x09, 0x00, 0x00, 0x10, 0x00, 0x00 };
 	int ret;
 
 	if (!ts->ttw_mode_len)
 		return 0;
 
-	ret = ahts_set_feature(ts, TOUCH_MODE_REPORT, touch_on, ts->ttw_mode_len);
+	ret = ahts_set_feature(ts, TOUCH_MODE_REPORT, ahts_touch_on,
+			       ts->ttw_mode_len);
 	if (ret)
 		return ret;
 
 	ts->ttw_mode_len = 0;
 	return 0;
+}
+
+/* An empty surface reply leaves the controller up but not scanning. */
+static void ahts_touch_on_empty_surface(struct apple_hidspi_ts *ts)
+{
+	int ret;
+
+	if (!ts->empty_surface || !ts->replaced)
+		return;
+	ret = ahts_set_feature(ts, TOUCH_MODE_REPORT, ahts_touch_on,
+			       sizeof(ahts_touch_on));
+	if (ret)
+		dev_warn(&ts->spi->dev, "touch On failed: %d\n", ret);
+	else
+		dev_info(&ts->spi->dev, "empty surface; touch On\n");
 }
 
 /* Called with the IRQ masked and the poll and recovery paths stopped. */
@@ -1446,6 +1464,12 @@ static void ahts_handle(struct apple_hidspi_ts *ts)
 	if (len < 10)
 		return;
 	mlen = get_unaligned_le16(m + 6);
+	/* Empty GET_REPORT 0xd9 reply: controller is up but not scanning yet. */
+	if (p[0] == HIDSPI_WRITE && m[0] == HIDSPI_MSG_GET_REPORT &&
+	    m[1] == SURFACE_REPORT && len == 10 && !mlen) {
+		ts->empty_surface = true;
+		return;
+	}
 	if (mlen + 10 > len || !mlen)
 		return;
 
@@ -1833,6 +1857,7 @@ static int ahts_probe(struct spi_device *spi)
 			return dev_err_probe(dev, -ENODEV,
 					     "no surface descriptor: touchscreen left off\n");
 		dev_warn(dev, "no surface descriptor; using defaults\n");
+		ahts_touch_on_empty_surface(ts);
 	}
 
 	ret = input_register_device(input);
@@ -2024,8 +2049,15 @@ restart_reports:
 	if (replaced && !ts->polled) {
 		if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000)))
 			dev_warn(dev, "no boot message after resume\n");
-		if (ahts_request_surface(ts))
+		ts->empty_surface = false;
+		reinit_completion(&ts->surface);
+		if (ahts_request_surface(ts)) {
 			dev_warn(dev, "surface request after resume failed\n");
+		} else if (!wait_for_completion_timeout(&ts->surface,
+							msecs_to_jiffies(500))) {
+			dev_warn(dev, "no surface descriptor after resume; using defaults\n");
+			ahts_touch_on_empty_surface(ts);
+		}
 	}
 }
 
