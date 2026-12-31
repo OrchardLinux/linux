@@ -832,6 +832,7 @@
 			      <0x2 0x3fe00000 0x0 0x60000>;
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
+			apple,smart-cover;
 
 			smc_gpio: gpio {
 				compatible = "apple,smc-gpio";
