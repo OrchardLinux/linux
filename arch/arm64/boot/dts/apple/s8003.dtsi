@@ -292,3 +292,7 @@
 		cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 	};
 };
+
+&sep {
+	compatible = "apple,s8003-sep", "apple,s8000-sep";
+};
