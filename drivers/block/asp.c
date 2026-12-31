@@ -30,6 +30,7 @@
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
 
 #include "asp-nvram-art.h"
 
@@ -273,6 +274,8 @@ struct apple_asp {
 	struct request *nvram_write_req;
 	u32 lba_size;
 	u8 ep;
+	bool dead;			/* the ANS is gone: fail every request */
+	struct work_struct dead_work;
 };
 
 struct asp_iod {
@@ -763,6 +766,9 @@ static blk_status_t apple_asp_queue_rq(struct blk_mq_hw_ctx *hctx,
 	struct request *req = bd->rq;
 	struct asp_iod *iod = blk_mq_rq_to_pdu(req);
 	blk_status_t ret;
+
+	if (unlikely(READ_ONCE(asp->dead)))
+		return BLK_STS_IOERR;
 
 	ret = asp_setup_cmd(qd, req);
 	if (ret)
@@ -1793,6 +1799,21 @@ static const struct apple_rtkit_ops apple_asp_rtkit_ops = {
 	.epmap_done = apple_asp_rtkit_epmap_done,
 };
 
+/*
+ * The ANS did not come back after resume and stays gone until a reboot.
+ * Fail the disks, as nvme does for a dead controller, so that file systems
+ * on them stop and their I/O ends in errors instead of waiting for
+ * commands nobody runs.
+ */
+static void apple_asp_dead_work(struct work_struct *work)
+{
+	struct apple_asp *asp = container_of(work, struct apple_asp, dead_work);
+
+	for (int i = ASP_QUEUE_TYPE_USERAREA; i < ASP_QUEUE_TYPE_COUNT; i++)
+		if (asp->q_data[i].disk)
+			blk_mark_disk_dead(asp->q_data[i].disk);
+}
+
 static int apple_asp_probe(struct platform_device *pdev)
 {
 	struct apple_asp *asp;
@@ -1826,6 +1847,7 @@ static int apple_asp_probe(struct platform_device *pdev)
 	}
 
 	init_completion(&asp->init_done);
+	INIT_WORK(&asp->dead_work, apple_asp_dead_work);
 
 	/*
 	 * Start the ANS only once RTKit owns the mailbox. iBoot leaves the A7's
@@ -1883,6 +1905,7 @@ static void apple_asp_remove(struct platform_device *pdev)
 	struct apple_asp *asp = platform_get_drvdata(pdev);
 
 	apple_sep_a9_nvram_unregister(asp);
+	cancel_work_sync(&asp->dead_work);
 
 	for (int i = ASP_QUEUE_TYPE_USERAREA; i < ASP_QUEUE_TYPE_COUNT; i++) {
 		del_gendisk(asp->q_data[i].disk);
@@ -1989,11 +2012,16 @@ static int apple_asp_resume(struct device *dev)
 	else
 		ret = asp->init_ret;
 out:
-	if (ret)
-		dev_err(dev, "ANS did not come back after resume: %d\n", ret);
-	else
+	if (ret) {
+		dev_err(dev, "ANS did not come back after resume: %d, failing its I/O\n",
+			ret);
+		/* before the queues run again: nothing may reach the ANS */
+		WRITE_ONCE(asp->dead, true);
+		schedule_work(&asp->dead_work);
+	} else {
 		dev_dbg(dev, "ANS back after resume, %d busy tag(s)\n",
 			asp_busy_tags(asp));
+	}
 	blk_mq_unquiesce_tagset(&asp->tagset);
 	asp_unfreeze_all(asp);
 	return ret;
