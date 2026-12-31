@@ -394,6 +394,38 @@ static const struct regulator_desc apple_antigua_touch_core = {
 };
 
 /*
+ * Antigua (D2255) LDO13 (LDO index 12) and LDO15 (LDO index 14), the two
+ * supplies of the iPhone SE's Touch ID sensor (Apple's /arm-io/spi3/mesa
+ * node: function-mesa_pwr = pmuL(0x30c) and function-mesa_pwr1v8 =
+ * pmuL(0x30e)). Nothing else in its device tree uses either rail. The LDO
+ * table of the iPhone SE's iOS 15.8.8 (19H422) kernel, 12-byte entries at
+ * 0xfffffff005a3da8e, gives registers 0x314 and 0x316, each with enable
+ * mask 0x01. The functions are enable-only, so the voltage stays as iBoot
+ * left it.
+ */
+static const struct regulator_desc apple_antigua_ldo13 = {
+	.name = "antigua-ldo13",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x314,
+	.enable_mask = 0x01,
+	.enable_val = 0x01,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_antigua_ldo15 = {
+	.name = "antigua-ldo15",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x316,
+	.enable_mask = 0x01,
+	.enable_val = 0x01,
+	.disable_val = 0,
+};
+
+/*
  * Angel (D2365, iPad 5) pmuL(0x21f): LDO index 31, enable-only, through
  * register 0x31c bit 0 (iOS 0xfffffff006bbe488, 0xfffffff006bbe388,
  * 0xfffffff006bbcdd8). The ADT names only the function, so the register
@@ -807,6 +839,14 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,antigua-touch-core-regulator",
 		.data = &apple_antigua_touch_core,
+	},
+	{
+		.compatible = "apple,antigua-ldo13-regulator",
+		.data = &apple_antigua_ldo13,
+	},
+	{
+		.compatible = "apple,antigua-ldo15-regulator",
+		.data = &apple_antigua_ldo15,
 	},
 	{
 		.compatible = "apple,aria-cam1-regulator",
