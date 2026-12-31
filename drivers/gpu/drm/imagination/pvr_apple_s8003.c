@@ -2171,7 +2171,8 @@ static int s8003_vm_attach(struct pvr_apple *apple, struct s8003_vm *vm)
 		parked |= test_bit(vm->slot[e], s->parked);
 	if (!err && parked) {
 		err = s8003_slots_load(apple, vm->slot, 0, 0);
-		for (e = 0; e < v->vm_slots; e++)
+		/* A slot that was not emptied stays parked, to be emptied next time */
+		for (e = 0; !err && e < v->vm_slots; e++)
 			__clear_bit(vm->slot[e], s->parked);
 	}
 	if (!err)
