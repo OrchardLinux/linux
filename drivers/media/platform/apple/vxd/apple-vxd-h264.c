@@ -137,17 +137,25 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 	/*
 	 * DT advertises h264-playback-level = 42: level 4.2 (MaxFS 8704 MBs),
 	 * covering both 1920x1088 landscape and 1088x1920 portrait [E].
-	 * Tile decode could lift this, but is not explored yet.
+	 * The T7000 (A8) core decodes up to 4K@30 in hardware
+	 * (apple_vxd_variant.h264_max_dim/h264_max_mbs); Tile decode is not
+	 * explored yet.
 	 */
 	{
 		u32 w_mbs = sps->pic_width_in_mbs_minus1 + 1;
 		u32 h_mbs = sps->pic_height_in_map_units_minus1 + 1;
+		u32 dim_limit = vxd->variant->h264_max_dim ?:
+				APPLE_VXD_H264_MAX_DIM;
+		u32 mbs_limit = vxd->variant->h264_max_mbs ?:
+				APPLE_VXD_H264_MAX_MBS;
 
-		if (w_mbs > APPLE_VXD_H264_MAX_DIM / 16 ||
-		    h_mbs > APPLE_VXD_H264_MAX_DIM / 16 ||
-		    w_mbs * h_mbs > APPLE_VXD_H264_MAX_MBS) {
-			dev_dbg(vxd->dev, "sps: %ux%u (%u MBs) exceeds level 4.2\n",
-				w_mbs * 16, h_mbs * 16, w_mbs * h_mbs);
+		if (w_mbs > dim_limit / 16 ||
+		    h_mbs > dim_limit / 16 ||
+		    w_mbs * h_mbs > mbs_limit) {
+			dev_dbg(vxd->dev,
+				"sps: %ux%u (%u MBs) exceeds limit (%ux%u, %u MBs)\n",
+				w_mbs * 16, h_mbs * 16, w_mbs * h_mbs,
+				dim_limit, dim_limit, mbs_limit);
 			return -EINVAL;
 		}
 	}

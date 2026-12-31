@@ -610,6 +610,8 @@ static const struct apple_vxd_variant t7000_vxd_variant = {
 	.msvdx		= true,
 	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	.pipes		= 1,
+	.h264_max_dim	= 4096,
+	.h264_max_mbs	= 36864,	/* level 5.1 MaxFS; 4K = 32400 MBs */
 };
 
 /*

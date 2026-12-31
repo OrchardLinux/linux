@@ -122,6 +122,25 @@ apple_vxd_find_coded_fmt_desc(struct apple_vxd_ctx *ctx, u32 fourcc)
 	return NULL;
 }
 
+/*
+ * Coded-frame size limits.  Variants with h264_max_dim/h264_max_mbs decode
+ * H.264 frames larger than the level 4.2 descriptor default (T7000: 4K@30).
+ */
+static struct v4l2_frmsize_stepwise
+apple_vxd_coded_frmsize(struct apple_vxd_ctx *ctx,
+			const struct apple_vxd_coded_fmt_desc *desc)
+{
+	struct v4l2_frmsize_stepwise fs = desc->frmsize;
+	const struct apple_vxd_variant *variant = ctx->vxd->variant;
+
+	if (desc->fourcc == V4L2_PIX_FMT_H264_SLICE && variant->h264_max_dim) {
+		fs.max_width = max(fs.max_width, variant->h264_max_dim);
+		fs.max_height = max(fs.max_height, variant->h264_max_dim);
+	}
+
+	return fs;
+}
+
 static void apple_vxd_reset_coded_fmt(struct apple_vxd_ctx *ctx)
 {
 	struct v4l2_format *f = &ctx->coded_fmt;
@@ -253,6 +272,21 @@ static int apple_vxd_init_ctrls(struct apple_vxd_ctx *ctx)
 			goto err_free_handler;
 	}
 
+	/* T7000 decodes 4K@30 (level 5.1), beyond the 4.2 default. */
+	if (vxd->variant->h264_max_mbs) {
+		struct v4l2_ctrl *level =
+			v4l2_ctrl_find(&ctx->ctrl_hdl,
+				       V4L2_CID_MPEG_VIDEO_H264_LEVEL);
+
+		ret = v4l2_ctrl_modify_range(level,
+					     V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
+					     V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
+					     0,
+					     V4L2_MPEG_VIDEO_H264_LEVEL_4_2);
+		if (ret)
+			goto err_free_handler;
+	}
+
 	ret = v4l2_ctrl_handler_setup(&ctx->ctrl_hdl);
 	if (ret)
 		goto err_free_handler;
@@ -271,6 +305,7 @@ static int apple_vxd_do_enum_framesizes(struct apple_vxd_ctx *ctx,
 					struct v4l2_frmsizeenum *fsize)
 {
 	const struct apple_vxd_coded_fmt_desc *desc;
+	struct v4l2_frmsize_stepwise fs;
 
 	if (fsize->index != 0)
 		return -EINVAL;
@@ -279,12 +314,13 @@ static int apple_vxd_do_enum_framesizes(struct apple_vxd_ctx *ctx,
 	if (!desc)
 		return -EINVAL;
 
+	fs = apple_vxd_coded_frmsize(ctx, desc);
 	fsize->type = V4L2_FRMSIZE_TYPE_CONTINUOUS;
 	fsize->stepwise.min_width = 1;
-	fsize->stepwise.max_width = desc->frmsize.max_width;
+	fsize->stepwise.max_width = fs.max_width;
 	fsize->stepwise.step_width = 1;
 	fsize->stepwise.min_height = 1;
-	fsize->stepwise.max_height = desc->frmsize.max_height;
+	fsize->stepwise.max_height = fs.max_height;
 	fsize->stepwise.step_height = 1;
 
 	return 0;
@@ -307,6 +343,7 @@ static int apple_vxd_do_try_capture_fmt(struct apple_vxd_ctx *ctx,
 {
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	const struct apple_vxd_coded_fmt_desc *coded_desc = ctx->coded_fmt_desc;
+	struct v4l2_frmsize_stepwise fs;
 
 	if (!apple_vxd_is_valid_fmt(ctx, pix_mp->pixelformat, ctx->image_fmt))
 		pix_mp->pixelformat =
@@ -315,8 +352,8 @@ static int apple_vxd_do_try_capture_fmt(struct apple_vxd_ctx *ctx,
 	/* Always apply the frmsize constraint of the coded end. */
 	pix_mp->width = max(pix_mp->width, ctx->coded_fmt.fmt.pix_mp.width);
 	pix_mp->height = max(pix_mp->height, ctx->coded_fmt.fmt.pix_mp.height);
-	v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height,
-				       &coded_desc->frmsize);
+	fs = apple_vxd_coded_frmsize(ctx, coded_desc);
+	v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height, &fs);
 
 	apple_vxd_fill_decoded_pixfmt(ctx, pix_mp);
 	pix_mp->field = V4L2_FIELD_NONE;
@@ -329,6 +366,7 @@ static int apple_vxd_do_try_output_fmt(struct apple_vxd_ctx *ctx,
 {
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	const struct apple_vxd_coded_fmt_desc *desc;
+	struct v4l2_frmsize_stepwise fs;
 
 	desc = apple_vxd_find_coded_fmt_desc(ctx, pix_mp->pixelformat);
 	if (!desc) {
@@ -336,8 +374,8 @@ static int apple_vxd_do_try_output_fmt(struct apple_vxd_ctx *ctx,
 		pix_mp->pixelformat = desc->fourcc;
 	}
 
-	v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height,
-				       &desc->frmsize);
+	fs = apple_vxd_coded_frmsize(ctx, desc);
+	v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height, &fs);
 
 	pix_mp->field = V4L2_FIELD_NONE;
 	/* All coded formats are considered single planar for now. */
