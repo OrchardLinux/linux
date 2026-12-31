@@ -6354,6 +6354,7 @@ struct s32_fixture {
 	struct apple_sftl_context_record ctx[S32_CTX_RECORDS];
 	u8 open_meta[S32_OPEN_RECORDS][APPLE_SFTL_META];
 	u32 header_word;	/* the VFL header's +4 and +8 */
+	bool hole;		/* the open block's lane 1 is blank, its records in lane 2 */
 };
 
 static int s32_vfl_read(const struct s32_fixture *f, unsigned int lane, unsigned int page,
@@ -6415,7 +6416,9 @@ static int s32_read_page(void *priv, unsigned int bus, unsigned int cau,
 			memcpy(oob + c * APPLE_SFTL_META, f->ctx[rec + c].meta, APPLE_SFTL_META);
 		}
 		*status = 0x40;
-	} else if (block == S32_OPEN_BLOCK && rec < S32_OPEN_RECORDS) {
+	} else if (block == S32_OPEN_BLOCK && !page &&
+		   (f->hole ? lane == 0 || lane == 2 : lane < 2)) {
+		rec = (lane ? 1 : 0) * S32_LPP;
 		for (c = 0; c < S32_LPP; c++) {
 			memset(data + c * APPLE_SFTL_CHUNK, 0xa0 + rec + c, APPLE_SFTL_CHUNK);
 			memcpy(oob + c * APPLE_SFTL_META, f->open_meta[rec + c], APPLE_SFTL_META);
@@ -6527,6 +6530,34 @@ static void sftl_test_32gb_2064_load(struct kunit *test)
 	f->header_word = 0x100000;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_free(sftl);
+}
+
+/*
+ * The open block as that phone had it after a stop in the middle of a
+ * stripe: lane 1's page blank, lane 2's programmed with the sequences
+ * behind the blank page's.
+ */
+static void sftl_test_32gb_2064_stripe_hole(struct kunit *test)
+{
+	struct s32_fixture *f = s32_fixture_init(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->hole = true;
+	sftl_test_meta(f->open_meta[2], 1, 0, S32_OPEN_FIRST_SEQ + 4, 102);
+	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 5, 103);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.sequence, S32_OPEN_FIRST_SEQ + 5);
+	apple_sftl_free(sftl);
+
+	/* Sequences missing for more than the one blank page are refused. */
+	sftl = NULL;
+	sftl_test_meta(f->open_meta[2], 1, 0, S32_OPEN_FIRST_SEQ + 6, 102);
+	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 7, 103);
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_NULL(test, sftl);
 }
 
 static void sftl_test_32gb_2064_refusals(struct kunit *test)
@@ -8474,6 +8505,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_64gb_8k_trim_program_outcomes),
 	KUNIT_CASE(sftl_test_64gb_8k_program_failure_evacuate),
 	KUNIT_CASE(sftl_test_32gb_2064_load),
+	KUNIT_CASE(sftl_test_32gb_2064_stripe_hole),
 	KUNIT_CASE(sftl_test_32gb_2064_refusals),
 	KUNIT_CASE(sftl_test_live_refs_8k_map),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
