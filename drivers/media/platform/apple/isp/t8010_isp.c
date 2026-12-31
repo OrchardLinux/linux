@@ -346,6 +346,11 @@ struct isp_soc {
 	 */
 	bool controls;
 	/*
+	 * V4L2 3A/AF controls and H10/H11 set-files without advertising YUYV
+	 * output (A12: NV12 is verified; YUYV stays gated on controls above)
+	 */
+	bool controls_3a;
+	/*
 	 * The A7, A8 and A8X run the same H6ISP firmware
 	 * (apple/isp-s5l8960x.bin): the A10's 3A commands (AE, AWB, focus) are
 	 * accepted while streaming, with their own set-files and metadata
@@ -1453,7 +1458,7 @@ static void isp_auto_setfile(struct t8010_isp *isp, u32 ch, const u32 *info)
 {
 	const char *name = NULL;
 
-	if (!isp->soc->controls) {
+	if (!isp->soc->controls && !isp->soc->controls_3a) {
 		/*
 		 * The H6ISP firmwares (the A7's, A8's and A8X's adc-athena and
 		 * the A9's adc-poseidon) take the same set-files: one per
@@ -4363,7 +4368,7 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 	 * controls are known: userspace needs it to turn the picture.
 	 */
 	v4l2_ctrl_new_std(&v->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION, 270, 270, 1, 270);
-	if (isp->soc->controls) {
+	if (isp->soc->controls || isp->soc->controls_3a) {
 		ret = isp_video_ctrls(v);
 	} else if (isp->soc->has_3a) {
 		ret = isp_3a_ctrls(v);
@@ -6115,6 +6120,7 @@ static const struct isp_soc isp_t8020 = {
 	.fw_mem_off = 0x4014,
 	/* the rear camera: 120 -> 30.01 fps, the same scene twice as bright */
 	.rate_cmds = true,
+	.controls_3a = true,
 	.torch_max = 255,
 	.torch_no_gpio = true,
 	.cams = isp_t8020_cams,
