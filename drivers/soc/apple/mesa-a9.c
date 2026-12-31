@@ -8,7 +8,7 @@
  * command mode 1 / sensor type 0x6e the paired session 0x15 -> sensor 0x72 ->
  * 0x16 and 0x42 -> sensor 0x73 -> 0x18, the SensorID-0x3350 patch from 0x5f,
  * the two encrypted parameter records 0x5d/0x5c, 0x01 and 0x1f.  Only then
- * does it load this unit's signed FDR calibration: 0x5b, the 28-byte 0x63
+ * does it load this unit's signed calibration: 0x5b, the 28-byte 0x63
  * reply, the parameters again, and the 12-byte platform serial with 0x48
  * last.  One prepare write runs that order as a single state machine (the
  * flow core below) and stops at the first failure it does not recognize.
@@ -22,8 +22,9 @@
  *
  * No provisioning, persistent-key, sensor-NVM write, reset or HV-boost command
  * exists here. Calibration, session material and patch bytes remain in kernel
- * memory and are explicitly erased. The calibration input must be the signed
- * blob pulled read-only from this same unit's iOS FDR service.
+ * memory and are explicitly erased. The calibration input must be this same
+ * unit's signed blob: the one iBoot takes from SysCfg, which the boot loader
+ * adds to the device tree, or else the file of iOS's FDR service.
  *
  * The driver is inert unless loaded with mesa_a9.enable=1. Even then probe
  * only acquires resources: it does not enable a rail, request a transfer or
@@ -679,6 +680,7 @@ static int mesa_a9_fresh_optin_next(bool allowed, bool used, bool on,
 #define MESA_A9_ENCRYPTED_CRC_OFFSET	62
 #define MESA_A9_CALIBRATION_MAX		0xfffc
 #define MESA_A9_CALIBRATION_INFO_LEN	28
+#define MESA_A9_CALIBRATION_SOURCE_SYSCFG	1
 #define MESA_A9_CALIBRATION_SOURCE_FDR	3
 
 static const u8 mesa_a9_patch_setup_tx[] = {
@@ -859,6 +861,7 @@ struct mesa_a9 {
 	int patch_result;
 	u8 *calibration_buf;
 	size_t calibration_len;
+	u32 calibration_source;
 	bool calibration_attempted;
 	bool calibration_applied;
 	int calibration_result;
@@ -1246,6 +1249,7 @@ static void mesa_a9_calibration_clear_locked(struct mesa_a9 *mesa)
 	}
 	mesa->calibration_buf = NULL;
 	mesa->calibration_len = 0;
+	mesa->calibration_source = 0;
 }
 
 static bool mesa_id_matches(struct mesa_a9 *mesa, const struct mesa_a9_status *st)
@@ -1383,9 +1387,10 @@ static int mesa_a9_platform_serial(u8 serial[12])
  * AppleMesaSEPDriver::setCalibrationData (0xfffffff0066aa548) prefixes the
  * signed blob with a little-endian u32 source and sends the whole record as
  * SBIO 0x5b; 0x12e is "signature is not valid", 0x12f "serial number in
- * calibration doesn't match sensor serial number".  The live registry names
- * this unit's accepted source as FDR (3).  Only the flow may issue this step,
- * and the single-use staging is wiped whatever the outcome.
+ * calibration doesn't match sensor serial number".  The source is SysCfg (1)
+ * for the blob iBoot puts into the ADT and FDR (3) for the file on iOS's
+ * Hardware volume; sepOS answers a wrong one with -3.  Only the flow may issue
+ * this step, and the single-use staging is wiped whatever the outcome.
  */
 static int mesa_a9_calibration_load_locked(struct mesa_a9 *mesa,
 					   struct mesa_a9_flow_result *r)
@@ -1418,7 +1423,7 @@ static int mesa_a9_calibration_load_locked(struct mesa_a9 *mesa,
 		ret = -ENOMEM;
 		goto done;
 	}
-	put_unaligned_le32(MESA_A9_CALIBRATION_SOURCE_FDR, request);
+	put_unaligned_le32(mesa->calibration_source, request);
 	memcpy(request + sizeof(u32), mesa->calibration_buf,
 	       mesa->calibration_len);
 
@@ -1431,7 +1436,7 @@ done:
 		memzero_explicit(request, request_len);
 		kvfree(request);
 	}
-	/* The same-unit FDR blob is single-use staging, even on failure. */
+	/* The same-unit blob is single-use staging, even on failure. */
 	mesa_a9_calibration_clear_locked(mesa);
 	return ret;
 }
@@ -3875,6 +3880,46 @@ static const struct apple_sep_a9_bio_ops mesa_bio_ops = {
 };
 
 /*
+ * The boot loader copies the calibration iBoot put into the ADT from SysCfg.
+ * -ENOENT: this device has none there and needs the file.
+ */
+static int mesa_a9_calibration_from_dt(struct mesa_a9 *mesa)
+{
+	const struct device_node *np = mesa->dev->of_node;
+	const u8 *blob;
+	int len;
+
+	blob = of_get_property(np, "apple,calibration-blob", &len);
+	if (!blob)
+		return -ENOENT;
+	if (len <= 0 || len > MESA_A9_CALIBRATION_MAX)
+		return -EINVAL;
+	memcpy(mesa->calibration_buf, blob, len);
+	mesa->calibration_len = len;
+	mesa->calibration_source = MESA_A9_CALIBRATION_SOURCE_SYSCFG;
+	return 0;
+}
+
+/* The factory's file from iOS's Hardware volume. */
+static int mesa_a9_calibration_from_file(struct mesa_a9 *mesa)
+{
+	const struct firmware *fw;
+	int ret;
+
+	ret = request_firmware_into_buf(&fw, "apple/mesa/FSCl.bin", mesa->dev,
+					mesa->calibration_buf,
+					MESA_A9_CALIBRATION_MAX);
+	if (ret)
+		return ret;
+	if (fw->data == mesa->calibration_buf &&
+	    fw->size <= MESA_A9_CALIBRATION_MAX)
+		mesa->calibration_len = fw->size;
+	release_firmware(fw);
+	mesa->calibration_source = MESA_A9_CALIBRATION_SOURCE_FDR;
+	return 0;
+}
+
+/*
  * One explicit start, after the biometric service is online. Keep factory
  * data out of the firmware cache and use the same one-shot arm and hardware
  * lock. Never open, reset or restore an identity store.
@@ -3885,7 +3930,6 @@ static const struct apple_sep_a9_bio_ops mesa_bio_ops = {
  */
 static int mesa_a9_start_sensor_locked(struct mesa_a9 *mesa, bool session_only)
 {
-	const struct firmware *fw;
 	int ret;
 
 	lockdep_assert_held(&mesa->lock);
@@ -3905,15 +3949,11 @@ static int mesa_a9_start_sensor_locked(struct mesa_a9 *mesa, bool session_only)
 		mesa->calibration_buf = kvzalloc(MESA_A9_CALIBRATION_MAX, GFP_KERNEL);
 		if (!mesa->calibration_buf)
 			return -ENOMEM;
-		ret = request_firmware_into_buf(&fw, "apple/mesa/FSCl.bin", mesa->dev,
-						mesa->calibration_buf,
-						MESA_A9_CALIBRATION_MAX);
+		ret = mesa_a9_calibration_from_dt(mesa);
+		if (ret == -ENOENT)
+			ret = mesa_a9_calibration_from_file(mesa);
 		if (ret)
 			goto clear;
-		if (fw->data == mesa->calibration_buf &&
-		    fw->size <= MESA_A9_CALIBRATION_MAX)
-			mesa->calibration_len = fw->size;
-		release_firmware(fw);
 		if (!mesa_a9_calibration_serial(mesa)) {
 			ret = -EINVAL;
 			goto clear;
