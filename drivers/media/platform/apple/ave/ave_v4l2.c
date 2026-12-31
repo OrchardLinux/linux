@@ -337,17 +337,18 @@ static int ave_encoder_cmd(struct file *file, void *priv, struct v4l2_encoder_cm
 	if (!vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
 	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return 0;
+	/* a picture may finish now: it must not see is_draining with an old drain_seq */
+	spin_lock_irq(&ctx->sched_lock);
 	ret = v4l2_m2m_ioctl_encoder_cmd(file, priv, ec);
-	if (ret)
-		return ret;
-	if (ec->cmd == V4L2_ENC_CMD_STOP) {
+	if (!ret && ec->cmd == V4L2_ENC_CMD_STOP) {
 		struct v4l2_m2m_ctx *m = ctx->fh.m2m_ctx;
 
-		spin_lock_irq(&ctx->sched_lock);
 		if (m->is_draining && m->last_src_buf)
 			ctx->drain_seq = m->last_src_buf->sequence;
-		spin_unlock_irq(&ctx->sched_lock);
 	}
+	spin_unlock_irq(&ctx->sched_lock);
+	if (ret)
+		return ret;
 	if (ec->cmd == V4L2_ENC_CMD_STOP && v4l2_m2m_has_stopped(ctx->fh.m2m_ctx))
 		v4l2_event_queue_fh(&ctx->fh, &eos);
 	if (ec->cmd == V4L2_ENC_CMD_START)
