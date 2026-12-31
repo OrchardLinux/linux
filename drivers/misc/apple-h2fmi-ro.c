@@ -38,6 +38,7 @@
 #include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -51,6 +52,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
@@ -154,9 +156,10 @@
 #define RO_FMISS_VERIFY		8
 
 /* S5L8945X FMISS hardware sequencer (iBEC.j2a 0xbff0a580). */
-#define CDMA_CHAIN_ROWS		128
+#define CDMA_CHAIN_ROWS		255
 #define RO_FMISS_DESC_BYTES	((CDMA_CHAIN_ROWS + 1) * CDMA_CMD_SIZE)
 #define SEQ_DEPTH		32
+#define RO_DMA_RUN_MAX		(4U * J2A_DATA)
 #define SEQ_CMD			0x00
 #define SEQ_CMD_LEVEL		0x04
 #define SEQ_ARG			0x14
@@ -172,7 +175,15 @@
 #define RO_SEQ_SLEEP_US		40U
 #define RO_DMA_IRQ_WAIT_MS	50U
 #define RO_FMISS_MAX_PAGES	128
+#define RO_DMA_FIRST_ROWS	6U
+#define RO_DMA_WINDOW		16U
 
+static_assert(RO_DMA_FIRST_ROWS >= 1 && RO_DMA_FIRST_ROWS <= RO_FMISS_MAX_PAGES);
+static_assert(RO_DMA_WINDOW >= 1 && RO_DMA_WINDOW < RO_FMISS_MAX_PAGES);
+static_assert(RO_SEQ_SLEEP_US > 0);
+static_assert(J2A_DATA / J2A_CHUNKS == 4096);
+static_assert(RO_DMA_RUN_MAX <= U16_MAX);
+static_assert(RO_DMA_RUN_MAX <= CDMA_SEGMENT_MAX);
 static_assert(J2A_DATA == 1 << 13 && J2A_RAW % RO_SDR_SECTOR == 0);
 
 /* The only NAND command sequences this driver can put on the bus. */
@@ -205,7 +216,10 @@ struct ro_multi {
 	__le32 *desc[2];
 	dma_addr_t desc_addr[2], meta_addr;
 	u8 *meta;
-	dma_addr_t data_addr[RO_FMISS_MAX_PAGES];
+	dma_addr_t data_addr[2 * RO_FMISS_MAX_PAGES];
+	u16 data_len[2 * RO_FMISS_MAX_PAGES];
+	bool data_is_discard[2 * RO_FMISS_MAX_PAGES];
+	u16 list_end[RO_FMISS_MAX_PAGES];	/* exclusive segment ends */
 	u32 row[RO_FMISS_MAX_PAGES];
 	u8 ce[RO_FMISS_MAX_PAGES];
 	bool last_for_ce[RO_FMISS_MAX_PAGES];
@@ -229,6 +243,8 @@ struct ro_bus {
 	unsigned int fmiss_verify_left;
 	struct ro_dma_irq dma_irq[2];
 	struct ro_multi *multi;
+	void *discard_buf;	/* coherent write-only sink for missing direct chunks */
+	dma_addr_t discard_dma;
 	u32 seq_clock, delay100, delay60;
 	bool seq_loaded;
 	bool set_power_ok;
@@ -250,6 +266,29 @@ struct ro_geom {
 	bool mutable;		/* program and erase sequences are measured */
 };
 
+struct apple_ppn_read;
+struct ro;
+struct ro_bus;
+
+struct ro_fmiss_job {
+	struct work_struct work;
+	struct ro *ro;
+	struct ro_bus *b;
+	unsigned int bus;
+	struct apple_ppn_read *rows[RO_FMISS_MAX_PAGES];
+	unsigned int n, segments, next_dma, cmd_level, arg_level, results;
+	/* Map cursors count 4 KiB chunks. Retirement cursors count segments. */
+	unsigned int mapped, map_end, retired, unmapped;
+	/* Complete windows in list_end[], including any queued ahead by SEQ. */
+	unsigned int prepared, submitted;
+	unsigned int run_max;
+	int map_error;
+	unsigned long deadline;
+	u8 ce_mask;
+	bool active[2];
+	int ret;
+};
+
 struct ro {
 	struct device *dev;
 	struct ro_bus bus[RO_BUSES];
@@ -260,6 +299,8 @@ struct ro {
 	const struct ro_geom *geom;
 	atomic_t failed;
 	struct mutex lock;	/* protects init/ro->res */
+	struct mutex fmiss_lock;
+	struct ro_fmiss_job fmiss_jobs[RO_BUSES];
 	struct workqueue_struct *wq;
 	u8 *res;
 	size_t res_len;
@@ -1402,8 +1443,15 @@ static irqreturn_t ro_dma_irq_handler(int irq, void *data)
 #include <linux/mtd/apple-ppn.h>
 #include <linux/mtd/apple-ppn-access.h>
 
+static_assert(RO_FMISS_MAX_PAGES == APPLE_PPN_READ_MAX_PER_BUS);
+
 static struct apple_ppn_access ro_ppn_access;
 static struct apple_ppn_ops ro_ppn_ops;
+
+static bool ro_row_has_target(const struct apple_ppn_read *p)
+{
+	return p->target[0] || p->target[1];
+}
 
 /*
  * The SFTL's (bus, cau) is a lane: lane = bus + 2 * cau, cau counting the
@@ -1466,6 +1514,11 @@ static void ro_read_bus_rows(struct ro *ro, struct apple_ppn_read *pages,
 
 		if (r->bus != bus)
 			continue;
+		if (ro_row_has_target(r)) {
+			r->status = 0;
+			r->ret = -EAGAIN;
+			continue;
+		}
 		if (!r->data || !r->oob || r->cau >= ro->geom->lanes / 2) {
 			r->status = 0;
 			r->ret = -EINVAL;
@@ -1527,33 +1580,21 @@ static const u32 ro_seq_ram[] = {
 	0x12040044, 9, 9, 0x0f040044, 9,
 };
 
-struct ro_fmiss_job {
-	struct work_struct work;
-	struct ro *ro;
-	struct ro_bus *b;
-	unsigned int bus;
-	struct apple_ppn_read *rows[RO_FMISS_MAX_PAGES];
-	unsigned int n, next_dma, cmd_level, arg_level, results;
-	unsigned long deadline;
-	u8 ce_mask;
-	bool active[2];
-	int ret;
-};
-
 static void ro_wait_dma_irq(struct ro *ro, struct ro_bus *b, unsigned int stream)
 {
 	struct ro_dma_irq *line = &b->dma_irq[stream];
 	void __iomem *ch = ro->cdma + CDMA_CH(b->dma_ch + stream);
+	unsigned long rem;
 
 	if (!line->irq || (readl(ch + CDMA_CSR) & CDMA_CSR_CLEAR))
 		return;
 	reinit_completion(&line->done);
 	atomic_set(&line->armed, 1);
 	enable_irq(line->irq);
-	wait_for_completion_timeout(&line->done,
-				    msecs_to_jiffies(RO_DMA_IRQ_WAIT_MS));
-	ro_mask_irq(line->irq, &line->armed);
-	synchronize_irq(line->irq);
+	rem = wait_for_completion_timeout(&line->done,
+					  msecs_to_jiffies(RO_DMA_IRQ_WAIT_MS));
+	if (ro_mask_irq(line->irq, &line->armed) || !rem)
+		synchronize_irq(line->irq);
 }
 
 static void ro_seq_load(struct ro_bus *b)
@@ -1592,15 +1633,89 @@ static void ro_fmiss_recover(struct ro_bus *b, u32 saved_on, u32 saved_if_ctrl)
 	}
 }
 
+/*
+ * Keep the original wire order. Only adjacent lowmem destinations can share
+ * a streaming mapping, and a mapping never straddles two command lists.
+ */
+static int ro_fmiss_map_next(struct ro_fmiss_job *j)
+{
+	const unsigned int bytes = J2A_DATA / J2A_CHUNKS;
+	struct apple_ppn_read *p = j->rows[j->mapped / J2A_CHUNKS];
+	unsigned int k = j->mapped % J2A_CHUNKS;
+	struct ro_multi *m = j->b->multi;
+	struct page *page = p->target[k];
+	unsigned int off = 0, chunks = 1;
+	dma_addr_t addr;
+
+	/* A bus writes these segments serially. Never stream-map its sink. */
+	m->data_is_discard[j->segments] = !page && !p->data;
+	if (m->data_is_discard[j->segments]) {
+		addr = j->b->discard_dma;
+		goto record;
+	}
+	if (!page) {
+		u8 *buf = p->data + k * bytes;
+
+		page = virt_to_page(buf);
+		off = offset_in_page(buf);
+		if (!k && !p->target[1] && j->run_max >= J2A_DATA)
+			chunks = J2A_CHUNKS;
+	} else if (!PageHighMem(page)) {
+		unsigned long pfn = page_to_pfn(page);
+
+		while (j->mapped + chunks < j->map_end &&
+		       (chunks + 1) * bytes <= j->run_max) {
+			unsigned int i = j->mapped + chunks;
+			struct page *next = j->rows[i / J2A_CHUNKS]->target[i % J2A_CHUNKS];
+
+			if (!next || PageHighMem(next) || page_to_pfn(next) != pfn + chunks)
+				break;
+			chunks++;
+		}
+	}
+	addr = dma_map_page(j->ro->dev, page, off, chunks * bytes, DMA_FROM_DEVICE);
+	if (dma_mapping_error(j->ro->dev, addr))
+		return -ENOMEM;
+record:
+	m->data_len[j->segments] = chunks * bytes;
+	m->data_addr[j->segments++] = addr;
+	j->mapped += chunks;
+	if (j->mapped == j->map_end)
+		m->list_end[j->prepared++] = j->segments;
+	return 0;
+}
+
+static int ro_fmiss_map_list(struct ro_fmiss_job *j)
+{
+	while (j->mapped < j->map_end) {
+		int ret = ro_fmiss_map_next(j);
+
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void ro_fmiss_unmap_next(struct ro_fmiss_job *j)
+{
+	struct ro_multi *m = j->b->multi;
+	unsigned int i = j->unmapped++;
+
+	if (!m->data_is_discard[i])
+		dma_unmap_page(j->ro->dev, m->data_addr[i], m->data_len[i], DMA_FROM_DEVICE);
+}
+
 static void ro_fmiss_chain(struct ro_fmiss_job *j, unsigned int stream)
 {
 	struct ro_multi *m = j->b->multi;
 	void __iomem *ch = j->ro->cdma + CDMA_CH(j->b->dma_ch + stream);
 	__le32 *d = m->desc[stream];
 	u32 base = m->desc_addr[stream];
-	unsigned int count = stream ? 1 :
-			     min(j->n - j->next_dma, (unsigned int)CDMA_CHAIN_ROWS);
-	unsigned int i;
+	unsigned int count = 1, i;
+
+	if (!stream)
+		count = min_t(unsigned int, CDMA_CHAIN_ROWS,
+			      m->list_end[j->submitted] - j->next_dma);
 
 	for (i = 0; i < count; i++, d += CDMA_CMD_SIZE / sizeof(*d)) {
 		u32 flags = (CDMA_ATTR_V4 << 24) | CDMA_CMD_MEM;
@@ -1609,10 +1724,20 @@ static void ro_fmiss_chain(struct ro_fmiss_job *j, unsigned int stream)
 			flags |= CDMA_CMD_LAST;
 		d[0] = cpu_to_le32(base + (i + 1) * CDMA_CMD_SIZE);
 		d[1] = cpu_to_le32(flags);
-		d[2] = cpu_to_le32(stream ? m->meta_addr : m->data_addr[j->next_dma++]);
-		d[3] = cpu_to_le32(stream ? j->n * J2A_OOB : J2A_DATA);
+		d[2] = cpu_to_le32(stream ? m->meta_addr : m->data_addr[j->next_dma]);
+		d[3] = cpu_to_le32(stream ? j->n * J2A_OOB : m->data_len[j->next_dma++]);
 	}
 	d[1] = 0;
+	/*
+	 * Keep one full window ahead of CDMA. A descriptor-limit split
+	 * consumes the same prepared window until its final segment.
+	 */
+	if (!stream && j->next_dma == m->list_end[j->submitted]) {
+		j->submitted++;
+		if (j->submitted == j->prepared)
+			j->map_end = min(j->n * J2A_CHUNKS,
+					 j->mapped + RO_DMA_WINDOW * J2A_CHUNKS);
+	}
 	/* Publish FMISS CDMA descriptor chain before arming channel. */
 	dma_wmb();
 	writel(base, ch + CDMA_CAR);
@@ -1649,8 +1774,23 @@ static int ro_fmiss_dma_poll(struct ro_fmiss_job *j, unsigned int stream)
 	if (!(csr & CDMA_CSR_HALTED))
 		return 0;
 	writel(CDMA_CSR_HALTED, ch + CDMA_CSR);
-	if (!stream && j->next_dma < j->n) {
-		ro_fmiss_chain(j, stream);
+	if (!stream && (j->next_dma < j->segments || j->mapped < j->n * J2A_CHUNKS)) {
+		/*
+		 * Only a clean HALTED ends ownership of this command list.
+		 * RESULT can precede the data. Never infer progress from CAR,
+		 * MAR or a running channel's residual. DBR covers all lists.
+		 */
+		dma_rmb();
+		j->retired = j->next_dma;
+		if (j->map_error)
+			return j->map_error;
+		if (unlikely(j->submitted == j->prepared)) {
+			/* Defensive recovery for a halt before the last output. */
+			j->map_error = ro_fmiss_map_list(j);
+			if (j->map_error)
+				return j->map_error;
+		}
+		ro_fmiss_chain(j, 0);
 		return 0;
 	}
 	if (readl(ch + CDMA_DBR))
@@ -1662,15 +1802,39 @@ static int ro_fmiss_dma_poll(struct ro_fmiss_job *j, unsigned int stream)
 
 static int ro_fmiss_service(struct ro_fmiss_job *j, unsigned int spin)
 {
+	int ret;
+
 	if (readl(j->b->seq + SEQ_EVENT) & BIT(7))
 		return -EIO;
 	if (time_after_eq(jiffies, j->deadline))
 		return -ETIMEDOUT;
-	if (spin < 16)
+	ret = ro_fmiss_dma_poll(j, 0);
+	if (ret)
+		return ret;
+
+	/* Do at most one bounded run before rechecking FIFO space or results. */
+	if (j->mapped < j->map_end && !j->map_error) {
+		/*
+		 * A failed lookahead must not abort a live data list. Let
+		 * that list halt, then fail before submitting the next one.
+		 */
+		j->map_error = ro_fmiss_map_next(j);
+		return 0;
+	}
+	if (j->unmapped < j->retired) {
+		ro_fmiss_unmap_next(j);
+		return 0;
+	}
+	if (spin < 4) {
+		cpu_relax();
+	} else if (hrtimer_resolution > RO_SEQ_SLEEP_US * NSEC_PER_USEC) {
+		/* A whole tick could drain the FIFO on low-resolution timers. */
 		udelay(2);
-	else
+		cond_resched();
+	} else {
 		usleep_range(RO_SEQ_SLEEP_US / 2, RO_SEQ_SLEEP_US);
-	return ro_fmiss_dma_poll(j, 0);
+	}
+	return 0;
 }
 
 static int ro_fmiss_push(struct ro_fmiss_job *j, unsigned int port, u32 word)
@@ -1754,6 +1918,7 @@ static int ro_fmiss_sequence(struct ro_fmiss_job *j)
 	struct ro_bus *b = j->b;
 	struct ro_multi *m = b->multi;
 	unsigned int issued = 0, consumed = 0, i, ce, stream;
+	unsigned int boundary = j->map_end / J2A_CHUNKS;
 	u32 fmi_ctrl = b->mode == RO_SDR ? (0x5302 | FMI_CTRL_SDR_RX) : 0x5302;
 	int ret;
 
@@ -1767,6 +1932,7 @@ static int ro_fmiss_sequence(struct ro_fmiss_job *j)
 
 	j->deadline = jiffies + 2 * HZ;
 	for (i = 0; i < j->n; i++) {
+		/* Each issue consumes four ARG slots. RESULT has its own limit. */
 		while (issued < j->n && issued - i < SEQ_DEPTH) {
 			ret = ro_fmiss_issue(j, issued++);
 			if (ret)
@@ -1776,9 +1942,24 @@ static int ro_fmiss_sequence(struct ro_fmiss_job *j)
 			ro_fmiss_dma_start(j, 0);
 			ro_fmiss_dma_start(j, 1);
 		}
+		ret = ro_fmiss_dma_poll(j, 0);
+		if (ret)
+			return ret;
 		ret = ro_fmiss_push(j, SEQ_CMD, SEQ_SELECT | BIT(m->ce[i]));
-		if (!ret && i >= SEQ_DEPTH)
+		if (!ret && i - consumed >= SEQ_DEPTH)
 			ret = ro_fmiss_result(j, consumed++);
+		/*
+		 * A short window may fit in the FIFO several times. Before
+		 * queuing its last output, ensure the next list is ready even
+		 * if the previous list is still running. Defer errors to HALT.
+		 */
+		if (!ret && i + 1 == boundary && boundary < j->n && !j->map_error) {
+			boundary = min(j->n, boundary + RO_DMA_WINDOW);
+			if (j->mapped < boundary * J2A_CHUNKS) {
+				j->map_end = boundary * J2A_CHUNKS;
+				j->map_error = ro_fmiss_map_list(j);
+			}
+		}
 		if (!ret)
 			ret = ro_fmiss_output(j);
 		if (ret)
@@ -1817,7 +1998,7 @@ static void ro_fmiss_bus(struct ro_fmiss_job *j)
 	const struct ro_geom *g = ro->geom;
 	u32 saved_on, saved_if_ctrl;
 	u8 seen_ce = 0;
-	unsigned int i, mapped = 0;
+	unsigned int i;
 	bool cancel_failed = false;
 	int ret = 0;
 
@@ -1829,11 +2010,10 @@ static void ro_fmiss_bus(struct ro_fmiss_job *j)
 	}
 	for (i = 0; i < j->n; i++) {
 		struct apple_ppn_read *p = j->rows[i];
+		bool has_target = ro_row_has_target(p);
 		unsigned int ce, cau;
-		dma_addr_t addr;
 
-		if (!p->data || !p->oob || !virt_addr_valid(p->data) ||
-		    !virt_addr_valid(p->data + J2A_DATA - 1) ||
+		if (!p->oob || p->target[2] || p->target[3] || (!p->data && !has_target) ||
 		    p->cau >= g->lanes / 2 || p->block >= g->blocks ||
 		    p->page >= g->pages) {
 			ret = -EINVAL;
@@ -1850,20 +2030,41 @@ static void ro_fmiss_bus(struct ro_fmiss_job *j)
 			    (cau << (g->page_bits + g->block_bits));
 		j->ce_mask |= BIT(ce);
 
-		addr = dma_map_page(ro->dev, virt_to_page(p->data),
-				    offset_in_page(p->data), J2A_DATA,
-				    DMA_FROM_DEVICE);
-		if (dma_mapping_error(ro->dev, addr)) {
-			ret = -ENOMEM;
+		if (has_target && b->fmiss_verify_left) {
+			ret = -EOPNOTSUPP;
 			goto unmap;
 		}
-		m->data_addr[mapped++] = addr;
+		if (p->data && (!p->target[0] || !p->target[1]) &&
+		    (!virt_addr_valid(p->data) ||
+		     !virt_addr_valid(p->data + J2A_DATA - 1))) {
+			ret = has_target ? -EINVAL : -EOPNOTSUPP;
+			goto unmap;
+		}
 	}
 	for (i = j->n; i-- > 0; ) {
 		m->last_for_ce[i] = !(seen_ce & BIT(m->ce[i]));
 		seen_ce |= BIT(m->ce[i]);
 	}
 
+	/* Prepare the first list before starting either stream. */
+	j->run_max = min_t(size_t, RO_DMA_RUN_MAX, dma_max_mapping_size(ro->dev));
+	j->run_max = min(j->run_max, dma_get_max_seg_size(ro->dev));
+	if (dma_get_seg_boundary(ro->dev) < DMA_BIT_MASK(32) ||
+	    j->run_max < J2A_DATA / J2A_CHUNKS) {
+		ret = -EOPNOTSUPP;
+		goto unmap;
+	}
+	/*
+	 * Pipeline SDR mapping across windows. DDR maps up front; a
+	 * fragmented 256th descriptor still needs its own list after the
+	 * 255-descriptor hardware limit.
+	 */
+	j->map_end = j->n * J2A_CHUNKS;
+	if (b->mode == RO_SDR)
+		j->map_end = min(j->n, RO_DMA_FIRST_ROWS) * J2A_CHUNKS;
+	ret = ro_fmiss_map_list(j);
+	if (ret)
+		goto unmap;
 	saved_on = readl(b->fmc + FMC_ON);
 	saved_if_ctrl = readl(b->fmc + FMC_IF_CTRL);
 	ret = ro_fmiss_sequence(j);
@@ -1896,9 +2097,10 @@ static void ro_fmiss_bus(struct ro_fmiss_job *j)
 		}
 	}
 unmap:
-	if (!cancel_failed)
-		for (i = 0; i < mapped; i++)
-			dma_unmap_page(ro->dev, m->data_addr[i], J2A_DATA, DMA_FROM_DEVICE);
+	if (!cancel_failed) {
+		while (j->unmapped < j->segments)
+			ro_fmiss_unmap_next(j);
+	}
 
 	if (!ret) {
 		for (i = 0; i < j->n; i++) {
@@ -1907,6 +2109,8 @@ unmap:
 			memcpy(p->oob, m->meta + i * J2A_OOB, J2A_OOB);
 			if (p->status == PPN_ST_GOOD || p->status == PPN_ST_REFRESH) {
 				p->ret = 0;
+			} else if (ro_row_has_target(p)) {
+				p->ret = -EAGAIN;
 			} else if (p->status == PPN_ST_ERASED) {
 				p->ret = (!memchr_inv(p->data, 0xff, J2A_DATA) &&
 					  !memchr_inv(p->oob, 0xff, J2A_OOB)) ? 0 : -EIO;
@@ -1927,7 +2131,7 @@ unmap:
 			u8 pio_st = 0;
 			int vret;
 
-			if (p->ret ||
+			if (p->ret || ro_row_has_target(p) ||
 			    (p->status != PPN_ST_GOOD && p->status != PPN_ST_REFRESH))
 				continue;
 			vret = ro_read_raw_once(ro, b, m->ce[i], m->row[i], b->verify,
@@ -1979,60 +2183,93 @@ static bool ro_fmiss_enabled(struct ro *ro)
 	return ro_bus_fmiss_enabled(&ro->bus[0]) && ro_bus_fmiss_enabled(&ro->bus[1]);
 }
 
+static void ro_fmiss_job_reset(struct ro_fmiss_job *j, struct ro *ro,
+			       unsigned int bus)
+{
+	j->ro = ro;
+	j->b = &ro->bus[bus];
+	j->bus = bus;
+	j->n = 0;
+	j->segments = 0;
+	j->next_dma = 0;
+	j->mapped = 0;
+	j->prepared = 0;
+	j->submitted = 0;
+	j->map_error = 0;
+	j->retired = 0;
+	j->unmapped = 0;
+	j->cmd_level = 0;
+	j->arg_level = 0;
+	j->results = 0;
+	j->deadline = 0;
+	j->ce_mask = 0;
+	j->active[0] = false;
+	j->active[1] = false;
+	j->ret = 0;
+}
+
 static int ro_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsigned int n)
 {
 	struct ro *ro = priv;
 	struct ro_bus_read_work b1;
-	bool has_b0 = false, has_b1 = false;
+	bool has_b0 = false, has_b1 = false, has_target = false;
 	unsigned int i;
 
 	if (!ro->geom || !pages || !n)
 		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		struct apple_ppn_read *p = &pages[i];
+
+		if (p->target[2] || p->target[3] || (!p->data && !ro_row_has_target(p)))
+			return -EINVAL;
+		if (ro_row_has_target(p))
+			has_target = true;
+	}
+	if (has_target &&
+	    (!ro_fmiss_enabled(ro) ||
+	     READ_ONCE(ro->bus[0].fmiss_verify_left) ||
+	     READ_ONCE(ro->bus[1].fmiss_verify_left)))
+		return -EOPNOTSUPP;
 	if (ro_fmiss_enabled(ro) && n >= 2 && n <= RO_BUSES * RO_FMISS_MAX_PAGES) {
-		struct ro_fmiss_job *jobs = kcalloc(RO_BUSES, sizeof(*jobs), GFP_NOIO);
-		bool ok = !!jobs;
+		struct ro_fmiss_job *jobs = ro->fmiss_jobs;
+		unsigned int n0, n1;
+		int ret0, ret1;
+		bool ok = true;
 
-		if (jobs) {
-			jobs[0].ro = ro;
-			jobs[0].b = &ro->bus[0];
-			jobs[0].bus = 0;
-			jobs[1].ro = ro;
-			jobs[1].b = &ro->bus[1];
-			jobs[1].bus = 1;
-			for (i = 0; i < n; i++) {
-				unsigned int bus = pages[i].bus;
+		mutex_lock(&ro->fmiss_lock);
+		ro_fmiss_job_reset(&jobs[0], ro, 0);
+		ro_fmiss_job_reset(&jobs[1], ro, 1);
+		for (i = 0; i < n; i++) {
+			unsigned int bus = pages[i].bus;
 
-				if (bus >= RO_BUSES || jobs[bus].n >= RO_FMISS_MAX_PAGES) {
-					ok = false;
-					break;
-				}
-				jobs[bus].rows[jobs[bus].n++] = &pages[i];
+			if (bus >= RO_BUSES || jobs[bus].n >= RO_FMISS_MAX_PAGES) {
+				ok = false;
+				break;
 			}
+			jobs[bus].rows[jobs[bus].n++] = &pages[i];
 		}
 		if (ok) {
-			unsigned int n0 = jobs[0].n, n1 = jobs[1].n;
-			int ret0, ret1;
-
-			if (n0 && n1 && ro->wq) {
-				INIT_WORK(&jobs[1].work, ro_fmiss_worker);
+			if (jobs[0].n && jobs[1].n && ro->wq) {
 				ro_queue_peer(ro->wq, &jobs[1].work);
 				ro_fmiss_bus(&jobs[0]);
 				flush_work(&jobs[1].work);
-			} else if (n0) {
+			} else if (jobs[0].n) {
 				ro_fmiss_bus(&jobs[0]);
-			} else if (n1) {
+			} else if (jobs[1].n) {
 				ro_fmiss_bus(&jobs[1]);
 			}
+			n0 = jobs[0].n;
 			ret0 = jobs[0].ret;
+			n1 = jobs[1].n;
 			ret1 = jobs[1].ret;
-			kfree(jobs);
+			mutex_unlock(&ro->fmiss_lock);
 			if (n0 && ret0)
 				ro_read_bus_rows(ro, pages, n, 0);
 			if (n1 && ret1)
 				ro_read_bus_rows(ro, pages, n, 1);
 			return 0;
 		}
-		kfree(jobs);
+		mutex_unlock(&ro->fmiss_lock);
 	}
 	for (i = 0; i < n; i++) {
 		if (pages[i].bus == 0)
@@ -2486,6 +2723,8 @@ static int ro_sftl_init(struct ro *ro)
 	struct platform_device *pdev;
 
 	apple_ppn_access_init(&ro_ppn_access);
+	INIT_WORK(&ro->fmiss_jobs[0].work, ro_fmiss_worker);
+	INIT_WORK(&ro->fmiss_jobs[1].work, ro_fmiss_worker);
 	ro_ppn_ops.read_page = ro_ppn_read;
 	ro_ppn_ops.read_pages = ro_ppn_read_pages;
 	ro_ppn_ops.program_page = NULL;
@@ -2595,7 +2834,8 @@ static void ro_dma_init(struct platform_device *pdev, struct ro *ro)
 		m->desc[1] = dmam_alloc_coherent(dev, 1024, &m->desc_addr[1], GFP_KERNEL);
 		m->meta = dmam_alloc_coherent(dev, RO_FMISS_MAX_PAGES * J2A_OOB,
 					      &m->meta_addr, GFP_KERNEL);
-		if (!m->desc[0] || !m->desc[1] || !m->meta) {
+		b->discard_buf = dmam_alloc_coherent(dev, 4096, &b->discard_dma, GFP_KERNEL);
+		if (!m->desc[0] || !m->desc[1] || !m->meta || !b->discard_buf) {
 			b->seq = NULL;
 			continue;
 		}
@@ -2637,6 +2877,7 @@ static int ro_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	ro->dev = &pdev->dev;
 	mutex_init(&ro->lock);
+	mutex_init(&ro->fmiss_lock);
 	for (i = 0; i < RO_BUSES; i++)
 		mutex_init(&ro->bus[i].lock);
 	ro->wq = alloc_workqueue("apple-h2fmi-ro", WQ_MEM_RECLAIM | WQ_HIGHPRI, 1);

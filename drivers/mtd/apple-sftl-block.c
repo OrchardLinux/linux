@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Block frontend for Apple's VFL/SwissPPNFTL logical medium. */
+#include <linux/backing-dev.h>
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
 #include <linux/highmem.h>
@@ -18,8 +19,9 @@
 #define SFTL_BLOCK_NAME "apple-sftl"
 #define SFTL_DISK_MINORS 16
 #define SFTL_LOGICAL_BYTES 4096U
-/* The largest request, in 4 KiB pages: read ahead as one provider command. */
-#define SFTL_PREFETCH_PAGES 128U
+/* Two buses, each with up to 128 rows of two 4 KiB destinations on j2a. */
+#define SFTL_PREFETCH_PAGES (4U * APPLE_PPN_READ_MAX_PER_BUS)
+#define SFTL_RA_PAGES DIV_ROUND_UP(SFTL_PREFETCH_PAGES * SFTL_LOGICAL_BYTES, PAGE_SIZE)
 
 struct sftl_view;
 
@@ -29,6 +31,8 @@ struct sftl_disk {
 	struct gendisk *disk;
 	struct mutex io_lock; /* serializes requests using buffer */
 	u8 *buffer;
+	u32 read_logical[SFTL_PREFETCH_PAGES];
+	struct page *read_pages[SFTL_PREFETCH_PAGES];
 	unsigned int id;
 	unsigned int lpp;
 	bool dead;
@@ -86,6 +90,38 @@ static bool sftl_offer_discard;
 module_param_named(discard, sftl_offer_discard, bool, 0444);
 MODULE_PARM_DESC(discard, "Offer discard and write native TRIM records on every layout (default: where the layout's FTL is known to replay them)");
 
+static bool sftl_request_direct_ok(struct request *request,
+				   const struct apple_sftl_lwvm_view *view)
+{
+	struct req_iterator iterator;
+	struct bio_vec bvec;
+	u64 position = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
+	u64 bytes = blk_rq_bytes(request);
+
+	if (PAGE_SIZE != SFTL_LOGICAL_BYTES)
+		return false;
+	if (!bytes || !IS_ALIGNED(position, SFTL_LOGICAL_BYTES) ||
+	    !IS_ALIGNED(bytes, SFTL_LOGICAL_BYTES))
+		return false;
+	rq_for_each_segment(bvec, request, iterator) {
+		if (!IS_ALIGNED(bvec.bv_offset, PAGE_SIZE) ||
+		    !IS_ALIGNED(bvec.bv_len, PAGE_SIZE))
+			return false;
+	}
+	if (view) {
+		u64 at, end = position + bytes;
+
+		for (at = position; at < end; at += SFTL_LOGICAL_BYTES) {
+			u64 source;
+
+			if (apple_sftl_lwvm_view_map(view, at, &source) !=
+			    APPLE_SFTL_LWVM_PAGE_DISK)
+				return false;
+		}
+	}
+	return true;
+}
+
 /*
  * The blocking queue and this lock keep the preallocated buffer exclusive.
  * The view passes its map: each 4 KiB page is looked up in it, so a request
@@ -98,21 +134,53 @@ static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
 	struct bio_vec bvec;
 	u64 position = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
 	u64 end = position + blk_rq_bytes(request), at;
-	u32 cached = U32_MAX, logical[SFTL_PREFETCH_PAGES];
+	u32 cached = U32_MAX;
 	unsigned int n = 0;
+
+	if (sftl_request_direct_ok(request, view)) {
+		rq_for_each_segment(bvec, request, iterator) {
+			unsigned int off;
+
+			for (off = 0; off < bvec.bv_len; off += PAGE_SIZE) {
+				unsigned int pgoff = (bvec.bv_offset + off) >> PAGE_SHIFT;
+				u64 source = position;
+				int ret;
+
+				if (view)
+					apple_sftl_lwvm_view_map(view, position, &source);
+				sftl->read_logical[n] = source >> 12;
+				sftl->read_pages[n] = bvec.bv_page + pgoff;
+				n++;
+				position += SFTL_LOGICAL_BYTES;
+				if (n == SFTL_PREFETCH_PAGES) {
+					ret = apple_sftl_read_pages(sftl->ftl,
+								    sftl->read_logical,
+								    sftl->read_pages, n);
+					if (ret)
+						return ret;
+					n = 0;
+				}
+			}
+		}
+		if (n)
+			return apple_sftl_read_pages(sftl->ftl, sftl->read_logical,
+						     sftl->read_pages, n);
+		return 0;
+	}
 
 	/* Name the request's pages to the FTL first: it reads them ahead in
 	 * as few commands as the provider allows.
 	 */
-	for (at = round_down(position, SFTL_LOGICAL_BYTES); at < end && n < ARRAY_SIZE(logical);
+	for (at = round_down(position, SFTL_LOGICAL_BYTES);
+	     at < end && n < ARRAY_SIZE(sftl->read_logical);
 	     at += SFTL_LOGICAL_BYTES) {
 		u64 source = at;
 
 		if (view && apple_sftl_lwvm_view_map(view, at, &source) != APPLE_SFTL_LWVM_PAGE_DISK)
 			continue;
-		logical[n++] = source >> 12;
+		sftl->read_logical[n++] = source >> 12;
 	}
-	apple_sftl_prefetch(sftl->ftl, logical, n);
+	apple_sftl_prefetch(sftl->ftl, sftl->read_logical, n);
 
 	rq_for_each_segment(bvec, request, iterator) {
 		unsigned int done = 0;
@@ -604,6 +672,8 @@ static void sftl_add_view(struct platform_device *pdev, struct sftl_disk *sftl,
 		.logical_block_size = SECTOR_SIZE,
 		.physical_block_size = SFTL_LOGICAL_BYTES,
 		.max_hw_sectors = SFTL_PREFETCH_PAGES * (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT),
+		.max_segments = SFTL_PREFETCH_PAGES,
+		.io_opt = SFTL_PREFETCH_PAGES * SFTL_LOGICAL_BYTES,
 	};
 	u64 media = (u64)info->disk_pages * SFTL_LOGICAL_BYTES;
 	struct sftl_view *view;
@@ -633,6 +703,7 @@ static void sftl_add_view(struct platform_device *pdev, struct sftl_disk *sftl,
 		ret = PTR_ERR(disk);
 		goto free_tags;
 	}
+	disk->bdi->ra_pages = SFTL_RA_PAGES;
 	view->disk = disk;
 	/* No major and no minors: dynamic device numbers for it and its partitions. */
 	disk->fops = &sftl_block_ops;
@@ -643,6 +714,8 @@ static void sftl_add_view(struct platform_device *pdev, struct sftl_disk *sftl,
 	ret = device_add_disk(&pdev->dev, disk, NULL);
 	if (ret)
 		goto put_disk;
+	/* Registration reapplies the queue limits after scanning partitions. */
+	WRITE_ONCE(disk->bdi->ra_pages, SFTL_RA_PAGES);
 	sftl->view = view;
 	dev_info(&pdev->dev, "%s: %u scattered LwVM partitions, %s\n",
 		 disk->disk_name, view->map.nr_parts,
@@ -713,6 +786,8 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		.logical_block_size = SECTOR_SIZE,
 		.physical_block_size = SFTL_LOGICAL_BYTES,
 		.max_hw_sectors = SFTL_PREFETCH_PAGES * (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT),
+		.max_segments = SFTL_PREFETCH_PAGES,
+		.io_opt = SFTL_PREFETCH_PAGES * SFTL_LOGICAL_BYTES,
 	};
 	struct apple_ppn *provider = dev_get_platdata(&pdev->dev);
 	struct apple_sftl_info info;
@@ -808,6 +883,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		ret = PTR_ERR(disk);
 		goto free_tags;
 	}
+	disk->bdi->ra_pages = SFTL_RA_PAGES;
 	sftl->disk = disk;
 	disk->major = sftl_major;
 	disk->first_minor = id * SFTL_DISK_MINORS;
@@ -821,6 +897,8 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	ret = device_add_disk(&pdev->dev, disk, NULL);
 	if (ret)
 		goto put_disk;
+	/* Registration reapplies the queue limits after scanning partitions. */
+	WRITE_ONCE(disk->bdi->ra_pages, SFTL_RA_PAGES);
 	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu (checkpoint %llu)\n",
 		 disk->disk_name, sftl->writable ? "read-write" : "read-only",
 		 info.disk_pages, info.sequence, info.checkpoint_sequence);
