@@ -325,9 +325,7 @@
 		 * interrupts 33 and 34, one per bus).  The ADT's own child node
 		 * calls the part "nand"/"disk" and gives it ppn-ftl-ver 2,
 		 * ppn-device 0 and boot-from-nand 1, so this phone's flash is PPN,
-		 * not the iPad 2's raw NAND: the PPN controller is what drives it
-		 * (dts/n94ap-nand-rw.dts), and this node stays the read-only
-		 * H2FMI driver.
+		 * not the iPad 2's raw NAND, and mtd-apple-h2fmi.c drives it.
 		 *
 		 * The clock gates (ADT clock-gates 59, 61, 60, 62 -- PMGR
 		 * 0x3f1010c4..d0) are iBoot's: it booted iOS off this flash and
@@ -336,8 +334,10 @@
 		 * afterwards is not known -- a NAND reset drops the PPN to SDR and
 		 * only a reboot through iBEC gets DDR back.
 		 *
-		 * Read-only: mtd-apple-h2fmi.c has an opcode allowlist with no
-		 * program and no erase on it.  See docs/research/p105-nand.md.
+		 * Read-only unless asked: the driver programs and erases this
+		 * phone's package for the SFTL only, and only with
+		 * mtd_apple_h2fmi.narrow_write=1 on the kernel command line;
+		 * its raw MTDs never do.
 		 */
 		nand: flash-controller@1200000 {
 			compatible = "apple,s5l8940x-fmi";
