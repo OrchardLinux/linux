@@ -966,7 +966,7 @@ static void apple_h11p_panel_off(struct apple_h11p *h11p)
 				      msecs_to_jiffies(H11P_GATE_DELAY_MS));
 }
 
-static void apple_h11p_panel_on(struct apple_h11p *h11p)
+static int apple_h11p_panel_on(struct apple_h11p *h11p)
 {
 	unsigned long flags;
 	ktime_t t0;
@@ -974,12 +974,12 @@ static void apple_h11p_panel_on(struct apple_h11p *h11p)
 	s64 off;
 
 	if (!h11p->panel_is_off)
-		return;
+		return 0;
 	h11p->aux_deadline = ktime_add_ms(ktime_get(), H11P_PANEL_ON_TIMEOUT_MS);
 	cancel_delayed_work_sync(&h11p->gate_work);
 	apple_h11p_ungate(h11p);
 	for (try = 0; try < 3; try++) {
-		/* out of time: report the last failure, the supply is switched on below */
+		/* out of time: report the last failure and keep the panel off */
 		if (try && apple_h11p_expired(h11p))
 			break;
 		/* the supply has to be off for half a second before it may return */
@@ -998,12 +998,17 @@ static void apple_h11p_panel_on(struct apple_h11p *h11p)
 		gpiod_set_value_cansleep(h11p->panel_supply, 0);
 		h11p->panel_off_time = ktime_get();
 	}
-	if (ret)	/* leave it powered: a later training attempt may still work */
-		gpiod_set_value_cansleep(h11p->panel_supply, 1);
 	h11p->aux_deadline = 0;
+	if (ret) {
+		if (h11p->panel_supply)
+			gpiod_set_value_cansleep(h11p->panel_supply, 0);
+		h11p->panel_off_time = ktime_get();
+		return ret;
+	}
 	spin_lock_irqsave(&h11p->refresh_lock, flags);
 	h11p->panel_is_off = false;
 	spin_unlock_irqrestore(&h11p->refresh_lock, flags);
+	return 0;
 }
 
 /*
@@ -1013,8 +1018,23 @@ static void apple_h11p_panel_on(struct apple_h11p *h11p)
  */
 static void apple_h11p_restore_chain(struct apple_h11p *h11p)
 {
+	int ret;
+
 	cancel_delayed_work_sync(&h11p->gate_work);
-	apple_h11p_panel_on(h11p);
+	ret = apple_h11p_panel_on(h11p);
+	if (ret) {
+		dev_warn(h11p->drm.dev,
+			 "panel link failed during handoff (%d); powering supply for handover\n",
+			 ret);
+		if (h11p->panel_supply) {
+			s64 off = ktime_ms_delta(ktime_get(),
+						 h11p->panel_off_time);
+
+			if (off < 500)
+				msleep(500 - off);
+			gpiod_set_value_cansleep(h11p->panel_supply, 1);
+		}
+	}
 }
 
 static void apple_h11p_pipe_enable(struct drm_simple_display_pipe *pipe,
@@ -1024,8 +1044,18 @@ static void apple_h11p_pipe_enable(struct drm_simple_display_pipe *pipe,
 	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
 	struct drm_framebuffer *fb = plane_state ? plane_state->fb : NULL;
 	dma_addr_t addr = fb ? drm_fb_dma_get_gem_addr(fb, plane_state, 0) : 0;
+	int ret;
 
-	apple_h11p_panel_on(h11p);
+	ret = apple_h11p_panel_on(h11p);
+	if (ret) {
+		dev_err(h11p->drm.dev, "panel failed to power on (%d); keeping backlight off\n",
+			ret);
+		if (h11p->ps)
+			schedule_delayed_work(&h11p->gate_work,
+					      msecs_to_jiffies(H11P_GATE_DELAY_MS));
+		apple_h11p_send_event(pipe);
+		return;
+	}
 	apple_h11p_update_vrr(h11p, crtc_state && crtc_state->vrr_enabled);
 	/* plane on and what it shows in one commit, a frame after the last */
 	apple_h11p_commit_gap(h11p);
