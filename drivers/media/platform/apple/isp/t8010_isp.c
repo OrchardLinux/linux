@@ -1506,6 +1506,23 @@ static void isp_auto_setfile(struct t8010_isp *isp, u32 ch, const u32 *info)
 		name = isp->platform_id == 0xa2 ? "apple/isp-t8015-set-9251_01.bin" :
 						  "apple/isp-t8015-set-9251_02.bin";
 		break;
+	/*
+	 * The A12's (H10ISP in iOS 14.5): iPhone XR (n841) rear IMX403 wide
+	 * camera (design 5), selected by module integrator at CH_INFO_GET +0x18.
+	 */
+	case 0x403:	/* rear */
+		switch (info[0x18 / 4] & 0xffff) {
+		case 1:
+			name = "apple/isp-t8020-set-7521_07.bin";
+			break;
+		case 2:
+			name = "apple/isp-t8020-set-7521_08.bin";
+			break;
+		case 3:
+			name = "apple/isp-t8020-set-7521_09.bin";
+			break;
+		}
+		break;
 	}
 	if (name && isp_load_setfile(isp, ch, name) == -ENOENT)
 		dev_info_once(isp->dev, "no %s, default tuning\n", name);
