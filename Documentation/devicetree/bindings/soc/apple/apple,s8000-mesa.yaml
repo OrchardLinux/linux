@@ -49,6 +49,14 @@ properties:
     description:
       3 V supply. On dual-rail sensors, switched on last and off first.
 
+  apple,calibration-blob:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    description:
+      The unit's signed sensor calibration from the factory's SysCfg area, as
+      iBoot puts it into the ADT property calibration-blob. Added by the boot
+      loader. Without it the driver loads the file from iOS's Hardware volume.
+    maxItems: 65532
+
   apple,power-on-1v8-3v0-delay-ms:
     description: Time between enabling the 1.8 V and 3 V rails.
     minimum: 1
