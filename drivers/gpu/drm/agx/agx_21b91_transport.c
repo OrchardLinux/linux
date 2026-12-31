@@ -116,7 +116,8 @@ struct agx21_transport {
 
 static ssize_t gpu_status_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
- struct agx21_transport *t = dev_get_drvdata(dev);
+	struct agx_device *agx = dev_get_drvdata(dev);
+	struct agx21_transport *t = agx->ipad_transport;
  return sysfs_emit(buf, "firmware=21B91 stage=%s error=%d crashed=%d render_completed=%u events=%u\n",
   READ_ONCE(t->stage), READ_ONCE(t->error), atomic_read(&t->crashed),
   READ_ONCE(t->render_completed), READ_ONCE(t->asahi_protocol.event_records));
@@ -127,7 +128,8 @@ static ssize_t crashlog_raw_read(struct file *file, struct kobject *kobj,
 				 const struct bin_attribute *attr, char *buf,
 				 loff_t off, size_t count)
 {
-	struct agx21_transport *t = dev_get_drvdata(kobj_to_dev(kobj));
+	struct agx_device *agx = dev_get_drvdata(kobj_to_dev(kobj));
+	struct agx21_transport *t = agx->ipad_transport;
 	size_t len = smp_load_acquire(&t->crashlog_len);
 
 	if (off < 0 || !t->crashlog_raw || (u64)off >= len)
@@ -1102,6 +1104,7 @@ static int agx21_stage_native_iomaps(struct platform_device *pdev,
 int agx21_transport_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct agx_device *agx = dev_get_drvdata(dev);
 	struct agx21_transport *t;
 	struct agx21_power_tables *power;
 	const char *failed = "rtkit-boot";
@@ -1327,7 +1330,7 @@ int agx21_transport_probe(struct platform_device *pdev)
 	t->asc = devm_platform_ioremap_resource_byname(pdev, "asc");
 	if (IS_ERR(t->asc))
 		return PTR_ERR(t->asc);
-	dev_set_drvdata(dev, t);
+	agx->ipad_transport = t;
 	ret = devm_device_add_group(dev, &agx21_group);
 	if (ret)
 		return ret;

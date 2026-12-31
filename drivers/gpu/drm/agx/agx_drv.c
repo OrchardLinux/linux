@@ -25,6 +25,7 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_syncobj.h>
 #include <drm/gpu_scheduler.h>
+#include <linux/debugfs.h>
 #include <linux/dma-fence-chain.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmapool.h>
@@ -32,6 +33,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/xarray.h>
 
@@ -42,6 +44,7 @@
 #define MAX_COMMANDS	64
 #define MAX_SYNCS	64
 #define JOB_TIMEOUT_MS	5000
+#define AGX_AUTOSUSPEND_DELAY_MS	100
 
 struct agx_queue {
 	struct agx_vm *vm;
@@ -57,11 +60,13 @@ struct agx_ts {
 
 struct agx_job {
 	struct drm_sched_job base;
+	struct agx_device *agx;
 	struct agx_vm *vm;
 	u64 stream;
 	struct drm_asahi_cmd_render *render;	/* or a compute stream */
 	struct agx_bo_capture *bo_capture;
 	struct agx_ts ts[2];			/* start, end */
+	bool pm_active;
 };
 
 #define to_job(j) container_of(j, struct agx_job, base)
@@ -588,6 +593,10 @@ static void agx_job_free(struct agx_job *job)
 			drm_gem_object_put(job->ts[i].obj);
 		}
 	}
+	if (job->pm_active) {
+		pm_runtime_mark_last_busy(job->agx->dev);
+		pm_runtime_put_autosuspend(job->agx->dev);
+	}
 	agx_vm_capture_end(job->bo_capture);
 	drm_sched_job_cleanup(&job->base);
 	agx_vm_job_end(job->vm);
@@ -754,7 +763,7 @@ static struct dma_fence *agx_run_job(struct drm_sched_job *sj)
 	struct agx_job *job = to_job(sj);
 	u64 *start = agx_ts_ptr(&job->ts[0]);
 	struct dma_fence *fence;
-	int idx;
+	int idx, ret;
 
 	/* A job queued just as a handover stopped the scheduler still gets here. */
 	if (!drm_dev_enter(&agx->drm, &idx))
@@ -769,12 +778,24 @@ static struct dma_fence *agx_run_job(struct drm_sched_job *sj)
 		fence = agx_vm_run(job->vm, job->stream, job->render);
 		goto out;
 	}
+	ret = pm_runtime_resume_and_get(agx->dev);
+	if (ret < 0) {
+		fence = ERR_PTR(ret);
+		goto out;
+	}
 	if (start)
 		WRITE_ONCE(*start, ktime_get_ns());
 	/* The job's flight record takes this over, see agx_fly(). */
 	agx->ts_next = agx_ts_ptr(&job->ts[1]);
 	fence = agx_vm_run(job->vm, job->stream, job->render);
 	agx->ts_next = NULL;
+	if (IS_ERR(fence)) {
+		pm_runtime_mark_last_busy(agx->dev);
+		pm_runtime_put_autosuspend(agx->dev);
+	} else {
+		job->agx = agx;
+		job->pm_active = true;
+	}
 out:
 	drm_dev_exit(idx);
 	return fence;
@@ -824,6 +845,18 @@ static const struct drm_ioctl_desc agx_ioctls[] = {
 
 DEFINE_DRM_GEM_FOPS(agx_fops);
 
+static void agx_debugfs_init(struct drm_minor *minor)
+{
+	struct agx_device *agx = to_agx(minor->dev);
+
+	if (agx->ipad_transport)
+		return;
+	debugfs_create_u32("idle_cycles", 0444, minor->debugfs_root,
+			   &agx->idle_cycles);
+	debugfs_create_u32("idle_slow", 0444, minor->debugfs_root,
+			   &agx->idle_slow);
+}
+
 static const struct drm_driver agx_drm_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCOBJ |
 			   DRIVER_SYNCOBJ_TIMELINE,
@@ -832,6 +865,7 @@ static const struct drm_driver agx_drm_driver = {
 	.ioctls = agx_ioctls,
 	.num_ioctls = ARRAY_SIZE(agx_ioctls),
 	.fops = &agx_fops,
+	.debugfs_init = agx_debugfs_init,
 	.gem_create_object = agx_gem_create_object,
 	/* GPU binds require an already DMA-mapped imported SG table. */
 	.gem_prime_import_sg_table = drm_gem_shmem_prime_import_sg_table,
@@ -848,6 +882,13 @@ static void agx_sched_fini(void *sched)
 	drm_sched_fini(sched);
 }
 
+static void agx_pm_runtime_fini(void *data)
+{
+	struct device *dev = data;
+
+	pm_runtime_dont_use_autosuspend(dev);
+}
+
 /* Register BadApple's Asahi uAPI only after the J171 transport has started
  * its own 21B91 firmware and published its iPad-specific InitData.  None of
  * the XS InitData, queue or power startup code is called on this path. */
@@ -855,17 +896,12 @@ struct agx_device *agx21_asahi_register(struct platform_device *pdev,
 	void *transport, struct agx21_memory *m)
 {
 	struct device *dev = &pdev->dev;
-	struct agx_device *agx;
+	struct agx_device *agx = platform_get_drvdata(pdev);
 	unsigned int i;
 	int ret;
 
-	if (!transport || !m || !m->published || m->size != AGX21_ARENA_BYTES)
+	if (!agx || !transport || !m || !m->published || m->size != AGX21_ARENA_BYTES)
 		return ERR_PTR(-EINVAL);
-	agx = devm_drm_dev_alloc(dev, &agx_drm_driver, struct agx_device, drm);
-	if (IS_ERR(agx))
-		return agx;
-	agx->dev = dev;
-	agx->soc = of_device_get_match_data(dev) ?: &agx_t8020_data;
 	mutex_init(&agx->q_lock);
 	mutex_init(&agx->dep_lock);
 	agx->ipad_memory = m;
@@ -1005,9 +1041,7 @@ static int agx_probe(struct platform_device *pdev)
 	 * The firmware build iBoot loaded decides the ABI: badapple's 16.6.1
 	 * (20G81) layout below, or dr1408's 17.1.1 (21B91) backend.
 	 */
-	if (!strcmp(build, "21b91"))
-		return agx21_transport_probe(pdev);
-	if (strcmp(build, "20g81"))
+	if (strcmp(build, "20g81") && strcmp(build, "21b91"))
 		return dev_err_probe(dev, -EINVAL, "unknown firmware build %s\n", build);
 
 	agx = devm_drm_dev_alloc(dev, &agx_drm_driver, struct agx_device, drm);
@@ -1015,6 +1049,9 @@ static int agx_probe(struct platform_device *pdev)
 		return PTR_ERR(agx);
 	agx->dev = dev;
 	agx->soc = of_device_get_match_data(dev) ?: &agx_t8020_data;
+	platform_set_drvdata(pdev, agx);
+	if (!strcmp(build, "21b91"))
+		return agx21_transport_probe(pdev);
 	mutex_init(&agx->ctx_lock);
 	mutex_init(&agx->q_lock);
 	mutex_init(&agx->dep_lock);
@@ -1052,9 +1089,9 @@ static int agx_probe(struct platform_device *pdev)
 
 	/*
 	 * platform_probe() already attached and powered on ps_gfx via genpd,
-	 * and ps_gfx stays powered on because 20G81 firmware cannot be
-	 * restarted. Leave runtime PM disabled so sysfs reports "unsupported"
-	 * rather than permanently "active" with no suspend path.
+	 * and ps_gfx stays on (apple,always-on) because 20G81 firmware cannot
+	 * be restarted. Runtime PM drives only the firmware's own idle
+	 * power-off via CH_DEVCTRL 0x10.
 	 */
 	ret = agx_fw_init(agx, asc);
 	if (ret)
@@ -1073,9 +1110,25 @@ static int agx_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, agx_sched_fini, &agx->sched);
 	if (ret)
 		return ret;
-	ret = drm_dev_register(&agx->drm, 0);
+	pm_runtime_set_active(dev);
+	pm_runtime_set_autosuspend_delay(dev, AGX_AUTOSUSPEND_DELAY_MS);
+	pm_runtime_use_autosuspend(dev);
+	ret = devm_add_action_or_reset(dev, agx_pm_runtime_fini, dev);
 	if (ret)
 		return ret;
+	pm_runtime_get_noresume(dev);
+	ret = devm_pm_runtime_enable(dev);
+	if (ret) {
+		pm_runtime_put_noidle(dev);
+		return ret;
+	}
+	ret = drm_dev_register(&agx->drm, 0);
+	if (ret) {
+		pm_runtime_put_noidle(dev);
+		return ret;
+	}
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 	agx_kexec_ready(agx);
 	return 0;
 }
@@ -1084,6 +1137,57 @@ static void agx_shutdown(struct platform_device *pdev)
 {
 	agx_kexec_shutdown();
 }
+
+static int agx_runtime_suspend(struct device *dev)
+{
+	struct agx_device *agx = dev_get_drvdata(dev);
+
+	if (!agx || agx->ipad_transport)
+		return 0;
+	return agx_fw_runtime_suspend(agx);
+}
+
+static int agx_runtime_resume(struct device *dev)
+{
+	struct agx_device *agx = dev_get_drvdata(dev);
+
+	if (!agx || agx->ipad_transport)
+		return 0;
+	return agx_fw_runtime_resume(agx);
+}
+
+/*
+ * System sleep. The firmware is loaded by iBSS and cannot be started a second
+ * time, so the GPU's power domain has to stay on: being on the wakeup path is
+ * what tells the domain code that. User space is frozen by then, so nothing
+ * new is submitted.
+ */
+static int agx_suspend(struct device *dev)
+{
+	struct agx_device *agx = dev_get_drvdata(dev);
+
+	if (!agx || agx->ipad_transport)
+		return 0;
+	drm_sched_wqueue_stop(&agx->sched);
+	agx_fw_suspend(agx);
+	device_set_wakeup_path(dev);
+	return 0;
+}
+
+static int agx_resume(struct device *dev)
+{
+	struct agx_device *agx = dev_get_drvdata(dev);
+
+	if (!agx || agx->ipad_transport)
+		return 0;
+	drm_sched_wqueue_start(&agx->sched);
+	return 0;
+}
+
+static const struct dev_pm_ops agx_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(agx_suspend, agx_resume)
+	RUNTIME_PM_OPS(agx_runtime_suspend, agx_runtime_resume, NULL)
+};
 
 static const struct of_device_id agx_of_match[] = {
 	{ .compatible = "apple,t8020-agx", .data = &agx_t8020_data },
@@ -1096,6 +1200,7 @@ static struct platform_driver agx_driver = {
 	.driver = {
 		.name = "agx",
 		.of_match_table = agx_of_match,
+		.pm = pm_ptr(&agx_pm_ops),
 		/* The firmware cannot be restarted. */
 		.suppress_bind_attrs = true,
 		.dev_groups = agx_kexec_groups,
