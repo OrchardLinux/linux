@@ -788,6 +788,28 @@ static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
 	return err;
 }
 
+/*
+ * A11 (T8015) BO eviction veto, called under apple->submit_lock:
+ * - Never evict while a GPU fault is latched.
+ * - Powered off (!apple->booted) the coprocessor is reset and holds no VM;
+ *   on another VM (root != apple->vm_root) switch_vm() already wrote out
+ *   caches and invalidated context 0's MMU. Either way every idle BO may go.
+ * - On the active VM, keep BOs named by the last scene (PVR_APPLE_EVICT_UNNAMED)
+ *   so an open TA/3D pair or in-flight job's buffers stay resident while idle
+ *   listed BOs can still be reclaimed (pvr_apple_mmu_flush() bumps mmu_gen).
+ */
+static enum pvr_apple_evict pvr_apple_t8015_vm_evictable(struct pvr_apple *apple,
+							 struct pvr_vm_context *vm_ctx)
+{
+	lockdep_assert_held(&apple->submit_lock);
+	if (READ_ONCE(apple->fault))
+		return PVR_APPLE_EVICT_NONE;
+	if (!apple->booted ||
+	    pvr_vm_get_page_table_root_addr(vm_ctx) != apple->vm_root)
+		return PVR_APPLE_EVICT_ALL;
+	return PVR_APPLE_EVICT_UNNAMED;
+}
+
 const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.fw_name = "apple/gfx-t8015.bin",
 	.perf_state_max = FENDER_PERF_STATE_MAX,
@@ -813,6 +835,7 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.kick = pvr_apple_t8015_kick,
 	.joint = pvr_apple_t8015_joint,
 	.vm_scenes = pvr_apple_t8015_vm_scenes,
+	.vm_evictable = pvr_apple_t8015_vm_evictable,
 	.engine_done = pvr_apple_t8015_engine_done,
 	.write_compute = pvr_apple_t8015_write_compute,
 	.prepare_geom = pvr_apple_t8015_prepare_geom,
