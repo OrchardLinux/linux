@@ -22,3 +22,41 @@
 &isp {
 	apple,platform-id = <0x39>;
 };
+
+/*
+ * Unreserve D2207 PMIC GPIO lines 4 (bb_on), 8 (pmu_exton), and 16 (bb_ldo)
+ * for the baseband. t7000-mini4.dtsi reserves them by default.
+ */
+&pmu_gpio {
+	gpio-reserved-ranges = <1 1>, <5 3>, <9 1>, <11 1>, <13 3>,
+			       <18 3>;
+};
+
+/*
+ * Qualcomm MDM9625M baseband (ADT /baseband compatible "baseband,n41",
+ * /arm-io/usb-complex/usb-ehci2/hsic-baseband). EHCI2/HSIC1 PHY; register
+ * addresses and IRQ 186 come from the j97 ADT (see t7000.dtsi node comment).
+ * cfg-incr 0xf comes from ADT usb-ehci2. hsic-cfg is not present in the j97
+ * ADT and is intentionally omitted (driver skips PHY_CFG write when zero).
+ * GPIO pins come from ADT function-* properties (phandle 0x50 = D2207 PMU,
+ * phandle 0x1e = GPIO/pinctrl_ap). Output polarity/open-drain follows the
+ * s800x-se Mav10 pattern where ADT flags are ambiguous (0); active-high
+ * inputs/outputs follow ADT flags 0x100/0x101.
+ */
+&hsic_baseband {
+	apple,ehci-port = <1>;
+	apple,cfg-incr = <0xf>;
+	bb-on-gpios = <&pmu_gpio 4 GPIO_ACTIVE_HIGH>;
+	bb-ldo-gpios = <&pmu_gpio 16 GPIO_ACTIVE_HIGH>;
+	pmu-exton-gpios = <&pmu_gpio 8 GPIO_ACTIVE_HIGH>;
+	bb-rst-gpios = <&pinctrl 128 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+	radio-on-gpios = <&pinctrl 67 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+	reset-det-gpios = <&pinctrl 53 GPIO_ACTIVE_LOW>;
+	coredump-gpios = <&pinctrl 130 GPIO_ACTIVE_HIGH>;
+	backpower-gpios = <&pinctrl 180 GPIO_ACTIVE_HIGH>;
+	hsic-ready-gpios = <&pinctrl 43 GPIO_ACTIVE_HIGH>;
+	host-ready-gpios = <&pinctrl 129 GPIO_ACTIVE_HIGH>;
+	device-ready-gpios = <&pinctrl 127 GPIO_ACTIVE_HIGH>;
+	time-sync-gpios = <&pinctrl 66 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};

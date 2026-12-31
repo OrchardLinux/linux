@@ -779,6 +779,23 @@
 					power-domains = <&ps_usb2host0_ohci>;
 				};
 			};
+
+			/*
+			 * HSIC baseband on EHCI2 / HSIC1 PHY (j97 ADT: usb-ehci2
+			 * reg 0x500000/0x10000 + ctl 0x18/0x8, irq 186; hsic-baseband
+			 * reg 0x60/0x10). Power domain follows hsic1_phy -> usb2host2.
+			 * Board DTS supplies GPIOs and HSIC tuning.
+			 */
+			hsic_baseband: usb@20c000060 {
+				compatible = "apple,t7000-hsic-baseband";
+				reg = <0x2 0x0c000060 0x0 0x10>,
+				      <0x2 0x0c000018 0x0 0x8>,
+				      <0x2 0x0c500000 0x0 0x10000>;
+				reg-names = "phy", "ctl", "ehci";
+				interrupts = <AIC_IRQ 186 IRQ_TYPE_LEVEL_HIGH>;
+				power-domains = <&ps_hsic1_phy>;
+				status = "disabled";
+			};
 #if 0
 			ehci1: usb-ehci@20c400000 {
 				compatible = "apple,t7000-ehci", "generic-ehci";
