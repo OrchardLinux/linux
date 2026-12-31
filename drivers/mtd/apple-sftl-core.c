@@ -190,6 +190,13 @@ struct sftl_geometry {
 	 */
 	u16 skip_after_save;
 	u8 skip_save_records;
+	/*
+	 * In an open block, a blank page may lie before programmed pages of
+	 * its own stripe (the same page of later lanes). The blank page keeps
+	 * its sequences, as a torn page does, and the block is torn. Seen on
+	 * an iPhone 4s (sftl_32gb_2064), one page in the last stripe written.
+	 */
+	bool stripe_holes;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -387,6 +394,7 @@ static const struct sftl_geometry sftl_32gb_2064 = {
 	.save_gap = true,
 	.skip_after_save = 0x1001,
 	.skip_save_records = 40,
+	.stripe_holes = true,
 };
 
 /*
@@ -2469,6 +2477,19 @@ static int sftl_add_journal(const struct apple_sftl *sftl, struct sftl_records *
 }
 
 /*
+ * The sequences of one page are missing after the given one, and the block
+ * is torn. The replay passes over one page's sequences for each note.
+ */
+static int sftl_note_missing(struct apple_sftl *sftl, u32 block, u64 after)
+{
+	if (sftl->nr_torn == SFTL_FAIL_MAX)
+		return -EBADMSG;
+	__set_bit(block, sftl->torn);
+	sftl->torn_after[sftl->nr_torn++] = after;
+	return 0;
+}
+
+/*
  * Cascadia's give_up_torn, at load: a program that failed or was cut off
  * can leave a page whose metadata is not a record, or an erased status
  * over programmed bytes. Only the last programmed page of an open block
@@ -2478,11 +2499,9 @@ static int sftl_add_journal(const struct apple_sftl *sftl, struct sftl_records *
  */
 static int sftl_note_torn(struct apple_sftl *sftl, u32 block, u64 after)
 {
-	if (test_bit(block, sftl->torn) || sftl->nr_torn == SFTL_FAIL_MAX)
+	if (test_bit(block, sftl->torn))
 		return -EBADMSG;
-	__set_bit(block, sftl->torn);
-	sftl->torn_after[sftl->nr_torn++] = after;
-	return 0;
+	return sftl_note_missing(sftl, block, after);
 }
 
 /*
@@ -2823,7 +2842,8 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		sftl_prefetch(sftl, addresses, n);
 		bool blank_seen = false, hole = false;
 		u64 base = sftl_sequence(head), next = base, last = 0;
-		u32 filled = 0;
+		u32 filled = 0, blank_at = 0, blanks = 0, lanes;
+		u64 blank_after = 0;
 
 		if (head[0] != 1 && head[0] != 2)
 			continue;
@@ -2877,6 +2897,11 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				ret = -EBADMSG;
 			/* How far the open block is programmed, for a targeted reload. */
 			if (erased && !ret) {
+				/* Where the blank pages start, and after which record. */
+				if (!blanks++) {
+					blank_at = position;
+					blank_after = last;
+				}
 				blank_seen = true;
 			} else {
 				hole |= blank_seen;
@@ -2898,6 +2923,19 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				torn = true;
 				complete_prefix = false;
 				continue;
+			}
+			/* Programmed pages behind blank ones of the same stripe. */
+			lanes = hweight16(sftl->lanes[block]);
+			if (records && blanks && sftl->geo->stripe_holes &&
+			    blank_at / lanes == position / lanes) {
+				dev_info(sftl->ppn->dev,
+					 "block %u: %u blank pages from page %u, lane position %u, before programmed pages of that stripe; taken as torn\n",
+					 block, blanks, blank_at / lanes, blank_at % lanes);
+				for (; blanks; blanks--) {
+					ret = sftl_note_missing(sftl, block, blank_after);
+					if (ret)
+						goto out;
+				}
 			}
 			for (chunk = 0; records && chunk < sftl->lpp; chunk++)
 				last = max(last, sftl_sequence(sftl->oob + chunk * SFTL_META));
