@@ -105,6 +105,11 @@ properties:
   vdd-supply:
     description: Power supply for the Wi-Fi device.
 
+  bt-supply:
+    description:
+      Optional Bluetooth power supply on Wi-Fi/BT combo modules that must be
+      enabled ahead of vdd-supply during PCIe bring-up.
+
   apple,wlan-uart:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
