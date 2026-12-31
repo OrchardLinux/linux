@@ -351,6 +351,36 @@ static void account_64gb_8k_lpp2(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, plan.landing, 100);
 }
 
+/* The iPhone 4s's 32 GB layout as its saves were read: 2054 superblocks of
+ * 4096 slots, 24 fixed records, 16 range records, 0xffffff unmapped.
+ */
+static void account_n94_32gb_layout(struct kunit *test)
+{
+	struct apple_sftl_layout layout;
+
+	KUNIT_ASSERT_TRUE(test, apple_sftl_layout_for(APPLE_SFTL_N94_32GB_SUBBLOCKS, 2, &layout));
+	KUNIT_EXPECT_EQ(test, layout.lpp, (u8)2);
+	KUNIT_EXPECT_EQ(test, layout.stride, 4096U);
+	KUNIT_EXPECT_EQ(test, layout.lane_slots, 512U);
+	KUNIT_EXPECT_EQ(test, layout.provider_limit, 2054U * 4096U);
+	KUNIT_EXPECT_EQ(test, layout.logical_pages, 7812516U);
+	KUNIT_EXPECT_EQ(test, layout.unmapped_sentinel, 0xffffffU);
+	KUNIT_EXPECT_EQ(test, layout.map_batch, 16U);
+	KUNIT_EXPECT_EQ(test, layout.map_min, 16U);
+	KUNIT_EXPECT_EQ(test, layout.footer_max, 16U);
+	KUNIT_EXPECT_EQ(test, layout.stats_start, 2U);
+	KUNIT_EXPECT_EQ(test, layout.sb_start, 4U);
+	KUNIT_EXPECT_EQ(test, layout.user_seq_start, 10U);
+	KUNIT_EXPECT_EQ(test, layout.read_count_start, 20U);
+	KUNIT_EXPECT_EQ(test, layout.opaque_records, 24U);
+	/* Found without being told the page size, and not as a 16 KiB layout. */
+	KUNIT_EXPECT_TRUE(test, apple_sftl_layout_for(APPLE_SFTL_N94_32GB_SUBBLOCKS, 0, &layout));
+	KUNIT_EXPECT_EQ(test, layout.lpp, (u8)2);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_layout_for(APPLE_SFTL_N94_32GB_SUBBLOCKS, 4, &layout));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_layout_for(APPLE_SFTL_N94_32GB_SUBBLOCKS - 1, 2,
+						       &layout));
+}
+
 /* The 16 GB layout follows the VFL header's superblock count, as the loader does. */
 static void account_16gb_header_count(struct kunit *test)
 {
@@ -384,6 +414,7 @@ static struct kunit_case account_cases[] = {
 	KUNIT_CASE(account_native_free_allocation),
 	KUNIT_CASE(account_saved_counts_before_refresh),
 	KUNIT_CASE(account_64gb_8k_lpp2),
+	KUNIT_CASE(account_n94_32gb_layout),
 	KUNIT_CASE(account_16gb_header_count),
 	{}
 };

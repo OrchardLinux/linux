@@ -68,6 +68,27 @@ bool apple_sftl_layout_for(u32 subblocks, u8 lpp, struct apple_sftl_layout *out)
 		layout.map_min = APPLE_SFTL_64GB_8K_MAP_MIN;
 		layout.footer_max = 16;
 		layout.cached_stats = true;
+	} else if (subblocks == APPLE_SFTL_N94_32GB_SUBBLOCKS && (!lpp || lpp == 2)) {
+		/* The iPhone 4s's 32 GB package with iOS 9.3.6 on it, as its
+		 * saves were read (2026-12-30, four of them): 2054 superblocks
+		 * of 4096 slots, 0xffffff for an unmapped run, 24 fixed records
+		 * (2 base, 2 statistics, 6 block table, 10 user sequence, 4
+		 * read count) and 16 range records, in batches of 16. The
+		 * statistics are taken as a cache, as on the iPad 3 with the
+		 * same iOS above. iOS closed its blocks with 2 or 4 chunks;
+		 * Linux closes them with 16, one for every 256 slots as on
+		 * the other layouts.
+		 */
+		layout.subblocks = subblocks;
+		layout.lpp = 2;
+		layout.stride = APPLE_SFTL_N94_32GB_STRIDE;
+		layout.lane_slots = 512;
+		layout.logical_pages = APPLE_SFTL_N94_32GB_LOGICAL_PAGES;
+		layout.unmapped_sentinel = 0xffffffU;
+		layout.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH;
+		layout.map_min = APPLE_SFTL_N94_32GB_MAP_MIN;
+		layout.footer_max = 16;
+		layout.cached_stats = true;
 	} else if (subblocks + 16 >= APPLE_SFTL_N42_SUBBLOCKS &&
 		   subblocks < APPLE_SFTL_16GB_VFL_FIRST && (!lpp || lpp == 4)) {
 		/* The superblock count is the VFL header's, as the loader takes
