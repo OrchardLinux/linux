@@ -277,16 +277,34 @@ static const struct sftl_geometry sftl_16gb = {
  * user data. Its garbage collector also moves user data after a checkpoint
  * (kind 1, flag 1) and the moved pages keep their original user epoch, as a
  * relocation does: seen on 2026-12-02 after a 2.8 GB write (block 1747, epoch
- * 0x15ec at sequence 0x18bc7362). Reads only: no writer, reclamation or VFL
- * rotation.
+ * 0x15ec at sequence 0x18bc7362). Fenced writer behind LwVM, blank dirty-free
+ * reuse, and 12H321/13G37 one-site checkpoints qualified on a 32 GB iPad3,1
+ * (j1, PPN 1.0.6, iOS 7.0.4 11B554a).
  */
 static const struct sftl_geometry sftl_32gb = {
 	.buses = 2, .caus = 4, .lanes = 8, .blocks = 2048, .pages = 256,
-	.subblocks = 2032, .vfl_pages = 128, .vfl_first = 2032,
+	.subblocks = APPLE_SFTL_32GB_SUBBLOCKS,
+	.vfl_pages = 128, .vfl_first = APPLE_SFTL_32GB_VFL_FIRST,
 	.bootstrap = { 2041 }, .nr_bootstrap = 1,
 	.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH,
-	.disk_pages = 7812500, .lpages = 7812516, .hidden_tail_type2 = true,
-	.degrade_remnants = true, .lpp = 2, .reused_names = true, .moved_epochs = true,
+	.disk_pages = 7812500, .lpages = APPLE_SFTL_32GB_LOGICAL_PAGES,
+	.writer = true,
+	.fenced_write = true,
+	.blank_dirty_first = true,
+	.summary_sequences = true, .degrade_remnants = true,
+	.hidden_tail_type2 = true, .lpp = 2,
+	.footer_chunks = 16,
+	.cut_summaries = true,
+	.reused_names = true, .moved_epochs = true,
+	.older_epoch_subtype1 = true,
+	.torn_in_place = true,
+	.stale_context_role = true,
+	.type_lba_records = true,
+	.torn_context_loses = true,
+	.targeted_reload = true,
+	.retire_tokens = true,
+	.checkpoint = &apple_sftl_12h321_checkpoint_ops,
+	.gc_reserve = 6,
 };
 
 /*

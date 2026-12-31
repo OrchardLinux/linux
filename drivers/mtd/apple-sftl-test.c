@@ -8413,28 +8413,28 @@ static void sftl_test_64gb_8k_reuse_blank_dirty(struct kunit *test)
  * 16 KiB batches. A real iPad3,1 (11B554a) context has 208 = 16 * 13 map
  * records; exercise a 48-record (16 * 3, not a multiple of 64) context here.
  */
-#define S32_SUBBLOCKS		2032U
-#define S32_VFL_BLOCK		2041U
-#define S32_CTX_BLOCK		802U
-#define S32_CTX_SPARE		830U
-#define S32_PREFIX_RECORDS	18U	/* 2 + 2 + 4 + 8 + 2 */
-#define S32_MAP_RECORDS		48U	/* 16 * 3, not divisible by 64 */
-#define S32_CTX_RECORDS		(S32_PREFIX_RECORDS + S32_MAP_RECORDS)
-#define S32_LOGICAL_PAGES	7812516U
-#define S32_DISK_PAGES		7812500U
+#define S32_8K_SUBBLOCKS	2032U
+#define S32_8K_VFL_BLOCK	2041U
+#define S32_8K_CTX_BLOCK	802U
+#define S32_8K_CTX_SPARE	830U
+#define S32_8K_PREFIX_RECORDS	18U	/* 2 + 2 + 4 + 8 + 2 */
+#define S32_8K_MAP_RECORDS	48U	/* 16 * 3, not divisible by 64 */
+#define S32_8K_CTX_RECORDS	(S32_8K_PREFIX_RECORDS + S32_8K_MAP_RECORDS)
+#define S32_8K_LOGICAL_PAGES	7812516U
+#define S32_8K_DISK_PAGES	7812500U
 
-struct s32_fixture {
+struct s32_8k_fixture {
 	struct apple_ppn provider;
 	struct apple_ppn_ops ops;
-	struct apple_sftl_context_record ctx[S32_CTX_RECORDS];
+	struct apple_sftl_context_record ctx[S32_8K_CTX_RECORDS];
 	u32 nr_records;
 };
 
-static int s32_read_page(void *priv, unsigned int bus, unsigned int cau,
-			 unsigned int block, unsigned int page, bool context,
-			 u8 *data, u8 *oob, u8 *status)
+static int s32_8k_read_page(void *priv, unsigned int bus, unsigned int cau,
+			    unsigned int block, unsigned int page, bool context,
+			    u8 *data, u8 *oob, u8 *status)
 {
-	struct s32_fixture *f = priv;
+	struct s32_8k_fixture *f = priv;
 	unsigned int lane = cau * 2 + bus;
 
 	memset(data, 0xff, S8K_PAGE_SIZE);
@@ -8444,15 +8444,15 @@ static int s32_read_page(void *priv, unsigned int bus, unsigned int cau,
 		unsigned int i, group = lane / 4;
 		u32 origin = group ? 0xffffff00U : 0xfffffe00U;
 
-		if (block != S32_VFL_BLOCK || lane >= 8)
+		if (block != S32_8K_VFL_BLOCK || lane >= 8)
 			return 0;
 		if (!page || page == 9) {
 			memset(data, 0, S8K_PAGE_SIZE);
 			put_unaligned_le16(16, data + 10);
-			put_unaligned_le16(S32_SUBBLOCKS, data + 12);
-			put_unaligned_le16(S32_SUBBLOCKS, data + 14);
+			put_unaligned_le16(S32_8K_SUBBLOCKS, data + 12);
+			put_unaligned_le16(S32_8K_SUBBLOCKS, data + 14);
 			for (i = 0; i < 8; i++) {
-				put_unaligned_le16(S32_VFL_BLOCK, data + 0x100 + i * 4);
+				put_unaligned_le16(S32_8K_VFL_BLOCK, data + 0x100 + i * 4);
 				data[0x102 + i * 4] = i;
 				data[0x103 + i * 4] = 0;
 			}
@@ -8465,8 +8465,8 @@ static int s32_read_page(void *priv, unsigned int bus, unsigned int cau,
 			put_unaligned_le32(origin - page, oob + 4);
 			*status = 0x40;
 		} else if (page <= 8) {
-			put_unaligned_le16(0, data + S32_CTX_BLOCK * 2);
-			put_unaligned_le16(0, data + S32_CTX_SPARE * 2);
+			put_unaligned_le16(0, data + S32_8K_CTX_BLOCK * 2);
+			put_unaligned_le16(0, data + S32_8K_CTX_SPARE * 2);
 			memset(oob, 0, S8K_OOB_SIZE);
 			oob[0] = 0x20;
 			oob[1] = page - 1;
@@ -8475,7 +8475,7 @@ static int s32_read_page(void *priv, unsigned int bus, unsigned int cau,
 		}
 		return 0;
 	}
-	if (block == S32_CTX_BLOCK) {
+	if (block == S32_8K_CTX_BLOCK) {
 		u32 rec = (page * 8 + lane) * S8K_LPP;
 
 		if (rec < f->nr_records) {
@@ -8498,7 +8498,7 @@ static void sftl_test_32gb_map_batch_16(struct kunit *test)
 		u16 entries;
 	} groups[] = { { 1, 2, 0 }, { 2, 2, 0 }, { 3, 4, 512 },
 		       { 5, 8, 256 }, { 6, 2, 1024 } };
-	struct s32_fixture *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct s32_8k_fixture *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
 	struct apple_sftl *sftl = NULL;
 	struct apple_sftl_info info;
 	u32 i, j, cursor = 0;
@@ -8508,32 +8508,32 @@ static void sftl_test_32gb_map_batch_16(struct kunit *test)
 		for (j = 0; j < groups[i].chunks; j++) {
 			u8 *meta = f->ctx[cursor].meta;
 			u32 start = j * groups[i].entries;
-			u16 n = start >= S32_SUBBLOCKS ? 0 :
-				min_t(u32, groups[i].entries, S32_SUBBLOCKS - start);
+			u16 n = start >= S32_8K_SUBBLOCKS ? 0 :
+				min_t(u32, groups[i].entries, S32_8K_SUBBLOCKS - start);
 
 			apple_sftl_context_meta(meta, groups[i].subtype,
 						S8K_CTX_FIRST_SEQ + cursor, start, n);
 			cursor++;
 		}
 	}
-	KUNIT_ASSERT_EQ(test, cursor, S32_PREFIX_RECORDS);
+	KUNIT_ASSERT_EQ(test, cursor, S32_8K_PREFIX_RECORDS);
 	put_unaligned_le32(2, f->ctx[0].data);
-	put_unaligned_le32(S32_CTX_BLOCK, f->ctx[0].data + 4);
-	put_unaligned_le32(S32_CTX_SPARE, f->ctx[0].data + 8);
-	put_unaligned_le32(S32_SUBBLOCKS, f->ctx[1].data + APPLE_SFTL_CHUNK - 4);
-	f->ctx[4 + S32_CTX_BLOCK / 512].data[(S32_CTX_BLOCK % 512) * 8] = 7;
-	f->ctx[4 + S32_CTX_SPARE / 512].data[(S32_CTX_SPARE % 512) * 8] = 7;
-	for (i = S32_PREFIX_RECORDS; i < S32_CTX_RECORDS; i++) {
+	put_unaligned_le32(S32_8K_CTX_BLOCK, f->ctx[0].data + 4);
+	put_unaligned_le32(S32_8K_CTX_SPARE, f->ctx[0].data + 8);
+	put_unaligned_le32(S32_8K_SUBBLOCKS, f->ctx[1].data + APPLE_SFTL_CHUNK - 4);
+	f->ctx[4 + S32_8K_CTX_BLOCK / 512].data[(S32_8K_CTX_BLOCK % 512) * 8] = 7;
+	f->ctx[4 + S32_8K_CTX_SPARE / 512].data[(S32_8K_CTX_SPARE % 512) * 8] = 7;
+	for (i = S32_8K_PREFIX_RECORDS; i < S32_8K_CTX_RECORDS; i++) {
 		memset(f->ctx[i].data, 0xff, APPLE_SFTL_CHUNK);
 		apple_sftl_context_meta(f->ctx[i].meta, 4, S8K_CTX_FIRST_SEQ + i, 0, 0);
 	}
-	put_unaligned_le32(0, f->ctx[S32_PREFIX_RECORDS].data);
-	put_unaligned_le32(0xfffffff0U, f->ctx[S32_PREFIX_RECORDS].data + 4);
-	put_unaligned_le32(0x7fffffU, f->ctx[S32_PREFIX_RECORDS].data + 8);
-	put_unaligned_le32(S32_LOGICAL_PAGES, f->ctx[S32_PREFIX_RECORDS].data + 12);
+	put_unaligned_le32(0, f->ctx[S32_8K_PREFIX_RECORDS].data);
+	put_unaligned_le32(0xfffffff0U, f->ctx[S32_8K_PREFIX_RECORDS].data + 4);
+	put_unaligned_le32(0x7fffffU, f->ctx[S32_8K_PREFIX_RECORDS].data + 8);
+	put_unaligned_le32(S32_8K_LOGICAL_PAGES, f->ctx[S32_8K_PREFIX_RECORDS].data + 12);
 
-	f->nr_records = S32_CTX_RECORDS;
-	f->ops.read_page = s32_read_page;
+	f->nr_records = S32_8K_CTX_RECORDS;
+	f->ops.read_page = s32_8k_read_page;
 	f->provider = (struct apple_ppn) {
 		.ops = &f->ops, .priv = f,
 		.buses = 2, .caus = 4, .blocks = 2048, .pages = 256,
@@ -8543,12 +8543,13 @@ static void sftl_test_32gb_map_batch_16(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
 	KUNIT_EXPECT_EQ(test, info.lpp, (u8)2);
-	KUNIT_EXPECT_EQ(test, info.disk_pages, S32_DISK_PAGES);
-	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.disk_pages, S32_8K_DISK_PAGES);
+	KUNIT_EXPECT_TRUE(test, info.fenced_write);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
 	apple_sftl_free(sftl);
 
 	/* Map record count not divisible by 16 must still fail to load. */
-	f->nr_records = S32_PREFIX_RECORDS + 34;
+	f->nr_records = S32_8K_PREFIX_RECORDS + 34;
 	sftl = NULL;
 	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
 }

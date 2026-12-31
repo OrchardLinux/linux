@@ -68,6 +68,21 @@ bool apple_sftl_layout_for(u32 subblocks, u8 lpp, struct apple_sftl_layout *out)
 		layout.map_min = APPLE_SFTL_64GB_8K_MAP_MIN;
 		layout.footer_max = 16;
 		layout.cached_stats = true;
+	} else if (subblocks == APPLE_SFTL_32GB_SUBBLOCKS && (!lpp || lpp == 2)) {
+		/* 32 GB Hynix PPN 1.0.6 on iPad 3 (j1/j2a): 2032 superblocks of
+		 * 4096 slots (8 lanes * 256 pages * 2 lpp), unmapped sentinel
+		 * 0x7fffff, 18 opaque records, map batches of 16.
+		 */
+		layout.subblocks = subblocks;
+		layout.lpp = 2;
+		layout.stride = APPLE_SFTL_32GB_STRIDE;
+		layout.lane_slots = 512;
+		layout.logical_pages = APPLE_SFTL_32GB_LOGICAL_PAGES;
+		layout.unmapped_sentinel = 0x7fffffU;
+		layout.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH;
+		layout.map_min = APPLE_SFTL_64GB_8K_MAP_MIN;
+		layout.footer_max = 16;
+		layout.cached_stats = true;
 	} else if (subblocks == APPLE_SFTL_N94_32GB_SUBBLOCKS && (!lpp || lpp == 2)) {
 		/* The iPhone 4s's 32 GB package with iOS 9.3.6 on it, as its
 		 * saves were read (2026-12-30, four of them): 2054 superblocks

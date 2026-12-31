@@ -381,6 +381,28 @@ static void account_n94_32gb_layout(struct kunit *test)
 						       &layout));
 }
 
+static void account_32gb_8k_lpp2(struct kunit *test)
+{
+	struct apple_sftl_layout layout = {};
+
+	KUNIT_ASSERT_TRUE(test, apple_sftl_layout_for(APPLE_SFTL_32GB_SUBBLOCKS, 2, &layout));
+	KUNIT_EXPECT_EQ(test, layout.lpp, (u8)2);
+	KUNIT_EXPECT_EQ(test, layout.stride, APPLE_SFTL_32GB_STRIDE);
+	KUNIT_EXPECT_EQ(test, layout.lane_slots, 512U);
+	KUNIT_EXPECT_EQ(test, layout.logical_pages, APPLE_SFTL_32GB_LOGICAL_PAGES);
+	KUNIT_EXPECT_EQ(test, layout.unmapped_sentinel, 0x7fffffU);
+	KUNIT_EXPECT_EQ(test, layout.map_batch, APPLE_SFTL_64GB_8K_MAP_BATCH);
+	KUNIT_EXPECT_EQ(test, layout.map_min, APPLE_SFTL_64GB_8K_MAP_MIN);
+	KUNIT_EXPECT_EQ(test, layout.stats_start, 2U);
+	KUNIT_EXPECT_EQ(test, layout.sb_start, 4U);
+	KUNIT_EXPECT_EQ(test, layout.user_seq_start, 8U);
+	KUNIT_EXPECT_EQ(test, layout.read_count_start, 16U);
+	KUNIT_EXPECT_EQ(test, layout.opaque_records, 18U);
+	KUNIT_EXPECT_EQ(test, layout.footer_max, 16U);
+	KUNIT_EXPECT_TRUE(test, layout.cached_stats);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_layout_for(APPLE_SFTL_32GB_SUBBLOCKS, 4, &layout));
+}
+
 /* The 16 GB layout follows the VFL header's superblock count, as the loader does. */
 static void account_16gb_header_count(struct kunit *test)
 {
@@ -415,6 +437,7 @@ static struct kunit_case account_cases[] = {
 	KUNIT_CASE(account_saved_counts_before_refresh),
 	KUNIT_CASE(account_64gb_8k_lpp2),
 	KUNIT_CASE(account_n94_32gb_layout),
+	KUNIT_CASE(account_32gb_8k_lpp2),
 	KUNIT_CASE(account_16gb_header_count),
 	{}
 };
