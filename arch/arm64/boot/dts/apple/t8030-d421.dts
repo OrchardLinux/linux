@@ -70,3 +70,117 @@
 	touchscreen-size-x = <1125>;
 	touchscreen-size-y = <2436>;
 };
+
+/*
+ * The cameras (ADT isp, sensor-type 0xac): the rear wide, telephoto and
+ * ultra wide, the front colour and the front infrared camera. Their rails
+ * come from the camera PMU, which the ISP's firmware programs once its
+ * reset line (function-campmu_reset, AP GPIO 0) is released. The sensors'
+ * reference clock pads are function-sensor_extclk, _extclk2 and _extclk3
+ * (AP GPIO 49, 50, 51; _extclk4, GPIO 52, belongs to a fourth clock that
+ * no channel of this board uses).
+ */
+&pinctrl_ap {
+	isp_refclk_gpio: isp-refclk-gpio-pins {
+		pinmux = <APPLE_PINMUX(49, 0)>,
+			 <APPLE_PINMUX(50, 0)>,
+			 <APPLE_PINMUX(51, 0)>;
+	};
+
+	isp_refclk_f1: isp-refclk-f1-pins {
+		pinmux = <APPLE_PINMUX(49, 1)>,
+			 <APPLE_PINMUX(50, 1)>,
+			 <APPLE_PINMUX(51, 1)>;
+	};
+};
+
+&ps_ispsens0 {
+	status = "okay";
+};
+
+&ps_ispsens1 {
+	status = "okay";
+};
+
+&ps_ispsens2 {
+	status = "okay";
+};
+
+&ps_ispsens3 {
+	status = "okay";
+};
+
+&ps_isp_sys {
+	status = "okay";
+};
+
+&ps_isp_c0 {
+	status = "okay";
+};
+
+&ps_isp_c1 {
+	status = "okay";
+};
+
+&ps_isp_c2 {
+	status = "okay";
+};
+
+&ps_isp_c3 {
+	status = "okay";
+};
+
+&ps_isp_c4 {
+	status = "okay";
+};
+
+&ps_isp_c5 {
+	status = "okay";
+};
+
+&ps_isp_c6 {
+	status = "okay";
+};
+
+&ps_isp_c7 {
+	status = "okay";
+};
+
+&ps_isp_c8 {
+	status = "okay";
+};
+
+&ps_isp_c9 {
+	status = "okay";
+};
+
+&ps_isp_c10 {
+	status = "okay";
+};
+
+&ps_isp_c11 {
+	status = "okay";
+};
+
+&dart_isp0 {
+	status = "okay";
+};
+
+&dart_isp1 {
+	status = "okay";
+};
+
+&dart_isp2 {
+	status = "okay";
+};
+
+&isp {
+	pinctrl-names = "default", "func1";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	pmu-reset-gpios = <&pinctrl_ap 0 GPIO_ACTIVE_HIGH>;
+	apple,platform-id = <0xac>;
+	/* Firmware/isp_bni/adc-zelus-d4x.im4p, unwrapped */
+	firmware-name = "apple/isp-t8030-d4x.bin";
+	status = "okay";
+};
