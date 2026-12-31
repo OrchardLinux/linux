@@ -1609,6 +1609,7 @@ static void ajpeg_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id ajpeg_of_match[] = {
+	{ .compatible = "apple,s8000-jpeg" },
 	{ .compatible = "apple,t7000-jpeg" },
 	{ .compatible = "apple,t7001-jpeg" },
 	{ .compatible = "apple,t8010-jpeg" },
