@@ -5719,6 +5719,17 @@ static int sep_boot_capture(struct sep_a9 *sep)
 	return 0;
 }
 
+/*
+ * pongoOS leaves a root page behind, which the "root" region names. Without
+ * that region (the iPhone SE started by iBSS) Linux supplies the page.
+ */
+static bool sep_boot_alloc_root(struct sep_a9 *sep)
+{
+	return sep->soc->alloc_root ||
+	       of_property_match_string(sep->dev->of_node,
+					"memory-region-names", "root") < 0;
+}
+
 static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 {
 	struct resource r;
@@ -5752,7 +5763,7 @@ static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 	*tz_size = size;
 	ret = of_reserved_mem_region_to_resource_byname(sep->dev->of_node, "tz0", &r);
 	if ((!ret && (r.start != base || resource_size(&r) != size)) ||
-	    (ret && !sep->soc->alloc_root))
+	    (ret && !sep_boot_alloc_root(sep)))
 		dev_info(sep->dev,
 			 "boot: TZ0 (%llx+%llx) differs from Linux reservation\n",
 			 base, size);
@@ -5806,10 +5817,8 @@ static int sep_a9_cold_boot(struct sep_a9 *sep, const u8 *fw_data,
 	 */
 	if (!sep->dev->of_node ||
 	    of_property_match_string(sep->dev->of_node, "reg-names", "tz") < 0 ||
-	    of_property_match_string(sep->dev->of_node, "reg-names", "fuse-lock") < 0 ||
-	    (!sep->soc->alloc_root &&
-	     of_property_match_string(sep->dev->of_node, "memory-region-names", "root") < 0)) {
-		dev_err(sep->dev, "boot: missing tz, fuse-lock or root DT properties\n");
+	    of_property_match_string(sep->dev->of_node, "reg-names", "fuse-lock") < 0) {
+		dev_err(sep->dev, "boot: missing tz or fuse-lock DT properties\n");
 		return -ENODEV;
 	}
 	ret = sep_boot_stat(sep, &snd, &rx);
@@ -5819,7 +5828,7 @@ static int sep_a9_cold_boot(struct sep_a9 *sep, const u8 *fw_data,
 			snd, rx);
 		return ret ?: -EBUSY;
 	}
-	if (!sep->soc->alloc_root) {
+	if (!sep_boot_alloc_root(sep)) {
 		ret = of_reserved_mem_region_to_resource_byname(sep->dev->of_node, "root", &r);
 		if (ret || resource_size(&r) < SEP_BOOT_PAGE || !IS_ALIGNED(r.start, SEP_BOOT_PAGE) ||
 		    upper_32_bits(r.start >> 12)) {
@@ -5868,7 +5877,7 @@ static int sep_a9_cold_boot(struct sep_a9 *sep, const u8 *fw_data,
 	ret = sep_boot_tz(sep, &tz_base, &tz_size);
 	if (ret)
 		goto out;
-	if (sep->soc->alloc_root ||
+	if (sep_boot_alloc_root(sep) ||
 	    (r.start < tz_base + tz_size && r.start + SEP_BOOT_PAGE > tz_base)) {
 		/*
 		 * T8010 has no inherited page. A9 can inherit a page inside
