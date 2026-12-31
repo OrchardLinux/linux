@@ -2733,7 +2733,7 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 			__set_bit(block, sftl->old_closed);
 		return 0;
 	}
-	footer = kmalloc(chunks * SFTL_CHUNK, GFP_KERNEL);
+	footer = kvmalloc(chunks * SFTL_CHUNK, GFP_KERNEL);
 	if (!footer)
 		return -ENOMEM;
 	for (index = 0; index < chunks / sftl->lpp; index++) {
@@ -2839,7 +2839,7 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	}
 	ret = sftl_remember_user_seq(sftl, block, footer, index / SFTL_META);
 out:
-	kfree(footer);
+	kvfree(footer);
 	return ret;
 }
 
@@ -3305,7 +3305,7 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 	mutex_init(&sftl->lock);
 	sftl->live_refs = kvcalloc(geo->blocks, sizeof(*sftl->live_refs), GFP_KERNEL);
 	sftl->page = kmalloc(sftl->psize, GFP_KERNEL);
-	heads = kcalloc(geo->blocks, SFTL_META, GFP_KERNEL);
+	heads = kvcalloc(geo->blocks, SFTL_META, GFP_KERNEL);
 	if (!warm) {
 		sftl->known_tails = kvmalloc_array(geo->blocks, sftl->osize, GFP_KERNEL);
 		sftl->known_filled = kvmalloc_array(geo->blocks, sizeof(u16), GFP_KERNEL);
@@ -3410,7 +3410,7 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 	sftl_rebuild_live_refs(sftl);
 	kvfree(journal.items);
 	if (warm) {
-		kfree(heads);
+		kvfree(heads);
 		sftl->warm = NULL;
 		sftl_prefetch_drop(sftl);
 	} else {
@@ -3425,7 +3425,7 @@ failed:
 			 "layout of %u buses of %u CAUs, %u blocks: reading %s failed (%d)\n",
 			 geo->buses, geo->caus, geo->blocks, step, ret);
 	kvfree(journal.items);
-	kfree(heads);
+	kvfree(heads);
 	sftl->warm = NULL;
 	sftl_prefetch_drop(sftl);
 	apple_sftl_free(sftl);
@@ -3449,7 +3449,7 @@ void apple_sftl_free(struct apple_sftl *sftl)
 	kvfree(sftl->context.items);
 	kvfree(sftl->closed_user_seq);
 	kvfree(sftl->live_refs);
-	kfree(sftl->known_heads);
+	kvfree(sftl->known_heads);
 	kvfree(sftl->known_tails);
 	kvfree(sftl->known_filled);
 	if (!sftl->prefetch_borrowed)

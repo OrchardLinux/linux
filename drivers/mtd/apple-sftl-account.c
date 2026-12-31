@@ -778,7 +778,7 @@ static int sftl_update_map_counts(struct apple_sftl_checkpoint *image,
 		return -EBADMSG;
 	}
 
-	counts = kcalloc(layout.subblocks, sizeof(*counts), GFP_NOIO);
+	counts = kvcalloc(layout.subblocks, sizeof(*counts), GFP_NOIO);
 	if (!counts)
 		return -ENOMEM;
 	ret = sftl_account_runs(map, &layout, counts, &total);
@@ -789,7 +789,7 @@ static int sftl_update_map_counts(struct apple_sftl_checkpoint *image,
 		if (!preserve_cache)
 			put_unaligned_le64(total, valid);
 	}
-	kfree(counts);
+	kvfree(counts);
 	return ret;
 }
 
