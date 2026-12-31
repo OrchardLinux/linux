@@ -417,6 +417,12 @@ static int ajpeg_reset(struct ajpeg_dev *j)
 	return 0;
 }
 
+/* where a buffer ends; one that ends at 4 GiB would read as an end of 0 */
+static u32 ajpeg_end(u32 addr, unsigned long size)
+{
+	return min_t(u64, (u64)addr + size, U32_MAX);
+}
+
 /* unmask the sources and start; the interrupt ends the job */
 static void ajpeg_kick(struct ajpeg_dev *j)
 {
@@ -665,10 +671,10 @@ static int ajpeg_run_decode(struct ajpeg_ctx *ctx, struct vb2_v4l2_buffer *src,
 	ajpeg_w(j, R_SCALE, 0);
 	ajpeg_w(j, R_IN0, in);
 	ajpeg_w(j, R_IN1, in);
-	ajpeg_w(j, R_IN_END, in + vb2_plane_size(&src->vb2_buf, 0));
+	ajpeg_w(j, R_IN_END, ajpeg_end(in, vb2_plane_size(&src->vb2_buf, 0)));
 	ajpeg_w(j, R_OUT0, out);
 	ajpeg_w(j, R_OUT1, out + ajpeg_plane1_off(f, bpl, ctx->cap_fmt.height));
-	ajpeg_w(j, R_OUT_END, out + vb2_plane_size(&dst->vb2_buf, 0));
+	ajpeg_w(j, R_OUT_END, ajpeg_end(out, vb2_plane_size(&dst->vb2_buf, 0)));
 	ajpeg_w(j, R_PX_P0_STRIDE, bpl);
 	ajpeg_w(j, R_PX_P1_STRIDE, ajpeg_stride1(f, bpl));
 	ajpeg_w(j, R_118, 0);
@@ -789,10 +795,10 @@ static int ajpeg_run_encode(struct ajpeg_ctx *ctx, struct vb2_v4l2_buffer *src,
 	}
 	ajpeg_w(j, R_IN0, in);
 	ajpeg_w(j, R_IN1, in + ajpeg_plane1_off(f, bpl, H));
-	ajpeg_w(j, R_IN_END, (in + vb2_plane_size(&src->vb2_buf, 0)) | 7);
+	ajpeg_w(j, R_IN_END, ajpeg_end(in, vb2_plane_size(&src->vb2_buf, 0)) | 7);
 	ajpeg_w(j, R_OUT0, out);
 	ajpeg_w(j, R_OUT1, out);
-	ajpeg_w(j, R_OUT_END, out + vb2_plane_size(&dst->vb2_buf, 0));
+	ajpeg_w(j, R_OUT_END, ajpeg_end(out, vb2_plane_size(&dst->vb2_buf, 0)));
 	ajpeg_w(j, R_PX_P0_STRIDE, bpl);
 	ajpeg_w(j, R_PX_P1_STRIDE, ajpeg_stride1(f, bpl));
 	ajpeg_w(j, R_118, 1);
