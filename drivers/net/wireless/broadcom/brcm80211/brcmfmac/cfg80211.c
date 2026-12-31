@@ -5905,6 +5905,26 @@ exit:
 	return err;
 }
 
+static int brcmf_cfg80211_set_monitor_channel(struct wiphy *wiphy,
+					      struct net_device *dev,
+					      struct cfg80211_chan_def *chandef)
+{
+	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
+	struct brcmf_if *ifp = cfg->pub->mon_if;
+	u16 chanspec;
+	int err;
+
+	if (!ifp)
+		return -ENODEV;
+
+	chanspec = chandef_to_chanspec(&cfg->d11inf, chandef);
+	err = brcmf_fil_iovar_int_set(ifp, "chanspec", chanspec);
+	if (err)
+		bphy_err(cfg->pub, "set chanspec 0x%04x failed (%d)\n",
+			 chanspec, err);
+	return err;
+}
+
 static int brcmf_cfg80211_get_channel(struct wiphy *wiphy,
 				      struct wireless_dev *wdev,
 				      unsigned int link_id,
@@ -6236,6 +6256,7 @@ static struct cfg80211_ops brcmf_cfg80211_ops = {
 	.remain_on_channel = brcmf_p2p_remain_on_channel,
 	.cancel_remain_on_channel = brcmf_cfg80211_cancel_remain_on_channel,
 	.get_channel = brcmf_cfg80211_get_channel,
+	.set_monitor_channel = brcmf_cfg80211_set_monitor_channel,
 	.start_p2p_device = brcmf_p2p_start_device,
 	.stop_p2p_device = brcmf_p2p_stop_device,
 	.crit_proto_start = brcmf_cfg80211_crit_proto_start,
