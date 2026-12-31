@@ -5951,7 +5951,8 @@ static const struct isp_size isp_t8020_front_presets[] = {
 };
 
 static const struct isp_cam isp_t8020_cams[] = {
-	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .torch = true,
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
+	  .af = true, .torch = true,
 	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes),
 	  .presets = isp_t8020_rear_presets, .n_presets = ARRAY_SIZE(isp_t8020_rear_presets) },
 	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
