@@ -76,6 +76,8 @@
 		cpu0: cpu@0 {
 			compatible = "apple,typhoon";
 			reg = <0x0 0x0>;
+			/* Measured on J97: ~560 uW/(MHz*V^2) per core (396-1512 MHz) */
+			dynamic-power-coefficient = <560>;
 			cpu-release-addr = <0 0>; /* To be filled in by loader */
 			performance-domains = <&cpufreq>;
 			operating-points-v2 = <&typhoon_opp>;
@@ -90,6 +92,8 @@
 		cpu1: cpu@1 {
 			compatible = "apple,typhoon";
 			reg = <0x0 0x1>;
+			/* Measured on J97: ~560 uW/(MHz*V^2) per core (396-1512 MHz) */
+			dynamic-power-coefficient = <560>;
 			cpu-release-addr = <0 0>; /* To be filled in by loader */
 			performance-domains = <&cpufreq>;
 			operating-points-v2 = <&typhoon_opp>;
@@ -116,37 +120,44 @@
 			opp-hz = /bits/ 64 <300000000>;
 			opp-level = <1>;
 			clock-latency-ns = <300>;
+			opp-microvolt = <787000>; /* 300MHz: no voltage-states1 row, use floor */
 		};
 		opp02 {
 			opp-hz = /bits/ 64 <396000000>;
 			opp-level = <2>;
 			clock-latency-ns = <50000>;
+			opp-microvolt = <787000>; /* voltage-states1: 787mV */
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <600000000>;
 			opp-level = <3>;
 			clock-latency-ns = <29000>;
+			opp-microvolt = <831000>; /* voltage-states1: 831mV */
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <840000000>;
 			opp-level = <4>;
 			clock-latency-ns = <29000>;
+			opp-microvolt = <875000>; /* voltage-states1: 875mV */
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <1128000000>;
 			opp-level = <5>;
 			clock-latency-ns = <36000>;
+			opp-microvolt = <975000>; /* voltage-states1: 975mV */
 		};
 		typhoon_opp06: opp06 {
 			opp-hz = /bits/ 64 <1392000000>;
 			opp-level = <6>;
 			clock-latency-ns = <42000>;
+			opp-microvolt = <1075000>; /* voltage-states1: 1075mV */
 			status = "disabled"; /* Not available on N102 */
 		};
 		typhoon_opp07: opp07 {
 			opp-hz = /bits/ 64 <1512000000>;
 			opp-level = <7>;
 			clock-latency-ns = <49000>;
+			opp-microvolt = <1156000>; /* voltage-states1: 1156mV */
 			status = "disabled"; /* J96 and J97 only */
 		};
 	};
@@ -1035,14 +1046,29 @@
 	 * Trips are margins below the 100 C alarm the ADT gives every die
 	 * sensor, not iOS's skin temperature policy. Which TCC sensor runs
 	 * hottest on the A8 is not known, so all three get a zone.
+	 *
+	 * The switch-on trip and sustainable-power feed the power_allocator
+	 * policy. sustainable-power is 2400 mW, from J97 2-core 1512 MHz load
+	 * (model 2262 mW): the hottest tcc1 zone rose 38->78 C before step_wise
+	 * throttling kicked in, giving Rth ~17.7 C/W and P_sus(80 C) ~2370 mW.
+	 * tcc2 is similar; soc zones run cooler but share the same conservative
+	 * value. step_wise stays the default policy; select power_allocator per
+	 * zone through the policy attribute.
 	 */
 	thermal-zones {
 		soc0-thermal {
 			polling-delay-passive = <100>;
 			polling-delay = <100>;
+			sustainable-power = <2400>;
 			thermal-sensors = <&die_temp 0>;
 
 			trips {
+				soc0-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				soc0_passive: passive {
 					temperature = <80000>;
 					hysteresis = <5000>;
@@ -1073,9 +1099,16 @@
 		soc1-thermal {
 			polling-delay-passive = <100>;
 			polling-delay = <100>;
+			sustainable-power = <2400>;
 			thermal-sensors = <&die_temp 1>;
 
 			trips {
+				soc1-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				soc1_passive: passive {
 					temperature = <80000>;
 					hysteresis = <5000>;
@@ -1106,9 +1139,16 @@
 		tcc0-thermal {
 			polling-delay-passive = <100>;
 			polling-delay = <100>;
+			sustainable-power = <2400>;
 			thermal-sensors = <&die_temp 3>;
 
 			trips {
+				tcc0-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				tcc0_passive: passive {
 					temperature = <80000>;
 					hysteresis = <5000>;
@@ -1139,9 +1179,16 @@
 		tcc1-thermal {
 			polling-delay-passive = <100>;
 			polling-delay = <100>;
+			sustainable-power = <2400>;
 			thermal-sensors = <&die_temp 4>;
 
 			trips {
+				tcc1-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				tcc1_passive: passive {
 					temperature = <80000>;
 					hysteresis = <5000>;
@@ -1172,9 +1219,16 @@
 		tcc2-thermal {
 			polling-delay-passive = <100>;
 			polling-delay = <100>;
+			sustainable-power = <2400>;
 			thermal-sensors = <&die_temp 5>;
 
 			trips {
+				tcc2-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				tcc2_passive: passive {
 					temperature = <80000>;
 					hysteresis = <5000>;
