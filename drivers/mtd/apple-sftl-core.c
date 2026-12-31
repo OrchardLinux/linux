@@ -11,6 +11,8 @@
 #include <linux/bitops.h>
 #include <linux/device.h>
 #include <linux/errno.h>
+#include <linux/hash.h>
+#include <linux/highmem.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
@@ -601,6 +603,9 @@ struct sftl_records {
 	u32 count, capacity;
 };
 
+#define SFTL_PREFETCH 128U
+#define SFTL_PREFETCH_BYTES SZ_1M
+
 struct apple_sftl {
 	struct apple_ppn *ppn;
 	const struct sftl_geometry *profile;	/* the table entry the provider matched */
@@ -724,7 +729,10 @@ struct apple_sftl {
 	 * targeted reload borrows its writer's.
 	 */
 	struct sftl_prefetch *prefetch;
+	/* Scratch for the synchronous read-ahead callers, under lock or at load. */
+	u32 ahead[SFTL_PREFETCH];
 	bool prefetch_borrowed;
+	struct sftl_direct *direct;
 };
 
 #define SFTL_FILL_UNKNOWN U16_MAX
@@ -737,11 +745,19 @@ struct apple_sftl {
  * outcome is read_page's. A page is taken once; every program and erase
  * drops them all.
  */
-#define SFTL_PREFETCH 64U
-#define SFTL_PREFETCH_BYTES SZ_512K
+#define SFTL_DIRECT_ROWS (2U * APPLE_PPN_READ_MAX_PER_BUS)
+#define SFTL_DIRECT_BATCH (2U * SFTL_DIRECT_ROWS)
+
+/* Linear probing, at most half full. Entries are array indices plus one. */
+#define SFTL_PREFETCH_BITS 8
+#define SFTL_DIRECT_BITS 10
+
+static_assert(SFTL_PREFETCH <= (1U << (SFTL_PREFETCH_BITS - 1)));
+static_assert(SFTL_DIRECT_BATCH <= (1U << (SFTL_DIRECT_BITS - 1)));
 
 struct sftl_prefetch {
 	struct apple_ppn_read rows[SFTL_PREFETCH];
+	u16 index[1U << SFTL_PREFETCH_BITS];
 	u32 physical[SFTL_PREFETCH];	/* address / lpp, or U32_MAX: none */
 	u8 oob[SFTL_PREFETCH][APPLE_PPN_OOB_SIZE];
 	u8 *data[SFTL_PREFETCH];
@@ -753,6 +769,25 @@ static unsigned int sftl_prefetch_limit(const struct apple_sftl *sftl)
 {
 	return clamp(SFTL_PREFETCH_BYTES / sftl->psize, 1U, SFTL_PREFETCH);
 }
+
+struct sftl_direct_cand {
+	u32 phys;
+	u16 idx[4];
+	u16 cau, block, page;
+	u8 mask, bus;
+};
+
+struct sftl_direct {
+	struct apple_ppn_read rows[SFTL_DIRECT_ROWS];
+	u8 oob[SFTL_DIRECT_ROWS][APPLE_PPN_OOB_SIZE];
+	u32 row_logical[SFTL_DIRECT_ROWS][4];
+	u16 row_idx[SFTL_DIRECT_ROWS][4];
+	u8 row_mask[SFTL_DIRECT_ROWS];
+	u16 index[1U << SFTL_DIRECT_BITS];
+	struct sftl_direct_cand cand[SFTL_DIRECT_BATCH];
+	u32 addr[SFTL_DIRECT_BATCH];
+	bool done[SFTL_DIRECT_BATCH];
+};
 
 static u32 sftl_stride(const struct apple_sftl *sftl)
 {
@@ -917,16 +952,22 @@ static int sftl_translate(struct apple_sftl *sftl, u32 address,
 	*block = address / sftl_stride(sftl);
 	offset = (address % sftl_stride(sftl)) / sftl->lpp;
 	bitmap = sftl->lanes[*block];
-	count = hweight16(bitmap);
-	if (!count || offset / count >= sftl->geo->pages)
-		return -ERANGE;
-	*page = offset / count;
-	wanted = offset % count;
-	for (lane = 0; lane < sftl->geo->lanes; lane++) {
-		if (!(bitmap & BIT(lane)))
-			continue;
-		if (!wanted--)
-			break;
+	/* A full stripe has no missing lanes to skip. */
+	if (bitmap == BIT(sftl->geo->lanes) - 1) {
+		*page = offset / sftl->geo->lanes;
+		lane = offset % sftl->geo->lanes;
+	} else {
+		count = hweight16(bitmap);
+		if (!count || offset / count >= sftl->geo->pages)
+			return -ERANGE;
+		*page = offset / count;
+		wanted = offset % count;
+		for (lane = 0; lane < sftl->geo->lanes; lane++) {
+			if (!(bitmap & BIT(lane)))
+				continue;
+			if (!wanted--)
+				break;
+		}
 	}
 	*bus = lane & 1;
 	*cau = lane >> 1;
@@ -935,12 +976,19 @@ static int sftl_translate(struct apple_sftl *sftl, u32 address,
 
 static void sftl_prefetch_drop(struct apple_sftl *sftl)
 {
-	unsigned int i;
+	struct sftl_prefetch *p = sftl->prefetch;
 
-	if (!sftl->prefetch)
-		return;
-	for (i = 0; i < sftl->prefetch->limit; i++)
-		sftl->prefetch->physical[i] = U32_MAX;
+	if (p)
+		memset(p->index, 0, sizeof(p->index));
+}
+
+static u16 *sftl_prefetch_slot(struct sftl_prefetch *p, u32 physical)
+{
+	unsigned int i = hash_32(physical, SFTL_PREFETCH_BITS);
+
+	while (p->index[i] && p->physical[p->index[i] - 1] != physical)
+		i = (i + 1) & (ARRAY_SIZE(p->index) - 1);
+	return &p->index[i];
 }
 
 static bool sftl_take_prefetched(struct apple_sftl *sftl, u32 physical)
@@ -950,15 +998,18 @@ static bool sftl_take_prefetched(struct apple_sftl *sftl, u32 physical)
 
 	if (!p)
 		return false;
-	for (i = 0; i < p->limit; i++) {
-		if (p->physical[i] != physical)
-			continue;
-		p->physical[i] = U32_MAX;
+	i = *sftl_prefetch_slot(p, physical);
+	if (!i)
+		return false;
+	i--;
+	/* Keep the probe chain intact until the entire window is dropped. */
+	p->physical[i] = U32_MAX;
+	if (!sftl->prefetch_borrowed)
+		swap(sftl->page, p->data[i]);
+	else
 		memcpy(sftl->page, p->data[i], sftl->psize);
-		memcpy(sftl->oob, p->oob[i], sftl->osize);
-		return true;
-	}
-	return false;
+	memcpy(sftl->oob, p->oob[i], sftl->osize);
+	return true;
 }
 
 static void sftl_prefetch_free(struct sftl_prefetch *p)
@@ -972,10 +1023,6 @@ static void sftl_prefetch_free(struct sftl_prefetch *p)
 	kfree(p);
 }
 
-static int sftl_translate(struct apple_sftl *sftl, u32 address,
-			  unsigned int *bus, unsigned int *cau,
-			  unsigned int *block, unsigned int *page,
-			  unsigned int *chunk);
 static bool sftl_known_blank(const struct apple_sftl *sftl, u32 address);
 
 /*
@@ -985,11 +1032,14 @@ static bool sftl_known_blank(const struct apple_sftl *sftl, u32 address);
  * everything when the provider has no read_pages, a buffer cannot be had,
  * or the command fails.
  */
-static void sftl_prefetch(struct apple_sftl *sftl, const u32 *addresses, unsigned int n)
+static void sftl_prefetch(struct apple_sftl *sftl, unsigned int n)
 {
 	struct sftl_prefetch *p = sftl->prefetch;
-	unsigned int i, j, k, rows = 0, bus;
-	u32 slot[SFTL_PREFETCH];
+	struct {
+		u16 block, page;
+		u8 bus, cau;
+	} pos[SFTL_PREFETCH];
+	unsigned int i, k, rows = 0, bus;
 
 	if (!sftl->ppn->ops->read_pages || n < 2)
 		return;
@@ -1005,7 +1055,6 @@ static void sftl_prefetch(struct apple_sftl *sftl, const u32 *addresses, unsigne
 		p->limit = limit;
 		for (i = 0; i < limit; i++) {
 			p->data[i] = kmalloc(sftl->psize, GFP_KERNEL);
-			p->physical[i] = U32_MAX;
 			if (!p->data[i]) {
 				sftl_prefetch_free(p);
 				return;
@@ -1014,56 +1063,74 @@ static void sftl_prefetch(struct apple_sftl *sftl, const u32 *addresses, unsigne
 		sftl->prefetch = p;
 	}
 	sftl_prefetch_drop(sftl);
-	for (bus = 0; bus < 2; bus++) {
-		for (i = 0; i < n && rows < p->limit; i++) {
-			unsigned int b, cau, block, page, chunk;
-			u32 physical = addresses[i] / sftl->lpp;
+	n = min(n, p->limit);
+	for (i = 0; i < n; i++) {
+		unsigned int b, cau, block, page, chunk;
 
-			if (sftl_translate(sftl, addresses[i], &b, &cau, &block, &page, &chunk) ||
-			    b != bus || sftl_known_blank(sftl, addresses[i]) ||
-			    physical == sftl->cached_page)
+		pos[i].bus = U8_MAX;
+		if (sftl_translate(sftl, sftl->ahead[i], &b, &cau, &block, &page, &chunk) ||
+		    sftl_known_blank(sftl, sftl->ahead[i]))
+			continue;
+		pos[i].bus = b;
+		pos[i].cau = cau;
+		pos[i].block = block;
+		pos[i].page = page;
+	}
+	for (bus = 0; bus < 2; bus++) {
+		for (i = 0; i < n; i++) {
+			u32 physical;
+			u16 *slot;
+
+			if (pos[i].bus != bus)
 				continue;
-			for (j = 0; j < rows; j++)
-				if (slot[j] == physical)
-					break;
-			if (j < rows)
+			physical = sftl->ahead[i] / sftl->lpp;
+			if (physical == sftl->cached_page)
 				continue;
-			slot[rows] = physical;
+			slot = sftl_prefetch_slot(p, physical);
+			if (*slot)
+				continue;
+			*slot = rows + 1;
+			p->physical[rows] = physical;
 			p->rows[rows] = (struct apple_ppn_read) {
-				.bus = b, .cau = cau, .block = block, .page = page,
+				.bus = bus, .cau = pos[i].cau,
+				.block = pos[i].block, .page = pos[i].page,
 				.data = p->data[rows], .oob = p->oob[rows],
 			};
 			rows++;
 		}
 	}
 	if (rows < 2)
-		return;
+		goto drop;
 	sftl->media_reads += rows;
 	p->commands++;
 	if (sftl->ppn->ops->read_pages(sftl->ppn->priv, p->rows, rows))
-		return;
+		goto drop;
 	for (k = 0; k < rows; k++) {
 		const struct apple_ppn_read *r = &p->rows[k];
 
 		/* What sftl_read_page() takes without a second look. */
 		if (r->ret || (r->status != 0x40 && r->status != 0x49) ||
 		    (r->status == 0x49 && (!sftl_erased(r->data, sftl->psize) ||
-					   !sftl_erased(r->oob, sftl->osize))))
+					   !sftl_erased(r->oob, sftl->osize)))) {
+			p->physical[k] = U32_MAX;
 			continue;
-		p->physical[k] = slot[k];
+		}
 		p->pages++;
 	}
+	return;
+drop:
+	sftl_prefetch_drop(sftl);
 }
 
 /* Prefetch positions [first, first + count) of a block, in page units. */
 static void sftl_prefetch_block(struct apple_sftl *sftl, u32 block, u32 first, u32 count)
 {
-	u32 addresses[SFTL_PREFETCH], i;
+	u32 i;
 
 	count = min(count, sftl_prefetch_limit(sftl));
 	for (i = 0; i < count; i++)
-		addresses[i] = block * sftl_stride(sftl) + (first + i) * sftl->lpp;
-	sftl_prefetch(sftl, addresses, count);
+		sftl->ahead[i] = block * sftl_stride(sftl) + (first + i) * sftl->lpp;
+	sftl_prefetch(sftl, count);
 }
 
 /* A position this writer has proven blank; only a targeted reload asks. */
@@ -2005,15 +2072,15 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 			return -EBADMSG;
 		previous_order = order;
 		if (!(index % (sftl_prefetch_limit(sftl) * sftl->lpp))) {
-			u32 addresses[SFTL_PREFETCH], limit = sftl_prefetch_limit(sftl), k, n = 0;
+			u32 limit = sftl_prefetch_limit(sftl), k, n = 0;
 
 			for (k = i; k < end && n < limit; k++) {
 				u32 addr = records->items[k].address;
 
-				if (!n || addr / sftl->lpp != addresses[n - 1] / sftl->lpp)
-					addresses[n++] = addr;
+				if (!n || addr / sftl->lpp != sftl->ahead[n - 1] / sftl->lpp)
+					sftl->ahead[n++] = addr;
 			}
-			sftl_prefetch(sftl, addresses, n);
+			sftl_prefetch(sftl, n);
 		}
 		ret = sftl_read_cached(sftl, record->address, &chunk);
 		if (ret)
@@ -2874,7 +2941,11 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 	for (block = 1; block < sftl->geo->subblocks; block++) {
 		const u8 *head = heads + block * SFTL_META;
 		bool complete_prefix = true, partial_footer = false, torn = false;
-		u32 addresses[SFTL_PREFETCH], limit = sftl_prefetch_limit(sftl), ahead, n = 0;
+		u32 limit = sftl_prefetch_limit(sftl), ahead, n = 0;
+		bool blank_seen = false, hole = false;
+		u64 base = sftl_sequence(head), next = base, last = 0;
+		u32 filled = 0, blank_at = 0, blanks = 0, lanes;
+		u64 blank_after = 0;
 
 		/* Read the next data blocks' last pages ahead, as one command. */
 		for (ahead = block; !((block - 1) % limit) && ahead < sftl->geo->subblocks &&
@@ -2886,13 +2957,9 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				continue;
 			pages = hweight16(sftl->lanes[ahead]) * sftl->geo->pages;
 			if (pages)
-				addresses[n++] = ahead * stride + (pages - 1) * sftl->lpp;
+				sftl->ahead[n++] = ahead * stride + (pages - 1) * sftl->lpp;
 		}
-		sftl_prefetch(sftl, addresses, n);
-		bool blank_seen = false, hole = false;
-		u64 base = sftl_sequence(head), next = base, last = 0;
-		u32 filled = 0, blank_at = 0, blanks = 0, lanes;
-		u64 blank_after = 0;
+		sftl_prefetch(sftl, n);
 
 		if (head[0] != 1 && head[0] != 2)
 			continue;
@@ -3237,7 +3304,7 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 	sftl->warm = warm;
 	mutex_init(&sftl->lock);
 	sftl->live_refs = kvcalloc(geo->blocks, sizeof(*sftl->live_refs), GFP_KERNEL);
-	sftl->page = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);	/* the largest page */
+	sftl->page = kmalloc(sftl->psize, GFP_KERNEL);
 	heads = kcalloc(geo->blocks, SFTL_META, GFP_KERNEL);
 	if (!warm) {
 		sftl->known_tails = kvmalloc_array(geo->blocks, sftl->osize, GFP_KERNEL);
@@ -3280,40 +3347,65 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 			}
 		}
 	} else {
+		ktime_t t0 = ktime_get(), t1, t2;
+		u64 r0 = sftl->media_reads, r1, r2;
+
 		memset(sftl->known_filled, 0xff, geo->blocks * sizeof(u16));
 		ret = sftl_vfl(sftl);
 		if (ret)
 			goto failed;
+		t1 = ktime_get();
+		r1 = sftl->media_reads;
 		step = "the block scan";
 		for (block = 1, i = 1; block < geo->subblocks; block++) {
 			if (!sftl->lanes[block])
 				continue;
 			/* Each first page past the last read-ahead: read ahead again. */
 			if (block >= i) {
-				u32 addresses[SFTL_PREFETCH], n = 0;
-				u32 limit = sftl_prefetch_limit(sftl);
+				u32 limit = sftl_prefetch_limit(sftl), n = 0;
 
 				for (i = block; i < geo->subblocks && n < limit; i++)
 					if (sftl->lanes[i])
-						addresses[n++] = i * sftl_stride(sftl);
-				sftl_prefetch(sftl, addresses, n);
+						sftl->ahead[n++] = i * sftl_stride(sftl);
+				sftl_prefetch(sftl, n);
 			}
 			ret = sftl_scan_head(sftl, block, heads);
 			if (ret)
 				goto failed;
 		}
 		bitmap_copy(sftl->known_blank_head, sftl->candidates, SFTL_MAX_BLOCKS);
+		t2 = ktime_get();
+		r2 = sftl->media_reads;
+		dev_info(provider->dev,
+			 "sftl scan: vfl %lld ms (%llu rds), heads %lld ms (%llu rds)\n",
+			 ktime_ms_delta(t1, t0), r1 - r0, ktime_ms_delta(t2, t1), r2 - r1);
 	}
-	step = "the context";
-	ret = sftl_context(sftl, heads, &journal);
-	if (ret)
-		goto failed;
-	sftl_rebuild_live_refs(sftl);
-	/* A map entry superseded by journal replay still belongs to the saved map. */
-	step = "the journal";
-	ret = sftl_journal(sftl, heads, &journal);
-	if (ret)
-		goto failed;
+	{
+		ktime_t tc0 = ktime_get(), tc1, tj1;
+		u64 rc0 = sftl->media_reads, rc1, rj1;
+
+		step = "the context";
+		ret = sftl_context(sftl, heads, &journal);
+		if (ret)
+			goto failed;
+		tc1 = ktime_get();
+		rc1 = sftl->media_reads;
+		sftl_rebuild_live_refs(sftl);
+		/* A map entry superseded by journal replay still belongs to the saved map. */
+		step = "the journal";
+		ret = sftl_journal(sftl, heads, &journal);
+		if (ret)
+			goto failed;
+		tj1 = ktime_get();
+		rj1 = sftl->media_reads;
+		if (!warm)
+			dev_info(provider->dev,
+				 "sftl scan: context %lld ms (%llu rds), journal %lld ms (%llu rds), prefetch %u cmds/%u pgs\n",
+				 ktime_ms_delta(tc1, tc0), rc1 - rc0,
+				 ktime_ms_delta(tj1, tc1), rj1 - rc1,
+				 sftl->prefetch ? sftl->prefetch->commands : 0,
+				 sftl->prefetch ? sftl->prefetch->pages : 0);
+	}
 	/* Publish counters derived from the final replayed map. */
 	sftl_rebuild_live_refs(sftl);
 	kvfree(journal.items);
@@ -3362,6 +3454,7 @@ void apple_sftl_free(struct apple_sftl *sftl)
 	kvfree(sftl->known_filled);
 	if (!sftl->prefetch_borrowed)
 		sftl_prefetch_free(sftl->prefetch);
+	kvfree(sftl->direct);
 	kfree(sftl->page);
 	kfree(sftl);
 }
@@ -3410,6 +3503,334 @@ out:
 }
 EXPORT_SYMBOL_GPL(apple_sftl_read);
 
+/* Overlapping iovecs must not give two DMA mappings ownership of one page. */
+static bool sftl_targets_overlap(struct sftl_direct *d, struct page **pages, unsigned int count)
+{
+	unsigned int i;
+
+	memset(d->index, 0, sizeof(d->index));
+	for (i = 0; i < count; i++) {
+		unsigned int pos = hash_32(page_to_pfn(pages[i]), SFTL_DIRECT_BITS);
+
+		while (d->index[pos]) {
+			if (pages[d->index[pos] - 1] == pages[i])
+				return true;
+			pos = (pos + 1) & (ARRAY_SIZE(d->index) - 1);
+		}
+		d->index[pos] = i + 1;
+	}
+	return false;
+}
+
+struct sftl_direct_bus {
+	unsigned int next, left;
+};
+
+/* Keep candidate order within each bus, even when only one bus overflows. */
+static unsigned int sftl_direct_pass(struct sftl_direct *d, struct sftl_direct_bus *bus,
+				     const u32 *logical, struct page **pages, unsigned int lpp)
+{
+	unsigned int b, nrows = 0, take[2];
+
+	for (b = 0; b < 2; b++)
+		take[b] = min_t(unsigned int, bus[b].left, APPLE_PPN_READ_MAX_PER_BUS);
+	/* Leave a pair for the last command, one on each bus if possible. */
+	if (bus[0].left + bus[1].left == take[0] + take[1] + 1) {
+		unsigned int peer = bus[0].left > take[0] ? 1 : 0;
+
+		if (take[peer])
+			take[peer]--;
+		else
+			take[1 - peer]--;
+	}
+
+	for (b = 0; b < 2; b++) {
+		bus[b].left -= take[b];
+		while (take[b]) {
+			struct sftl_direct_cand *c = &d->cand[bus[b].next++];
+			struct apple_ppn_read *r;
+			unsigned int ch;
+
+			if (c->bus != b)
+				continue;
+			r = &d->rows[nrows];
+			*r = (struct apple_ppn_read) {
+				.bus = b, .cau = c->cau, .block = c->block, .page = c->page,
+				.oob = d->oob[nrows],
+			};
+			d->row_mask[nrows] = c->mask;
+			for (ch = 0; ch < lpp; ch++) {
+				u16 bi;
+
+				if (!(c->mask & BIT(ch)))
+					continue;
+				bi = c->idx[ch];
+				r->target[ch] = pages[bi];
+				d->row_idx[nrows][ch] = bi;
+				d->row_logical[nrows][ch] = logical[bi];
+			}
+			take[b]--;
+			nrows++;
+		}
+	}
+	return nrows;
+}
+
+static int sftl_direct_verify(struct apple_sftl *sftl, unsigned int nrows,
+			      unsigned int *verified)
+{
+	struct sftl_direct *d = sftl->direct;
+	unsigned int k, ch;
+
+	for (k = 0; k < nrows; k++) {
+		const struct apple_ppn_read *r = &d->rows[k];
+
+		if (r->ret || (r->status != 0x40 && r->status != 0x42))
+			continue;
+		if (r->status == 0x42 && r->block < SFTL_MAX_BLOCKS &&
+		    !sftl_read_only(sftl) && !test_and_set_bit(r->block, sftl->refresh_due))
+			dev_info_ratelimited(sftl->ppn->dev,
+					     "bus %u CAU %u block %u page %u: page wants a refresh\n",
+					     r->bus, r->cau, r->block, r->page);
+		for (ch = 0; ch < sftl->lpp; ch++) {
+			const u8 *meta = r->oob + ch * SFTL_META;
+
+			if (!(d->row_mask[k] & BIT(ch)))
+				continue;
+			if ((meta[0] != 1 && meta[0] != 2) ||
+			    get_unaligned_le32(meta + 8) != d->row_logical[k][ch]) {
+				sftl->failed = true;
+				return -EBADMSG;
+			}
+		}
+		for (ch = 0; ch < sftl->lpp; ch++) {
+			if (!(d->row_mask[k] & BIT(ch)))
+				continue;
+			d->done[d->row_idx[k][ch]] = true;
+			(*verified)++;
+		}
+	}
+	return 0;
+}
+
+static int sftl_read_pages_batch(struct apple_sftl *sftl, const u32 *logical,
+				 struct page **pages, unsigned int count)
+{
+	struct sftl_direct *d = sftl->direct;
+	struct sftl_run *run = NULL;
+	unsigned int i, k, ncand = 0;
+	u32 lpp = sftl->lpp;
+	int ret = 0;
+
+	if (!d) {
+		d = kvzalloc_obj(*d, GFP_KERNEL);
+		if (d)
+			sftl->direct = d;
+	}
+	if (!d || sftl_targets_overlap(d, pages, count)) {
+		for (i = 0; i < count; i++) {
+			u32 lba = logical[i];
+			unsigned int chunk;
+			const u8 *meta;
+			void *mapped;
+
+			if (!run || lba < run->start || lba >= run->end) {
+				run = sftl_find(sftl, lba);
+				if (!run) {
+					sftl->failed = true;
+					return -EBADMSG;
+				}
+			}
+			if (run->provider == SFTL_UNMAPPED) {
+				clear_highpage(pages[i]);
+				continue;
+			}
+			ret = sftl_read_cached(sftl, run->provider + lba - run->start, &chunk);
+			if (ret) {
+				sftl->failed = true;
+				return ret;
+			}
+			meta = sftl->oob + chunk * SFTL_META;
+			if ((meta[0] != 1 && meta[0] != 2) ||
+			    get_unaligned_le32(meta + 8) != lba) {
+				sftl->failed = true;
+				return -EBADMSG;
+			}
+			mapped = kmap_local_page(pages[i]);
+			memcpy(mapped, sftl->page + chunk * SFTL_CHUNK, SFTL_CHUNK);
+			kunmap_local(mapped);
+		}
+		return 0;
+	}
+
+	for (i = 0; i < count; i++) {
+		u32 lba = logical[i];
+
+		d->done[i] = false;
+		if (!run || lba < run->start || lba >= run->end) {
+			run = sftl_find(sftl, lba);
+			if (!run) {
+				sftl->failed = true;
+				return -EBADMSG;
+			}
+		}
+		if (run->provider == SFTL_UNMAPPED) {
+			d->addr[i] = SFTL_UNMAPPED;
+			clear_highpage(pages[i]);
+			d->done[i] = true;
+		} else {
+			d->addr[i] = run->provider + lba - run->start;
+		}
+	}
+
+	if (sftl->ppn->ops->read_pages && lpp >= 2 && lpp <= 4) {
+		struct sftl_direct_bus bus[2] = {};
+		unsigned int verified = 0;
+
+		memset(d->index, 0, sizeof(d->index));
+		for (i = 0; i < count; i++) {
+			struct sftl_direct_cand *c;
+			u32 phys, chunk;
+			unsigned int pos;
+
+			if (d->done[i])
+				continue;
+			phys = d->addr[i] / lpp;
+			chunk = d->addr[i] % lpp;
+			if (phys == sftl->cached_page)
+				continue;
+			pos = hash_32(phys, SFTL_DIRECT_BITS);
+			while (d->index[pos] && d->cand[d->index[pos] - 1].phys != phys)
+				pos = (pos + 1) & (ARRAY_SIZE(d->index) - 1);
+			if (!d->index[pos]) {
+				c = &d->cand[ncand++];
+				d->index[pos] = ncand;
+				c->phys = phys;
+				c->mask = 0;
+				c->bus = U8_MAX;
+			} else {
+				c = &d->cand[d->index[pos] - 1];
+			}
+			/*
+			 * A repeated chunk keeps its first target. The checked
+			 * cached path below serves any additional destinations.
+			 */
+			if (!(c->mask & BIT(chunk))) {
+				c->idx[chunk] = i;
+				c->mask |= BIT(chunk);
+			}
+		}
+
+		for (k = 0; k < ncand; k++) {
+			struct sftl_direct_cand *c = &d->cand[k];
+			unsigned int b, cau, block, page, chunk;
+			u32 addr = c->phys * lpp;
+
+			/* Only the two-chunk provider accepts missing targets. */
+			if (!c->mask || (lpp != 2 && c->mask != BIT(lpp) - 1))
+				continue;
+			if (sftl_translate(sftl, addr, &b, &cau, &block, &page, &chunk) ||
+			    b >= ARRAY_SIZE(bus) || sftl_known_blank(sftl, addr))
+				continue;
+			c->bus = b;
+			c->cau = cau;
+			c->block = block;
+			c->page = page;
+			bus[b].left++;
+		}
+
+		while (bus[0].left + bus[1].left >= 2) {
+			unsigned int nrows;
+
+			nrows = sftl_direct_pass(d, bus, logical, pages, lpp);
+			if (sftl->ppn->ops->read_pages(sftl->ppn->priv, d->rows, nrows))
+				break;
+			sftl->media_reads += nrows;
+			ret = sftl_direct_verify(sftl, nrows, &verified);
+			if (ret)
+				return ret;
+			if (verified == count)
+				return 0;
+		}
+	}
+
+	if (sftl->ppn->ops->read_pages) {
+		u32 prev_phys = U32_MAX;
+		unsigned int limit = sftl_prefetch_limit(sftl), npref = 0;
+
+		for (i = 0; i < count && npref < limit; i++) {
+			u32 phys;
+
+			if (d->done[i])
+				continue;
+			phys = d->addr[i] / lpp;
+			if (phys == prev_phys || phys == sftl->cached_page)
+				continue;
+			prev_phys = phys;
+			sftl->ahead[npref++] = d->addr[i];
+		}
+		if (npref >= 2)
+			sftl_prefetch(sftl, npref);
+	}
+
+	for (i = 0; i < count; i++) {
+		unsigned int chunk;
+		const u8 *meta;
+		void *mapped;
+
+		if (d->done[i])
+			continue;
+		ret = sftl_read_cached(sftl, d->addr[i], &chunk);
+		if (ret) {
+			sftl->failed = true;
+			return ret;
+		}
+		meta = sftl->oob + chunk * SFTL_META;
+		if ((meta[0] != 1 && meta[0] != 2) ||
+		    get_unaligned_le32(meta + 8) != logical[i]) {
+			sftl->failed = true;
+			return -EBADMSG;
+		}
+		mapped = kmap_local_page(pages[i]);
+		memcpy(mapped, sftl->page + chunk * SFTL_CHUNK, SFTL_CHUNK);
+		kunmap_local(mapped);
+		d->done[i] = true;
+	}
+	return 0;
+}
+
+int apple_sftl_read_pages(struct apple_sftl *sftl, const u32 *logical,
+			  struct page **pages, unsigned int count)
+{
+	unsigned int done = 0, i;
+	int ret = 0;
+
+	if (!sftl || !logical || !pages)
+		return -EINVAL;
+	if (!count)
+		return 0;
+	for (i = 0; i < count; i++) {
+		if (!pages[i] || logical[i] >= sftl->geo->lpages)
+			return -EINVAL;
+	}
+	mutex_lock(&sftl->lock);
+	if (sftl->failed) {
+		ret = -EIO;
+		goto out;
+	}
+	while (done < count && !ret) {
+		unsigned int batch = min(count - done, SFTL_DIRECT_BATCH);
+
+		ret = sftl_read_pages_batch(sftl, logical + done,
+					    pages + done, batch);
+		done += batch;
+	}
+out:
+	mutex_unlock(&sftl->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_read_pages);
+
 /*
  * The block layer names the logical pages a request will read next; their
  * physical pages are read ahead in one command where the provider can. The
@@ -3417,7 +3838,7 @@ EXPORT_SYMBOL_GPL(apple_sftl_read);
  */
 void apple_sftl_prefetch(struct apple_sftl *sftl, const u32 *logical, unsigned int count)
 {
-	u32 addresses[SFTL_PREFETCH], previous = U32_MAX;
+	u32 previous = U32_MAX;
 	unsigned int i, n = 0;
 
 	if (!sftl || !logical || count < 2 || !sftl->ppn->ops->read_pages)
@@ -3436,10 +3857,10 @@ void apple_sftl_prefetch(struct apple_sftl *sftl, const u32 *logical, unsigned i
 		if (address / sftl->lpp == previous)
 			continue;
 		previous = address / sftl->lpp;
-		addresses[n++] = address;
+		sftl->ahead[n++] = address;
 	}
 	if (!sftl->failed)
-		sftl_prefetch(sftl, addresses, n);
+		sftl_prefetch(sftl, n);
 	mutex_unlock(&sftl->lock);
 }
 EXPORT_SYMBOL_GPL(apple_sftl_prefetch);
