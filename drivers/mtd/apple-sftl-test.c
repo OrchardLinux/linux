@@ -4266,6 +4266,104 @@ static void sftl_test_native_retired_ownership(struct kunit *test)
 	apple_sftl_checkpoint_free(f->checkpoint);
 }
 
+/* On type_lba_records layouts, iOS's GC sets bit 0 in trailer[1] and the saved
+ * superblock table's flags byte. Reclaiming a dead retired block (!relocate)
+ * accepts bit 0 when both match and rejects a mismatch; live relocation still
+ * refuses bit 0 even when both match.
+ */
+static void sftl_test_native_retired_bit0_trailer(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	struct apple_sftl *sftl = NULL;
+	unsigned int p, c, programs;
+	u8 *entry;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->checkpoint_slot = true;
+	KUNIT_ASSERT_EQ(test, sftl_test_gc_medium(f, data, GC_CHECKPOINT_AFTER_OVERWRITE), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_native_context(f), 0);
+	f->ops.erase_block = sftl_test_erase_native_free;
+	programs = f->programs;
+	entry = f->checkpoint->records[8].data + 5 * 8;
+	entry[0] = 9;
+	put_unaligned_le16(0, entry + 2);
+	put_unaligned_le16(47, entry + 6);
+
+	/* Mismatch: trailer has bit 0 set (65), saved table does not (64). */
+	for (p = 120; p < 128; p++) {
+		struct sftl_test_page *page = sftl_test_written(f, 0, 0, p);
+
+		KUNIT_ASSERT_NOT_NULL(test, page);
+		for (c = 0; c < 4; c++)
+			page->oob[c * 16 + 1] = 65;
+	}
+	entry[1] = 64;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_set_checkpoint_ops(sftl, &sftl_test_retired_ops, f);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 480, data, 1), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, f->erases, 0U);
+	apple_sftl_free(sftl);
+
+	/* Reverse mismatch: saved table has bit 0 set (65), trailer does not (64). */
+	for (p = 120; p < 128; p++) {
+		struct sftl_test_page *page = sftl_test_written(f, 0, 0, p);
+
+		for (c = 0; c < 4; c++)
+			page->oob[c * 16 + 1] = 64;
+	}
+	entry[1] = 65;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_set_checkpoint_ops(sftl, &sftl_test_retired_ops, f);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 480, data, 1), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, f->erases, 0U);
+	apple_sftl_free(sftl);
+
+	/* Matching bit 0 (65 == 65) is accepted on the retired (!relocate) path. */
+	for (p = 120; p < 128; p++) {
+		struct sftl_test_page *page = sftl_test_written(f, 0, 0, p);
+
+		for (c = 0; c < 4; c++)
+			page->oob[c * 16 + 1] = 65;
+	}
+	entry[1] = 65;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_set_checkpoint_ops(sftl, &sftl_test_retired_ops, f);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 480, data, 1), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs + 1);
+	KUNIT_EXPECT_EQ(test, f->erases, 1U);
+	apple_sftl_free(sftl);
+	apple_sftl_checkpoint_free(f->checkpoint);
+
+	/* Live relocation (relocate == true) still refuses bit 0 even when equal:
+	 * GC must skip block 5 instead of relocating it, leaving the foreground
+	 * write to consume the last blank block directly.
+	 */
+	f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, sftl_test_native_medium(f, data), 0);
+	f->ops.erase_block = sftl_test_native_erase;
+	entry = f->checkpoint->records[8].data + 5 * 8;
+	entry[1] |= 1;
+	for (p = 120; p < 128; p++) {
+		struct sftl_test_page *page = sftl_test_written(f, 0, 0, p);
+
+		KUNIT_ASSERT_NOT_NULL(test, page);
+		for (c = 0; c < 4; c++)
+			page->oob[c * 16 + 1] |= 1;
+	}
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_set_checkpoint_ops(sftl, &sftl_test_native_ops, f);
+	memset(data, 'W', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 5, data, 1), 0);
+	KUNIT_EXPECT_EQ(test, f->native_policy_calls, 0U);
+	KUNIT_EXPECT_EQ(test, f->finish_calls, 0U);
+	KUNIT_EXPECT_EQ(test, f->erases, 0U);
+	apple_sftl_free(sftl);
+	apple_sftl_checkpoint_free(f->checkpoint);
+}
+
 static void sftl_test_native_retired_finish_failure(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
@@ -8559,6 +8657,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_vfl_rejects_ambiguous_tables),
 	KUNIT_CASE(sftl_test_native_blank_ownership),
 	KUNIT_CASE(sftl_test_native_retired_ownership),
+	KUNIT_CASE(sftl_test_native_retired_bit0_trailer),
 	KUNIT_CASE(sftl_test_native_retired_finish_failure),
 	KUNIT_CASE(sftl_test_gc_native_publication),
 	KUNIT_CASE(sftl_test_live_refs_checkpoint_adoption),
