@@ -300,6 +300,10 @@ struct apple_h11p {
 	u32 live_format;
 	/* The format word iBoot left, and what is made of it */
 	u32 boot_format;
+	/* the rest of iBoot's plane, put back at shutdown */
+	u32 boot_surface;
+	u32 boot_stride;
+	u32 boot_bypass;
 	const struct apple_h11p_boot_format *keep;
 	/* the frame interrupt, 0 if the device tree gives none */
 	int irq;
@@ -1449,6 +1453,9 @@ static int apple_h11p_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret,
 				     "cannot tell where the pipe is fetching from\n");
 
+	h11p->boot_surface = readl(h11p->read + GP_SURFACE);
+	h11p->boot_stride = readl(h11p->read + GP_STRIDE);
+	h11p->boot_bypass = readl(h11p->read + GP_COLOR_BYPASS);
 	if (h11p->keep->degamma)
 		apple_h11p_set_degamma(h11p);
 	if (soc->idle_subframes >= 0) {
@@ -1573,13 +1580,29 @@ static void apple_h11p_remove(struct platform_device *pdev)
 	apple_h11p_commit(h11p);
 }
 
+/*
+ * Leave the plane as iBoot did, so a kernel started by kexec finds the boot
+ * format and framebuffer the loader's node describes. Otherwise it sees the
+ * 8-bit plane on a buffer of this kernel's, cannot take it over, and simpledrm
+ * draws 10-bit pixels into a plane that reads them as 8-bit.
+ */
 static void apple_h11p_shutdown(struct platform_device *pdev)
 {
 	struct apple_h11p *h11p = platform_get_drvdata(pdev);
 
+	if (!h11p)
+		return;
+	drm_atomic_helper_shutdown(&h11p->drm);
 	/* hand over a chain that is clocked, with the panel powered */
-	if (h11p)
-		apple_h11p_restore_chain(h11p);
+	apple_h11p_restore_chain(h11p);
+	apple_h11p_commit_gap(h11p);
+	writel(h11p->boot_bypass, h11p->write + GP_COLOR_BYPASS);
+	writel(h11p->boot_surface, h11p->write + GP_SURFACE);
+	writel(h11p->boot_stride, h11p->write + GP_STRIDE);
+	writel(h11p->boot_format, h11p->write + GP_FORMAT);
+	apple_h11p_scanout(h11p, true);
+	apple_h11p_commit(h11p);
+	backlight_enable(h11p->backlight);
 }
 
 static int apple_h11p_suspend(struct device *dev)
