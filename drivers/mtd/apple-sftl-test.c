@@ -6327,8 +6327,8 @@ static void sftl_test_64gb_8k_program_failure_evacuate(struct kunit *test)
  * whose headers have all ones at +4 and +8, the other bank blank; a save
  * of 24 fixed and 16 range records; the previous save's block, still
  * context in the block table, erased and open with user data whose first
- * sequence is not the one after the save. The disk is read-only whether or
- * not the provider can write.
+ * sequence is the save's first + 0x1001, this FTL's skip. The layout has no
+ * writer, so the disk is read-only whether or not the provider can write.
  */
 
 #define S32_PAGE_SIZE		8192U
@@ -6544,7 +6544,7 @@ static void sftl_test_32gb_2064_refusals(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, sftl);
 	f->header_word = U32_MAX;
 
-	/* Only the first record after the save may skip sequences. */
+	/* The skip is taken once: a later gap is refused. */
 	sftl_test_meta(f->open_meta[1], 1, 0, S32_OPEN_FIRST_SEQ + 5, 101);
 	sftl_test_meta(f->open_meta[2], 1, 0, S32_OPEN_FIRST_SEQ + 6, 102);
 	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 7, 103);
@@ -6555,6 +6555,22 @@ static void sftl_test_32gb_2064_refusals(struct kunit *test)
 	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 3, 103);
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_free(sftl);
+
+	/* A first record anywhere else is still taken, as a degraded context. */
+	sftl = NULL;
+	sftl_test_meta(f->open_meta[0], 1, 0, S32_OPEN_FIRST_SEQ + 7, 100);
+	sftl_test_meta(f->open_meta[1], 1, 0, S32_OPEN_FIRST_SEQ + 8, 101);
+	sftl_test_meta(f->open_meta[2], 1, 0, S32_OPEN_FIRST_SEQ + 9, 102);
+	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 10, 103);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.sequence, S32_OPEN_FIRST_SEQ + 10);
+	apple_sftl_free(sftl);
+	sftl_test_meta(f->open_meta[0], 1, 0, S32_OPEN_FIRST_SEQ, 100);
+	sftl_test_meta(f->open_meta[1], 1, 0, S32_OPEN_FIRST_SEQ + 1, 101);
+	sftl_test_meta(f->open_meta[2], 1, 0, S32_OPEN_FIRST_SEQ + 2, 102);
+	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 3, 103);
 
 	/* A provider that programs keeps the disk, and nothing is appended. */
 	sftl = NULL;
