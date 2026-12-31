@@ -804,6 +804,17 @@ static int brcmf_net_mon_open(struct net_device *ndev)
 		return -EEXIST;
 	}
 
+	/* The firmware ignores monitor mode when it is enabled before the
+	 * firmware is up. That is the case until wlan0 was up once.
+	 */
+	if (!drvr->config->dongle_up) {
+		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 0);
+		if (err) {
+			bphy_err(drvr, "BRCMF_C_UP error (%d)\n", err);
+			return err;
+		}
+	}
+
 	monitor = 3;
 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, monitor);
 	if (err)
