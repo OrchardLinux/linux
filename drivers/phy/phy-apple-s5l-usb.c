@@ -866,6 +866,7 @@ struct s5l_usb1phy {
 	struct regulator *hsic_supply;
 	struct phy *phy;
 	bool on;
+	bool ever_on;
 };
 
 static int s5l_usb1phy_power_on(struct phy *phy)
@@ -875,6 +876,25 @@ static int s5l_usb1phy_power_on(struct phy *phy)
 
 	if (p->on)
 		return 0;
+
+	/*
+	 * On a warm kloader boot from iOS, PMU REG_ON (0x67) is already high
+	 * (0x0b) and the BCM4330 is still running iOS firmware. Because
+	 * apple-pmu-pwrsw reports !was_enabled as off, a bare
+	 * regulator_enable() writes 0x0b over 0x0b without ever dropping
+	 * REG_ON, so the chip never re-enters its HSIC boot ROM (0a5c:bd19).
+	 * Force a low pulse on the first power-on so the radio always starts
+	 * clean before the HSIC PHY comes out of reset.
+	 */
+	if (!p->ever_on) {
+		ret = regulator_enable(p->hsic_supply);
+		if (ret)
+			return ret;
+		regulator_disable(p->hsic_supply);
+		msleep(50);
+		p->ever_on = true;
+	}
+
 	ret = clk_bulk_prepare_enable(p->num_clks, p->clks);
 	if (ret)
 		return ret;
