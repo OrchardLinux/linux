@@ -104,6 +104,8 @@ static const struct brcmf_feat_fwfeat brcmf_feat_fwfeat_map[] = {
 	{ "01-801fb449", BIT(BRCMF_FEAT_MONITOR_FMT_HW_RX_HDR) },
 	/* brcmfmac4366c-pcie.bin from linux-firmware.git commit 211de1679a68 */
 	{ "01-d2cbb8fd", BIT(BRCMF_FEAT_MONITOR_FMT_HW_RX_HDR) },
+	/* Apple BCM43452 A3 "hans" (iPhone SE), iOS 15.8.8 */
+	{ "01-8485ab64", BIT(BRCMF_FEAT_MONITOR) | BIT(BRCMF_FEAT_MONITOR_NO_FLAG) },
 };
 
 /* Features a given firmware build advertises but can't actually do */
