@@ -372,24 +372,49 @@ static const struct sftl_geometry sftl_64gb_8k = {
  * The VFL's other pages are SLC and were not read: the loader checks them as
  * on every layout and refuses what differs.
  *
- * Reads only, also where the provider programs and erases (apple-h2fmi's
- * narrow_write). The writer is not modelled here: no source says how wide
- * a summary this FTL takes from a block it did not close (it wrote 2 and 4
- * chunks on that phone; Linux closes a block with footer_chunks), which iOS
- * formatted and last wrote the medium, or whether it replays Linux's
- * records, and that phone's journal has the gap above.
+ * Written through the LwVM write fence where the provider programs and
+ * erases (apple-h2fmi's narrow_write), with what the iPad 3's layout for the
+ * same iOS below runs with (sftl_16gb_8k, linux#776: installs and iOS round
+ * trips on that tablet): Linux records after iOS's, blocks closed with one
+ * summary chunk for every 256 slots, 12H321's one-site saves, reclaim.
+ * Shown on this phone: iOS's own summaries have 2 or 4 chunks, the fewest
+ * that hold their entries, and all end with an end entry (so no
+ * cut_summaries); a save has 16 range records; iOS numbers on from the last
+ * record when it starts, or from the save's first sequence + 0x1001 if that
+ * is further, so appending at the next sequence needs no skip. And once
+ * (2026-12-31): Linux rewrote one LwVM header page, closed its block with a
+ * 16-chunk summary and saved; iOS then started, kept that block, numbered
+ * on from Linux's save + 0x1001 and wrote its own save. Not shown: a whole
+ * install, reclaim, and where iOS skips to behind a save of more than 40
+ * records, which the loader then takes degraded.
  */
 static const struct sftl_geometry sftl_32gb_2064 = {
 	.buses = 2, .caus = 4, .lanes = 8, .blocks = 2064, .pages = 256,
-	.subblocks = 2054, .vfl_pages = 128, .vfl_first = 2054,
+	.subblocks = APPLE_SFTL_N94_32GB_SUBBLOCKS, .vfl_pages = 128,
+	.vfl_first = APPLE_SFTL_N94_32GB_SUBBLOCKS,
 	.bootstrap = { 2061 }, .nr_bootstrap = 1,
-	.map_batch = 16,
-	.disk_pages = 7812500, .lpages = 7812516,
+	.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH,
+	.disk_pages = 7812500, .lpages = APPLE_SFTL_N94_32GB_LOGICAL_PAGES,
+	.writer = true,
+	.fenced_write = true,
+	.blank_dirty_first = true,
+	.summary_sequences = true,
 	.lpp = 2,
+	.footer_chunks = 16,
 	.hidden_tail_type2 = true,
+	.reused_names = true,
 	.moved_epochs = true,
+	.older_epoch_subtype1 = true,
 	.degrade_remnants = true,
+	.torn_in_place = true,
+	.stale_context_role = true,
+	.type_lba_records = true,
 	.blank_vfl_bank = true,
+	.torn_context_loses = true,
+	.targeted_reload = true,
+	.retire_tokens = true,
+	.checkpoint = &apple_sftl_12h321_checkpoint_ops,
+	.gc_reserve = 6,
 	.vfl_words_unset = true,
 	.save_gap = true,
 	.skip_after_save = 0x1001,

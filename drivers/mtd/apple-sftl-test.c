@@ -6327,8 +6327,8 @@ static void sftl_test_64gb_8k_program_failure_evacuate(struct kunit *test)
  * whose headers have all ones at +4 and +8, the other bank blank; a save
  * of 24 fixed and 16 range records; the previous save's block, still
  * context in the block table, erased and open with user data whose first
- * sequence is the save's first + 0x1001, this FTL's skip. The layout has no
- * writer, so the disk is read-only whether or not the provider can write.
+ * sequence is the save's first + 0x1001, this FTL's skip. The provider only
+ * reads unless a case gives it a program method.
  */
 
 #define S32_PAGE_SIZE		8192U
@@ -6513,7 +6513,12 @@ static void sftl_test_32gb_2064_load(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, info.lpp, (u8)2);
 	KUNIT_EXPECT_EQ(test, info.disk_pages, S32_DISK_PAGES);
 	KUNIT_EXPECT_EQ(test, info.logical_pages, S32_LOGICAL_PAGES);
-	KUNIT_EXPECT_TRUE(test, info.read_only);
+	/* The skip is the FTL's numbering: the context is whole, and only
+	 * the provider, which does not program, keeps the disk read-only.
+	 */
+	KUNIT_EXPECT_FALSE(test, info.degraded);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_TRUE(test, info.fenced_write);
 	KUNIT_EXPECT_EQ(test, info.checkpoint_sequence, S32_CTX_LAST_SEQ);
 	KUNIT_EXPECT_EQ(test, info.sequence, S32_OPEN_FIRST_SEQ + S32_OPEN_RECORDS - 1);
 	/* Records 0 to 2 are logical pages 100 to 102. */
@@ -6522,7 +6527,7 @@ static void sftl_test_32gb_2064_load(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 100 + i, buf), 0);
 		KUNIT_EXPECT_MEMEQ(test, buf, want, APPLE_SFTL_CHUNK);
 	}
-	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 100, buf, 1), -EROFS);
+	KUNIT_EXPECT_LT(test, apple_sftl_write(sftl, 100, buf, 1), 0);
 	apple_sftl_free(sftl);
 
 	/* 12H321's header words are taken as well. */
@@ -6595,19 +6600,17 @@ static void sftl_test_32gb_2064_refusals(struct kunit *test)
 	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 10, 103);
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.degraded);
 	KUNIT_EXPECT_TRUE(test, info.read_only);
 	KUNIT_EXPECT_EQ(test, info.sequence, S32_OPEN_FIRST_SEQ + 10);
 	apple_sftl_free(sftl);
-	sftl_test_meta(f->open_meta[0], 1, 0, S32_OPEN_FIRST_SEQ, 100);
-	sftl_test_meta(f->open_meta[1], 1, 0, S32_OPEN_FIRST_SEQ + 1, 101);
-	sftl_test_meta(f->open_meta[2], 1, 0, S32_OPEN_FIRST_SEQ + 2, 102);
-	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 3, 103);
 
-	/* A provider that programs keeps the disk, and nothing is appended. */
+	/* So with a provider that programs: the disk is kept, nothing is appended. */
 	sftl = NULL;
 	f->ops.program_page = s32_program_page;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.degraded);
 	KUNIT_EXPECT_TRUE(test, info.read_only);
 	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 100, buf, 1), -EROFS);
 	apple_sftl_free(sftl);

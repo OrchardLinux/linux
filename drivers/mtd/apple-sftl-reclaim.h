@@ -16,6 +16,14 @@
 #define APPLE_SFTL_16GB_8K_VFL_FIRST 2048U
 #define APPLE_SFTL_16GB_8K_STRIDE 2048U
 #define APPLE_SFTL_LOGICAL_PAGES 15625016U
+/* The iPhone 4s's 32 GB layout: 2054 superblocks (its VFL header) of 4096
+ * slots (eight lanes of 256 pages of two logical pages), a one-site context
+ * whose saves carry 16 range records.
+ */
+#define APPLE_SFTL_N94_32GB_SUBBLOCKS 2054U
+#define APPLE_SFTL_N94_32GB_STRIDE 4096U
+#define APPLE_SFTL_N94_32GB_LOGICAL_PAGES 7812516U
+#define APPLE_SFTL_N94_32GB_MAP_MIN 16U
 /* The iPhone 5's 16 GB 12H321 layout: 4096-slot superblocks, a one-site
  * context with batches of 16 range records and at least 32 of them.
  */
