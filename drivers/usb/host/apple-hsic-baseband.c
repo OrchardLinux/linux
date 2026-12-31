@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Apple S8000/S8003 HSIC Baseband & EHCI1 Transport Driver
+ * Apple HSIC internal baseband transport driver
  *
- * Owns the S8000/S8003 EHCI1 controller (0x20c400000), its USB_CTL block
- * (0x20c000010), the HSIC0 PHY (0x20c000050), and the baseband power, reset,
- * 1.2V HSIC LDO, and HOST_READY/DEVICE_READY handshake lines.
+ * Owns an EHCI controller, its USB_CTL block, the HSIC PHY, and the
+ * baseband power, reset, 1.2V HSIC LDO, and HOST_READY/DEVICE_READY
+ * handshake lines. Used on S8000/S8003 (A9) and T7000 (A8) with an
+ * internal Qualcomm MDM9625M baseband.
  *
  * Assisted-by: LLM
  */
@@ -887,6 +888,7 @@ static const struct ehci_driver_overrides apple_hsic_bb_overrides __initconst = 
 
 static const struct of_device_id apple_hsic_bb_of_match[] = {
 	{ .compatible = "apple,s8000-hsic-baseband" },
+	{ .compatible = "apple,t7000-hsic-baseband" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_hsic_bb_of_match);
@@ -924,5 +926,5 @@ static void __exit apple_hsic_bb_exit(void)
 }
 module_exit(apple_hsic_bb_exit);
 
-MODULE_DESCRIPTION("Apple S8000/S8003 HSIC Baseband & EHCI1 Driver");
+MODULE_DESCRIPTION("Apple HSIC internal baseband transport driver");
 MODULE_LICENSE("GPL");
