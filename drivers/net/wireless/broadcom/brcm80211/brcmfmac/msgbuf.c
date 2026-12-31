@@ -17,6 +17,7 @@
 
 #include "core.h"
 #include "debug.h"
+#include "feature.h"
 #include "proto.h"
 #include "msgbuf.h"
 #include "commonring.h"
@@ -1317,6 +1318,10 @@ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 		brcmu_pkt_buf_free_skb(skb);
 		return;
 	}
+
+	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MONITOR_NO_FLAG) &&
+	    brcmf_netif_mon_rx_no_flag(ifp, skb))
+		return;
 
 	skb->protocol = eth_type_trans(skb, ifp->ndev);
 	brcmf_netif_rx(ifp, skb);

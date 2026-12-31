@@ -2,6 +2,7 @@ config BRCMFMAC
 	tristate "Broadcom FullMAC WLAN driver"
 	depends on CFG80211
 	select BRCMUTIL
+	select CRC32
 	help
 	  This module adds support for wireless adapters based on Broadcom
 	  FullMAC chipsets. It has to work with at least one of the bus
