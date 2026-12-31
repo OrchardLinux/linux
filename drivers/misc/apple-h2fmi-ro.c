@@ -34,18 +34,26 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/completion.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/irq.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/mm.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mtd/mtd.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/sched/mm.h>
 #include <linux/slab.h>
+#include <linux/smp.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -81,6 +89,7 @@
 #define ECC_INIT		0x14
 #define FMI_ALL_EVENTS		0x10f
 #define FMI_POLL_DONE		BIT(8)
+#define FMI_CTRL_SDR_RX		BIT(13)
 #define FMC_ON_SDR		1
 #define FMC_ON_DDR		5
 
@@ -92,6 +101,79 @@
 #define PPN_ST_GOOD		0x40
 #define PPN_ST_REFRESH		0x42
 #define PPN_ST_ERASED		0x49
+
+/*
+ * S5L8945X CDMA engine (cdma-version 4, shared with audio at 0x37000000).
+ * Channels 5/6 (FMI0 data/meta) and 7/8 (FMI1 data/meta) are independent of
+ * audio's channels 31/32. Version 4 uses attribute nibble 0x2 for CSR, TX,
+ * and RX commands and does not set DCR bit 7 (version 5 only).
+ */
+#define CDMA_CLK_ON		0x00
+#define CDMA_CLK_OFF		0x08
+#define CDMA_CLK_STATUS		0x10
+#define CDMA_CH(ch)		(0x1000 * (ch))
+#define CDMA_CSR		0x00
+#define CDMA_DCR		0x04
+#define CDMA_DAR		0x08
+#define CDMA_DBR		0x0c
+#define CDMA_MAR		0x10
+#define CDMA_CAR		0x14
+#define CDMA_ERR		0x18
+
+#define CDMA_CSR_RUN		BIT(0)
+#define CDMA_CSR_ABORT		BIT(1)
+#define CDMA_CSR_HALT_IE	BIT(3)
+#define CDMA_CSR_STATE		(BIT(16) | BIT(17))
+#define CDMA_CSR_RUNNING	BIT(16)
+#define CDMA_CSR_ERROR		BIT(18)
+#define CDMA_CSR_HALTED		BIT(19)
+#define CDMA_CSR_CMD_IRQ	BIT(20)
+#define CDMA_CSR_CLEAR		(BIT(18) | BIT(19) | BIT(20))
+
+#define CDMA_ATTR_V4		0x2u
+#define CDMA_CSR_START		((CDMA_ATTR_V4 << 24) | CDMA_CSR_CLEAR | \
+				 CDMA_CSR_HALT_IE | CDMA_CSR_RUN)
+#define CDMA_DCR_TX		BIT(1)
+#define CDMA_CMD_MEM		0x3u
+#define CDMA_CMD_LAST		BIT(8)
+#define CDMA_CMD_SIZE		32
+#define CDMA_CMD_BYTES		(4 * CDMA_CMD_SIZE)
+#define CDMA_SEGMENT_MAX	0x1000000
+
+#define J2A_RAW			8224
+#define J2A_CHUNKS		2
+#define J2A_CHUNK_LO		1024
+#define J2A_CHUNK_META		16
+#define J2A_CHUNK_RAW		4112
+#define J2A_DATA		8192
+#define J2A_OOB			32
+#define J2A_DMA_SECTOR		1024
+#define J2A_DMA_BODY		J2A_DATA
+#define J2A_DMA_TAIL		(J2A_RAW - J2A_DMA_BODY)
+#define RO_DMA_VERIFY		64
+#define RO_FMISS_VERIFY		8
+
+/* S5L8945X FMISS hardware sequencer (iBEC.j2a 0xbff0a580). */
+#define CDMA_CHAIN_ROWS		128
+#define RO_FMISS_DESC_BYTES	((CDMA_CHAIN_ROWS + 1) * CDMA_CMD_SIZE)
+#define SEQ_DEPTH		32
+#define SEQ_CMD			0x00
+#define SEQ_CMD_LEVEL		0x04
+#define SEQ_ARG			0x14
+#define SEQ_ARG_LEVEL		0x18
+#define SEQ_EVENT		0x20
+#define SEQ_CLOCK		0x2c
+#define SEQ_RESULT		0x30
+#define SEQ_RESULT_LEVEL	0x34
+#define SEQ_RAM			0x1000
+#define SEQ_SELECT		0x09000000
+#define SEQ_DATA		0x0b000000
+#define SEQ_DELAY		0x0e000000
+#define RO_SEQ_SLEEP_US		40U
+#define RO_DMA_IRQ_WAIT_MS	50U
+#define RO_FMISS_MAX_PAGES	128
+
+static_assert(J2A_DATA == 1 << 13 && J2A_RAW % RO_SDR_SECTOR == 0);
 
 /* The only NAND command sequences this driver can put on the bus. */
 static const u8 ro_ops[][2] = {
@@ -113,12 +195,42 @@ static const u8 ro_ops[][2] = {
 
 enum ro_mode { RO_UNKNOWN, RO_NONE, RO_DDR, RO_SDR };
 
+struct ro_dma_irq {
+	int irq;
+	atomic_t armed;
+	struct completion done;
+};
+
+struct ro_multi {
+	__le32 *desc[2];
+	dma_addr_t desc_addr[2], meta_addr;
+	u8 *meta;
+	dma_addr_t data_addr[RO_FMISS_MAX_PAGES];
+	u32 row[RO_FMISS_MAX_PAGES];
+	u8 ce[RO_FMISS_MAX_PAGES];
+	bool last_for_ce[RO_FMISS_MAX_PAGES];
+};
+
 struct ro_bus {
-	void __iomem *fmi, *fmc, *ecc;
+	void __iomem *fmi, *fmc, *ecc, *seq;
 	enum ro_mode mode;
 	u32 if_ctrl;		/* SDR timing */
 	struct mutex lock;
 	u8 *raw;		/* J2A_RAW per-bus scratch buffer */
+	__le32 *cmds;		/* CDMA command list; NULL: PIO only */
+	dma_addr_t cmds_bus;
+	u32 fifo;		/* bus address of FMI_DATA */
+	u32 dma_ch, dma_req;
+	unsigned long dma_off;	/* bit 0: CDMA off, bit 1: FMISS off */
+	u8 *verify;		/* page read by CDMA while checked vs PIO */
+	u8 *fmiss_data;		/* J2A_DATA scratch for FMISS PIO cross-check */
+	u8 *fmiss_oob;		/* J2A_OOB scratch for FMISS PIO cross-check */
+	unsigned int verify_left;
+	unsigned int fmiss_verify_left;
+	struct ro_dma_irq dma_irq[2];
+	struct ro_multi *multi;
+	u32 seq_clock, delay100, delay60;
+	bool seq_loaded;
 	bool set_power_ok;
 	bool program_ok;
 	bool erase_ok;
@@ -142,6 +254,8 @@ struct ro {
 	struct device *dev;
 	struct ro_bus bus[RO_BUSES];
 	void __iomem *ps;	/* four PMGR power-state registers */
+	void __iomem *cdma;	/* CDMA engine; NULL: PIO only */
+	resource_size_t cdma_size;
 	u32 ce_bitmap;
 	const struct ro_geom *geom;
 	atomic_t failed;
@@ -289,10 +403,178 @@ static int ro_pio_read(struct ro *ro, struct ro_bus *b, u8 *dst, u32 bytes)
 	return 0;
 }
 
-static int ro_ddr_data_out(struct ro *ro, struct ro_bus *b, u8 *buf, u32 len)
+static void ro_cdma_clock(struct ro *ro, unsigned int channel, bool on)
+{
+	writel(BIT(channel % 32),
+	       ro->cdma + (on ? CDMA_CLK_ON : CDMA_CLK_OFF) + 4 * (channel / 32));
+}
+
+static int ro_cdma_cancel(struct ro *ro, unsigned int channel)
+{
+	void __iomem *ch = ro->cdma + CDMA_CH(channel);
+	u32 v;
+	int ret = 0;
+
+	ro_cdma_clock(ro, channel, true);
+	if ((readl(ch + CDMA_CSR) & CDMA_CSR_STATE) == CDMA_CSR_RUNNING) {
+		writel(CDMA_CSR_ABORT, ch + CDMA_CSR);
+		ret = readl_poll_timeout(ch + CDMA_CSR, v,
+					 (v & CDMA_CSR_STATE) != CDMA_CSR_RUNNING,
+					 0, 10000);
+		if (ret)
+			dev_err(ro->dev, "CDMA channel %u did not stop: CSR %08x\n",
+				channel, v);
+	}
+	ro_cdma_clock(ro, channel, false);
+	return ret;
+}
+
+static int ro_cdma_dcr(u32 req, u32 burst, bool tx, u32 *dcr)
+{
+	u32 v = 0x08;	/* 32-bit word transfers */
+
+	if (req > 0x3f)
+		return -EINVAL;
+	switch (burst) {
+	case 1:
+		break;
+	case 32:
+		v |= 0x50;
+		break;
+	default:
+		return -EINVAL;
+	}
+	*dcr = (req << 16) | v | (tx ? CDMA_DCR_TX : 0);
+	return 0;
+}
+
+static int ro_fmi_data_size(u32 bytes, u32 *reg)
+{
+	if (!bytes || (bytes & 3))
+		return -EINVAL;
+	if (bytes < J2A_DMA_SECTOR) {
+		*reg = (bytes << 8) | 1;
+		return 0;
+	}
+	if (bytes % J2A_DMA_SECTOR || bytes / J2A_DMA_SECTOR > 0xff)
+		return -EINVAL;
+	*reg = (J2A_DMA_SECTOR << 8) | (bytes / J2A_DMA_SECTOR);
+	return 0;
+}
+
+static int ro_dma_run(struct ro *ro, struct ro_bus *b, dma_addr_t addr,
+		      u32 len, bool tx, u32 config, u32 burst)
+{
+	void __iomem *ch = ro->cdma + CDMA_CH(b->dma_ch);
+	u32 dcr, size, csr = 0;
+	int ret;
+
+	if (!len || len > CDMA_SEGMENT_MAX)
+		return -EAGAIN;
+	ret = ro_cdma_dcr(b->dma_req, burst, tx, &dcr);
+	if (!ret)
+		ret = ro_fmi_data_size(len, &size);
+	if (ret)
+		return -EAGAIN;
+
+	b->cmds[0] = cpu_to_le32(b->cmds_bus + CDMA_CMD_SIZE);
+	b->cmds[1] = cpu_to_le32((CDMA_ATTR_V4 << 24) | CDMA_CMD_LAST | CDMA_CMD_MEM);
+	b->cmds[2] = cpu_to_le32(addr);
+	b->cmds[3] = cpu_to_le32(len);
+	b->cmds[8] = cpu_to_le32(b->cmds_bus + 2 * CDMA_CMD_SIZE);
+	b->cmds[9] = 0;
+
+	ro_cdma_clock(ro, b->dma_ch, true);
+	writel(CDMA_CSR_ABORT, ch + CDMA_CSR);
+	writel(dcr, ch + CDMA_DCR);
+	writel(b->fifo, ch + CDMA_DAR);
+	writel(len, ch + CDMA_DBR);
+	/* Publish CDMA descriptor list before arming channel CAR/CSR. */
+	dma_wmb();
+	writel(b->cmds_bus, ch + CDMA_CAR);
+	writel(CDMA_CSR_START, ch + CDMA_CSR);
+
+	writel(FMI_ALL_EVENTS, b->fmi + FMI_STATUS);
+	writel(config, b->fmi + FMI_CONFIG);
+	writel(size, b->fmi + FMI_PIO_CONFIG);
+	writel(tx ? 5 : (b->mode == RO_SDR ? (3 | FMI_CTRL_SDR_RX) : 3),
+	       b->fmi + FMI_CONTROL);
+	ret = ro_wait(ro, b->fmi, FMI_STATUS, 2, 2);
+	if (!ret)
+		ret = readl_poll_timeout(ch + CDMA_CSR, csr,
+					 csr & (CDMA_CSR_ERROR | CDMA_CSR_HALTED),
+					 0, 2000000);
+	if (!ret && ((csr & CDMA_CSR_ERROR) || readl(ch + CDMA_DBR)))
+		ret = -EIO;
+	if (ret) {
+		dev_err(ro->dev,
+			"CDMA ch %u %s %u B failed (%d): CSR %08x DCR %08x DBR %08x MAR %08x CAR %08x ERR %08x, FMI st %08x fifo %08x\n",
+			b->dma_ch, tx ? "to FMI" : "from FMI", len, ret,
+			readl(ch + CDMA_CSR), readl(ch + CDMA_DCR),
+			readl(ch + CDMA_DBR), readl(ch + CDMA_MAR),
+			readl(ch + CDMA_CAR), readl(ch + CDMA_ERR),
+			readl(b->fmi + FMI_STATUS), readl(b->fmi + FMI_DMA_STATUS));
+		if (!ro_cdma_cancel(ro, b->dma_ch))
+			return -EAGAIN;
+		set_bit(0, &b->dma_off);
+		set_bit(1, &b->dma_off);
+		return -EIO;
+	}
+	writel(CDMA_CSR_HALTED, ch + CDMA_CSR);
+	ro_cdma_clock(ro, b->dma_ch, false);
+	return 0;
+}
+
+static bool ro_dma_on(struct ro *ro, struct ro_bus *b)
+{
+	return b->cmds && !test_bit(0, &b->dma_off);
+}
+
+static bool ro_dma_ok(struct ro *ro, struct ro_bus *b, const u8 *buf, u32 len)
+{
+	return ro_dma_on(ro, b) && len == J2A_RAW &&
+	       virt_addr_valid(buf) && virt_addr_valid(buf + len - 1);
+}
+
+static void ro_dma_disable(struct ro *ro, struct ro_bus *b, u32 row, const char *why)
+{
+	if (!test_and_set_bit(0, &b->dma_off))
+		dev_warn(ro->dev, "bus %u row %06x: %s; page data by PIO until reboot\n",
+			 (unsigned int)(b - ro->bus), row, why);
+}
+
+/*
+ * Two-run raw page read matching iBEC.j2a (0xbff06562):
+ *   1. 8192 B (8 x 1024 B sectors), FMI_CONFIG=5, CDMA burst=32
+ *   2. 32 B tail, FMI_CONFIG=0, CDMA burst=1
+ */
+static int ro_dma_page_in(struct ro *ro, struct ro_bus *b, u8 *buf)
+{
+	dma_addr_t addr;
+	int ret;
+
+	addr = dma_map_single(ro->dev, buf, J2A_RAW, DMA_FROM_DEVICE);
+	if (dma_mapping_error(ro->dev, addr))
+		return -EAGAIN;
+	ret = ro_dma_run(ro, b, addr, J2A_DMA_BODY, false, 5, 32);
+	if (!ret)
+		ret = ro_dma_run(ro, b, addr + J2A_DMA_BODY, J2A_DMA_TAIL,
+				 false, 0, 1);
+	if (ret != -EIO)
+		dma_unmap_single(ro->dev, addr, J2A_RAW, DMA_FROM_DEVICE);
+	return ret;
+}
+
+static int ro_ddr_data_out(struct ro *ro, struct ro_bus *b, u8 *buf, u32 len,
+			   bool by_dma)
 {
 	u32 off;
 	int ret = ro_cmd1(ro, b, 0x7a);
+
+	if (ret)
+		return ret;
+	if (by_dma && ro_dma_ok(ro, b, buf, len))
+		return ro_dma_page_in(ro, b, buf);
 
 	for (off = 0; !ret && off < len; ) {
 		u32 n = min_t(u32, len - off, 0x400);
@@ -311,7 +593,8 @@ static int ro_ddr_data_out(struct ro *ro, struct ro_bus *b, u8 *buf, u32 len)
  * data out when the status allows it, end of operation, and the FMC put back
  * exactly as found. */
 static int ro_ddr_get(struct ro *ro, struct ro_bus *b, unsigned int ce, u8 op, u8 op2,
-		      u32 addr, int naddr, u8 *buf, u32 len, bool page, u8 *st)
+		      u32 addr, int naddr, u8 *buf, u32 len, bool page, u8 *st,
+		      bool by_dma)
 {
 	u32 on = readl(b->fmc + FMC_ON), if_ctrl = readl(b->fmc + FMC_IF_CTRL);
 	int ret, end_ret;
@@ -326,14 +609,16 @@ static int ro_ddr_get(struct ro *ro, struct ro_bus *b, unsigned int ce, u8 op, u
 		ret = ro_ddr_status(ro, b, st);
 	if (!ret && (*st == PPN_ST_GOOD ||
 		     (page && (*st == PPN_ST_ERASED || *st == PPN_ST_REFRESH))))
-		ret = ro_ddr_data_out(ro, b, buf, len);
+		ret = ro_ddr_data_out(ro, b, buf, len, by_dma && page);
 	writel(6, b->fmi + FMI_CONTROL);
 	end_ret = ro_cmd1(ro, b, 0x77);
 	writel(0, b->fmc + FMC_CE_CTRL);
 	writel(6, b->fmi + FMI_CONTROL);
 	writel(on, b->fmc + FMC_ON);
 	writel(if_ctrl, b->fmc + FMC_IF_CTRL);
-	return ret ? ret : end_ret;
+	if (!ret || (ret == -EAGAIN && end_ret))
+		return end_ret;
+	return ret;
 }
 
 /* ---- SDR, after this driver's own bring-up ---- */
@@ -448,7 +733,7 @@ static int ro_sdr_burst_in(struct ro *ro, struct ro_bus *b, u8 *buf, u32 bytes)
 		for (word = 0; word < bytes; word += 4)
 			put_unaligned_le32(readl_relaxed(b->fmi + FMI_DATA), buf + word);
 	}
-	/* Order MMIO FIFO reads before caller accesses dst/buf. */
+	/* Order MMIO FIFO reads before caller accesses buf. */
 	rmb();
 	return 0;
 }
@@ -493,7 +778,7 @@ static int ro_sdr_get(struct ro *ro, struct ro_bus *b, unsigned int ce, u8 op, u
 
 /* Page read in SDR: the full address is a u16 byte count, u16 column, row. */
 static int ro_sdr_page(struct ro *ro, struct ro_bus *b, unsigned int ce, u32 row,
-		       unsigned int full_bytes, u8 *buf, u32 len, u8 *st)
+		       unsigned int full_bytes, u8 *buf, u32 len, u8 *st, bool by_dma)
 {
 	int ret, end_ret = 0;
 
@@ -514,12 +799,17 @@ static int ro_sdr_page(struct ro *ro, struct ro_bus *b, unsigned int ce, u32 row
 	if (!ret && !(*st & BIT(4))) {
 		ret = ro_cmd1(ro, b, 0x7a);
 		if (!ret)
-			ret = ro_sdr_receive(ro, b, buf, len);
+			ret = (by_dma && ro_dma_ok(ro, b, buf, len)) ?
+			      ro_dma_page_in(ro, b, buf) :
+			      ro_sdr_receive(ro, b, buf, len);
+		writel(6, b->fmi + FMI_CONTROL);
 		end_ret = ro_cmd1(ro, b, 0x77);
 	}
 	writel(0, b->fmc + FMC_CE_CTRL);
 	ro_sdr_reset(b);
-	return ret ? ret : end_ret;
+	if (!ret || (ret == -EAGAIN && end_ret))
+		return end_ret;
+	return ret;
 }
 
 /* Feature 0x180 = 2, the volatile interface power state; nothing else. */
@@ -602,10 +892,30 @@ static void ro_learn_mode(struct ro *ro)
 {
 	int i;
 
-	for (i = 0; i < RO_BUSES; i++)
-		if (ro->bus[i].mode == RO_UNKNOWN)
-			ro->bus[i].mode = readl(ro->bus[i].fmc + FMC_ON) == FMC_ON_DDR ?
-					  RO_DDR : RO_NONE;
+	for (i = 0; i < RO_BUSES; i++) {
+		struct ro_bus *b = &ro->bus[i];
+		u32 on, if_ctrl;
+
+		if (b->mode != RO_UNKNOWN)
+			continue;
+		on = readl(b->fmc + FMC_ON);
+		if_ctrl = readl(b->fmc + FMC_IF_CTRL);
+		if (on == FMC_ON_DDR) {
+			b->mode = RO_DDR;
+			dev_info(ro->dev, "bus %d: inherited DDR (IF_CTRL=0x%08x)\n",
+				 i, if_ctrl);
+		} else if (on == FMC_ON_SDR && if_ctrl &&
+			   if_ctrl != IF_CTRL_LOW_POWER) {
+			b->mode = RO_SDR;
+			b->if_ctrl = if_ctrl;
+			dev_info(ro->dev, "bus %d: inherited SDR (IF_CTRL=0x%08x)\n",
+				 i, if_ctrl);
+		} else {
+			b->mode = RO_NONE;
+			dev_info(ro->dev, "bus %d: cold bus (FMC_ON=0x%x IF_CTRL=0x%08x)\n",
+				 i, on, if_ctrl);
+		}
+	}
 }
 
 static int ro_out(struct ro *ro, const char *fmt, ...)
@@ -693,13 +1003,13 @@ static int ro_do_get(struct ro *ro, unsigned int bus, unsigned int ce, u8 op, u8
 	b = &ro->bus[bus];
 	memset(ro->res, 0, len);
 	if (b->mode == RO_DDR) {
-		ret = ro_ddr_get(ro, b, ce, op, op2, addr, naddr, ro->res, len, page, &st);
+		ret = ro_ddr_get(ro, b, ce, op, op2, addr, naddr, ro->res, len, page, &st, false);
 	} else if (b->mode == RO_SDR) {
 		if (page && len % RO_SDR_SECTOR)
 			return -EINVAL;
 		ret = page ? ro_sdr_page(ro, b, ce, addr,
 					 ro->geom ? ro->geom->full_bytes : 8,
-					 ro->res, len, &st) :
+					 ro->res, len, &st, false) :
 			     ro_sdr_get(ro, b, ce, op, op2, addr, naddr, ro->res, len, &st);
 	} else {
 		return -ENODEV;
@@ -724,15 +1034,6 @@ static int ro_do_get(struct ro *ro, unsigned int bus, unsigned int ce, u8 op, u8
  * Each lane is a read-only MTD twice: the normal (MLC) view and the SLC view
  * the VFL and FTL context use. lane = bus + 2 * (caus * ce + cau).
  */
-#define J2A_RAW			8224
-#define J2A_CHUNKS		2
-#define J2A_CHUNK_LO		1024
-#define J2A_CHUNK_META		16
-#define J2A_CHUNK_RAW		4112
-#define J2A_DATA		8192
-#define J2A_OOB			32
-static_assert(J2A_DATA == 1 << 13 && J2A_RAW % RO_SDR_SECTOR == 0);
-
 static const struct ro_geom ro_geoms[] = {
 	{ /* 32 GB PPN 1.6 */
 		.caus = 2, .cau_bits = 3, .blocks = 2048, .block_bits = 11,
@@ -754,7 +1055,20 @@ static const struct ro_geom ro_geoms[] = {
 	},
 };
 
-/* One raw page of one lane; caller holds ro->lock. */
+static int ro_read_raw_once(struct ro *ro, struct ro_bus *b, unsigned int ce,
+			    u32 row, u8 *raw, u8 *st, bool by_dma)
+{
+	const struct ro_geom *g = ro->geom;
+
+	if (b->mode == RO_SDR)
+		return ro_sdr_page(ro, b, ce, row, g->full_bytes, raw, J2A_RAW, st, by_dma);
+	if (b->mode == RO_DDR)
+		return ro_ddr_get(ro, b, ce, 0x0a, 0x37, row, g->row_bytes,
+				  raw, J2A_RAW, true, st, by_dma);
+	return -ENODEV;
+}
+
+/* One raw page of one lane; caller holds b->lock. */
 static int ro_lane_page(struct ro *ro, unsigned int lane, bool slc, u32 block, u32 page,
 			u8 *raw, u8 *st)
 {
@@ -762,7 +1076,10 @@ static int ro_lane_page(struct ro *ro, unsigned int lane, bool slc, u32 block, u
 	unsigned int bus = lane & 1, idx = lane >> 1;
 	unsigned int ce, cau;
 	struct ro_bus *b = &ro->bus[bus];
+	bool fallback = false;
+	u8 first_st;
 	u32 row;
+	int ret;
 
 	if (!g || lane >= g->lanes)
 		return -EINVAL;
@@ -773,11 +1090,42 @@ static int ro_lane_page(struct ro *ro, unsigned int lane, bool slc, u32 block, u
 		return -EINVAL;
 	row = page | block << g->page_bits | cau << (g->page_bits + g->block_bits) |
 	      (slc ? 1u << (g->page_bits + g->block_bits + g->cau_bits) : 0);
-	if (b->mode == RO_SDR)
-		return ro_sdr_page(ro, b, ce, row, g->full_bytes, raw, J2A_RAW, st);
-	if (b->mode == RO_DDR)
-		return ro_ddr_get(ro, b, ce, 0x0a, 0x37, row, g->row_bytes, raw, J2A_RAW, true, st);
-	return -ENODEV;
+	if (b->mode != RO_SDR && b->mode != RO_DDR)
+		return -ENODEV;
+
+	if (!ro_dma_on(ro, b))
+		return ro_read_raw_once(ro, b, ce, row, raw, st, false);
+
+	ret = ro_read_raw_once(ro, b, ce, row, raw, st, true);
+	if (ret == -EAGAIN) {
+		ro_dma_disable(ro, b, row, "a CDMA transfer failed");
+		fallback = true;
+		ret = ro_read_raw_once(ro, b, ce, row, raw, st, false);
+		if (ret)
+			return ret;
+	} else if (ret || !b->verify_left ||
+		   (*st != PPN_ST_GOOD && *st != PPN_ST_REFRESH)) {
+		return ret;
+	}
+
+	first_st = *st;
+	memcpy(b->verify, raw, J2A_RAW);
+	ret = ro_read_raw_once(ro, b, ce, row, raw, st, false);
+	if (ret)
+		return ret;
+	if (*st == first_st && !memcmp(b->verify, raw, J2A_RAW)) {
+		if (!fallback && !--b->verify_left)
+			dev_info(ro->dev, "bus %u: %u CDMA pages matched their PIO reads\n",
+				 bus, RO_DMA_VERIFY);
+		return 0;
+	}
+	if (!fallback) {
+		ro_dma_disable(ro, b, row, "a CDMA page differs from its PIO read");
+		return 0;
+	}
+	dev_err(ro->dev, "bus %u row %06x: two PIO reads after a CDMA failure disagree\n",
+		bus, row);
+	return -EIO;
 }
 
 
@@ -925,21 +1273,25 @@ static int ro_mtd_isbad(struct mtd_info *mtd, loff_t ofs)
 	return ret == -EIO ? 1 : (ret < 0 ? ret : 0);
 }
 
-/* Bring the bus up (SDR unless iBoot left DDR), check every package, register. */
+/* Bring the bus up (inheriting iBoot DDR/SDR when live), check every package, register. */
 static int ro_mtd_init(struct ro *ro)
 {
 	const struct ro_geom *geom = NULL;
 	unsigned int bus, ce, i;
+	bool inherited_sdr;
 	int ret;
 
 	if (!ro_gates_on(ro))
 		return dev_err_probe(ro->dev, -ENXIO, "FMI clock gates are off: no MTD\n");
 	mutex_lock(&ro->lock);
 	ro_learn_mode(ro);
+	inherited_sdr = ro->bus[0].mode == RO_SDR && ro->bus[1].mode == RO_SDR;
 	ro->res_len = 0;
 	ret = (ro->bus[0].mode == RO_NONE || ro->bus[1].mode == RO_NONE) ? ro_do_bringup(ro) : 0;
 	if (ret)
 		dev_err(ro->dev, "SDR bring-up: %d\n%.*s", ret, (int)ro->res_len, ro->res);
+retry_params:
+	geom = NULL;
 	for (bus = 0; !ret && bus < RO_BUSES; bus++)
 		for (ce = 0; !ret && ce < 8; ce++) {
 			const struct ro_geom *cand;
@@ -958,6 +1310,17 @@ static int ro_mtd_init(struct ro *ro)
 				dev_err(ro->dev, "bus %u ce %u: parameters %d: unsupported J2A geometry\n",
 					bus, ce, ret);
 		}
+	if (ret && inherited_sdr) {
+		dev_warn(ro->dev, "inherited SDR params failed (%d); falling back to full bring-up\n",
+			 ret);
+		inherited_sdr = false;
+		ro->bus[0].mode = RO_NONE;
+		ro->bus[1].mode = RO_NONE;
+		ro->res_len = 0;
+		ret = ro_do_bringup(ro);
+		if (!ret)
+			goto retry_params;
+	}
 	ro->res_len = 0;
 	mutex_unlock(&ro->lock);
 	if (ret)
@@ -1012,6 +1375,29 @@ static int ro_mtd_init(struct ro *ro)
 		 2 * geom->lanes, geom->lanes - 1, geom->pages, geom->slc_pages, geom->blocks);
 	return 0;
 }
+
+static bool ro_mask_irq(int irq, atomic_t *armed)
+{
+	unsigned long flags;
+	bool masked;
+
+	local_irq_save(flags);
+	masked = atomic_xchg(armed, 0);
+	if (masked)
+		disable_irq_nosync(irq);
+	local_irq_restore(flags);
+	return masked;
+}
+
+static irqreturn_t ro_dma_irq_handler(int irq, void *data)
+{
+	struct ro_dma_irq *line = data;
+
+	if (ro_mask_irq(irq, &line->armed))
+		complete(&line->done);
+	return IRQ_HANDLED;
+}
+
 #if IS_REACHABLE(CONFIG_MTD_APPLE_SFTL)
 #include <linux/mtd/apple-ppn.h>
 #include <linux/mtd/apple-ppn-access.h>
@@ -1114,6 +1500,485 @@ static void ro_read_bus_worker(struct work_struct *w)
 	ro_read_bus_rows(rw->ro, rw->pages, rw->n, rw->bus);
 }
 
+static void ro_queue_peer(struct workqueue_struct *wq, struct work_struct *w)
+{
+	unsigned int cpu, peer;
+
+	cpu = get_cpu();
+	peer = cpumask_any_but(cpu_online_mask, cpu);
+	if (peer < nr_cpu_ids)
+		queue_work_on(peer, wq, w);
+	else
+		queue_work(wq, w);
+	put_cpu();
+}
+
+/* ---- S5L8945X FMISS hardware sequencer (iBEC.j2a 0xbff0a580, RAM 0xbff46208) ---- */
+
+static const u32 ro_seq_ram[] = {
+	0x08000077, 0x0800007d, SEQ_DELAY, 0x0a004040, 0x14040048,
+	0x08000079, SEQ_DELAY, 0x0a004040, 0x0cff0000, 0x0d000000,
+	0x08000079, SEQ_DELAY, 0x0a015140, 0x14040048,
+	0x10040020, 0x10040018, 0x1004001c, 0x10040014, 0x0f040010,
+	0x0000000b, 0x12040044, 0x0000000b, 0x0000000b, 0x0f040044,
+	0x0000000b, SEQ_DELAY | 1,
+	0x10040018, 0x10040014, 0x0f040010, 9, 0x12040044, 9, 9, 0x0f040044, 9,
+	0x0f040014, 0xb0, 0x10040018, 0x0f040020, 2, 0x0f040010, 9,
+	0x12040044, 9, 9, 0x0f040044, 9,
+};
+
+struct ro_fmiss_job {
+	struct work_struct work;
+	struct ro *ro;
+	struct ro_bus *b;
+	unsigned int bus;
+	struct apple_ppn_read *rows[RO_FMISS_MAX_PAGES];
+	unsigned int n, next_dma, cmd_level, arg_level, results;
+	unsigned long deadline;
+	u8 ce_mask;
+	bool active[2];
+	int ret;
+};
+
+static void ro_wait_dma_irq(struct ro *ro, struct ro_bus *b, unsigned int stream)
+{
+	struct ro_dma_irq *line = &b->dma_irq[stream];
+	void __iomem *ch = ro->cdma + CDMA_CH(b->dma_ch + stream);
+
+	if (!line->irq || (readl(ch + CDMA_CSR) & CDMA_CSR_CLEAR))
+		return;
+	reinit_completion(&line->done);
+	atomic_set(&line->armed, 1);
+	enable_irq(line->irq);
+	wait_for_completion_timeout(&line->done,
+				    msecs_to_jiffies(RO_DMA_IRQ_WAIT_MS));
+	ro_mask_irq(line->irq, &line->armed);
+	synchronize_irq(line->irq);
+}
+
+static void ro_seq_load(struct ro_bus *b)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&b->lock);
+	if (b->seq_loaded)
+		return;
+	for (i = 0; i < ARRAY_SIZE(ro_seq_ram); i++) {
+		u32 word = ro_seq_ram[i];
+
+		if (word == SEQ_DELAY)
+			word = b->delay100;
+		else if (word == (SEQ_DELAY | 1))
+			word = b->delay60;
+		writel(word, b->seq + SEQ_RAM + 4 * i);
+	}
+	b->seq_loaded = true;
+}
+
+static void ro_fmiss_recover(struct ro_bus *b, u32 saved_on, u32 saved_if_ctrl)
+{
+	b->seq_loaded = false;
+	writel(0x300, b->fmi + FMI_CONTROL);
+	writel(0, b->fmc + FMC_RW_CTRL);
+	writel(0, b->fmc + FMC_CE_CTRL);
+	if (b->mode == RO_SDR) {
+		ro_sdr_clear(b);
+		ro_sdr_reset(b);
+	} else {
+		ro_clear_irqs(b);
+		writel(6, b->fmi + FMI_CONTROL);
+		writel(saved_on, b->fmc + FMC_ON);
+		writel(saved_if_ctrl, b->fmc + FMC_IF_CTRL);
+	}
+}
+
+static void ro_fmiss_chain(struct ro_fmiss_job *j, unsigned int stream)
+{
+	struct ro_multi *m = j->b->multi;
+	void __iomem *ch = j->ro->cdma + CDMA_CH(j->b->dma_ch + stream);
+	__le32 *d = m->desc[stream];
+	u32 base = m->desc_addr[stream];
+	unsigned int count = stream ? 1 :
+			     min(j->n - j->next_dma, (unsigned int)CDMA_CHAIN_ROWS);
+	unsigned int i;
+
+	for (i = 0; i < count; i++, d += CDMA_CMD_SIZE / sizeof(*d)) {
+		u32 flags = (CDMA_ATTR_V4 << 24) | CDMA_CMD_MEM;
+
+		if (i + 1 == count)
+			flags |= CDMA_CMD_LAST;
+		d[0] = cpu_to_le32(base + (i + 1) * CDMA_CMD_SIZE);
+		d[1] = cpu_to_le32(flags);
+		d[2] = cpu_to_le32(stream ? m->meta_addr : m->data_addr[j->next_dma++]);
+		d[3] = cpu_to_le32(stream ? j->n * J2A_OOB : J2A_DATA);
+	}
+	d[1] = 0;
+	/* Publish FMISS CDMA descriptor chain before arming channel. */
+	dma_wmb();
+	writel(base, ch + CDMA_CAR);
+	writel(CDMA_CSR_START, ch + CDMA_CSR);
+}
+
+static void ro_fmiss_dma_start(struct ro_fmiss_job *j, unsigned int stream)
+{
+	struct ro_bus *b = j->b;
+	unsigned int channel = b->dma_ch + stream;
+	void __iomem *ch = j->ro->cdma + CDMA_CH(channel);
+
+	ro_cdma_clock(j->ro, channel, true);
+	writel(CDMA_CSR_ABORT, ch + CDMA_CSR);
+	/* Data FIFO (+0x14): burst 8 (0x38); Meta FIFO (+0x18): burst 4 (0x28). */
+	writel(((b->dma_req + stream) << 16) | (stream ? 0x28 : 0x38), ch + CDMA_DCR);
+	writel(b->fifo + 4 * stream, ch + CDMA_DAR);
+	writel(j->n * (stream ? J2A_OOB : J2A_DATA), ch + CDMA_DBR);
+	j->active[stream] = true;
+	ro_fmiss_chain(j, stream);
+}
+
+static int ro_fmiss_dma_poll(struct ro_fmiss_job *j, unsigned int stream)
+{
+	unsigned int channel = j->b->dma_ch + stream;
+	void __iomem *ch = j->ro->cdma + CDMA_CH(channel);
+	u32 csr;
+
+	if (!j->active[stream])
+		return 0;
+	csr = readl(ch + CDMA_CSR);
+	if (csr & (CDMA_CSR_ERROR | CDMA_CSR_CMD_IRQ))
+		return -EIO;
+	if (!(csr & CDMA_CSR_HALTED))
+		return 0;
+	writel(CDMA_CSR_HALTED, ch + CDMA_CSR);
+	if (!stream && j->next_dma < j->n) {
+		ro_fmiss_chain(j, stream);
+		return 0;
+	}
+	if (readl(ch + CDMA_DBR))
+		return -EIO;
+	ro_cdma_clock(j->ro, channel, false);
+	j->active[stream] = false;
+	return 0;
+}
+
+static int ro_fmiss_service(struct ro_fmiss_job *j, unsigned int spin)
+{
+	if (readl(j->b->seq + SEQ_EVENT) & BIT(7))
+		return -EIO;
+	if (time_after_eq(jiffies, j->deadline))
+		return -ETIMEDOUT;
+	if (spin < 16)
+		udelay(2);
+	else
+		usleep_range(RO_SEQ_SLEEP_US / 2, RO_SEQ_SLEEP_US);
+	return ro_fmiss_dma_poll(j, 0);
+}
+
+static int ro_fmiss_push(struct ro_fmiss_job *j, unsigned int port, u32 word)
+{
+	void __iomem *seq = j->b->seq;
+	unsigned int *level = port == SEQ_ARG ? &j->arg_level : &j->cmd_level;
+	unsigned int spin = 0;
+	int ret;
+
+	while (*level >= SEQ_DEPTH) {
+		*level = readl(seq + port + 4) & 0x3f;
+		if (*level < SEQ_DEPTH)
+			break;
+		ret = ro_fmiss_service(j, spin++);
+		if (ret)
+			return ret;
+	}
+	writel(word, seq + port);
+	(*level)++;
+	return 0;
+}
+
+static int ro_fmiss_issue(struct ro_fmiss_job *j, unsigned int i)
+{
+	struct ro_multi *m = j->b->multi;
+	const u32 args[] = {
+		j->ro->geom->full_bytes - 1,
+		J2A_RAW,
+		m->row[i],
+		m->last_for_ce[i] ? 0x370a : 0x3707,
+	};
+	unsigned int k;
+	int ret;
+
+	ret = ro_fmiss_push(j, SEQ_CMD, SEQ_SELECT | BIT(m->ce[i]));
+	for (k = 0; !ret && k < ARRAY_SIZE(args); k++)
+		ret = ro_fmiss_push(j, SEQ_ARG, args[k]);
+	return ret ?: ro_fmiss_push(j, SEQ_CMD, 0x11000e0c);
+}
+
+static int ro_fmiss_result(struct ro_fmiss_job *j, unsigned int i)
+{
+	struct apple_ppn_read *p = j->rows[i];
+	void __iomem *seq = j->b->seq;
+	unsigned int spin = 0;
+	int ret;
+
+	while (!j->results) {
+		j->results = readl(seq + SEQ_RESULT_LEVEL) & 0x3f;
+		if (j->results)
+			break;
+		ret = ro_fmiss_service(j, spin++);
+		if (ret)
+			return ret;
+	}
+	p->status = readl(seq + SEQ_RESULT);
+	j->results--;
+	return (p->status & BIT(4)) ? -EIO : 0;
+}
+
+static int ro_fmiss_output(struct ro_fmiss_job *j)
+{
+	struct ro_bus *b = j->b;
+	const u32 words[] = {
+		0x11000005, b->delay100, 0x0800007a, b->delay60,
+		SEQ_DATA, SEQ_DATA, b->delay100,
+	};
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(words); i++) {
+		ret = ro_fmiss_push(j, SEQ_CMD, words[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int ro_fmiss_sequence(struct ro_fmiss_job *j)
+{
+	struct ro_bus *b = j->b;
+	struct ro_multi *m = b->multi;
+	unsigned int issued = 0, consumed = 0, i, ce, stream;
+	u32 fmi_ctrl = b->mode == RO_SDR ? (0x5302 | FMI_CTRL_SDR_RX) : 0x5302;
+	int ret;
+
+	ro_seq_load(b);
+	writel(6, b->fmi + FMI_CONTROL);
+	writel(0x2403, b->fmi + FMI_CONFIG);
+	writel(0x20840004, b->fmi + FMI_PIO_CONFIG);
+	writel(b->seq_clock, b->seq + SEQ_CLOCK);
+	writel(fmi_ctrl, b->fmi + FMI_CONTROL);
+	writel(U32_MAX, b->seq + SEQ_EVENT);
+
+	j->deadline = jiffies + 2 * HZ;
+	for (i = 0; i < j->n; i++) {
+		while (issued < j->n && issued - i < SEQ_DEPTH) {
+			ret = ro_fmiss_issue(j, issued++);
+			if (ret)
+				return ret;
+		}
+		if (!i) {
+			ro_fmiss_dma_start(j, 0);
+			ro_fmiss_dma_start(j, 1);
+		}
+		ret = ro_fmiss_push(j, SEQ_CMD, SEQ_SELECT | BIT(m->ce[i]));
+		if (!ret && i >= SEQ_DEPTH)
+			ret = ro_fmiss_result(j, consumed++);
+		if (!ret)
+			ret = ro_fmiss_output(j);
+		if (ret)
+			return ret;
+	}
+	for (ce = 0; !ret && ce < 8; ce++) {
+		if (!(j->ce_mask & BIT(ce)))
+			continue;
+		ret = ro_fmiss_push(j, SEQ_CMD, SEQ_SELECT | BIT(ce));
+		if (!ret)
+			ret = ro_fmiss_push(j, SEQ_CMD, 0x08000077);
+	}
+	if (!ret)
+		ret = ro_fmiss_push(j, SEQ_CMD, SEQ_SELECT);
+	while (!ret && consumed < j->n)
+		ret = ro_fmiss_result(j, consumed++);
+	for (stream = 0; !ret && stream < 2; stream++) {
+		unsigned int spin = 0;
+
+		j->deadline = jiffies + 2 * HZ;
+		while (!ret && j->active[stream]) {
+			ro_wait_dma_irq(j->ro, b, stream);
+			ret = ro_fmiss_dma_poll(j, stream);
+			if (!ret && j->active[stream])
+				ret = ro_fmiss_service(j, spin++);
+		}
+	}
+	return ret;
+}
+
+static void ro_fmiss_bus(struct ro_fmiss_job *j)
+{
+	struct ro *ro = j->ro;
+	struct ro_bus *b = j->b;
+	struct ro_multi *m = b->multi;
+	const struct ro_geom *g = ro->geom;
+	u32 saved_on, saved_if_ctrl;
+	u8 seen_ce = 0;
+	unsigned int i, mapped = 0;
+	bool cancel_failed = false;
+	int ret = 0;
+
+	mutex_lock(&b->lock);
+	if (test_bit(1, &b->dma_off) || test_bit(0, &b->dma_off) ||
+	    (b->mode != RO_SDR && b->mode != RO_DDR)) {
+		ret = -EOPNOTSUPP;
+		goto unlock;
+	}
+	for (i = 0; i < j->n; i++) {
+		struct apple_ppn_read *p = j->rows[i];
+		unsigned int ce, cau;
+		dma_addr_t addr;
+
+		if (!p->data || !p->oob || !virt_addr_valid(p->data) ||
+		    !virt_addr_valid(p->data + J2A_DATA - 1) ||
+		    p->cau >= g->lanes / 2 || p->block >= g->blocks ||
+		    p->page >= g->pages) {
+			ret = -EINVAL;
+			goto unmap;
+		}
+		ce = p->cau / g->caus;
+		cau = p->cau % g->caus;
+		if (!ro_ce_ok(ro, j->bus, ce)) {
+			ret = -EINVAL;
+			goto unmap;
+		}
+		m->ce[i] = ce;
+		m->row[i] = p->page | (p->block << g->page_bits) |
+			    (cau << (g->page_bits + g->block_bits));
+		j->ce_mask |= BIT(ce);
+
+		addr = dma_map_page(ro->dev, virt_to_page(p->data),
+				    offset_in_page(p->data), J2A_DATA,
+				    DMA_FROM_DEVICE);
+		if (dma_mapping_error(ro->dev, addr)) {
+			ret = -ENOMEM;
+			goto unmap;
+		}
+		m->data_addr[mapped++] = addr;
+	}
+	for (i = j->n; i-- > 0; ) {
+		m->last_for_ce[i] = !(seen_ce & BIT(m->ce[i]));
+		seen_ce |= BIT(m->ce[i]);
+	}
+
+	saved_on = readl(b->fmc + FMC_ON);
+	saved_if_ctrl = readl(b->fmc + FMC_IF_CTRL);
+	ret = ro_fmiss_sequence(j);
+	if (ret) {
+		for (i = 2; i-- > 0; )
+			if (j->active[i] && ro_cdma_cancel(ro, b->dma_ch + i))
+				cancel_failed = true;
+		ro_fmiss_recover(b, saved_on, saved_if_ctrl);
+		if (cancel_failed) {
+			set_bit(0, &b->dma_off);
+			set_bit(1, &b->dma_off);
+			dev_err(ro->dev,
+				"bus %u: FMISS CDMA channel did not stop; leaving targets mapped and disabling DMA\n",
+				j->bus);
+		} else if (!test_and_set_bit(1, &b->dma_off)) {
+			dev_warn(ro->dev,
+				 "bus %u: FMISS read failed (%d); using single-page CDMA\n",
+				 j->bus, ret);
+		}
+	} else {
+		/* Order CDMA completion status read before reading DMA buffers. */
+		dma_rmb();
+		writel(6, b->fmi + FMI_CONTROL);
+		writel(0, b->fmc + FMC_CE_CTRL);
+		if (b->mode == RO_SDR) {
+			ro_sdr_reset(b);
+		} else {
+			writel(saved_on, b->fmc + FMC_ON);
+			writel(saved_if_ctrl, b->fmc + FMC_IF_CTRL);
+		}
+	}
+unmap:
+	if (!cancel_failed)
+		for (i = 0; i < mapped; i++)
+			dma_unmap_page(ro->dev, m->data_addr[i], J2A_DATA, DMA_FROM_DEVICE);
+
+	if (!ret) {
+		for (i = 0; i < j->n; i++) {
+			struct apple_ppn_read *p = j->rows[i];
+
+			memcpy(p->oob, m->meta + i * J2A_OOB, J2A_OOB);
+			if (p->status == PPN_ST_GOOD || p->status == PPN_ST_REFRESH) {
+				p->ret = 0;
+			} else if (p->status == PPN_ST_ERASED) {
+				p->ret = (!memchr_inv(p->data, 0xff, J2A_DATA) &&
+					  !memchr_inv(p->oob, 0xff, J2A_OOB)) ? 0 : -EIO;
+			} else if (p->status == 0x45) {
+				memset(p->data, 0, J2A_DATA);
+				memset(p->oob, 0, J2A_OOB);
+				p->ret = 0;
+			} else {
+				p->ret = -EIO;
+			}
+		}
+	}
+
+	/* Cross-verify first RO_FMISS_VERIFY good pages per bus bit-for-bit against PIO. */
+	if (!ret && b->fmiss_verify_left) {
+		for (i = 0; i < j->n && b->fmiss_verify_left; i++) {
+			struct apple_ppn_read *p = j->rows[i];
+			u8 pio_st = 0;
+			int vret;
+
+			if (p->ret ||
+			    (p->status != PPN_ST_GOOD && p->status != PPN_ST_REFRESH))
+				continue;
+			vret = ro_read_raw_once(ro, b, m->ce[i], m->row[i], b->verify,
+						&pio_st, false);
+			if (vret) {
+				ret = vret;
+				break;
+			}
+			ro_split(b->verify, b->fmiss_data, b->fmiss_oob);
+			if (pio_st != p->status ||
+			    memcmp(b->fmiss_data, p->data, J2A_DATA) ||
+			    memcmp(b->fmiss_oob, p->oob, J2A_OOB)) {
+				if (!test_and_set_bit(1, &b->dma_off))
+					dev_warn(ro->dev,
+						 "bus %u: FMISS page mismatch vs PIO (st %02x/%02x); using single-page CDMA\n",
+						 j->bus, p->status, pio_st);
+				ret = -EAGAIN;
+				break;
+			}
+			WRITE_ONCE(b->fmiss_verify_left, b->fmiss_verify_left - 1);
+			if (!b->fmiss_verify_left)
+				dev_info(ro->dev,
+					 "bus %u: FMISS sequencer verified (%u pages matched PIO bit-for-bit)\n",
+					 j->bus, RO_FMISS_VERIFY);
+		}
+	}
+unlock:
+	mutex_unlock(&b->lock);
+	j->ret = ret;
+}
+
+static void ro_fmiss_worker(struct work_struct *w)
+{
+	struct ro_fmiss_job *j = container_of(w, struct ro_fmiss_job, work);
+	unsigned int noio = memalloc_noio_save();
+
+	ro_fmiss_bus(j);
+	memalloc_noio_restore(noio);
+}
+
+static bool ro_bus_fmiss_enabled(const struct ro_bus *b)
+{
+	return !test_bit(0, &b->dma_off) && !test_bit(1, &b->dma_off) &&
+	       b->seq && b->multi;
+}
+
+static bool ro_fmiss_enabled(struct ro *ro)
+{
+	return ro_bus_fmiss_enabled(&ro->bus[0]) && ro_bus_fmiss_enabled(&ro->bus[1]);
+}
+
 static int ro_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsigned int n)
 {
 	struct ro *ro = priv;
@@ -1123,6 +1988,52 @@ static int ro_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsigned 
 
 	if (!ro->geom || !pages || !n)
 		return -EINVAL;
+	if (ro_fmiss_enabled(ro) && n >= 2 && n <= RO_BUSES * RO_FMISS_MAX_PAGES) {
+		struct ro_fmiss_job *jobs = kcalloc(RO_BUSES, sizeof(*jobs), GFP_NOIO);
+		bool ok = !!jobs;
+
+		if (jobs) {
+			jobs[0].ro = ro;
+			jobs[0].b = &ro->bus[0];
+			jobs[0].bus = 0;
+			jobs[1].ro = ro;
+			jobs[1].b = &ro->bus[1];
+			jobs[1].bus = 1;
+			for (i = 0; i < n; i++) {
+				unsigned int bus = pages[i].bus;
+
+				if (bus >= RO_BUSES || jobs[bus].n >= RO_FMISS_MAX_PAGES) {
+					ok = false;
+					break;
+				}
+				jobs[bus].rows[jobs[bus].n++] = &pages[i];
+			}
+		}
+		if (ok) {
+			unsigned int n0 = jobs[0].n, n1 = jobs[1].n;
+			int ret0, ret1;
+
+			if (n0 && n1 && ro->wq) {
+				INIT_WORK(&jobs[1].work, ro_fmiss_worker);
+				ro_queue_peer(ro->wq, &jobs[1].work);
+				ro_fmiss_bus(&jobs[0]);
+				flush_work(&jobs[1].work);
+			} else if (n0) {
+				ro_fmiss_bus(&jobs[0]);
+			} else if (n1) {
+				ro_fmiss_bus(&jobs[1]);
+			}
+			ret0 = jobs[0].ret;
+			ret1 = jobs[1].ret;
+			kfree(jobs);
+			if (n0 && ret0)
+				ro_read_bus_rows(ro, pages, n, 0);
+			if (n1 && ret1)
+				ro_read_bus_rows(ro, pages, n, 1);
+			return 0;
+		}
+		kfree(jobs);
+	}
 	for (i = 0; i < n; i++) {
 		if (pages[i].bus == 0)
 			has_b0 = true;
@@ -1137,7 +2048,7 @@ static int ro_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsigned 
 		b1.pages = pages;
 		b1.n = n;
 		b1.bus = 1;
-		queue_work(ro->wq, &b1.work);
+		ro_queue_peer(ro->wq, &b1.work);
 		ro_read_bus_rows(ro, pages, n, 0);
 		flush_work(&b1.work);
 		destroy_work_on_stack(&b1.work);
@@ -1165,11 +2076,17 @@ static void ro_join(u8 *raw, const u8 *data, const u8 *oob)
 	}
 }
 
+static int ro_ddr_data_in(struct ro *ro, struct ro_bus *b, const u8 *buf, u32 len);
+
 static int ro_sdr_transmit(struct ro *ro, struct ro_bus *b, const u8 *raw, u32 len)
 {
 	unsigned int sector, word;
 	int ret;
 
+	if (ro_dma_ok(ro, b, raw, len) && !b->verify_left) {
+		ro_sdr_clear(b);
+		return ro_ddr_data_in(ro, b, raw, len);
+	}
 	for (sector = 0; sector < len / RO_SDR_SECTOR; sector++) {
 		const u8 *p = raw + sector * RO_SDR_SECTOR;
 
@@ -1201,12 +2118,26 @@ static int ro_sdr_transmit(struct ro *ro, struct ro_bus *b, const u8 *raw, u32 l
 
 static int ro_ddr_data_in(struct ro *ro, struct ro_bus *b, const u8 *buf, u32 len)
 {
-	u32 off, i, v;
+	u32 off = 0, i, v;
 	int ret;
 
 	if (!len || len & 3)
 		return -EINVAL;
-	for (off = 0; off < len; ) {
+	/* Only use CDMA TX after RX verification has completed on this bus. */
+	if (ro_dma_ok(ro, b, buf, len) && !b->verify_left) {
+		dma_addr_t addr = dma_map_single(ro->dev, (void *)buf,
+						 J2A_DMA_BODY, DMA_TO_DEVICE);
+
+		if (dma_mapping_error(ro->dev, addr))
+			return -ENOMEM;
+		ret = ro_dma_run(ro, b, addr, J2A_DMA_BODY, true, 5, 32);
+		if (ret != -EIO)
+			dma_unmap_single(ro->dev, addr, J2A_DMA_BODY, DMA_TO_DEVICE);
+		if (ret)
+			return ret == -EAGAIN ? -EIO : ret;
+		off = J2A_DMA_BODY;
+	}
+	for (; off < len; ) {
 		u32 bytes = min_t(u32, len - off, 0x400);
 
 		writel(5, b->fmi + FMI_CONFIG);
@@ -1531,7 +2462,7 @@ static int ro_ppn_erase_lanes(void *priv, unsigned int block, u16 lanes,
 		b1.lanes = lanes;
 		b1.deadline = deadline;
 		b1.ret = 0;
-		queue_work(ro->wq, &b1.work);
+		ro_queue_peer(ro->wq, &b1.work);
 		ret0 = ro_erase_bus_lanes(ro, block, lanes, 0, deadline);
 		flush_work(&b1.work);
 		ret1 = b1.ret;
@@ -1586,6 +2517,115 @@ static void ro_destroy_wq(void *wq)
 	destroy_workqueue(wq);
 }
 
+static void ro_dma_init(struct platform_device *pdev, struct ro *ro)
+{
+	struct device *dev = &pdev->dev;
+	struct resource *cdma, *res;
+	u32 pair[2 * RO_BUSES];
+	int i;
+
+	cdma = platform_get_resource(pdev, IORESOURCE_MEM, 7);
+	if (!cdma || of_property_read_u32_array(dev->of_node, "apple,dma-channels",
+						pair, ARRAY_SIZE(pair))) {
+		dev_info(dev, "no CDMA in the node: page data by PIO\n");
+		return;
+	}
+	for (i = 0; i < RO_BUSES; i++)
+		if (!pair[2 * i] || pair[2 * i + 1] > 0x3f ||
+		    CDMA_CH(pair[2 * i] + 1) > resource_size(cdma)) {
+			dev_warn(dev, "bad apple,dma-channels: page data by PIO\n");
+			return;
+		}
+	if (dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32)))
+		return;
+	/* Shared with audio-controller@4190000: map without claiming. */
+	ro->cdma = devm_ioremap(dev, cdma->start, resource_size(cdma));
+	if (!ro->cdma)
+		return;
+	ro->cdma_size = resource_size(cdma);
+	for (i = 0; i < RO_BUSES; i++) {
+		struct ro_bus *b = &ro->bus[i];
+
+		res = platform_get_resource(pdev, IORESOURCE_MEM, i * 3);
+		b->fifo = res->start + FMI_DATA;
+		b->dma_ch = pair[2 * i];
+		b->dma_req = pair[2 * i + 1];
+		b->verify_left = RO_DMA_VERIFY;
+		b->verify = devm_kmalloc(dev, J2A_RAW, GFP_KERNEL);
+		b->cmds = dmam_alloc_coherent(dev, CDMA_CMD_BYTES, &b->cmds_bus,
+					      GFP_KERNEL);
+		if (!b->verify || !b->cmds) {
+			ro->bus[0].cmds = NULL;
+			ro->bus[1].cmds = NULL;
+			dev_warn(dev, "no CDMA memory: page data by PIO\n");
+			return;
+		}
+		memset(b->cmds, 0, CDMA_CMD_BYTES);
+		dev_info(dev, "bus %d: CDMA v4 ch %u, req %u, FIFO 0x%08x\n",
+			 i, b->dma_ch, b->dma_req, b->fifo);
+	}
+	dev_info(dev, "CDMA channel clocks 0x%08x\n",
+		 readl(ro->cdma + CDMA_CLK_STATUS));
+
+	for (i = 0; i < RO_BUSES; i++) {
+		struct ro_bus *b = &ro->bus[i];
+		struct ro_multi *m;
+		unsigned int stream;
+
+		if (b->dma_req + 1 > 0x3f ||
+		    CDMA_CH(b->dma_ch + 2) > ro->cdma_size)
+			continue;
+		res = platform_get_resource(pdev, IORESOURCE_MEM, 8 + i);
+		if (!res || resource_size(res) < SEQ_RAM + 0x100)
+			continue;
+		b->seq = devm_ioremap_resource(dev, res);
+		if (IS_ERR(b->seq)) {
+			b->seq = NULL;
+			continue;
+		}
+		m = devm_kzalloc(dev, sizeof(*m), GFP_KERNEL);
+		b->fmiss_data = devm_kmalloc(dev, J2A_DATA, GFP_KERNEL);
+		b->fmiss_oob = devm_kmalloc(dev, J2A_OOB, GFP_KERNEL);
+		if (!m || !b->fmiss_data || !b->fmiss_oob) {
+			b->seq = NULL;
+			continue;
+		}
+		m->desc[0] = dmam_alloc_coherent(dev, RO_FMISS_DESC_BYTES,
+						 &m->desc_addr[0], GFP_KERNEL);
+		m->desc[1] = dmam_alloc_coherent(dev, 1024, &m->desc_addr[1], GFP_KERNEL);
+		m->meta = dmam_alloc_coherent(dev, RO_FMISS_MAX_PAGES * J2A_OOB,
+					      &m->meta_addr, GFP_KERNEL);
+		if (!m->desc[0] || !m->desc[1] || !m->meta) {
+			b->seq = NULL;
+			continue;
+		}
+		memset(m->desc[0], 0, RO_FMISS_DESC_BYTES);
+		memset(m->desc[1], 0, 1024);
+		b->multi = m;
+		b->fmiss_verify_left = RO_FMISS_VERIFY;
+		b->seq_clock = ro_gates_on(ro) ? readl(b->seq + SEQ_CLOCK) : 0;
+		if (b->seq_clock < 50000000 || b->seq_clock > 400000000)
+			b->seq_clock = 200000000;
+		b->delay100 = SEQ_DELAY | ((b->seq_clock / 1000) * 100 / 1000000);
+		b->delay60 = SEQ_DELAY | ((b->seq_clock / 1000) * 60 / 1000000);
+		for (stream = 0; stream < 2; stream++) {
+			struct ro_dma_irq *line = &b->dma_irq[stream];
+			int irq = platform_get_irq_optional(pdev, 2 + i * 2 + stream);
+
+			if (irq <= 0)
+				continue;
+			init_completion(&line->done);
+			irq_set_status_flags(irq, IRQ_DISABLE_UNLAZY);
+			if (!devm_request_irq(dev, irq, ro_dma_irq_handler,
+					      IRQF_NO_AUTOEN, "apple-h2fmi-ro-cdma", line))
+				line->irq = irq;
+		}
+		dev_info(dev, "bus %d: FMISS sequencer @%pa clk %u Hz IRQs %d/%d\n",
+			 i, &res->start, b->seq_clock,
+			 b->dma_irq[0].irq, b->dma_irq[1].irq);
+	}
+}
+
 static int ro_probe(struct platform_device *pdev)
 {
 	struct ro *ro;
@@ -1599,8 +2639,7 @@ static int ro_probe(struct platform_device *pdev)
 	mutex_init(&ro->lock);
 	for (i = 0; i < RO_BUSES; i++)
 		mutex_init(&ro->bus[i].lock);
-	ro->wq = alloc_workqueue("apple-h2fmi-ro",
-				 WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI, 2);
+	ro->wq = alloc_workqueue("apple-h2fmi-ro", WQ_MEM_RECLAIM | WQ_HIGHPRI, 1);
 	if (!ro->wq)
 		return -ENOMEM;
 	ret = devm_add_action_or_reset(&pdev->dev, ro_destroy_wq, ro->wq);
@@ -1633,6 +2672,8 @@ static int ro_probe(struct platform_device *pdev)
 	if (!ro->ps)
 		return -ENOMEM;
 
+	ro_dma_init(pdev, ro);
+
 	platform_set_drvdata(pdev, ro);
 	/* Bring the bus up now and publish the read-only MTDs, then the
 	 * read-only SFTL disk on top of the same checked bring-up. */
@@ -1650,7 +2691,7 @@ static int ro_probe(struct platform_device *pdev)
 static void ro_shutdown(struct platform_device *pdev)
 {
 	struct ro *ro = platform_get_drvdata(pdev);
-	unsigned int i;
+	unsigned int i, stream;
 
 	if (!ro)
 		return;
@@ -1659,6 +2700,14 @@ static void ro_shutdown(struct platform_device *pdev)
 
 		/* Held through shutdown so no worker starts another transfer. */
 		mutex_lock(&b->lock);
+		if (ro->cdma && b->cmds) {
+			ro_cdma_cancel(ro, b->dma_ch);
+			if (CDMA_CH(b->dma_ch + 2) <= ro->cdma_size)
+				ro_cdma_cancel(ro, b->dma_ch + 1);
+		}
+		for (stream = 0; stream < 2; stream++)
+			if (b->dma_irq[stream].irq > 0)
+				disable_irq(b->dma_irq[stream].irq);
 		if (b->mode == RO_SDR)
 			ro_sdr_clear(b);
 		else if (b->mode == RO_DDR)
