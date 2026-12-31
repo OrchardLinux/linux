@@ -687,10 +687,10 @@ static void brcmf_pcie_halt_wlan(struct brcmf_pciedev_info *devinfo)
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
 	spin_unlock_irqrestore(&devinfo->doorbell_lock, flags);
 
-	/* Block WLAN DMA until new firmware is ready to start. */
-	pci_clear_master(pdev);
-	if (!devinfo->ci)
+	if (!devinfo->ci) {
+		pci_clear_master(pdev);
 		return;
+	}
 
 	brcmf_dbg(PCIE, "halting WLAN cores without resetting sibling functions\n");
 
@@ -700,6 +700,13 @@ static void brcmf_pcie_halt_wlan(struct brcmf_pciedev_info *devinfo)
 		brcmf_pcie_intr_disable(devinfo);
 	}
 	brcmf_chip_set_passive(devinfo->ci);
+
+	/* Block WLAN DMA until new firmware is ready to start. Doing that while
+	 * the firmware is still running can make the register accesses that
+	 * halt the cores fail with an SError.
+	 */
+	pci_clear_master(pdev);
+
 	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
 	if (devinfo->irq_allocated)
 		enable_irq(pdev->irq);
