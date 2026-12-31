@@ -15,6 +15,10 @@
 #define APPLE_SFTL_16GB_8K_SUBBLOCKS 2048U
 #define APPLE_SFTL_16GB_8K_VFL_FIRST 2048U
 #define APPLE_SFTL_16GB_8K_STRIDE 2048U
+#define APPLE_SFTL_32GB_SUBBLOCKS 2032U
+#define APPLE_SFTL_32GB_VFL_FIRST 2032U
+#define APPLE_SFTL_32GB_STRIDE 4096U
+#define APPLE_SFTL_32GB_LOGICAL_PAGES 7812516U
 #define APPLE_SFTL_LOGICAL_PAGES 15625016U
 /* The iPhone 4s's 32 GB layout: 2054 superblocks (its VFL header) of 4096
  * slots (eight lanes of 256 pages of two logical pages), a one-site context
