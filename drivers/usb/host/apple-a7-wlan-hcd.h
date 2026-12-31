@@ -64,10 +64,10 @@ static int hcd_prepare(struct platform_device *consumer, void __iomem *ehci)
   */
  if (consumer->dev.driver != &consumer_driver.driver) return -ENODEV;
  pr_info(DRV_NAME ": phase bound controller verified\n");
- usb_bus_node = of_find_node_by_path("/soc/bus@20c000000");
+	usb_bus_node = of_find_compatible_node(NULL, NULL,
+			"apple,s5l8960x-usb-complex");
  aic_node = of_find_node_by_path("/soc/interrupt-controller@20e100000");
  if (!usb_bus_node || !aic_node ||
-     !of_device_is_compatible(usb_bus_node, "apple,s5l8960x-usb-complex") ||
      !of_device_is_compatible(aic_node, "apple,s5l8960x-aic")) return -ENODEV;
  if (of_property_read_u32_array(usb_bus_node, "dma-ranges", cells, 6) ||
      cells[0] || cells[1] || cells[2] != 8 || cells[3] ||
