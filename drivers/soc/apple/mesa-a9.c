@@ -282,6 +282,22 @@ static inline int mesa_a9_sensor_response_extract(const u8 *rx, size_t len,
 	return 0;
 }
 
+/*
+ * The ADT's modulation-ratio starts with a little-endian u16 in units of
+ * 1/1024.  AppleMesa hands sepOS the ratio as an IEEE 754 single, so build
+ * that bit pattern: the kernel has no floating point here.
+ */
+static inline u32 mesa_a9_modulation_ratio_f32(u16 raw)
+{
+	unsigned int top = 15;
+
+	if (!raw)
+		return 0;
+	while (!(raw >> top))
+		top--;
+	return ((127 - 10 + top) << 23) | (((u32)raw << (23 - top)) & 0x7fffff);
+}
+
 /* <<< MESA_A9_STATUS_CORE_END */
 
 /* >>> MESA_A9_FLOW_CORE_BEGIN (host-testable block) */
@@ -307,7 +323,8 @@ static inline int mesa_a9_sensor_response_extract(const u8 *rx, size_t len,
  * unit, the type-1 0x16 rejected with SEP status 0x16 (Apple's failcode 8).
  * Apple's failcode-8 type-3 retry and the two further resetSensor calls are
  * not run: on this unit that branch failed with 0x2d and 0x16.  Any other
- * failure stops before 0x5b.  j71t has no modulation-ratio, so no 0x61.
+ * failure stops before 0x5b.  0x61 (modulation ratio) precedes 0x5b on units
+ * whose ADT has one; j71t has none.
  */
 #define MESA_A9_FAILCODE_COLD		4
 #define MESA_A9_FAILCODE_TYPE1		8
@@ -862,6 +879,7 @@ struct mesa_a9 {
 	u8 *calibration_buf;
 	size_t calibration_len;
 	u32 calibration_source;
+	u32 modulation_ratio;		/* IEEE 754 single, 0: none */
 	bool calibration_attempted;
 	bool calibration_applied;
 	int calibration_result;
@@ -1250,6 +1268,7 @@ static void mesa_a9_calibration_clear_locked(struct mesa_a9 *mesa)
 	mesa->calibration_buf = NULL;
 	mesa->calibration_len = 0;
 	mesa->calibration_source = 0;
+	mesa->modulation_ratio = 0;
 }
 
 static bool mesa_id_matches(struct mesa_a9 *mesa, const struct mesa_a9_status *st)
@@ -1389,8 +1408,9 @@ static int mesa_a9_platform_serial(u8 serial[12])
  * SBIO 0x5b; 0x12e is "signature is not valid", 0x12f "serial number in
  * calibration doesn't match sensor serial number".  The source is SysCfg (1)
  * for the blob iBoot puts into the ADT and FDR (3) for the file on iOS's
- * Hardware volume; sepOS answers a wrong one with -3.  Only the flow may issue
- * this step, and the single-use staging is wiped whatever the outcome.
+ * Hardware volume; sepOS answers a wrong one with -3.  A unit with a
+ * modulation ratio gets it first, as SBIO 0x61.  Only the flow may issue this
+ * step, and the single-use staging is wiped whatever the outcome.
  */
 static int mesa_a9_calibration_load_locked(struct mesa_a9 *mesa,
 					   struct mesa_a9_flow_result *r)
@@ -1418,6 +1438,18 @@ static int mesa_a9_calibration_load_locked(struct mesa_a9 *mesa,
 	mesa->calibration_gate_met = true;
 	mesa->calibration_attempted = true;
 	mesa->calibration_result = -EINPROGRESS;
+	if (mesa->modulation_ratio) {
+		__le32 ratio = cpu_to_le32(mesa->modulation_ratio);
+
+		r->failed_cmd = 0x61;
+		ret = mesa_a9_sbio_xfer(0x61, &ratio, sizeof(ratio), NULL, 0,
+					&out_len, &r->sep_status);
+		if (!ret && out_len)
+			ret = -EPROTO;
+		if (ret)
+			goto done;
+		r->failed_cmd = 0x5b;
+	}
 	request = kvzalloc(request_len, GFP_KERNEL);
 	if (!request) {
 		ret = -ENOMEM;
@@ -3886,7 +3918,7 @@ static const struct apple_sep_a9_bio_ops mesa_bio_ops = {
 static int mesa_a9_calibration_from_dt(struct mesa_a9 *mesa)
 {
 	const struct device_node *np = mesa->dev->of_node;
-	const u8 *blob;
+	const u8 *blob, *ratio;
 	int len;
 
 	blob = of_get_property(np, "apple,calibration-blob", &len);
@@ -3897,6 +3929,11 @@ static int mesa_a9_calibration_from_dt(struct mesa_a9 *mesa)
 	memcpy(mesa->calibration_buf, blob, len);
 	mesa->calibration_len = len;
 	mesa->calibration_source = MESA_A9_CALIBRATION_SOURCE_SYSCFG;
+
+	ratio = of_get_property(np, "apple,modulation-ratio", &len);
+	if (ratio && len >= 8)
+		mesa->modulation_ratio =
+			mesa_a9_modulation_ratio_f32(get_unaligned_le16(ratio));
 	return 0;
 }
 
