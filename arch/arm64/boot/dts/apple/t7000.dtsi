@@ -857,7 +857,6 @@
 			      <0x2 0x02230000 0x0 0x1000>;
 			reg-names = "soc", "tcc";
 			#thermal-sensor-cells = <1>;
-			status = "disabled";
 		};
 
 		aic: interrupt-controller@20e100000 {
