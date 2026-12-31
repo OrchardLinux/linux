@@ -2101,9 +2101,10 @@ static const struct dev_pm_ops ahts_pm_ops = {
  * measured on a d221; the sizes are the panel's pixels and the surface
  * descriptor that unit's firmware sent. Its MTFW and the XS family's
  * declare "Always Powered" and the same HIDSPI sleep and resume timings.
- * The controller of an iPhone X with a replaced screen answers constant 0x00
- * with its bootloader's words and constant 0xff with empty packets, also while
- * touched; it hands out its touch reports when the host sends an empty packet.
+ * The controller of an iPhone X with a replaced screen answers its bootloader
+ * in SPI mode 0 at 3 MHz and constant 0x00 with its bootloader's words, and
+ * constant 0xff with empty packets, also while touched; it hands out its touch
+ * reports when the host sends an empty packet.
  * One whose controller still sends the bootloader's words after the firmware
  * load, and no boot message, gets the firmware again in SPI mode 0 at half
  * the device tree's 4 MHz.
@@ -2117,6 +2118,7 @@ static const struct ahts_variant ahts_d221 = {
 	.cs_delay_us = 200,
 	.idle_packet = true,
 	.retained_sleep = true,
+	.replaced_hz = 3000000,
 	.unbooted_hz = 2000000,
 	.max_x = 1124,
 	.max_y = 2435,
