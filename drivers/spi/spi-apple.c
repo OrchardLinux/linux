@@ -749,8 +749,8 @@ static int apple_spi_transfer_one_t8010_pio(struct spi_controller *ctlr,
 {
 	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
 	unsigned int bits_per_word = t->bits_per_word ?: device->bits_per_word;
-	unsigned long deadline = jiffies +
-		msecs_to_jiffies(APPLE_SPI_T8010_TIMEOUT_MS);
+	unsigned long deadline;
+	u64 timeout_ms;
 	unsigned int bytes_per_word, words, tx_done = 0, rx_done = 0;
 	unsigned int delay_us, speed_hz, tx_space, rx_level;
 	bool use_descriptor;
@@ -774,6 +774,11 @@ static int apple_spi_transfer_one_t8010_pio(struct spi_controller *ctlr,
 	if (ret)
 		return ret;
 	speed_hz = clk_get_rate(spi->clk) / div;
+	if (!speed_hz)
+		return -EINVAL;
+
+	timeout_ms = DIV_ROUND_UP_ULL((u64)t->len * 8 * MSEC_PER_SEC, speed_hz);
+	timeout_ms += APPLE_SPI_T8010_TIMEOUT_MS;
 
 	if (spi->hw->spi_v1) {
 		ret = apple_spi_apply_child_phase(device, &phase_cfg,
@@ -809,13 +814,15 @@ static int apple_spi_transfer_one_t8010_pio(struct spi_controller *ctlr,
 	reg_write(spi, APPLE_SPI_CTRL, APPLE_SPI_CTRL_T8010_ENABLE);
 	reg_write(spi, APPLE_SPI_CFG, cfg | APPLE_SPI_CFG_T8010_PIOEN);
 
+	deadline = jiffies + msecs_to_jiffies(min_t(u64, timeout_ms, UINT_MAX));
 	tx_done = apple_spi_t8010_fill_tx_fifo(spi, t->tx_buf, 0, words,
 					       bytes_per_word, 0);
 	if (use_descriptor)
 		reg_write(spi, APPLE_SPI_CFG,
 			  cfg | APPLE_SPI_CFG_T8010_PIOEN);
 
-	delay_us = apple_spi_t8010_transfer_time_us(bits_per_word, words,
+	/* Only first FIFO's can shift out before refill it. */
+	delay_us = apple_spi_t8010_transfer_time_us(bits_per_word, tx_done,
 						    speed_hz);
 	if (delay_us)
 		fsleep(delay_us);
