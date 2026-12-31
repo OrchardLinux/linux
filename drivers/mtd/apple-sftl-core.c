@@ -3533,9 +3533,8 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 	if (trailer[0] != 0x1c || chunks < sftl->lpp || chunks > SFTL_FOOTER_CHUNKS ||
 	    chunks % sftl->lpp || trailer[1] >> 1 != chunks ||
 	    (sftl->native_context &&
-	     (sftl->geo->type_lba_records && !relocate ?
-	      (sftl->block_flags[victim->block] & ~1) != (trailer[1] & ~1) :
-	      ((trailer[1] & 1) || sftl->block_flags[victim->block] != trailer[1]))) ||
+	     (sftl->block_flags[victim->block] != trailer[1] ||
+	      (!(sftl->geo->type_lba_records && !relocate) && (trailer[1] & 1)))) ||
 	    get_unaligned_le16(trailer + 14) != 0xffff || !base || !span ||
 	    base + span - 1 >= sftl->checkpoint_start)
 		return -EOPNOTSUPP;

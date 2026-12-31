@@ -6,6 +6,7 @@
 
 #define APPLE_SFTL_ACCOUNT_RECORDS 32U
 #define APPLE_SFTL_64GB_8K_ACCOUNT_RECORDS 24U
+#define APPLE_SFTL_16GB_8K_ACCOUNT_RECORDS 18U
 
 struct apple_sftl_checkpoint;
 struct apple_sftl_context_record;
