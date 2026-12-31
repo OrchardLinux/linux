@@ -653,9 +653,7 @@ static int ave_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct ave_ctx *ctx = vb2_get_drv_priv(q);
 
 	v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, q);
-	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
-		ctx->out_seq = 0;
-	} else {
+	if (V4L2_TYPE_IS_CAPTURE(q->type)) {
 		ctx->cap_seq = 0;
 		ctx->frame_num = 0;
 		ctx->headers_sent = false;
@@ -690,6 +688,8 @@ static void ave_stop_streaming(struct vb2_queue *q)
 		spin_unlock_irq(&ctx->sched_lock);
 		while ((vb = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)))
 			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+		/* not on start: vb2 hands over the frames queued before it first */
+		ctx->out_seq = 0;
 		/* the source restarts: the next picture is a key frame */
 		ctx->force_idr = true;
 	} else {
