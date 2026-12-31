@@ -19,6 +19,7 @@
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/rbtree.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/unaligned.h>
@@ -736,15 +737,22 @@ struct apple_sftl {
  * outcome is read_page's. A page is taken once; every program and erase
  * drops them all.
  */
-#define SFTL_PREFETCH 32U
+#define SFTL_PREFETCH 64U
+#define SFTL_PREFETCH_BYTES SZ_512K
 
 struct sftl_prefetch {
 	struct apple_ppn_read rows[SFTL_PREFETCH];
 	u32 physical[SFTL_PREFETCH];	/* address / lpp, or U32_MAX: none */
 	u8 oob[SFTL_PREFETCH][APPLE_PPN_OOB_SIZE];
 	u8 *data[SFTL_PREFETCH];
+	u32 limit;
 	u32 commands, pages;		/* read_pages commands and pages they kept */
 };
+
+static unsigned int sftl_prefetch_limit(const struct apple_sftl *sftl)
+{
+	return clamp(SFTL_PREFETCH_BYTES / sftl->psize, 1U, SFTL_PREFETCH);
+}
 
 static u32 sftl_stride(const struct apple_sftl *sftl)
 {
@@ -931,7 +939,7 @@ static void sftl_prefetch_drop(struct apple_sftl *sftl)
 
 	if (!sftl->prefetch)
 		return;
-	for (i = 0; i < SFTL_PREFETCH; i++)
+	for (i = 0; i < sftl->prefetch->limit; i++)
 		sftl->prefetch->physical[i] = U32_MAX;
 }
 
@@ -942,7 +950,7 @@ static bool sftl_take_prefetched(struct apple_sftl *sftl, u32 physical)
 
 	if (!p)
 		return false;
-	for (i = 0; i < SFTL_PREFETCH; i++) {
+	for (i = 0; i < p->limit; i++) {
 		if (p->physical[i] != physical)
 			continue;
 		p->physical[i] = U32_MAX;
@@ -959,7 +967,7 @@ static void sftl_prefetch_free(struct sftl_prefetch *p)
 
 	if (!p)
 		return;
-	for (i = 0; i < SFTL_PREFETCH; i++)
+	for (i = 0; i < p->limit; i++)
 		kfree(p->data[i]);
 	kfree(p);
 }
@@ -971,10 +979,11 @@ static int sftl_translate(struct apple_sftl *sftl, u32 address,
 static bool sftl_known_blank(const struct apple_sftl *sftl, u32 address);
 
 /*
- * Read the physical pages of up to SFTL_PREFETCH addresses in one read_pages
- * command, bus 0's rows first. Pages known blank, already prefetched or not
- * translatable are left to the single-page path; so is everything when the
- * provider has no read_pages, a buffer cannot be had, or the command fails.
+ * Read the physical pages of up to sftl_prefetch_limit() addresses in one
+ * read_pages command, bus 0's rows first. Pages known blank, already
+ * prefetched or not translatable are left to the single-page path; so is
+ * everything when the provider has no read_pages, a buffer cannot be had,
+ * or the command fails.
  */
 static void sftl_prefetch(struct apple_sftl *sftl, const u32 *addresses, unsigned int n)
 {
@@ -985,14 +994,17 @@ static void sftl_prefetch(struct apple_sftl *sftl, const u32 *addresses, unsigne
 	if (!sftl->ppn->ops->read_pages || n < 2)
 		return;
 	if (!p) {
+		unsigned int limit = sftl_prefetch_limit(sftl);
+
 		/* A targeted reload whose writer has none reads page by page. */
 		if (sftl->prefetch_borrowed)
 			return;
 		p = kzalloc(sizeof(*p), GFP_KERNEL);
 		if (!p)
 			return;
-		for (i = 0; i < SFTL_PREFETCH; i++) {
-			p->data[i] = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+		p->limit = limit;
+		for (i = 0; i < limit; i++) {
+			p->data[i] = kmalloc(sftl->psize, GFP_KERNEL);
 			p->physical[i] = U32_MAX;
 			if (!p->data[i]) {
 				sftl_prefetch_free(p);
@@ -1003,7 +1015,7 @@ static void sftl_prefetch(struct apple_sftl *sftl, const u32 *addresses, unsigne
 	}
 	sftl_prefetch_drop(sftl);
 	for (bus = 0; bus < 2; bus++) {
-		for (i = 0; i < n && rows < SFTL_PREFETCH; i++) {
+		for (i = 0; i < n && rows < p->limit; i++) {
 			unsigned int b, cau, block, page, chunk;
 			u32 physical = addresses[i] / sftl->lpp;
 
@@ -1048,7 +1060,7 @@ static void sftl_prefetch_block(struct apple_sftl *sftl, u32 block, u32 first, u
 {
 	u32 addresses[SFTL_PREFETCH], i;
 
-	count = min(count, SFTL_PREFETCH);
+	count = min(count, sftl_prefetch_limit(sftl));
 	for (i = 0; i < count; i++)
 		addresses[i] = block * sftl_stride(sftl) + (first + i) * sftl->lpp;
 	sftl_prefetch(sftl, addresses, count);
@@ -1992,6 +2004,17 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 		    order < previous_order || record->address % sftl->lpp != index % sftl->lpp)
 			return -EBADMSG;
 		previous_order = order;
+		if (!(index % (sftl_prefetch_limit(sftl) * sftl->lpp))) {
+			u32 addresses[SFTL_PREFETCH], limit = sftl_prefetch_limit(sftl), k, n = 0;
+
+			for (k = i; k < end && n < limit; k++) {
+				u32 addr = records->items[k].address;
+
+				if (!n || addr / sftl->lpp != addresses[n - 1] / sftl->lpp)
+					addresses[n++] = addr;
+			}
+			sftl_prefetch(sftl, addresses, n);
+		}
 		ret = sftl_read_cached(sftl, record->address, &chunk);
 		if (ret)
 			return ret;
@@ -2085,7 +2108,7 @@ static int sftl_check_context_remnant(struct apple_sftl *sftl, u32 block, u64 se
 		unsigned int chunk;
 		int ret;
 
-		if (!(pos % SFTL_PREFETCH))
+		if (!(pos % sftl_prefetch_limit(sftl)))
 			sftl_prefetch_block(sftl, block, pos, streams * sftl->geo->pages - pos);
 		ret = sftl_read_address(sftl, block * sftl_stride(sftl) + pos * sftl->lpp, &chunk);
 
@@ -2217,7 +2240,7 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			u16 lane = BIT(position % lanes);
 			bool empty = false;
 
-			if (!(position % SFTL_PREFETCH))
+			if (!(position % sftl_prefetch_limit(sftl)))
 				sftl_prefetch_block(sftl, block, position, pages - position);
 			ret = sftl_read_address(sftl, block * stride + position * sftl->lpp, &chunk);
 			if (ret)
@@ -2596,7 +2619,7 @@ static int sftl_footer_cut(struct apple_sftl *sftl, u32 block, u32 position, u32
 		u32 address = block * sftl_stride(sftl) + position;
 		const u8 *meta;
 
-		if (!(position % (SFTL_PREFETCH * sftl->lpp)))
+		if (!(position % (sftl_prefetch_limit(sftl) * sftl->lpp)))
 			sftl_prefetch_block(sftl, block, position / sftl->lpp,
 					    (records - position) / sftl->lpp);
 		ret = sftl_read_address(sftl, address, &chunk);
@@ -2851,11 +2874,11 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 	for (block = 1; block < sftl->geo->subblocks; block++) {
 		const u8 *head = heads + block * SFTL_META;
 		bool complete_prefix = true, partial_footer = false, torn = false;
-		u32 addresses[SFTL_PREFETCH], ahead, n = 0;
+		u32 addresses[SFTL_PREFETCH], limit = sftl_prefetch_limit(sftl), ahead, n = 0;
 
 		/* Read the next data blocks' last pages ahead, as one command. */
-		for (ahead = block; !((block - 1) % SFTL_PREFETCH) && ahead < sftl->geo->subblocks &&
-		     ahead < block + SFTL_PREFETCH; ahead++) {
+		for (ahead = block; !((block - 1) % limit) && ahead < sftl->geo->subblocks &&
+		     ahead < block + limit; ahead++) {
 			const u8 *h = heads + ahead * SFTL_META;
 
 			if ((h[0] != 1 && h[0] != 2) ||
@@ -2913,7 +2936,7 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		for (position = 0; position < pages; position++) {
 			bool erased, records;
 
-			if (!(position % SFTL_PREFETCH))
+			if (!(position % sftl_prefetch_limit(sftl)))
 				sftl_prefetch_block(sftl, block, position, pages - position);
 			ret = sftl_read_open(sftl, block * stride + position * sftl->lpp, &chunk);
 			if (ret && ret != -EBADMSG)
@@ -3268,8 +3291,9 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 			/* Each first page past the last read-ahead: read ahead again. */
 			if (block >= i) {
 				u32 addresses[SFTL_PREFETCH], n = 0;
+				u32 limit = sftl_prefetch_limit(sftl);
 
-				for (i = block; i < geo->subblocks && n < SFTL_PREFETCH; i++)
+				for (i = block; i < geo->subblocks && n < limit; i++)
 					if (sftl->lanes[i])
 						addresses[n++] = i * sftl_stride(sftl);
 				sftl_prefetch(sftl, addresses, n);
@@ -3399,7 +3423,7 @@ void apple_sftl_prefetch(struct apple_sftl *sftl, const u32 *logical, unsigned i
 	if (!sftl || !logical || count < 2 || !sftl->ppn->ops->read_pages)
 		return;
 	mutex_lock(&sftl->lock);
-	for (i = 0; i < count && n < SFTL_PREFETCH && !sftl->failed; i++) {
+	for (i = 0; i < count && n < sftl_prefetch_limit(sftl) && !sftl->failed; i++) {
 		struct sftl_run *run;
 		u32 address;
 
@@ -3575,7 +3599,7 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 			if (!(position % sftl->lpp)) {
 				if (time_after_eq(jiffies, deadline))
 					return -ETIMEDOUT;
-				if (!(position % (SFTL_PREFETCH * sftl->lpp)))
+				if (!(position % (sftl_prefetch_limit(sftl) * sftl->lpp)))
 					sftl_prefetch_block(sftl, victim->block, position / sftl->lpp,
 							    (capacity - position) / sftl->lpp);
 				ret = sftl_read_address(sftl, first + position, &chunk);
@@ -3629,7 +3653,7 @@ static int sftl_block_blank(struct apple_sftl *sftl, u32 block, unsigned long de
 	for (pos = 0; pos < capacity; pos += sftl->lpp) {
 		if (time_after_eq(jiffies, deadline))
 			return -ETIMEDOUT;
-		if (!(pos % (SFTL_PREFETCH * sftl->lpp)))
+		if (!(pos % (sftl_prefetch_limit(sftl) * sftl->lpp)))
 			sftl_prefetch_block(sftl, block, pos / sftl->lpp,
 					    (capacity - pos) / sftl->lpp);
 		ret = sftl_read_address(sftl, block * sftl_stride(sftl) + pos, &chunk);
@@ -3723,7 +3747,7 @@ static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long
 	sftl->cached_page = U32_MAX;
 	sftl_prefetch_drop(sftl);
 	/* Both buses at once where the provider can, each lane as erase_block. */
-	at_once = sftl->ppn->ops->erase_lanes && sftl->geo->lanes <= 4;
+	at_once = !!sftl->ppn->ops->erase_lanes;
 	if (at_once) {
 		ret = time_after_eq(jiffies, deadline) ? -ETIMEDOUT :
 		      sftl->ppn->ops->erase_lanes(sftl->ppn->priv, block, sftl->lanes[block],
