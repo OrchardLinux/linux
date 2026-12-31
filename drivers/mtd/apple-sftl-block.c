@@ -770,8 +770,12 @@ static int sftl_disk_probe(struct platform_device *pdev)
 					      apple_sftl_layout_checkpoint_ops(sftl->ftl), NULL);
 		dev_info(&pdev->dev, "checkpoints and reclaim by the layout's own FTL policy\n");
 	}
-	if (info.read_only)
+	if (info.degraded)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
+	else if (info.read_only)
+		dev_info(&pdev->dev, "no writer for this layout, read-only\n");
+	else if (!provider->ops->program_page)
+		dev_info(&pdev->dev, "the provider does not program, read-only\n");
 	else if (provider->ops->program_page && !journal_current)
 		dev_warn(&pdev->dev, "journal ends before the allocation floor, read-only\n");
 	if (sftl->writable)

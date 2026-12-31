@@ -105,6 +105,7 @@ struct apple_sftl_info {
 	u32 nr_runs;
 	u32 trim_pinned;
 	bool blank_reuse;	/* blank dirty-free blocks are erased and reused */
+	bool degraded;		/* read-only because the VFL or the context is degraded */
 	u32 free_clean;		/* blank blocks the writer may open as they are */
 	u32 free_dirty;		/* dirty-free blocks with a blank head, for blank reuse */
 	u32 free_retired;	/* native: blocks saved dirty-free (9) that no map references */
