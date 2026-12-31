@@ -333,7 +333,7 @@
 		pcpu-thermal {
 			polling-delay-passive = <250>;
 			polling-delay = <1000>;
-			sustainable-power = <1800>;
+			sustainable-power = <4000>;
 			thermal-sensors = <&tempsensor_acc 0>;
 
 			trips {
