@@ -2550,6 +2550,20 @@ out_unlock:
 	return ret;
 }
 
+/*
+ * A battery with chargers described as its supplies cannot charge while
+ * none of them is online: it is the only source, so it discharges. The
+ * suppliers are read without di->lock held, as their drivers may read the
+ * battery under their own locks. Batteries without supplies are unchanged.
+ */
+static void bq27xxx_battery_supplied_status(struct power_supply *psy,
+					    union power_supply_propval *val)
+{
+	if (val->intval != POWER_SUPPLY_STATUS_DISCHARGING &&
+	    power_supply_am_i_supplied(psy) == 0)
+		val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+}
+
 static int bq27xxx_battery_get_property(struct power_supply *psy,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
@@ -2557,8 +2571,12 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	int ret = 0;
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
 
-	if (di->cache_only)
-		return bq27xxx_battery_get_cached_property(psy, di, psp, val);
+	if (di->cache_only) {
+		ret = bq27xxx_battery_get_cached_property(psy, di, psp, val);
+		if (!ret && psp == POWER_SUPPLY_PROP_STATUS)
+			bq27xxx_battery_supplied_status(psy, val);
+		return ret;
+	}
 
 	mutex_lock(&di->lock);
 	if (time_is_before_jiffies(di->last_update + 5 * HZ))
@@ -2571,6 +2589,8 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		ret = bq27xxx_battery_current_and_status(di, NULL, val, NULL);
+		if (!ret)
+			bq27xxx_battery_supplied_status(psy, val);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		ret = bq27xxx_battery_voltage(di, val);
@@ -2655,6 +2675,13 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
 {
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
 
+	/* The status follows the suppliers at once. */
+	power_supply_changed(psy);
+
+	/* A cache-only gauge without a refresh has no work to run. */
+	if (di->cache_only && !di->cache_refresh_ms)
+		return;
+
 	/* After charger plug in/out wait 0.5s for things to stabilize */
 	mod_delayed_work(system_freezable_wq, &di->work, HZ / 2);
 }
@@ -2704,8 +2731,7 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 		psy_desc->num_properties = bq27xxx_chip_data[di->chip].props_size;
 	}
 	psy_desc->get_property = bq27xxx_battery_get_property;
-	if (!di->cache_only)
-		psy_desc->external_power_changed = bq27xxx_external_power_changed;
+	psy_desc->external_power_changed = bq27xxx_external_power_changed;
 
 	/* Cancel the poll work after the power_supply is unregistered. */
 	ret = devm_delayed_work_autocancel(di->dev, &di->work,
