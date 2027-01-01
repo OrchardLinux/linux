@@ -1222,7 +1222,7 @@ static int h4_adopt(struct h4 *h4)
 {
 	struct device *dev = h4->drm.dev;
 	u32 size, enable, format, stride, status;
-	u16 frame;
+	u16 frame, before;
 
 	size = readl(h4->adp + ADP_SIZE);
 	enable = readl(h4->adp + ADP_ENABLE);
@@ -1242,6 +1242,22 @@ static int h4_adopt(struct h4 *h4)
 	/* Error bits stay latched from whenever: only one that comes back counts. */
 	writel(ADP_ST_ERRORS | ADP_ST_MMU, h4->adp + ADP_STATUS);
 	frame = readl(h4->adp + ADP_FRAME);
+	if (of_chosen && of_property_present(of_chosen, "linux,booted-from-ios")) {
+		/*
+		 * A frame already in flight at warm handoff can latch a transient
+		 * UI0/underflow error after the first clear. Let a frame boundary
+		 * pass, then clear again before the clean observation window.
+		 */
+		before = frame;
+		msleep(25);
+		if (readl_poll_timeout(h4->adp + ADP_FRAME, frame,
+				       (u16)frame != before, 1000, 100000))
+			return dev_err_probe(dev, -ENODEV,
+					     "frame counter is not advancing\n");
+		usleep_range(1000, 2000);
+		writel(ADP_ST_ERRORS | ADP_ST_MMU, h4->adp + ADP_STATUS);
+		frame = readl(h4->adp + ADP_FRAME);
+	}
 	msleep(50);
 	if ((u16)readl(h4->adp + ADP_FRAME) == frame)
 		return dev_err_probe(dev, -ENODEV,
