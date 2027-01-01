@@ -242,6 +242,8 @@
 };
 
 &dwi_bl {
+	/* iPadOS stops at 20.3 mA; the register goes up to 2047 (25 mA) */
+	max-brightness = <1976>;
 	status = "okay";
 };
 
