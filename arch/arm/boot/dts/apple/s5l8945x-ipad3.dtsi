@@ -544,14 +544,13 @@
 
 			/*
 			 * ADT pmu,d1974 at 0x3c. It takes an 8-bit register
-			 * address like the mini's D1946. apple-pmu-i2c.c knows it
-			 * as apple,pmu-d1974 for its GPIOs alone (0x64 + n, the
-			 * D1946's are 0x61 + n). No system-power-controller (the
-			 * D1946 power-off masks are not checked against this chip).
+			 * address like the mini's D1946, with 16 GPIOs at
+			 * 0x64 + n and D1974's own power-off sequence.
 			 */
 			pmu: pmu@3c {
 				compatible = "apple,pmu-d1974", "apple,pmu-d1946";
 				reg = <0x3c>;
+				system-power-controller;
 				/* its output GPIOs, 0x64 + n: Bluetooth's reset is 2 */
 				gpio-controller;
 				/* GPIO 13 (0x71), the codec's reset: iOS 9.3.5's
