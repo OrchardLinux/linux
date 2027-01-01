@@ -66,6 +66,7 @@
 #include <linux/firmware.h>
 #include <linux/genalloc.h>
 #include <linux/gpio/consumer.h>
+#include <linux/leds.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -165,6 +166,8 @@
 #define CMD_CH_AE_BIAS_EXPOSURE_SET		0x0204
 #define CMD_CH_AE_FRAME_RATE_MIN_GET		0x0209
 #define CMD_CH_AE_FRAME_RATE_MIN_SET		0x020a
+#define CMD_CH_LED_TORCH_OFF			0x0602
+#define CMD_CH_LED_TORCH_ON			0x0603
 #define CMD_CH_CROP_SET				0x0801
 #define CMD_CH_SHARPNESS_SET			0x0a09
 #define CMD_CH_KNOB_MANUAL_CONTROL_ENABLE	0x0a13
@@ -302,6 +305,8 @@ struct h4isp_variant {
 	 * none: <the sensor's ID>[-<its module>].bin
 	 */
 	const char *(*setfile_name)(struct h4isp *isp, unsigned int ch);
+	/* the firmware drives a torch (CH_LED_TORCH_ON/OFF) */
+	bool torch;
 	u32 sensor_type;	/* the ADT's, unless the DT says otherwise */
 	/* sizes from the firmware's modes, not from the sensor table */
 	bool modes_from_fw;
@@ -384,6 +389,8 @@ struct h4isp {
 	struct gpio_desc *enable[H4ISP_CAMS];
 	struct gpio_desc *reset[H4ISP_CAMS];
 	struct gpio_desc *strobe_power;	/* the flash's power enable, if any */
+	struct led_classdev torch;
+	bool torch_on;
 	u32 sensor_type;
 	u32 dt_sensor[H4ISP_CAMS];	/* the sensors the device tree names */
 	u32 mipi[H4ISP_CAMS];		/* the receivers' settings this boot */
@@ -1522,6 +1529,80 @@ static int h4isp_power_up_settled(struct h4isp *isp)
 }
 
 /*
+ * iOS 8.4.1 (12H321) H4ISPServices sends a 16-byte ON packet with
+ * the channel at +8 and a u16 level at +12, or a 12-byte OFF packet.
+ * H4ISP.mediacapture maps its lowest nonzero torch setting to level 1.
+ */
+static int h4isp_torch_off(struct h4isp *isp)
+{
+	int ret;
+
+	lockdep_assert_held(&isp->lock);
+	if (!isp->torch_on)
+		return 0;
+
+	ret = h4isp_cmd_ch(isp, CMD_CH_LED_TORCH_OFF, 0, 0xc);
+	/* Cut flash power even if the command times out or is rejected. */
+	h4isp_power_down(isp);
+	WRITE_ONCE(isp->torch_on, false);
+	return ret;
+}
+
+static enum led_brightness h4isp_torch_get(struct led_classdev *led)
+{
+	struct h4isp *isp = container_of(led, struct h4isp, torch);
+
+	/*
+	 * The LED core switches from a work item.  Userspace reads the state
+	 * back right after writing it: let the switch finish first.  The work
+	 * is not set up yet when registration asks.
+	 */
+	if (led->set_brightness_work.func)
+		flush_work(&led->set_brightness_work);
+
+	return READ_ONCE(isp->torch_on) ? 1 : LED_OFF;
+}
+
+static int h4isp_torch_set(struct led_classdev *led, enum led_brightness brightness)
+{
+	struct h4isp *isp = container_of(led, struct h4isp, torch);
+	u32 p[CMD_WORDS] = { [3] = 1 };	/* rear channel, lowest stock level */
+	int ret = 0;
+
+	mutex_lock(&isp->lock);
+	if (brightness == LED_OFF) {
+		ret = h4isp_torch_off(isp);
+		goto unlock;
+	}
+	if (isp->streaming) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	if (isp->torch_on)
+		goto unlock;
+
+	ret = h4isp_power_up_settled(isp);
+	if (ret)
+		goto unlock;
+	if (!isp->nmodes[0]) {
+		ret = -ENODEV;
+		goto power_down;
+	}
+	ret = h4isp_cmd(isp, CMD_CH_LED_TORCH_ON, p, 0x10, 1000);
+	if (ret)
+		goto power_down;
+
+	WRITE_ONCE(isp->torch_on, true);
+	goto unlock;
+
+power_down:
+	h4isp_power_down(isp);
+unlock:
+	mutex_unlock(&isp->lock);
+	return ret;
+}
+
+/*
  * The sizes a camera offers, from its sensor's modes (CH_CAMERA_CONFIG_GET):
  * each mode cut to whole multiples of 16, as the K93's table cuts its modes.
  * The default is the largest no bigger than 1280x720, else the first.
@@ -1584,8 +1665,9 @@ static void h4isp_read_modes(struct h4isp_cam *cam)
 }
 
 /*
- * The modes, where they come from the firmware: the ISP booted once, both
- * sensors asked, powered down again.  Until it works, the nodes offer none.
+ * The modes, where they come from the firmware: power up the ISP and ask
+ * both sensors, then power down unless the torch needs the ISP. Until
+ * discovery works, the nodes offer no modes.
  */
 static void h4isp_discover(struct h4isp *isp)
 {
@@ -1599,7 +1681,8 @@ static void h4isp_discover(struct h4isp *isp)
 	for (ch = 0; ch < H4ISP_CAMS; ch++)
 		if (!READ_ONCE(isp->cams[ch].nsizes))
 			h4isp_read_modes(&isp->cams[ch]);
-	h4isp_power_down(isp);
+	if (!isp->torch_on)
+		h4isp_power_down(isp);
 	isp->discovered = true;
 }
 
@@ -1945,6 +2028,10 @@ static int h4isp_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (isp->streaming) {
 		dev_info(isp->dev, "the %s camera streams: one camera at a time\n",
 			 isp->streaming->desc->name);
+		ret = -EBUSY;
+		goto err;
+	}
+	if (isp->torch_on) {
 		ret = -EBUSY;
 		goto err;
 	}
@@ -2609,6 +2696,19 @@ static int h4isp_probe(struct platform_device *pdev)
 		if (ret)
 			goto err;
 	}
+	if (IS_REACHABLE(CONFIG_LEDS_CLASS) && isp->strobe_power &&
+	    isp->variant->torch) {
+		isp->torch.name = "h4isp:white:torch";
+		isp->torch.max_brightness = 1;
+		isp->torch.flags = LED_CORE_SUSPENDRESUME;
+		isp->torch.brightness_get = h4isp_torch_get;
+		isp->torch.brightness_set_blocking = h4isp_torch_set;
+		ret = led_classdev_register(dev, &isp->torch);
+		if (ret) {
+			dev_warn(dev, "could not register the torch: %d\n", ret);
+			isp->torch.dev = NULL;
+		}
+	}
 	h4isp_debugfs_init(isp);
 	dev_info(dev, "%s camera %s, %s camera %s\n",
 		 isp->cams[0].desc->name, video_device_node_name(&isp->cams[0].vdev),
@@ -2628,6 +2728,8 @@ static void h4isp_remove(struct platform_device *pdev)
 	unsigned int i;
 
 	debugfs_remove_recursive(isp->debugfs);
+	if (IS_REACHABLE(CONFIG_LEDS_CLASS) && isp->torch.dev)
+		led_classdev_unregister(&isp->torch);
 	for (i = 0; i < H4ISP_CAMS; i++)
 		h4isp_cam_unregister(&isp->cams[i]);
 	mutex_lock(&isp->lock);
@@ -2645,6 +2747,7 @@ static const struct h4isp_variant h4isp_s5l8940x = {
 /* the iPhone 5 (N42): the A6 */
 static const struct h4isp_variant h4isp_s5l8950x = {
 	.setfile_name = h4isp_setfile_name,
+	.torch = true,
 	.sensor_type = 9,
 	.modes_from_fw = true,
 	.mipi_config = h4isp_mipi_s5l8950x,
@@ -2661,9 +2764,8 @@ MODULE_DEVICE_TABLE(of, h4isp_of_match);
  * A camera that streams across a system sleep would leave the ISP, its
  * sensors' supplies and clock powered, and the firmware running into buffers
  * nobody services, with the userspace that owns the stream frozen.  The ISP
- * is only powered while a camera streams (or briefly, to discover modes under
- * isp->lock), so refuse the sleep rather than leak: the stream has to be
- * stopped first.
+ * is powered while a camera streams or the torch is on. The LED class turns
+ * the torch off before this callback. Refuse sleep if the ISP is still in use.
  */
 static int h4isp_suspend(struct device *dev)
 {
@@ -2671,10 +2773,19 @@ static int h4isp_suspend(struct device *dev)
 	int ret = 0;
 
 	mutex_lock(&isp->lock);
-	if (isp->streaming)
+	if (isp->streaming || isp->torch_on)
 		ret = -EBUSY;
 	mutex_unlock(&isp->lock);
 	return ret;
+}
+
+static void h4isp_shutdown(struct platform_device *pdev)
+{
+	struct h4isp *isp = platform_get_drvdata(pdev);
+
+	mutex_lock(&isp->lock);
+	h4isp_torch_off(isp);
+	mutex_unlock(&isp->lock);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(h4isp_pm_ops, h4isp_suspend, NULL);
@@ -2682,6 +2793,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(h4isp_pm_ops, h4isp_suspend, NULL);
 static struct platform_driver h4isp_driver = {
 	.probe = h4isp_probe,
 	.remove = h4isp_remove,
+	.shutdown = h4isp_shutdown,
 	.driver = {
 		.name = "apple-h4isp",
 		.of_match_table = h4isp_of_match,
