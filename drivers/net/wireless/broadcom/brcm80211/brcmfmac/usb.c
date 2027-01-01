@@ -9,7 +9,9 @@
 #include <linux/gpio/consumer.h>
 #include <linux/of.h>
 #include <linux/crc32.h>
+#include <linux/delay.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/usb.h>
 #include <linux/vmalloc.h>
 
@@ -33,6 +35,10 @@ int apple_a7_wlan_host_ready(struct usb_device *udev, bool cycle);
 static bool hsic_bind;
 module_param(hsic_bind, bool, 0600);
 MODULE_PARM_DESC(hsic_bind, "Opt in to the Apple A7 HSIC USB firmware probe after vendor-helper readiness");
+
+static bool hsic_intr_2ms;
+module_param(hsic_intr_2ms, bool, 0444);
+MODULE_PARM_DESC(hsic_intr_2ms, "Apple HSIC: poll notifications every 2 ms and pace commands");
 
 
 #define IOCTL_RESP_TIMEOUT		msecs_to_jiffies(2000)
@@ -200,6 +206,8 @@ struct brcmf_usbdev_info {
 	struct urb *intr_urb;
 	u8 *intr_buf;
 	unsigned int intr_count;
+	bool slow_intr;
+	ktime_t next_ctl;
 
 	int rx_low_watermark;
 	int tx_low_watermark;
@@ -411,20 +419,31 @@ static int brcmf_usb_tx_ctlpkt(struct device *dev, u8 *buf, u32 len)
 		goto fail;
 	}
 
+	/*
+	 * Allow a complete interrupt IN period after the last response.
+	 * The firmware only has one pending notification slot.
+	 */
+	if (devinfo->slow_intr) {
+		s64 left = ktime_us_delta(devinfo->next_ctl, ktime_get());
+
+		if (left > 0)
+			usleep_range(left, left + 250);
+	}
+
 	devinfo->ctl_completed = false;
 	err = brcmf_usb_send_ctl(devinfo, buf, len);
 	if (err) {
 		brcmf_err("fail %d bytes: %d\n", err, len);
-		clear_bit(0, &devinfo->ctl_op);
-		goto fail;
+		goto unlock;
 	}
 	timeout = brcmf_usb_ioctl_resp_wait(devinfo);
 	if (!timeout) {
 		brcmf_err("Txctl wait timed out\n");
 		usb_kill_urb(devinfo->ctl_urb);
 		err = -EIO;
-		goto fail;
 	}
+
+unlock:
 	clear_bit(0, &devinfo->ctl_op);
 
 fail:
@@ -462,8 +481,7 @@ static int brcmf_usb_rx_ctlpkt(struct device *dev, u8 *buf, u32 len)
 	err = brcmf_usb_recv_ctl(devinfo, buf, len);
 	if (err) {
 		brcmf_err("fail %d bytes: %d\n", err, len);
-		clear_bit(0, &devinfo->ctl_op);
-		goto fail;
+		goto unlock;
 	}
 	timeout = brcmf_usb_ioctl_resp_wait(devinfo);
 	err = devinfo->ctl_urb_status;
@@ -471,8 +489,11 @@ static int brcmf_usb_rx_ctlpkt(struct device *dev, u8 *buf, u32 len)
 		brcmf_err("rxctl wait timed out\n");
 		usb_kill_urb(devinfo->ctl_urb);
 		err = -EIO;
-		goto fail;
 	}
+
+unlock:
+	if (devinfo->slow_intr)
+		devinfo->next_ctl = ktime_add_us(ktime_get(), 2250);
 	clear_bit(0, &devinfo->ctl_op);
 fail:
 	usb_autopm_put_interface(intf);
@@ -1841,6 +1862,14 @@ brcmf_usb_probe(struct usb_interface *intf, const struct usb_device_id *id)
 		if (usb_endpoint_is_int_in(endpoint) && !devinfo->intr_pipe) {
 			devinfo->intr_pipe = usb_rcvintpipe(usb, endpoint_num);
 			devinfo->intr_interval = endpoint->bInterval;
+			if (hsic_intr_2ms && usb->speed == USB_SPEED_HIGH &&
+			    brcmf_usb_is_hsic(devinfo) &&
+			    endpoint->bInterval > 0 && endpoint->bInterval < 5) {
+				devinfo->slow_intr = true;
+				devinfo->intr_interval = 5;
+				brcmf_info("HSIC interrupt IN interval %u -> 5 (2 ms)\n",
+					   endpoint->bInterval);
+			}
 		}
 		if (!usb_endpoint_xfer_bulk(endpoint))
 			continue;
@@ -1939,6 +1968,7 @@ static int brcmf_usb_resume(struct usb_interface *intf)
 	brcmf_dbg(USB, "Enter\n");
 
 	devinfo->bus_pub.state = BRCMFMAC_USB_STATE_UP;
+	brcmf_usb_intr_start(devinfo);
 	brcmf_usb_rx_fill_all(devinfo);
 	device_set_wakeup_enable(devinfo->dev, false);
 	return 0;
