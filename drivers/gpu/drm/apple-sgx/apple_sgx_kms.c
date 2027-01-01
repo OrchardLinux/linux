@@ -43,14 +43,18 @@
  * with no compositor (tools/screenpad).
  */
 
+#include <linux/backlight.h>
 #include <linux/clk.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/driver.h>
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/log2.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
@@ -59,9 +63,11 @@
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
+#include <drm/display/drm_dp_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
@@ -114,14 +120,56 @@
 /* how long a flip waits for the VBI before it writes the base itself */
 #define SGX_KMS_VBI_WAIT_MS	40
 
-/* eDP transmitter registers (A7 adbe_h4's save/restore list; the A6X block
- * at 0x9500000 reads the same registers; 0 is a msleep(50) marker)
+/* eDP transmitter registers (Analogix DP core at 0x9500000; 0 is a msleep(50)
+ * marker). 0x60c (SYS_CTL_4, ENHANCED framing) must be restored before video
+ * enable (0x20) on enhanced-framing panels such as the iPad 3 LP097QX1.
  */
+#define SGX_EDP_INT_STA		0x3dc
+#define  SGX_EDP_INT_AUX_ERR	BIT(0)
+#define  SGX_EDP_INT_RPLY	BIT(1)
+#define SGX_EDP_SYS_CTL_1	0x600
+#define  SGX_EDP_DET_STA	BIT(2)
+#define SGX_EDP_SYS_CTL_2	0x604
+#define SGX_EDP_SYS_CTL_3	0x608
+#define  SGX_EDP_HPD_STA	BIT(6)
+#define  SGX_EDP_STRM_VALID	BIT(2)
+#define SGX_EDP_SYS_CTL_4	0x60c
+#define  SGX_EDP_ENHANCED	BIT(3)
+#define SGX_EDP_TRAINING_PTN	0x688
+#define  SGX_EDP_SCRAMBLER_ASSR	BIT(9)
+#define  SGX_EDP_NO_SCRAMBLE	BIT(5)
+#define  SGX_EDP_PTN_MASK	GENMASK(1, 0)
 #define SGX_EDP_PLL_LOCK	0x6c0
+#define SGX_EDP_AUX_CH_STA	0x780
+#define  SGX_EDP_AUX_STATUS	GENMASK(3, 0)
+#define  SGX_EDP_AUX_NACK	1
+#define  SGX_EDP_AUX_TIMEOUT	2
+#define  SGX_EDP_AUX_NACK_M	7
+#define SGX_EDP_AUX_RX_COMM	0x78c
+#define  SGX_EDP_AUX_RX_DEFER	BIT(1)
+#define SGX_EDP_BUF_DATA_CTL	0x790
+#define  SGX_EDP_BUF_CLR	BIT(7)
+#define SGX_EDP_AUX_CH_CTL_1	0x794
+#define SGX_EDP_AUX_ADDR_7_0	0x798
+#define SGX_EDP_AUX_ADDR_15_8	0x79c
+#define SGX_EDP_AUX_ADDR_19_16	0x7a0
+#define SGX_EDP_AUX_CH_CTL_2	0x7a4
+#define  SGX_EDP_AUX_EN		BIT(0)
+#define SGX_EDP_BUF_DATA(i)	(0x7c0 + 4 * (i))
+
+#define SGX_EDP_PANEL_OFF_MIN_MS 150
+#define SGX_EDP_PANEL_HPD_MS	67
+#define SGX_EDP_PANEL_BL_MS	193
+#define SGX_EDP_HPD_WAIT_US	(500 * USEC_PER_MSEC)
+#define SGX_EDP_AUX_WAIT_US	(500 * USEC_PER_MSEC)
+#define SGX_EDP_TPS_US		1000
+#define SGX_EDP_WAKE_TRIES	5
+#define SGX_EDP_LINK_CFG_LEN	(DP_EDP_CONFIGURATION_SET - DP_LINK_BW_SET + 1)
+
 static const u16 sgx_edp_regs[] = {
 	0x1d4, 0x370, 0x374, 0x37c, 0x390, 0x788, 0x720, 0x71c, 0x680,
-	0x684, 0x68c, 0x690, 0x694, 0x698, 0, 0x1c, 0x18, 0x604, 0x640,
-	0x3ec, 0x688, 0x20,
+	0x684, 0x68c, 0x690, 0x694, 0x698, 0, 0x1c, 0x18, 0x604, 0x60c,
+	0x640, 0x3ec, 0x688, 0x20,
 };
 #define SGX_EDP_NR		ARRAY_SIZE(sgx_edp_regs)
 
@@ -177,6 +225,11 @@ module_param(direct_scanout, bool, 0644);
 MODULE_PARM_DESC(direct_scanout,
 		 "show a flip to a contiguous buffer by moving the display's base, not copying it");
 
+static bool display_sleep = true;
+module_param(display_sleep, bool, 0644);
+MODULE_PARM_DESC(display_sleep,
+		 "power off eDP panel (lcd_ldo) and CLCD/eDP blocks across system sleep");
+
 struct apple_sgx_kms {
 	struct apple_sgx *sgx;
 	struct drm_simple_display_pipe pipe;
@@ -194,15 +247,27 @@ struct apple_sgx_kms {
 	/* updates shown by pointing the layer, by copies (debugfs screen) */
 	unsigned long n_pointed, n_copied;
 
-	/* display power (S5L8955X): HPERF-RT, CLCD parent/child and eDP
-	 * PMGR gates, and the state kept across system sleep
+	/* display power (S5L8945X / S5L8955X): HPERF-RT, CLCD parent/child and eDP
+	 * PMGR gates, optional panel lcd_ldo + AUX link retraining, and state
+	 * kept across system sleep.
 	 */
 	struct clk *clcd_clks[2];
 	struct clk *edp_clk;
 	void __iomem *edp;
 	void __iomem *dither, *inline_scaler, *samsung_scaler;
 	struct sgx_display_state *display_state;
+	struct drm_dp_aux aux;
+	struct gpio_desc *lcd_ldo;
+	struct device_link *ldo_link;
+	struct device_node *bl_np;
+	struct backlight_device *backlight;
+	struct device_link *bl_link;
+	struct notifier_block pm_nb;
+	u8 dpcd_caps[DP_RECEIVER_CAP_SIZE];
+	u8 link_cfg[SGX_EDP_LINK_CFG_LEN];
+	ktime_t panel_off_at;
 	bool display_pm, display_off;
+	bool edp_need_ldo, panel_off, panel_lost, bl_held;
 
 	/* (A6) the pipe's general control and VBI (0: none).  Under vbi_lock:
 	 * vbl_irq, the vblank is the VBI's (not the timer's); base_pending,
@@ -1212,7 +1277,8 @@ static void sgx_kms_display_save(struct apple_sgx_kms *kms)
 	for (off = 0; off < 0x1000; off += 4) {
 		st->dither[off / 4] = readl(kms->dither + off);
 		st->inline_scaler[off / 4] = readl(kms->inline_scaler + off);
-		st->samsung_scaler[off / 4] = readl(kms->samsung_scaler + off);
+		if (kms->samsung_scaler)
+			st->samsung_scaler[off / 4] = readl(kms->samsung_scaler + off);
 	}
 	for (i = 0; i < SGX_EDP_NR; i++)
 		if (sgx_edp_regs[i])
@@ -1282,7 +1348,8 @@ static void sgx_kms_display_restore(struct apple_sgx_kms *kms)
 	for (off = 0; off < 0x1000; off += 4) {
 		writel(st->dither[off / 4], kms->dither + off);
 		writel(st->inline_scaler[off / 4], kms->inline_scaler + off);
-		writel(st->samsung_scaler[off / 4], kms->samsung_scaler + off);
+		if (kms->samsung_scaler)
+			writel(st->samsung_scaler[off / 4], kms->samsung_scaler + off);
 	}
 	writel(st->clcd_l0_base, kms->clcd + SGX_CLCD_L0_BASE);
 	for (off = 0; off < 0x6000; off += 4)
@@ -1303,12 +1370,359 @@ static void sgx_kms_display_restore(struct apple_sgx_kms *kms)
 	msleep(50);
 }
 
+static ssize_t sgx_edp_aux_transfer(struct drm_dp_aux *aux,
+				    struct drm_dp_aux_msg *msg)
+{
+	struct apple_sgx_kms *kms = container_of(aux, struct apple_sgx_kms, aux);
+	void __iomem *edp = kms->edp;
+	size_t i, len = msg->size;
+	u8 *buf = msg->buffer;
+	u32 ctl1, st, status;
+	int ret;
+
+	if (msg->request != DP_AUX_NATIVE_READ &&
+	    msg->request != DP_AUX_NATIVE_WRITE)
+		return -EOPNOTSUPP;
+	if (!len || len > DP_AUX_MAX_PAYLOAD_BYTES)
+		return -EINVAL;
+
+	writel(SGX_EDP_INT_RPLY | SGX_EDP_INT_AUX_ERR, edp + SGX_EDP_INT_STA);
+	writel(SGX_EDP_BUF_CLR, edp + SGX_EDP_BUF_DATA_CTL);
+
+	ctl1 = ((len - 1) << 4) | (msg->request & 0xf);
+	writel(ctl1, edp + SGX_EDP_AUX_CH_CTL_1);
+	writel(msg->address & 0xff, edp + SGX_EDP_AUX_ADDR_7_0);
+	writel((msg->address >> 8) & 0xff, edp + SGX_EDP_AUX_ADDR_15_8);
+	writel((msg->address >> 16) & 0x0f, edp + SGX_EDP_AUX_ADDR_19_16);
+
+	if (msg->request == DP_AUX_NATIVE_WRITE)
+		for (i = 0; i < len; i++)
+			writel(buf[i], edp + SGX_EDP_BUF_DATA(i));
+
+	writel(SGX_EDP_AUX_EN, edp + SGX_EDP_AUX_CH_CTL_2);
+	ret = readl_poll_timeout(edp + SGX_EDP_AUX_CH_CTL_2, st,
+				 !(st & SGX_EDP_AUX_EN), 25, 50 * USEC_PER_MSEC);
+	if (ret) {
+		writel(0, edp + SGX_EDP_AUX_CH_CTL_2);
+		return -ETIMEDOUT;
+	}
+
+	ret = readl_poll_timeout(edp + SGX_EDP_INT_STA, st,
+				 st & (SGX_EDP_INT_RPLY | SGX_EDP_INT_AUX_ERR),
+				 10, 20 * USEC_PER_MSEC);
+	writel(st & (SGX_EDP_INT_RPLY | SGX_EDP_INT_AUX_ERR),
+	       edp + SGX_EDP_INT_STA);
+	if (ret || (st & SGX_EDP_INT_AUX_ERR)) {
+		status = readl(edp + SGX_EDP_AUX_CH_STA) & SGX_EDP_AUX_STATUS;
+		if (ret || status == SGX_EDP_AUX_TIMEOUT)
+			return -ETIMEDOUT;
+		if (status == SGX_EDP_AUX_NACK || status == SGX_EDP_AUX_NACK_M) {
+			msg->reply = DP_AUX_NATIVE_REPLY_NACK;
+			return 0;
+		}
+		return -EIO;
+	}
+
+	if (readl(edp + SGX_EDP_AUX_RX_COMM) & SGX_EDP_AUX_RX_DEFER) {
+		msg->reply = DP_AUX_NATIVE_REPLY_DEFER;
+		return 0;
+	}
+
+	if (msg->request == DP_AUX_NATIVE_READ)
+		for (i = 0; i < len; i++)
+			buf[i] = readl(edp + SGX_EDP_BUF_DATA(i)) & 0xff;
+
+	msg->reply = DP_AUX_NATIVE_REPLY_ACK;
+	return len;
+}
+
+static u8 sgx_edp_source_assr(struct apple_sgx_kms *kms)
+{
+	return readl(kms->edp + SGX_EDP_TRAINING_PTN) & SGX_EDP_SCRAMBLER_ASSR ?
+	       DP_ALTERNATE_SCRAMBLER_RESET_ENABLE : 0;
+}
+
+static unsigned int sgx_edp_link_lanes(struct apple_sgx_kms *kms)
+{
+	return kms->link_cfg[DP_LANE_COUNT_SET - DP_LINK_BW_SET] &
+	       DP_LANE_COUNT_MASK;
+}
+
+static int sgx_edp_link_trained(struct apple_sgx_kms *kms)
+{
+	unsigned int lanes = sgx_edp_link_lanes(kms);
+	u8 status[DP_LINK_STATUS_SIZE];
+	int ret;
+
+	ret = drm_dp_dpcd_read_link_status(&kms->aux, status);
+	if (ret)
+		return ret;
+	if (!drm_dp_clock_recovery_ok(status, lanes) ||
+	    !drm_dp_channel_eq_ok(status, lanes)) {
+		dev_dbg(kms->sgx->dev, "eDP lane status %*ph\n",
+			DP_LINK_STATUS_SIZE, status);
+		return -EIO;
+	}
+	return 0;
+}
+
+static int sgx_edp_link_train(struct apple_sgx_kms *kms)
+{
+	struct drm_dp_aux *aux = &kms->aux;
+	unsigned int lanes = sgx_edp_link_lanes(kms);
+	const u8 *cfg = kms->link_cfg;
+	u8 tps[1 + 4] = { 0 };
+	u32 ptn, s1, s3;
+	int ret;
+
+	ptn = readl(kms->edp + SGX_EDP_TRAINING_PTN);
+	if (ptn & SGX_EDP_PTN_MASK) {
+		dev_warn(kms->sgx->dev,
+			 "eDP transmitter left in training pattern %#x\n", ptn);
+		ptn &= ~(SGX_EDP_PTN_MASK | SGX_EDP_NO_SCRAMBLE);
+	}
+
+	ret = drm_dp_link_power_up(aux, kms->dpcd_caps[DP_DPCD_REV]);
+	if (!ret)
+		ret = drm_dp_dpcd_write_byte(aux, DP_EDP_CONFIGURATION_SET,
+				(cfg[DP_EDP_CONFIGURATION_SET - DP_LINK_BW_SET] &
+				 ~DP_ALTERNATE_SCRAMBLER_RESET_ENABLE) |
+				sgx_edp_source_assr(kms));
+	if (!ret)
+		ret = drm_dp_dpcd_write_byte(aux, DP_DOWNSPREAD_CTRL,
+				cfg[DP_DOWNSPREAD_CTRL - DP_LINK_BW_SET]);
+	if (!ret)
+		ret = drm_dp_dpcd_write_byte(aux, DP_LINK_BW_SET, cfg[0]);
+	if (!ret)
+		ret = drm_dp_dpcd_write_byte(aux, DP_LANE_COUNT_SET,
+				cfg[DP_LANE_COUNT_SET - DP_LINK_BW_SET]);
+	if (ret) {
+		dev_err(kms->sgx->dev, "eDP link configuration failed: %d\n", ret);
+		return ret;
+	}
+
+	writel(ptn | SGX_EDP_NO_SCRAMBLE | DP_TRAINING_PATTERN_1,
+	       kms->edp + SGX_EDP_TRAINING_PTN);
+	tps[0] = DP_TRAINING_PATTERN_1 | DP_LINK_SCRAMBLING_DISABLE;
+	ret = drm_dp_dpcd_write_data(aux, DP_TRAINING_PATTERN_SET, tps,
+				     1 + lanes);
+	usleep_range(SGX_EDP_TPS_US, 2 * SGX_EDP_TPS_US);
+	if (!ret) {
+		writel(ptn | SGX_EDP_NO_SCRAMBLE | DP_TRAINING_PATTERN_2,
+		       kms->edp + SGX_EDP_TRAINING_PTN);
+		tps[0] = DP_TRAINING_PATTERN_2 | DP_LINK_SCRAMBLING_DISABLE;
+		ret = drm_dp_dpcd_write_data(aux, DP_TRAINING_PATTERN_SET, tps,
+					     1 + lanes);
+		usleep_range(SGX_EDP_TPS_US, 2 * SGX_EDP_TPS_US);
+	}
+	/* Always return the transmitter to normal scrambled video stream. */
+	writel(ptn, kms->edp + SGX_EDP_TRAINING_PTN);
+	if (!ret)
+		ret = drm_dp_dpcd_write_byte(aux, DP_TRAINING_PATTERN_SET,
+					     DP_TRAINING_PATTERN_DISABLE);
+	if (!ret)
+		ret = sgx_edp_link_trained(kms);
+	if (ret) {
+		dev_err(kms->sgx->dev, "eDP link training failed: %d\n", ret);
+		return ret;
+	}
+
+	/* Ensure stream detection and validity flags latch cleanly. */
+	s1 = readl(kms->edp + SGX_EDP_SYS_CTL_1);
+	s3 = readl(kms->edp + SGX_EDP_SYS_CTL_3);
+	if (!(s1 & SGX_EDP_DET_STA) || !(s3 & SGX_EDP_STRM_VALID)) {
+		writel(s1, kms->edp + SGX_EDP_SYS_CTL_1);
+		writel(s3, kms->edp + SGX_EDP_SYS_CTL_3);
+		usleep_range(20000, 25000);
+	}
+	return 0;
+}
+
+static const char *sgx_edp_panel_gate(struct apple_sgx_kms *kms)
+{
+	u8 caps[DP_RECEIVER_CAP_SIZE], cfg[SGX_EDP_LINK_CFG_LEN];
+	unsigned int lanes;
+
+	if (kms->panel_lost)
+		return "a previous wake did not bring the panel back";
+	if (!kms->lcd_ldo)
+		return "no lcd_ldo GPIO";
+	if (gpiod_get_direction(kms->lcd_ldo) != GPIO_LINE_DIRECTION_OUT)
+		return "lcd_ldo is not an output";
+	if (gpiod_get_value_cansleep(kms->lcd_ldo) != 1)
+		return "lcd_ldo does not read on";
+	if (readl(kms->edp + SGX_EDP_TRAINING_PTN) & SGX_EDP_PTN_MASK)
+		return "transmitter is sending a training pattern";
+	if (drm_dp_read_dpcd_caps(&kms->aux, caps))
+		return "AUX read of receiver capabilities failed";
+	if (!(caps[DP_MAX_LANE_COUNT] & DP_MAX_LANE_COUNT_MASK))
+		return "receiver capabilities read back empty";
+	if (!(caps[DP_MAX_DOWNSPREAD] & DP_NO_AUX_HANDSHAKE_LINK_TRAINING))
+		return "sink needs handshake link training";
+	if (kms->dpcd_caps[DP_DPCD_REV] &&
+	    memcmp(caps, kms->dpcd_caps, sizeof(caps)))
+		return "receiver capabilities changed";
+	if (drm_dp_dpcd_read_data(&kms->aux, DP_LINK_BW_SET, cfg, sizeof(cfg)))
+		return "AUX read of link configuration failed";
+	lanes = cfg[DP_LANE_COUNT_SET - DP_LINK_BW_SET] & DP_LANE_COUNT_MASK;
+	if (!cfg[0] || !lanes || lanes > 4)
+		return "sink reports no trained link";
+	if ((cfg[DP_EDP_CONFIGURATION_SET - DP_LINK_BW_SET] &
+	     DP_ALTERNATE_SCRAMBLER_RESET_ENABLE) != sgx_edp_source_assr(kms))
+		return "transmitter and sink disagree on ASSR";
+
+	memcpy(kms->dpcd_caps, caps, sizeof(caps));
+	memcpy(kms->link_cfg, cfg, sizeof(cfg));
+	if (sgx_edp_link_trained(kms))
+		return "live link does not read back as trained";
+
+	return NULL;
+}
+
+static int sgx_edp_panel_power_up(struct apple_sgx_kms *kms, ktime_t *on_at)
+{
+	struct device *dev = kms->sgx->dev;
+	u8 caps[DP_RECEIVER_CAP_SIZE];
+	s64 off_ms;
+	u32 v;
+	int ret, err;
+
+	off_ms = ktime_ms_delta(ktime_get_boottime(), kms->panel_off_at);
+	if (off_ms < SGX_EDP_PANEL_OFF_MIN_MS)
+		msleep(SGX_EDP_PANEL_OFF_MIN_MS - off_ms);
+
+	gpiod_set_value_cansleep(kms->lcd_ldo, 1);
+	*on_at = ktime_get();
+	if (gpiod_get_value_cansleep(kms->lcd_ldo) != 1) {
+		dev_err(dev, "lcd_ldo does not read on\n");
+		return -EIO;
+	}
+	drm_dp_dpcd_set_powered(&kms->aux, true);
+
+	msleep(SGX_EDP_PANEL_HPD_MS);
+	ret = readl_poll_timeout(kms->edp + SGX_EDP_SYS_CTL_3, v,
+				 v & SGX_EDP_HPD_STA, 1000,
+				 SGX_EDP_HPD_WAIT_US);
+	if (ret)
+		dev_dbg(dev, "no eDP HPD (SYS_CTL_3 %#x), trying AUX\n", v);
+
+	ret = read_poll_timeout(drm_dp_read_dpcd_caps, err, !err,
+				10 * USEC_PER_MSEC, SGX_EDP_AUX_WAIT_US,
+				false, &kms->aux, caps);
+	if (ret) {
+		dev_err(dev, "eDP sink does not answer AUX: %d\n", err);
+		return err;
+	}
+	if (memcmp(caps, kms->dpcd_caps, sizeof(caps))) {
+		dev_err(dev, "eDP caps %*ph differ from before sleep\n",
+			(int)sizeof(caps), caps);
+		return -EIO;
+	}
+
+	ret = sgx_edp_link_train(kms);
+	if (ret)
+		ret = sgx_edp_link_train(kms);
+	return ret;
+}
+
+static void sgx_edp_panel_wake(struct apple_sgx_kms *kms)
+{
+	struct device *dev = kms->sgx->dev;
+	ktime_t on_at = ktime_get();
+	s64 lit_ms;
+	unsigned int tries;
+	int ret = -EIO;
+
+	for (tries = 0; tries < SGX_EDP_WAKE_TRIES; tries++) {
+		if (tries) {
+			gpiod_set_value_cansleep(kms->lcd_ldo, 0);
+			drm_dp_dpcd_set_powered(&kms->aux, false);
+			kms->panel_off_at = ktime_get_boottime();
+		}
+		ret = sgx_edp_panel_power_up(kms, &on_at);
+		if (!ret) {
+			if (tries)
+				dev_info(dev, "eDP panel woke on attempt %u/%u\n",
+					 tries + 1, SGX_EDP_WAKE_TRIES);
+			break;
+		}
+		dev_warn(dev, "eDP panel wake attempt %u/%u failed (%d)\n",
+			 tries + 1, SGX_EDP_WAKE_TRIES, ret);
+	}
+	kms->panel_off = false;
+
+	if (ret) {
+		gpiod_set_value_cansleep(kms->lcd_ldo, 1);
+		drm_dp_dpcd_set_powered(&kms->aux, true);
+		kms->panel_lost = true;
+		if (kms->backlight && !kms->bl_held) {
+			backlight_disable(kms->backlight);
+			kms->bl_held = true;
+		}
+		dev_err(dev, "eDP panel did not come back after %u attempts: backlight held off\n",
+			SGX_EDP_WAKE_TRIES);
+		return;
+	}
+
+	sgx_kms_gamma_restore(kms);
+	lit_ms = ktime_ms_delta(ktime_get(), on_at);
+	if (lit_ms < SGX_EDP_PANEL_BL_MS)
+		msleep(SGX_EDP_PANEL_BL_MS - lit_ms);
+	if (kms->bl_held && kms->backlight) {
+		backlight_enable(kms->backlight);
+		kms->bl_held = false;
+	}
+	kms->panel_lost = false;
+}
+
+static void sgx_edp_backlight_attach(struct apple_sgx_kms *kms)
+{
+	if (kms->bl_link || !kms->bl_np)
+		return;
+	kms->backlight = of_find_backlight_by_node(kms->bl_np);
+	if (!kms->backlight)
+		return;
+	kms->bl_link = device_link_add(&kms->backlight->dev, kms->sgx->dev,
+				       DL_FLAG_STATELESS);
+	if (!kms->bl_link) {
+		dev_warn(kms->sgx->dev, "cannot order backlight after display\n");
+		put_device(&kms->backlight->dev);
+		kms->backlight = NULL;
+	}
+}
+
+static int sgx_edp_pm_notify(struct notifier_block *nb, unsigned long action,
+			     void *data)
+{
+	struct apple_sgx_kms *kms = container_of(nb, struct apple_sgx_kms, pm_nb);
+
+	if (action == PM_SUSPEND_PREPARE)
+		sgx_edp_backlight_attach(kms);
+	return NOTIFY_DONE;
+}
+
+static void sgx_edp_pm_cleanup(void *data)
+{
+	struct apple_sgx_kms *kms = data;
+
+	unregister_pm_notifier(&kms->pm_nb);
+	if (kms->bl_link)
+		device_link_del(kms->bl_link);
+	if (kms->backlight)
+		put_device(&kms->backlight->dev);
+	if (kms->bl_np)
+		of_node_put(kms->bl_np);
+	if (kms->ldo_link)
+		device_link_del(kms->ldo_link);
+}
+
 /* Hold the HPERF-RT, CLCD and eDP PMGR gates while awake; they are disabled
  * only in system sleep together with the stopped pipe.
  */
 static int sgx_kms_display_power_init(struct apple_sgx_kms *kms, struct device_node *np)
 {
 	struct device_node *edp_np;
+	bool is_a5x_edp = false;
 	int ret;
 
 	if (!of_property_present(np, "clocks"))
@@ -1336,6 +1750,10 @@ static int sgx_kms_display_power_init(struct apple_sgx_kms *kms, struct device_n
 	}
 	edp_np = of_find_compatible_node(NULL, NULL, "apple,s5l8955x-edp");
 	if (!edp_np) {
+		edp_np = of_find_compatible_node(NULL, NULL, "apple,s5l8945x-edp");
+		is_a5x_edp = !!edp_np;
+	}
+	if (!edp_np) {
 		dev_warn(kms->sgx->dev, "no eDP node; display not gated in sleep\n");
 		clk_put(kms->clcd_clks[1]);
 		clk_put(kms->clcd_clks[0]);
@@ -1344,6 +1762,38 @@ static int sgx_kms_display_power_init(struct apple_sgx_kms *kms, struct device_n
 	}
 	kms->edp = of_iomap(edp_np, 0);
 	kms->edp_clk = of_clk_get(edp_np, 0);
+	if (is_a5x_edp) {
+		struct gpio_desc *ldo;
+
+		kms->edp_need_ldo = true;
+		ldo = devm_fwnode_gpiod_get_index(kms->sgx->dev,
+						  of_fwnode_handle(edp_np),
+						  "apple,lcd-ldo", 0,
+						  GPIOD_ASIS, "lcd_ldo");
+		if (IS_ERR(ldo)) {
+			ret = PTR_ERR(ldo);
+			of_node_put(edp_np);
+			if (kms->edp) {
+				iounmap(kms->edp);
+				kms->edp = NULL;
+			}
+			if (!IS_ERR_OR_NULL(kms->edp_clk))
+				clk_put(kms->edp_clk);
+			kms->edp_clk = NULL;
+			clk_put(kms->clcd_clks[1]);
+			clk_put(kms->clcd_clks[0]);
+			kms->clcd_clks[0] = kms->clcd_clks[1] = NULL;
+			if (ret == -EPROBE_DEFER)
+				return ret;
+			dev_warn(kms->sgx->dev, "no lcd_ldo GPIO (%d); display not gated in sleep\n",
+				 ret);
+			return 0;
+		}
+		kms->lcd_ldo = ldo;
+		kms->ldo_link = device_link_add(kms->sgx->dev,
+			gpio_device_to_device(gpiod_to_gpio_device(ldo)),
+			DL_FLAG_STATELESS);
+	}
 	of_node_put(edp_np);
 	if (!kms->edp || IS_ERR(kms->edp_clk)) {
 		ret = kms->edp ? PTR_ERR(kms->edp_clk) : -ENOMEM;
@@ -1365,7 +1815,7 @@ static int sgx_kms_display_power_init(struct apple_sgx_kms *kms, struct device_n
 	kms->dither = of_iomap(np, 3);
 	kms->inline_scaler = of_iomap(np, 4);
 	kms->samsung_scaler = of_iomap(np, 5);
-	if (!kms->dither || !kms->inline_scaler || !kms->samsung_scaler) {
+	if (!kms->dither || !kms->inline_scaler) {
 		dev_warn(kms->sgx->dev, "display block windows missing; display not gated in sleep\n");
 		ret = 0;
 		goto err_maps;
@@ -1392,14 +1842,31 @@ static int sgx_kms_display_power_init(struct apple_sgx_kms *kms, struct device_n
 		goto err_maps_warn;
 	}
 	msleep(20);
+	if (kms->lcd_ldo) {
+		kms->aux.name = "apple-sgx eDP";
+		kms->aux.dev = kms->sgx->dev;
+		kms->aux.transfer = sgx_edp_aux_transfer;
+		drm_dp_aux_init(&kms->aux);
+		kms->bl_np = of_parse_phandle(np, "backlight", 0);
+		sgx_edp_backlight_attach(kms);
+		kms->pm_nb.notifier_call = sgx_edp_pm_notify;
+		register_pm_notifier(&kms->pm_nb);
+		devm_add_action_or_reset(kms->sgx->dev, sgx_edp_pm_cleanup, kms);
+	}
 	kms->display_pm = true;
-	dev_info(kms->sgx->dev, "display power: HPERF-RT, CLCD and eDP clocks held, state saved in system sleep\n");
+	dev_info(kms->sgx->dev,
+		 "display power: HPERF-RT, CLCD and eDP clocks held%s (display_sleep=%d)\n",
+		 kms->lcd_ldo ? " + lcd_ldo/AUX" : "", display_sleep);
 	return 0;
 
 err_maps_warn:
 	if (ret != -EPROBE_DEFER)
 		dev_warn(kms->sgx->dev, "cannot enable display clocks: %d\n", ret);
 err_maps:
+	if (kms->ldo_link) {
+		device_link_del(kms->ldo_link);
+		kms->ldo_link = NULL;
+	}
 	if (kms->samsung_scaler)
 		iounmap(kms->samsung_scaler);
 	if (kms->inline_scaler)
@@ -1474,11 +1941,36 @@ static int sgx_kms_find_clcd(struct apple_sgx_kms *kms, const struct resource *f
 int apple_sgx_kms_display_suspend(struct apple_sgx *sgx)
 {
 	struct apple_sgx_kms *kms = sgx->kms;
+	const char *why;
 
-	if (!kms || !kms->display_pm || kms->display_off)
+	if (!kms || !kms->display_pm || kms->display_off || !display_sleep)
 		return 0;
 
+	if (kms->edp_need_ldo) {
+		sgx_edp_backlight_attach(kms);
+		why = sgx_edp_panel_gate(kms);
+		if (why) {
+			dev_info(kms->sgx->dev, "display stays on in sleep: %s\n", why);
+			return 0;
+		}
+	}
+
 	sgx_kms_display_save(kms);
+
+	if (kms->lcd_ldo) {
+		gpiod_set_value_cansleep(kms->lcd_ldo, 0);
+		if (gpiod_get_value_cansleep(kms->lcd_ldo) != 0) {
+			gpiod_set_value_cansleep(kms->lcd_ldo, 1);
+			dev_warn(kms->sgx->dev,
+				 "lcd_ldo did not switch off: keeping display on\n");
+			return 0;
+		}
+		drm_dp_dpcd_set_powered(&kms->aux, false);
+		kms->panel_off = true;
+		kms->panel_off_at = ktime_get_boottime();
+		msleep(10);
+	}
+
 	writel(0, kms->dp + SGX_DP_ENABLE);
 	msleep(20);
 	/* child, parents, then the transmitter; the HPERF-RT parents are
@@ -1488,8 +1980,8 @@ int apple_sgx_kms_display_suspend(struct apple_sgx *sgx)
 	clk_disable_unprepare(kms->clcd_clks[0]);
 	clk_disable_unprepare(kms->edp_clk);
 	kms->display_off = true;
-	dev_dbg(kms->sgx->dev, "display off: ENABLE=0x%08x saved\n",
-		kms->display_state->enable);
+	dev_info(kms->sgx->dev, "display sleep: panel %s, CLCD/eDP gated off\n",
+		 kms->panel_off ? "off (lcd_ldo=0)" : "unchanged");
 	return 0;
 }
 
@@ -1530,11 +2022,23 @@ int apple_sgx_kms_display_resume(struct apple_sgx *sgx)
 	}
 	if (i == 20)
 		dev_warn(kms->sgx->dev, "display did not resume scanning\n");
-	msleep(50);
-	sgx_kms_gamma_restore(kms);
+
+	if (kms->panel_off) {
+		sgx_edp_panel_wake(kms);
+	} else {
+		msleep(50);
+		sgx_kms_gamma_restore(kms);
+	}
+
 	kms->display_off = false;
-	dev_dbg(kms->sgx->dev, "display on: ENABLE=0x%08x\n",
-		readl(kms->dp + SGX_DP_ENABLE));
+	dev_info(kms->sgx->dev,
+		 "display resume: ENABLE=0x%08x S1=0x%x S3=0x%x S4=0x%x PTN=0x%x PLL=0x%x\n",
+		 readl(kms->dp + SGX_DP_ENABLE),
+		 readl(kms->edp + SGX_EDP_SYS_CTL_1),
+		 readl(kms->edp + SGX_EDP_SYS_CTL_3),
+		 readl(kms->edp + SGX_EDP_SYS_CTL_4),
+		 readl(kms->edp + SGX_EDP_TRAINING_PTN),
+		 readl(kms->edp + SGX_EDP_PLL_LOCK));
 	return 0;
 
 err_clk:
