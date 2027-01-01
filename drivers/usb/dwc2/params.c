@@ -337,11 +337,17 @@ static void dwc2_set_stm32mp15_hsotg_params(struct dwc2_hsotg *hsotg)
 	p->hird_threshold_en = false;
 }
 
-/* Boards whose charger wakes the system when the Lightning source goes away */
+/*
+ * Boards that should not keep a peripheral session over s2idle:
+ * - iPad Air / Air 2 / mini 2 / mini 4: charger wakes the system on unplug.
+ * - The A11 iPhones (T8015): no role-switch driver yet, and ausb forces
+ *   VBUSDET high so unplugging leaves the controller in L2 with the PHY on.
+ */
 static const char *const dwc2_wake_on_unplug[] = {
 	"apple,j71", "apple,j72", "apple,j73",
 	"apple,j85", "apple,j86", "apple,j87",
 	"apple,j81", "apple,j82", "apple,j96", "apple,j97",
+	"apple,t8015",
 	NULL
 };
 
@@ -359,8 +365,9 @@ static void dwc2_set_apple_silicon_params(struct dwc2_hsotg *hsotg)
 	p->s2idle_keep_session = true;
 	/*
 	 * The iPad Air, iPad Air 2 and iPad mini 2 and 4 wake when their
-	 * Lightning source disappears.  The session is no longer valid then, so use the
-	 * normal disconnect and reset path.
+	 * Lightning source disappears; the A11 iPhones (T8015) have no role
+	 * switch yet and ausb forces VBUSDET high so unplugging leaves them
+	 * in L2.  Use the normal disconnect and reset path on these boards.
 	 */
 	if (of_machine_compatible_match(dwc2_wake_on_unplug))
 		p->s2idle_keep_session = false;
