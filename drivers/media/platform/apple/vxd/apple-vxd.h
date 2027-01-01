@@ -122,6 +122,13 @@ struct apple_vxd_variant {
 	bool has_integration;		/* second reg range, see VXD_INTEG_CTRL */
 	/* Pixel pipes to decode on at once, at most what CORE_ID reports. */
 	unsigned int pipes;
+	/*
+	 * H.264 coded-frame limits above the level 4.2 default (0 = default).
+	 * T7000 decodes up to 4K@30 (Apple iPad mini 4 spec: H.264 up to 4K,
+	 * 30 fps), far above the DT h264-playback-level = 42 hint.
+	 */
+	u32 h264_max_dim;
+	u32 h264_max_mbs;
 	/* HEVC buffer multiplier and command quirks; zero leaves HEVC off. */
 	struct apple_vxd_hevc_caps hevc;
 };
