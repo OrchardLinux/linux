@@ -2715,6 +2715,8 @@ static int sftl_footer_cut(struct apple_sftl *sftl, u32 block, u32 position, u32
 		    sftl_sequence(meta) >= end)
 			return -EBADMSG;
 		next = sftl_sequence(meta) + 1;
+		if (!journal)
+			continue;
 		ret = sftl_add_journal(sftl, journal, meta, address, sftl->checkpoint_sequence);
 		if (ret)
 			return ret;
@@ -4078,7 +4080,19 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 		}
 		previous_end = relative + length;
 	}
-	return -EBADMSG;
+	/* A cut summary: the records past its table answer for themselves. */
+	if (!sftl->geo->cut_summaries || !sftl->geo->type_lba_records || relocate ||
+	    position >= capacity - chunks)
+		return -EBADMSG;
+	if (time_after_eq(jiffies, deadline))
+		return -ETIMEDOUT;
+	ret = sftl_footer_cut(sftl, victim->block, position, capacity - chunks,
+			      base + previous_end, base + span, NULL);
+	if (ret)
+		return ret;
+	victim->last_sequence = base + span - 1;
+	victim->footer_chunks = chunks;
+	return 0;
 }
 
 static int sftl_block_blank(struct apple_sftl *sftl, u32 block, unsigned long deadline,
@@ -4214,6 +4228,7 @@ static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long
 	if (!ret && blank) {
 		__set_bit(block, sftl->erased);
 		__set_bit(block, sftl->wiped);
+		__clear_bit(block, sftl->unverified);
 	} else
 		sftl->known = false;
 	return ret ? ret : (blank ? 0 : -EBADMSG);
@@ -5511,11 +5526,16 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 		dev_warn(sftl->ppn->dev,
 			 "checkpoint in block %u: older context records remain, nothing retires\n",
 			 site);
+	/* A refused block reads the same after a save, and must not count as
+	 * free again. Only new summary flags in the table can change the answer.
+	 */
+	for_each_set_bit(block, sftl->unverified, sftl->geo->blocks)
+		if (cold->block_flags[block] != sftl->block_flags[block])
+			__clear_bit(block, sftl->unverified);
 	sftl_adopt_checkpoint(sftl, cold);
 	bitmap_zero(sftl->written, SFTL_MAX_BLOCKS);
 	bitmap_zero(sftl->erased, SFTL_MAX_BLOCKS);
 	bitmap_zero(sftl->torn_sites, SFTL_MAX_BLOCKS);
-	bitmap_zero(sftl->unverified, SFTL_MAX_BLOCKS);
 	/* s_sb_erase_context: the erased previous site gains one wear. */
 	sftl->wear[old]++;
 	__set_bit(old, sftl->erased);
