@@ -49,6 +49,33 @@
 			linux,code = <KEY_MUTE>;
 		};
 	};
+
+	/*
+	 * Smart Cover hall sensors: D2089 GPIO 12 ("halleffect") and 10
+	 * ("halleffect1") in the J85 ADT /buttons node (event_name-gpio13 and
+	 * event_name-gpio11 on the D2089 PMU), matching the iPad Air (J71/J72).
+	 * Reported as SW_MACHINE_COVER, polled until D2089 GPIO event numbers
+	 * are wired up.
+	 */
+	smart-cover {
+		compatible = "gpio-keys-polled";
+		poll-interval = <250>;
+		label = "iPad Smart Cover";
+
+		cover-switch {
+			label = "Smart Cover (PMIC GPIO 12)";
+			gpios = <&pmu_events 12 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_MACHINE_COVER>;
+			debounce-interval = <50>;
+		};
+	};
+
+	/* Factory pack design capacity (A1512: 6,471 mAh on iPad mini 2 and 3). */
+	battery_info: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <6471000>;
+	};
 };
 
 /*
@@ -125,13 +152,13 @@
 		gpio-controller;
 		#gpio-cells = <2>;
 		/*
-		 * Of the 17 lines only the Bluetooth power enable (2) is
-		 * exposed. The others stay as iBoot left them: the Wi-Fi
-		 * reset (3, apple-a7-wlan owns it), the battery gauge (5) and,
-		 * on the cellular boards, the baseband's, by Apple's device
-		 * trees.
+		 * Of the 17 lines only the Bluetooth power enable (2) and the
+		 * Smart Cover hall sensors, 10 and 12, are exposed. The others
+		 * stay as iBoot left them: the Wi-Fi reset (3, apple-a7-wlan
+		 * owns it), the battery gauge (5) and, on the cellular boards,
+		 * the baseband's, by Apple's device trees.
 		 */
-		gpio-reserved-ranges = <0 2>, <3 14>;
+		gpio-reserved-ranges = <0 2>, <3 7>, <11 1>, <13 4>;
 	};
 
 	/*
@@ -399,7 +426,7 @@
 / {
 	sound_speakers: sound-speakers {
 		compatible = "audio-graph-card2";
-		label = "iPad mini Speakers";
+		label = "Mini2 Speakers";
 		links = <&mca1_port>;
 
 		multi {
@@ -449,9 +476,11 @@
  *
  * Unlike the iPad Air's, this codec drives no speakers (no aoutN-speaker,
  * spkr_mute or spkr-gain-db in the ADT): the speakers are the CS35L19s
- * above. The card is capture only. The headphone output (hpout-hp), the
- * headset microphone (mic2-extmic), the jack switches (ext_sw1 and ext_sw2,
- * AP GPIO 9 and 8) and the codec interrupt (AP GPIO 13) are not described.
+ * above. It plays MCA0's stream on its 3.5mm headphone output (hpout-hp),
+ * with plug detection on the codec interrupt (ADT /arm-io/spi2/audio-codec
+ * interrupts = <13 1>, AP GPIO 13 level low). The headset microphone
+ * (mic2-extmic) and jack switches (ext_sw1/ext_sw2, AP GPIO 9 and 8) are
+ * not described.
  */
 &spi2 {
 	status = "okay";
@@ -462,6 +491,7 @@
 		spi-max-frequency = <100000>;
 		clocks = <&mca0>;
 		clock-names = "mclk";
+		interrupts-extended = <&pinctrl 13 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 	};
 };
@@ -473,11 +503,14 @@
 		simple-audio-card,format = "i2s";
 		simple-audio-card,bitclock-master = <&mics_codec_dai>;
 		simple-audio-card,frame-master = <&mics_codec_dai>;
-		simple-audio-card,widgets = "Microphone", "Internal Mic";
+		simple-audio-card,widgets = "Microphone", "Internal Mic",
+					    "Headphone", "Headphones";
 		simple-audio-card,routing = "DMIC1A", "Internal Mic",
-					    "DMIC1B", "Internal Mic";
-		/* no playback stream: nothing can power the codec's outputs */
-		capture-only;
+					    "DMIC1B", "Internal Mic",
+					    "Headphones", "HPOUT";
+		simple-audio-card,pin-switches = "Headphones";
+		/* the codec's headphone jack */
+		simple-audio-card,aux-devs = <&cs42l81>;
 
 		simple-audio-card,cpu {
 			sound-dai = <&mca0>;
@@ -577,6 +610,7 @@
 
 		fuel-gauge {
 			compatible = "apple,j72-bq27545", "ti,bq27545-hdq";
+			monitored-battery = <&battery_info>;
 		};
 	};
 };
