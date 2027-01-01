@@ -21,3 +21,102 @@
 	compatible = "apple,d221-bcm4357-wifi", "pci14e4,440a";
 	brcm,board-type = "apple,herculesk";
 };
+
+&nco {
+	status = "okay";
+};
+
+&sio {
+	/* D221AP DMA shim records for mca2a TX and mca1a RX. */
+	apple,dma-configs = <0x30 0x21 0x0 0xcc 0xac 0x0 0x0 0x0>,
+			    <0x2d 0x21 0x0 0x4b0 0x300 0x0 0x0 0x0>;
+	status = "okay";
+};
+
+&mca {
+	dmas = <&sio 0x30>, <&sio 0x2d>;
+	dma-names = "tx2a", "rx1a";
+	apple,mclk-outputs = <0 1>, <2 2>;
+	status = "okay";
+};
+
+&aop_audio {
+	status = "okay";
+};
+
+&aop_spuapp {
+	/* D221AP SPUApp spkamp-config_btmspk. */
+	apple,btmspk-config = /bits/ 8 <0x05 0x06 0x00 0x02 0xfd 0x00 0x08 0xf0 0xe8 0x40
+					0x00 0x01 0x3a 0x01 0x00 0x01 0x00 0x00 0x00 0x00>;
+	status = "okay";
+};
+
+&spi2 {
+	cs-gpios = <&pinctrl_ap 67 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	audio_codec: codec@0 {
+		compatible = "cirrus,cs42l75";
+		reg = <0>;
+		spi-max-frequency = <4000000>;
+		spi-cs-setup-delay-ns = <20000>;
+		spi-cs-hold-delay-ns = <20000>;
+		reset-gpios = <&pinctrl_aop 22 GPIO_ACTIVE_LOW>;
+		clocks = <&mca 0>, <&aop_audio>;
+		clock-names = "mclk", "mclk2";
+		#sound-dai-cells = <0>;
+	};
+};
+
+&i2c2 {
+	status = "okay";
+
+	speaker_top: amplifier@40 {
+		compatible = "cirrus,cs35l26";
+		reg = <0x40>;
+		reset-gpios = <&pinctrl_ap 9 GPIO_ACTIVE_LOW>;
+		clocks = <&mca 2>;
+		clock-names = "mclk";
+		/* D221AP speaker-config, without the two trailing padding bytes. */
+		apple,speaker-config = /bits/ 8 <0x00 0x0d 0x0b 0x20 0x20 0x47 0x09 0x08
+						 0xf0 0xe8 0x40 0x3a 0x01 0x00>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Top";
+	};
+};
+
+/ {
+	sound {
+		compatible = "apple,t8020-speakers";
+		model = "iPhone X (GSM)";
+		apple,bclk-ratio = <250>;
+		apple,tdm-slots = <15>;
+		apple,tdm-slot-width = <16>;
+		apple,codec-clock-provider;
+
+		cpu {
+			sound-dai = <&mca 8>, <&mca 0>;
+			dai-tdm-slot-tx-mask = <0 0 0 0 0 0 0 0 0 0 0 0 1 1 0>;
+		};
+
+		codec {
+			sound-dai = <&speaker_top>, <&aop_spuapp>;
+			dai-tdm-slot-rx-mask = <0 1 0 0>;
+		};
+
+		mic {
+			apple,bclk-ratio = <96>;
+			apple,tdm-slots = <4>;
+			apple,tdm-slot-width = <24>;
+
+			cpu {
+				sound-dai = <&mca 7>, <&mca 4>;
+				dai-tdm-slot-rx-mask = <1 1 1 1>;
+			};
+
+			codec {
+				sound-dai = <&audio_codec>;
+			};
+		};
+	};
+};
