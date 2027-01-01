@@ -1385,6 +1385,22 @@ static bool ahts_k1_wake_reply(struct apple_hidspi_ts *ts)
 	       crc16(0, m, 8 + mlen) == get_unaligned_le16(m + 8 + mlen);
 }
 
+/* An empty surface reply still says the firmware is up and answering. */
+static bool ahts_k1_wake_answer(struct apple_hidspi_ts *ts)
+{
+	const u8 *p = ts->irq_rx + HIDSPI_PAD, *m = p + 8;
+	u16 len = get_unaligned_le16(p + 6);
+	u16 mlen = get_unaligned_le16(m + 6);
+
+	if (ahts_k1_wake_reply(ts))
+		return true;
+	if (p[0] != HIDSPI_WRITE || m[0] != HIDSPI_MSG_GET_REPORT ||
+	    m[1] != SURFACE_REPORT || len != 10 || mlen)
+		return false;
+	ts->empty_surface = true;
+	return true;
+}
+
 static int ahts_k1_wait_wake(struct apple_hidspi_ts *ts)
 {
 	unsigned long reply;
@@ -1412,7 +1428,7 @@ static int ahts_k1_wait_wake(struct apple_hidspi_ts *ts)
 		ret = ahts_read(ts, &ok);
 		if (ret)
 			return ret;
-		if (ok && ahts_k1_wake_reply(ts))
+		if (ok && ahts_k1_wake_answer(ts))
 			return 0;
 		usleep_range(3000, 5000);
 	} while (ktime_before(ktime_get(), deadline));
@@ -1439,6 +1455,7 @@ static int ahts_k1_wake(struct apple_hidspi_ts *ts)
 
 	/* Require a fresh reply from the running firmware before reporting touch. */
 	ts->wake_id = ts->msg_id;
+	ts->empty_surface = false;
 	ret = ahts_request_surface(ts);
 	if (ret)
 		return ret;
@@ -1587,7 +1604,7 @@ static irqreturn_t ahts_irq(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 	if (ts->irq_mode == AHTS_IRQ_WAKE_CHECK) {
-		if (ok && ahts_k1_wake_reply(ts))
+		if (ok && ahts_k1_wake_answer(ts))
 			complete(&ts->wake_reply);
 		return IRQ_HANDLED;
 	}
@@ -1981,12 +1998,15 @@ static void ahts_resume_work(struct work_struct *work)
 		ts->retained = false;
 		ret = ahts_k1_wake(ts);
 		if (!ret) {
+			if (!ts->ttw_mode_len)
+				ahts_touch_on_empty_surface(ts);
 			ret = ahts_restore_touch_mode(ts);
 			if (ret)
 				dev_warn(dev, "cannot restore normal touch mode (%d)\n", ret);
 		}
 		if (!ret) {
 			memset(ts->last, 0, HIDSPI_XFER);
+			replaced = false;	/* nothing reloaded */
 			dev_dbg(dev, "resume: retained firmware answered in %lld ms\n",
 				ktime_ms_delta(ktime_get(), start));
 			goto restart_reports;
