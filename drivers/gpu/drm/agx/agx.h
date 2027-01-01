@@ -92,7 +92,15 @@ struct agx_device {
 	/* Render: one job's commands and the buffer manager, see agx_fw_render(). */
 	struct {
 		u32 bmd, bms, init, barrier, ta, frag, scratch, tilemap, tpc, heapmeta,
-		    pre;
+		    pre, js;
+		/*
+		 * The firmware's job graph keeps pointers to earlier jobs, so each
+		 * render takes the next of these command sets; init..js above are
+		 * the current one. Only with partial renders, see
+		 * agx_partial_renders(); otherwise there is one set.
+		 */
+		struct { u32 init, barrier, ta, frag, js; } set[4];
+		u32 n, nsets;
 		/* last stamp values, see agx_fw_render() */
 		u32 ta_stamp, frag_stamp;
 		/* block list, block control, blocks in the list */
@@ -153,6 +161,18 @@ int agx21_render_init(struct agx_device *agx);
 static inline bool agx_g11g(struct agx_device *agx)
 {
 	return agx->soc && agx->soc->gpu_variant == 'G';
+}
+
+/*
+ * Partial renders, worked out on the A12's G11P with the 20G81 firmware: the
+ * linking barrier, four command sets and the 3D command's partial render
+ * fields. Not on the G11G: its firmware is its own binary and nothing has
+ * checked these 3D command offsets there, so it keeps its own grow handling.
+ * Not on the 21B91 backend, whose commands sit at fixed places in its arena.
+ */
+static inline bool agx_partial_renders(struct agx_device *agx)
+{
+	return !agx->ipad_memory && !agx_g11g(agx);
 }
 
 /* agx_kexec.c */

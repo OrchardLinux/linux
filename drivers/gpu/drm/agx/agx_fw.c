@@ -645,11 +645,24 @@ static int agx_render_init(struct agx_device *agx)
 	dma_addr_t pages;
 
 	rn_tiling(RN_BUDGET_W, RN_BUDGET_H, 16, 16, &t);
-	agx->rn.ta = agx_alloc(agx, 0x900, 0x100);	/* cmd, evc +0x600, useq +0x700 */
-	agx->rn.frag = agx_alloc(agx, 0xd00, 0x100);	/* cmd, evc +0xa00, useq +0xb00 */
-	agx->rn.scratch = agx_alloc(agx, 0x100, 0x100);
-	agx->rn.init = agx_alloc(agx, 0x40, 0x40);
-	agx->rn.barrier = agx_alloc(agx, 0x40, 0x40);
+	agx->rn.nsets = agx_partial_renders(agx) ? ARRAY_SIZE(agx->rn.set) : 1;
+	for (i = 0; i < agx->rn.nsets; i++) {
+		agx->rn.set[i].ta = agx_alloc(agx, 0x900, 0x100);	/* cmd, evc +0x600, useq +0x700 */
+		agx->rn.set[i].frag = agx_alloc(agx, 0xd00, 0x100);	/* cmd, evc +0xa00, useq +0xb00 */
+		/* the two stamps, TA at +0 and 3D at +0x40 */
+		if (!i)
+			agx->rn.scratch = agx_alloc(agx, 0x100, 0x100);
+		agx->rn.set[i].init = agx_alloc(agx, 0x40, 0x40);
+		agx->rn.set[i].barrier = agx_alloc(agx, 0x40, 0x40);
+		/* event control counters and kick gates; the stamps' block without */
+		agx->rn.set[i].js = agx_partial_renders(agx) ?
+				    agx_alloc(agx, 0x100, 0x100) : agx->rn.scratch;
+	}
+	agx->rn.ta = agx->rn.set[0].ta;
+	agx->rn.frag = agx->rn.set[0].frag;
+	agx->rn.init = agx->rn.set[0].init;
+	agx->rn.barrier = agx->rn.set[0].barrier;
+	agx->rn.js = agx->rn.set[0].js;
 	agx->rn.tilemap = agx_alloc(agx, t.rgn_pages * SZ_4K, AGX_PAGE);
 	agx->rn.tpc = agx_alloc(agx, t.tpc_pages * SZ_4K, AGX_PAGE);
 	agx->rn.heapmeta = agx_alloc(agx, AGX_PAGE, AGX_PAGE);
@@ -746,6 +759,7 @@ int agx21_render_init(struct agx_device *agx)
 	agx->rn.ta = m->objects[m->render_ids.command[0]].offset;
 	agx->rn.frag = m->objects[m->render_ids.command[1]].offset;
 	agx->rn.scratch = agx->rn.ta + 0x1000;
+	agx->rn.js = agx->rn.scratch;
 	agx->rn.init = agx->rn.frag + 0x1000;
 	agx->rn.tilemap = m->objects[r->tilemap].offset;
 	agx->rn.tpc = m->objects[r->tpc].offset;
@@ -989,7 +1003,7 @@ static void rn_ta(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_re
 		  const struct rn_tiling *t, u64 utile)
 {
 	u32 cmd = agx->rn.ta, evc = cmd + 0x600, useq = cmd + 0x700;
-	u32 sc = agx->rn.scratch, bmd = agx->rn.bmd, bms = agx->rn.bms;
+	u32 sc = agx->rn.scratch, js = agx->rn.js, bmd = agx->rn.bmd, bms = agx->rn.bms;
 	u32 stats = rn_stats(agx, 0x170) + 4, fin = useq + 0x88, i;
 	const u64 r64[] = {
 		0x200, 0x1e3ce5081e3ce508, gva(agx->rn.tilemap), gva(agx->rn.tpc), utile,
@@ -1018,7 +1032,17 @@ static void rn_ta(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_re
 	put32(agx, cmd + 0x1c, 0);		/* buffer manager slot */
 	put64(agx, cmd + 0x24, fw_va(bmd));
 	put64(agx, cmd + 0x2c, fw_va(bms));
-	put64(agx, evc, fw_va(sc + 8));
+	if (agx_partial_renders(agx)) {
+		/*
+		 * FUN_0000d704 unlinks the event control once *evc[0] equals
+		 * evc+0xc, which the firmware bumps by one at job start: so it
+		 * follows the stamp that FinalizeTA writes.
+		 */
+		put64(agx, evc, fw_va(sc));
+		put32(agx, evc + 0xc, agx->rn.ta_stamp - 1);
+	} else {
+		put64(agx, evc, fw_va(js + 8));
+	}
 	/* stamp record {target, ?, value, event}, retired by FUN_0000d704 */
 	put64(agx, cmd + 0x560, fw_va(sc));
 	put64(agx, cmd + 0x568, fw_va(sc));
@@ -1040,7 +1064,7 @@ static void rn_ta(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_re
 	put64(agx, useq + 0x54, fw_va(cmd + 0x488));
 	put64(agx, useq + 0x5c, fw_va(cmd + 0x58c));
 	put32(agx, useq + 0x6c, 4);
-	put64(agx, useq + 0x78, fw_va(sc + 0x20));	/* kick gate */
+	put64(agx, useq + 0x78, fw_va(js + 0x20));	/* kick gate */
 	/* wait for the TA interrupt */
 	put32(agx, useq + 0x84, 0x40001);
 	/* FinalizeTA, 0x54 bytes */
@@ -1052,25 +1076,35 @@ static void rn_ta(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_re
 	put32(agx, fin + 0x24, ctx);
 	put64(agx, fin + 0x2c, fw_va(cmd + 0x488));
 	put32(agx, fin + 0x38, 4);
-	/*
-	 * The event control counter: FUN_0000d704 unlinks the event control
-	 * from the queue's list once it equals evc+0xc (1 after job start)
-	 * and only then may the structures be reused.
-	 */
-	put64(agx, fin + 0x3c, fw_va(sc + 8));
-	put32(agx, fin + 0x44, 1);
+	if (agx_partial_renders(agx)) {
+		/*
+		 * The stamp, as iOS: FUN_0001e680 writes it under the DAG lock
+		 * that a 3D barrier reads it under, so the barrier never links
+		 * a released job.
+		 */
+		put64(agx, fin + 0x3c, fw_va(sc));
+		put32(agx, fin + 0x44, agx->rn.ta_stamp);
+	} else {
+		/*
+		 * The event control counter: FUN_0000d704 unlinks the event
+		 * control from the queue's list once it equals evc+0xc (1 after
+		 * job start) and only then may the structures be reused.
+		 */
+		put64(agx, fin + 0x3c, fw_va(js + 8));
+		put32(agx, fin + 0x44, 1);
+	}
 	put32(agx, fin + 0x4c, -(0x84 + 4));
 	/* end */
 	put32(agx, fin + 0x54, 0x18 | 0x40 << 24);
 	put64(agx, cmd + 0x474, fw_va(useq));
 	put32(agx, cmd + 0x47c, fin + 0x58 - useq);
-	if (agx->ipad_memory || !agx_g11g(agx))
+	if (agx->ipad_memory)
 		return;
 	/*
 	 * The render's 3D job, by event slot and stamp value (Asahi's
-	 * fragment_stamp_slot/value): a TA job that fills the heap marks that
-	 * job for a partial render. +0x550: ask the host for more heap (event
-	 * 7) before a partial render.
+	 * fragment_stamp_slot/value, FUN_0000a538): a TA job that fills the
+	 * heap marks that job for a partial render. +0x550: ask the host for
+	 * more heap (event 7) before a partial render.
 	 */
 	put32(agx, cmd + 0x480, EV_3D);
 	put32(agx, cmd + 0x484, agx->rn.frag_stamp);
@@ -1082,7 +1116,7 @@ static void rn_frag(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_
 		    const struct rn_tiling *t, u64 utile)
 {
 	u32 cmd = agx->rn.frag, evc = cmd + 0xa00, useq = cmd + 0xb00;
-	u32 sc = agx->rn.scratch, bms = agx->rn.bms;
+	u32 sc = agx->rn.scratch, js = agx->rn.js, bms = agx->rn.bms;
 	u32 stats = rn_stats(agx, 0x178) + 8, fin = useq + 0xa8, i;
 	u32 tib = DIV_ROUND_UP(r->utile_width_px * r->utile_height_px * r->samples *
 			       r->sample_size_B, 2048);
@@ -1121,12 +1155,34 @@ static void rn_frag(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_
 	for (i = 0; i < ARRAY_SIZE(r32); i++)
 		put32(agx, cmd + 0x3c8 + 4 * i, r32[i]);
 
+	if (agx_partial_renders(agx)) {
+		/*
+		 * What a partial render runs with (FUN_00005d38): the reload
+		 * and store pipelines, and the depth and stencil buffers it
+		 * loads and stores.
+		 */
+		put64(agx, cmd + 0x640, r->partial_bg.rsrc_spec);
+		put64(agx, cmd + 0x648, r->partial_bg.usc);
+		put64(agx, cmd + 0x650, r->zls_ctrl);
+		put64(agx, cmd + 0x660, r->depth.base);
+		put64(agx, cmd + 0x680, r->depth.base);
+		put64(agx, cmd + 0x688, r->depth.comp_base);
+		put64(agx, cmd + 0x690, r->stencil.base);
+		put64(agx, cmd + 0x6b0, r->stencil.base);
+		put64(agx, cmd + 0x6b8, r->stencil.comp_base);
+		put32(agx, cmd + 0x72c, r->partial_eot.rsrc_spec);
+		put32(agx, cmd + 0x734, r->partial_eot.usc);
+		put32(agx, cmd + 0x744, r->isp_bgobjvals);
+		put32(agx, cmd + 0x8b0, !!(r->flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES));
+		put32(agx, cmd + 0x8b4, !!(r->flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES));
+	}
+
 	put32(agx, cmd, 1);			/* 3D */
 	put32(agx, cmd + 0xc, ctx);
 	put64(agx, cmd + 0x20, fw_va(evc));
 	put64(agx, cmd + 0x28, fw_va(agx->rn.bmd));
 	put64(agx, cmd + 0x30, fw_va(bms));	/* scene, read on retire */
-	put64(agx, evc, fw_va(sc + 0x48));
+	put64(agx, evc, fw_va(js + 0x48));
 	put64(agx, cmd + 0x8c4, fw_va(sc + 0x40));
 	put64(agx, cmd + 0x8cc, fw_va(sc + 0x40));
 	put32(agx, cmd + 0x8d4, agx->ipad_memory ? DONE_STAMP : agx->rn.frag_stamp);
@@ -1149,16 +1205,22 @@ static void rn_frag(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_
 	put64(agx, useq + 0x6c, fw_va(cmd + 0x770));
 	put64(agx, useq + 0x74, fw_va(cmd + 0x8f0));
 	put32(agx, useq + 0x90, EV_3D);
-	put64(agx, useq + 0x9c, fw_va(sc + 0x60));	/* kick gate */
+	put64(agx, useq + 0x9c, fw_va(js + 0x60));	/* kick gate */
 	/* wait for the 3D interrupt */
 	put32(agx, useq + 0xa4, 0x401);
 	/* Finalize3D, 0x7c bytes */
 	put32(agx, fin, 0x25);
 	put32(agx, fin + 0x4, EV_3D);
-	put64(agx, fin + 0xc, fw_va(sc + 0x48));	/* event control counter */
+	put64(agx, fin + 0xc, fw_va(js + 0x48));	/* event control counter */
 	put32(agx, fin + 0x14, 1);
 	put64(agx, fin + 0x1c, fw_va(bms));
-	put64(agx, fin + 0x24, fw_va(sc + 0x80));
+	/*
+	 * With partial renders the buffer manager: its +0 counts finished
+	 * scenes, and on a TA overflow the firmware waits until that catches
+	 * up with the TAs finalized (+0x14) before it grows the heap or
+	 * renders partially.
+	 */
+	put64(agx, fin + 0x24, fw_va(agx_partial_renders(agx) ? agx->rn.bmd : js + 0x80));
 	put64(agx, fin + 0x2c, 1);
 	put64(agx, fin + 0x34, fw_va(stats));
 	put64(agx, fin + 0x3c, fw_va(cmd + 0x8b8));
@@ -1323,7 +1385,7 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 {
 	struct dma_fence *fence;
 	struct rn_tiling t;
-	u32 sc = agx->rn.scratch, init = agx->rn.init, bar = agx->rn.barrier;
+	u32 sc = agx->rn.scratch, init, bar, js;
 	u32 render_stamp = DONE_STAMP;
 	u64 utile = (r->utile_width_px / 16) << 12 | (r->utile_height_px / 16) << 14 |
 		    ilog2(r->samples);
@@ -1356,15 +1418,31 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 		kfree(fence);
 		return ERR_PTR(-EOPNOTSUPP);
 	}
+	if (agx_partial_renders(agx)) {
+		u32 k = agx->rn.n++ % agx->rn.nsets;
+
+		agx->rn.ta = agx->rn.set[k].ta;
+		agx->rn.frag = agx->rn.set[k].frag;
+		agx->rn.init = agx->rn.set[k].init;
+		agx->rn.barrier = agx->rn.set[k].barrier;
+		agx->rn.js = agx->rn.set[k].js;
+	}
+	init = agx->rn.init;
+	bar = agx->rn.barrier;
+	js = agx->rn.js;
 	if (agx->ipad_memory) {
 		/* The 21B91 path rewrites the stamps itself, agx21_render_rewrite() */
 		memset(agx->buf + sc, 0, 0x100);
 	} else {
 		agx->rn.ta_stamp += STAMP_STEP;
 		agx->rn.frag_stamp += STAMP_STEP;
-		/* everything but the stamps at +0 and +0x40, which only count up */
-		memset(agx->buf + sc + 8, 0, 0x38);
-		memset(agx->buf + sc + 0x48, 0, 0xb8);
+		if (js != sc) {
+			memset(agx->buf + js, 0, 0x100);
+		} else {
+			/* everything but the stamps at +0 and +0x40, which only count up */
+			memset(agx->buf + sc + 8, 0, 0x38);
+			memset(agx->buf + sc + 0x48, 0, 0xb8);
+		}
 		/*
 		 * Buffer manager counters +0 and +0x14: while they differ the
 		 * firmware waits for an older scene to free pages instead of
@@ -1373,8 +1451,8 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 		if (agx_g11g(agx))
 			put32(agx, agx->rn.bmd, get32(agx, agx->rn.bmd + 0x14));
 	}
-	put64(agx, sc + 0x20, 1);
-	put64(agx, sc + 0x60, 1);
+	put64(agx, js + 0x20, 1);
+	put64(agx, js + 0x60, 1);
 	if (agx->ipad_memory)
 		dev_dbg(agx->dev,
 			 "J171 RENDER INPUT flags=%#x empty_tiles=%u bg=%#llx/%#x eot=%#llx/%#x\n",
@@ -1421,8 +1499,11 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 	 * Barrier {4, u64 stamp, target, event slot waited on, this queue's next
 	 * stamp, uuid, type}: the stamp's bits 14:8 pick the job slot on each
 	 * side (FUN_0001fb60). Type 0 links the jobs in the firmware's DAG,
-	 * which never released the 3D job. Other types have the scheduler poll
-	 * the stamp before starting the job (FUN_0001def8), see RegionC +0x8970.
+	 * which a partial render needs to find the 3D job; it takes the TA
+	 * stamp written by FinalizeTA and the rotating command sets, see
+	 * agx_partial_renders(). Other types have the scheduler poll the stamp
+	 * before starting the job (FUN_0001def8), see RegionC +0x8970, and an
+	 * overflowing TA then waits forever.
 	 */
 	memset(agx->buf + bar, 0, 0x40);
 	put32(agx, bar, 4);
@@ -1430,7 +1511,7 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 	put32(agx, bar + 0xc, agx->rn.ta_stamp);
 	put32(agx, bar + 0x10, EV_TA);
 	put32(agx, bar + 0x14, agx->rn.frag_stamp);
-	put32(agx, bar + 0x1c, 1);
+	put32(agx, bar + 0x1c, agx_partial_renders(agx) ? 0 : 1);
 	agx_push(agx, &agx->fragq, bar);
 	agx_push(agx, &agx->fragq, agx->rn.frag);
 
@@ -1598,7 +1679,7 @@ void agx_fw_timeout(struct agx_device *agx)
 	 * A TA job that ran out of heap: the firmware keeps the unit stopped
 	 * until the block control names more blocks.
 	 */
-	if (agx_g11g(agx) && agx->fl[AGX_FL_RENDER].fence &&
+	if ((agx_g11g(agx) || agx_partial_renders(agx)) && agx->fl[AGX_FL_RENDER].fence &&
 	    (s32)(get32(agx, agx->rn.scratch) - agx->rn.ta_stamp) < 0 &&
 	    agx_grow_requests(agx)) {
 		for (i = 0; i < 30; i++) {
@@ -1694,7 +1775,7 @@ static void agx_recv(void *cookie, u8 ep, u64 msg)
 
 	/* 0x42 only says "check the channels"; a job's end is one reason. */
 	if (msg == MSG_CHECK && READ_ONCE(agx->ready)) {
-		if (agx_g11g(agx))
+		if (agx_g11g(agx) || agx_partial_renders(agx))
 			agx_grow_requests(agx);
 		agx_drain(agx);
 		agx_complete(agx);

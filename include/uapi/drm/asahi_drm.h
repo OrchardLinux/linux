@@ -213,6 +213,16 @@ enum drm_asahi_feature {
 	 * userspace can speculate memory accesses more aggressively.
 	 */
 	DRM_ASAHI_FEATURE_SOFT_FAULTS = (1UL) << 0,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_PARTIAL_RENDERS: The kernel sets up partial
+	 * renders. When a render's geometry fills the tiler heap, the firmware
+	 * renders and stores what is binned so far, reloads it and goes on, so
+	 * userspace need not end a render early to keep the heap from filling.
+	 * GPUs whose firmware does this without help from the kernel do not set
+	 * it.
+	 */
+	DRM_ASAHI_FEATURE_PARTIAL_RENDERS = (1UL) << 1,
 };
 
 /**
