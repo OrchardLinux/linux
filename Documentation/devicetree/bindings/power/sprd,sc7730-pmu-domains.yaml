@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/sprd,sc7730-pmu-domains.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Spreadtrum SC7730 PMU power domains
+
+maintainers:
+  - Deniz Kokden <koekdendeniz@gmail.com>
+
+description: |
+  Power domains of the SC7730 power management unit. Each domain has a
+  configuration register in the PMU block with a forced shutdown bit, an
+  automatic shutdown bit and power-up delays, and a 4-bit state in
+  PWR_STATUS0_DBG. Behind each domain sits a bus enable bit in the AON APB
+  registers.
+
+  The node is a child of the PMU's syscon node, see
+  soc/sprd/sprd,sc7730-glbregs.yaml. The power domain specifiers are in
+  <dt-bindings/power/sprd,sc7730-power.h>: the Mali-400 MP2 GPU, and the
+  multimedia domain with camera capture and the video blocks.
+
+properties:
+  compatible:
+    const: sprd,sc7730-pmu-domains
+
+  clocks:
+    items:
+      - description: Bus enable of the GPU domain
+      - description: Bus enable of the MM domain
+
+  clock-names:
+    items:
+      - const: gpu
+      - const: mm
+
+  '#power-domain-cells':
+    const: 1
+
+required:
+  - compatible
+  - clocks
+  - clock-names
+  - '#power-domain-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/sprd,sc7730-clk.h>
+
+    power-controller {
+      compatible = "sprd,sc7730-pmu-domains";
+      clocks = <&aonapb_gate CLK_GPU_EB>, <&aonapb_gate CLK_MM_EB>;
+      clock-names = "gpu", "mm";
+      #power-domain-cells = <1>;
+    };
+...

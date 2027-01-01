@@ -12,6 +12,7 @@
 #include <linux/regmap.h>
 
 #include "common.h"
+#include "reset.h"
 
 static const struct regmap_config sprdclk_regmap_config = {
 	.reg_bits	= 32,
@@ -75,6 +76,9 @@ int sprd_clk_regmap_init(struct platform_device *pdev,
 	}
 
 	sprd_clk_set_regmap(desc, regmap);
+
+	if (desc->num_resets)
+		return sprd_reset_register(dev, regmap, desc);
 
 	return 0;
 }

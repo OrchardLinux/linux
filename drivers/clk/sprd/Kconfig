@@ -4,6 +4,7 @@ config SPRD_COMMON_CLK
 	depends on ARCH_SPRD || COMPILE_TEST
 	default ARCH_SPRD
 	select REGMAP_MMIO
+	select RESET_CONTROLLER
 
 if SPRD_COMMON_CLK
 
@@ -29,4 +30,14 @@ config SPRD_UMS512_CLK
 	help
 	  Support for the global clock controller on ums512 devices.
 	  Say Y if you want to use peripheral devices on ums512 SoC.
+
+config SPRD_SC7730_CLK
+	tristate "Support for the Spreadtrum SC7730 clocks"
+	depends on (ARM && ARCH_SPRD) || COMPILE_TEST
+	default ARM && ARCH_SPRD
+	help
+	  Support for the clock controllers of the Spreadtrum SC7730: PLLs,
+	  muxes, dividers and gates of the buses and peripherals, the soft
+	  resets in the same registers and the GPU's core clock.
+	  Say Y if you want to use peripheral devices on this SoC.
 endif

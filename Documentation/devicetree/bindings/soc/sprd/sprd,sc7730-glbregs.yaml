@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/sprd/sprd,sc7730-glbregs.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Spreadtrum SC7730 global register blocks
+
+maintainers:
+  - nyg <nyg@users.noreply.github.com>
+
+description:
+  The AON APB, AP AHB, AP APB and PMU register blocks hold clock gates, soft
+  resets, PLL and power domain control and further settings of the chip.
+
+properties:
+  compatible:
+    items:
+      - const: sprd,sc7730-glbregs
+      - const: syscon
+      - const: simple-mfd
+
+  reg:
+    maxItems: 1
+
+  power-controller:
+    $ref: /schemas/power/sprd,sc7730-pmu-domains.yaml#
+
+patternProperties:
+  '^clock-controller(-[0-9]+)?$':
+    $ref: /schemas/clock/sprd,sc7730-clk.yaml#
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    syscon@402e0000 {
+      compatible = "sprd,sc7730-glbregs", "syscon", "simple-mfd";
+      reg = <0x402e0000 0x10000>;
+
+      clock-controller-0 {
+        compatible = "sprd,sc7730-aonapb-gate";
+        clocks = <&ext_32k>;
+        clock-names = "ext-32k";
+        #clock-cells = <1>;
+        #reset-cells = <1>;
+      };
+
+      clock-controller-1 {
+        compatible = "sprd,sc7730-pll";
+        #clock-cells = <1>;
+      };
+    };
+...

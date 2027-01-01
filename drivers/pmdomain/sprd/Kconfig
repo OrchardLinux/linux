@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config SPRD_SC7730_PM_DOMAINS
+	tristate "Spreadtrum SC7730 power domains"
+	depends on (ARM && ARCH_SPRD) || COMPILE_TEST
+	depends on PM
+	select MFD_SYSCON
+	select PM_GENERIC_DOMAINS
+	default ARM && ARCH_SPRD
+	help
+	  Support for the power domains in the power management unit of the
+	  Spreadtrum SC7730. They supply the GPU and the camera and video
+	  blocks, and are switched off while these are idle.
+	  Say Y if you want to use the GPU on this SoC.
