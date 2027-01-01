@@ -1510,10 +1510,30 @@ static void s5l_audio_shutdown(struct platform_device *pdev)
 	}
 }
 
+static int s5l_audio_resume(struct device *dev)
+{
+	struct s5l_audio *a = dev_get_drvdata(dev);
+
+	if (!a)
+		return 0;
+
+	/* SoC power-down resets NCO, AE2, I2S0 and the i2s-switch; force a
+	 * fresh setup on the next prepare, and immediately if MCLK is held. */
+	a->port_rate = 0;
+	if (a->mclk_on && a->v->mclk_ops == &s5x_mclk_ops) {
+		s5x_port_run(a, a->rate ?: 48000);
+		writel(1, a->sw + (a->v->sw2 ? SW2_PIN_MCK(0) : SW1_PIN0_MCK));
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(s5l_audio_pm_ops, NULL, s5l_audio_resume);
+
 static struct platform_driver s5l_audio_driver = {
 	.driver = {
 		.name = "s5l-audio",
 		.of_match_table = s5l_audio_of_match,
+		.pm = pm_sleep_ptr(&s5l_audio_pm_ops),
 	},
 	.probe = s5l_audio_probe,
 	.shutdown = s5l_audio_shutdown,

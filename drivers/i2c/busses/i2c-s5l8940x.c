@@ -368,7 +368,13 @@ static int apple_s5l8940x_i2c_do_xfer(struct apple_s5l8940x_i2c *i2c, struct i2c
 {
     int i, ret;
 
-    {
+    if (irqs_disabled()) {
+        unsigned int spin = WRITE_GAP_US;
+
+        udelay(WRITE_GAP_US);
+        while ((readl(i2c->base + REG_SMSTA) & REG_SMSTA_XIP) && spin--)
+            udelay(1);
+    } else {
         s64 since = ktime_us_delta(ktime_get(), i2c->last_write);
         unsigned int spin = WRITE_GAP_US;
 
@@ -397,7 +403,7 @@ static int apple_s5l8940x_i2c_do_xfer(struct apple_s5l8940x_i2c *i2c, struct i2c
 
     for(i=0; i<num; i++) {
         ret = apple_s5l8940x_i2c_xfer_msg(i2c, &msgs[i], i == 0, i == num - 1);
-        if(!(msgs[i].flags & I2C_M_RD))
+        if(!(msgs[i].flags & I2C_M_RD) && !irqs_disabled())
             i2c->last_write = ktime_get();
         if(ret)
             return ret;

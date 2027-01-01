@@ -8,6 +8,8 @@
 #define _LINUX_INCLUDE_HX_PMU_I2C_H_
 
 #include <linux/device.h>
+#include <linux/errno.h>
+#include <linux/kconfig.h>
 #include <linux/mutex.h>
 #include <linux/regmap.h>
 
@@ -21,5 +23,15 @@ struct apple_pmu_i2c {
     struct regmap_config config;
     const struct apple_pmu_i2c_info *info;
 };
+
+#if IS_REACHABLE(CONFIG_MFD_APPLE_PMU_I2C)
+int apple_pmu_i2c_go_hib_atomic(void);
+void apple_pmu_i2c_resume_hib_atomic(void);
+void apple_pmu_i2c_abort_hib_atomic(void);
+#else
+static inline int apple_pmu_i2c_go_hib_atomic(void) { return -ENODEV; }
+static inline void apple_pmu_i2c_resume_hib_atomic(void) { }
+static inline void apple_pmu_i2c_abort_hib_atomic(void) { }
+#endif
 
 #endif

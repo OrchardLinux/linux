@@ -866,6 +866,7 @@ struct s5l_usb1phy {
 	struct regulator *hsic_supply;
 	struct phy *phy;
 	bool on;
+	bool resume_on;
 };
 
 static int s5l_usb1phy_power_on(struct phy *phy)
@@ -898,6 +899,7 @@ static int s5l_usb1phy_power_on(struct phy *phy)
 		return ret;
 	}
 	p->on = true;
+	p->resume_on = false;
 	dev_info(&phy->dev, "usb1 PHY on: PWR=0x%x CLK=0x%x RST=0x%x USB_CTL=0x%x\n",
 		 readl(p->base + OPHYPWR), readl(p->base + OPHYCLK),
 		 readl(p->base + ORSTCON), readl(p->ctl));
@@ -914,6 +916,7 @@ static int s5l_usb1phy_power_off(struct phy *phy)
 	writel(readl(p->base + ORSTCON) | USB1_RST_ALL, p->base + ORSTCON);
 	clk_bulk_disable_unprepare(p->num_clks, p->clks);
 	p->on = false;
+	p->resume_on = true;
 	return 0;
 }
 
@@ -1093,12 +1096,26 @@ static const struct of_device_id s5l_usbphy_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, s5l_usbphy_of_match);
 
+static int s5l_usbphy_pm_resume(struct device *dev)
+{
+	if (of_device_is_compatible(dev->of_node, "apple,s5l8945x-usb1-phy")) {
+		struct s5l_usb1phy *p = dev_get_drvdata(dev);
+
+		if (p && p->phy && p->resume_on && !p->on)
+			return s5l_usb1phy_power_on(p->phy);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(s5l_usbphy_pm_ops, NULL, s5l_usbphy_pm_resume);
+
 static struct platform_driver s5l_usbphy_driver = {
 	.probe    = s5l_usbphy_probe,
 	.shutdown = s5l_usbphy_shutdown,
 	.driver = {
 		.name           = "phy-apple-s5l-usb",
 		.of_match_table = s5l_usbphy_of_match,
+		.pm             = pm_sleep_ptr(&s5l_usbphy_pm_ops),
 	},
 };
 module_platform_driver(s5l_usbphy_driver);

@@ -127,6 +127,7 @@ struct apple_aic1 {
 	void __iomem		*base;
 	unsigned int		nr_irq;
 	struct irq_domain	*domain;
+	u32			saved_unmasked[DIV_ROUND_UP(AIC1_MAX_IRQ, 32)];
 };
 
 static struct apple_aic1 *apple_aic1;
@@ -269,8 +270,11 @@ static void aic1_syscore_shutdown(void *data)
 	aic1_target_all(apple_aic1, 0);
 }
 
+static void aic1_syscore_resume(void *data);
+
 static const struct syscore_ops aic1_syscore_ops = {
 	.shutdown = aic1_syscore_shutdown,
+	.resume = aic1_syscore_resume,
 };
 
 static struct syscore aic1_syscore = {
@@ -490,6 +494,7 @@ static void aic1_irq_mask(struct irq_data *d)
 	struct apple_aic1 *aic = irq_data_get_irq_chip_data(d);
 	irq_hw_number_t hw = irqd_to_hwirq(d);
 
+	aic->saved_unmasked[hw >> 5] &= ~BIT(hw & 31);
 	aic1_write(aic, AIC1_MASK_SET + (hw >> 5) * 4, BIT(hw & 31));
 }
 
@@ -501,6 +506,7 @@ static void aic1_irq_unmask(struct irq_data *d)
 	/* FIX (2026-09-14): the kernel_init() quiesce zeroes TARGET_CPU for every
 	 * line, and nothing else restores it per line.  Unmasking without a target
 	 * leaves the IRQ routed to no CPU at all, so re-assert CPU0 here. */
+	aic->saved_unmasked[hw >> 5] |= BIT(hw & 31);
 	aic1_write(aic, AIC1_TARGET_CPU + hw * 4, BIT(0));
 	aic1_write(aic, AIC1_MASK_CLR + (hw >> 5) * 4, BIT(hw & 31));
 }
@@ -1229,6 +1235,38 @@ static int __init aic1_clocksource_init(void)
 	return clocksource_register_hz(&aic1_cs, AIC1_TIMER_HZ);
 }
 device_initcall(aic1_clocksource_init);
+
+static void aic1_syscore_resume(void *data)
+{
+	struct apple_aic1 *aic = apple_aic1;
+	unsigned int i, nr_words;
+
+	if (!aic)
+		return;
+
+	nr_words = DIV_ROUND_UP(aic->nr_irq, 32);
+	aic1_clear_sticky_nirq(aic);
+	aic1_target_all(aic, BIT(0));
+	aic1_drain_events(aic);
+
+	aic1_write(aic, AIC1_IPI_MASK_CLR, AIC1_IPI_OTHER | AIC1_IPI_SELF);
+	aic1_write(aic, AIC1_CPU_IPI_MASK_CLR(0), ~0U);
+
+	for (i = 0; i < nr_words; i++) {
+		if (aic->saved_unmasked[i])
+			aic1_write(aic, AIC1_MASK_CLR + i * 4,
+				   aic->saved_unmasked[i]);
+	}
+
+	aic1_enable_hw(aic);
+
+	/* Restore CPU0 local timer config (reset to 0 when VDD_SOC drops). */
+	if (this_cpu_read(aic1_tmr_cpu_win)) {
+		aic1_tmr_write(aic, AIC1_TMR_CFG, AIC1_TMR_CFG_IBOOT);
+		aic1_tmr_disarm(aic);
+	}
+	dsb(sy);
+}
 
 IRQCHIP_DECLARE(apple_aic1, "aic,1", aic1_of_init);
 IRQCHIP_DECLARE(apple_aic1_vendor, "apple,aic1", aic1_of_init);

@@ -550,11 +550,30 @@ static int hdq_probe(struct platform_device *pdev)
 		dev_info(&pdev->dev, "bq27540: %d%%, %d mV, %d mA, %d/%d mAh, %d cycles\n",
 			 b->soc, b->volt, b->ai, b->rm, b->fcc, b->cyct);
 
+	platform_set_drvdata(pdev, b);
 	cfg.drv_data = b;
 	cfg.fwnode = dev_fwnode(&pdev->dev);
 	b->psy = devm_power_supply_register(&pdev->dev, &hdq_desc, &cfg);
 	return PTR_ERR_OR_ZERO(b->psy);
 }
+
+static int hdq_resume(struct device *dev)
+{
+	struct hdq_battery *b = dev_get_drvdata(dev);
+
+	if (!b)
+		return 0;
+	mutex_lock(&b->lock);
+	writel(HDQ_ULCON, b->base + ULCON);
+	writel(HDQ_UFCON, b->base + UFCON);
+	writel(HDQ_UBRDIV, b->base + UBRDIV);
+	writel(0, b->base + UFRACVAL);
+	writel(HDQ_UCON, b->base + UCON);
+	mutex_unlock(&b->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(hdq_pm_ops, NULL, hdq_resume);
 
 static const struct of_device_id hdq_of_match[] = {
 	{ .compatible = "apple,s5l8950x-hdq-battery", .data = &hdq_s5l8950x },
@@ -568,6 +587,7 @@ static struct platform_driver hdq_driver = {
 	.driver = {
 		.name = "apple-hdq-battery",
 		.of_match_table = hdq_of_match,
+		.pm = pm_sleep_ptr(&hdq_pm_ops),
 	},
 };
 module_platform_driver(hdq_driver);

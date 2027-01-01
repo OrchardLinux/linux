@@ -460,12 +460,32 @@ static void hx_spi_remove(struct platform_device *pdev)
     clk_disable_unprepare(spi->clk);
 }
 
+static int hx_spi_suspend(struct device *dev)
+{
+    struct spi_controller *master = dev_get_drvdata(dev);
+
+    return spi_controller_suspend(master);
+}
+
+static int hx_spi_resume(struct device *dev)
+{
+    struct spi_controller *master = dev_get_drvdata(dev);
+    struct hx_spi *spi = spi_controller_get_devdata(master);
+
+    if (spi->hw_ready)
+        hx_spi_hw_init(spi);
+    return spi_controller_resume(master);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(hx_spi_pm_ops, hx_spi_suspend, hx_spi_resume);
+
 MODULE_ALIAS("platform:spi-s5l8940x");
 
 static struct platform_driver hx_spi_driver = {
     .driver = {
         .name = "spi-s5l8940x",
         .of_match_table = hx_spi_match,
+        .pm = pm_sleep_ptr(&hx_spi_pm_ops),
     },
     .probe = hx_spi_probe,
     .remove = hx_spi_remove,

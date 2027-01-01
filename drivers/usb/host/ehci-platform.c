@@ -497,7 +497,7 @@ static int __maybe_unused ehci_platform_resume(struct device *dev)
 		put_device(companion_dev);
 	}
 
-	ehci_resume(hcd, priv->reset_on_resume);
+	ehci_resume(hcd, priv->reset_on_resume || hcd_to_ehci(hcd)->hsic_ports);
 
 	pm_runtime_disable(dev);
 	pm_runtime_set_active(dev);

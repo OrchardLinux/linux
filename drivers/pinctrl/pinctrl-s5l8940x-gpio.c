@@ -21,6 +21,7 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/syscore_ops.h>
 
 #include "pinctrl-utils.h"
 #include "core.h"
@@ -57,6 +58,11 @@ struct apple_s5l8940x_gpio_pinctrl {
     struct pinctrl_desc pinctrl_desc;
     struct gpio_chip gpio_chip;
     struct irq_chip irq_chip;
+
+    u32 *saved_regs;
+    u32 saved_irq_en[8];
+    u32 saved_npl;
+    struct syscore syscore;
 };
 
 #define REG_GPIO(x)             (4 * (x))
@@ -327,6 +333,7 @@ static void apple_s5l8940x_gpio_gpio_irq_mask(struct irq_data *data)
 {
     struct apple_s5l8940x_gpio_pinctrl *pctl = gpiochip_get_data(irq_data_get_irq_chip_data(data));
 
+    pctl->saved_irq_en[data->hwirq >> 5] &= ~BIT(data->hwirq & 31);
     /* XNU's disableVectorHard: the pin keeps its trigger mode, the block
      * stops passing it on. */
     writel(BIT(data->hwirq & 31), pctl->base + REG_IRQ_DISABLE(data->hwirq));
@@ -338,6 +345,7 @@ static void apple_s5l8940x_gpio_gpio_irq_unmask(struct irq_data *data)
     struct apple_s5l8940x_gpio_pincfg *pincfg = &pctl->pin_cfgs[data->hwirq];
     u32 bit = BIT(data->hwirq & 31);
 
+    pctl->saved_irq_en[data->hwirq >> 5] |= bit;
     /* The pin has to be in its trigger mode ... */
     if(!(pincfg->stat & PINCFG_STAT_IRQEN)) {
         pincfg->stat |= PINCFG_STAT_IRQEN;
@@ -519,6 +527,45 @@ static const struct of_device_id apple_s5l8940x_gpio_pinctrl_of_match[] = {
     { },
 };
 
+static int apple_s5l8940x_gpio_syscore_suspend(void *data)
+{
+    struct apple_s5l8940x_gpio_pinctrl *pctl = data;
+    unsigned i;
+
+    for(i = 0; i < pctl->npins; i++)
+        pctl->saved_regs[i] = readl(pctl->base + REG_GPIO(i));
+    pctl->saved_npl = readl(pctl->base + REG_NPL_MODE);
+    return 0;
+}
+
+static void apple_s5l8940x_gpio_syscore_resume(void *data)
+{
+    struct apple_s5l8940x_gpio_pinctrl *pctl = data;
+    unsigned i;
+
+    writel(0, pctl->base + REG_LOCK);
+    for(i = 0; i < IRQ_NWORDS; i++) {
+        writel(~0u, pctl->base + REG_IRQ_DISABLE(i * 32));
+        writel(~0u, pctl->base + REG_IRQ_STATUS(i * 32));
+    }
+    for(i = 0; i < pctl->npins; i++) {
+        u32 cfg = pctl->saved_regs[i];
+        writel(cfg & ~REG_GPIOx_CFG_DONE, pctl->base + REG_GPIO(i));
+        writel(cfg, pctl->base + REG_GPIO(i));
+    }
+    writel(pctl->saved_npl ? pctl->saved_npl : 1, pctl->base + REG_NPL_MODE);
+    for(i = 0; i < IRQ_NWORDS; i++) {
+        writel(~0u, pctl->base + REG_IRQ_STATUS(i * 32));
+        if(pctl->saved_irq_en[i])
+            writel(pctl->saved_irq_en[i], pctl->base + REG_IRQ_ENABLE(i * 32));
+    }
+}
+
+static const struct syscore_ops apple_s5l8940x_gpio_syscore_ops = {
+    .suspend = apple_s5l8940x_gpio_syscore_suspend,
+    .resume = apple_s5l8940x_gpio_syscore_resume,
+};
+
 static int apple_s5l8940x_gpio_pinctrl_probe(struct platform_device *pdev)
 {
     struct apple_s5l8940x_gpio_pinctrl *pctl;
@@ -620,7 +667,18 @@ static int apple_s5l8940x_gpio_pinctrl_probe(struct platform_device *pdev)
              readl(pctl->base + REG_NPL_MODE));
     writel(1, pctl->base + REG_NPL_MODE);
 
-    return apple_s5l8940x_gpio_gpio_register(pctl);
+    pctl->saved_regs = devm_kcalloc(&pdev->dev, pctl->npins, sizeof(*pctl->saved_regs), GFP_KERNEL);
+    if(!pctl->saved_regs)
+        return -ENOMEM;
+
+    res = apple_s5l8940x_gpio_gpio_register(pctl);
+    if(res)
+        return res;
+
+    pctl->syscore.ops = &apple_s5l8940x_gpio_syscore_ops;
+    pctl->syscore.data = pctl;
+    register_syscore(&pctl->syscore);
+    return 0;
 }
 
 static struct platform_driver apple_s5l8940x_gpio_pinctrl_driver = {
