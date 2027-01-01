@@ -6,6 +6,7 @@
 
 #include <linux/crc32.h>
 #include <linux/delay.h>
+#include <linux/of.h>
 #include "rtkit-internal.h"
 
 enum {
@@ -858,6 +859,11 @@ struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 	rtk->cookie = cookie;
 	rtk->ops = ops;
 
+	rtk->ap_power_inherited_on = of_chosen &&
+		of_property_present(of_chosen, "apple,ans-ap-power-on") &&
+		dev && dev->of_node &&
+		of_device_is_compatible(dev->of_node, "apple,s5l8960x-ans");
+
 	/*
 	 * The management endpoint (0) is required to receive the HELLO message
 	 * and infer the start of app endpoints so assume it is a system
@@ -968,6 +974,7 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk)
 	rtk->crashed = false;
 	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_OFF;
 	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_OFF;
+	rtk->ap_power_inherited_on = false;
 
 	return apple_mbox_start(rtk->mbox);
 }
@@ -1097,6 +1104,13 @@ int apple_rtkit_boot(struct apple_rtkit *rtk)
 	ret = apple_rtkit_wait_for_completion(&rtk->iop_pwr_ack_completion);
 	if (ret)
 		return ret;
+
+	if (rtk->ap_power_inherited_on) {
+		rtk->ap_power_inherited_on = false;
+		rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+		dev_info(rtk->dev, "RTKit: preserving inherited AP power ON state\n");
+		return 0;
+	}
 
 	return apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_ON);
 }
