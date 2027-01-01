@@ -3630,11 +3630,11 @@ static int mesa_t8010_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 			*len = 0;
 			return 0;
 		}
-		ret = mesa_a9_sbio_xfer(0x56, NULL, 0, data, SEP_BIO_A9_BLOB_MAX,
+		ret = mesa_a9_sbio_xfer(0x56, NULL, 0, data, SEP_BIO_A9_BLOB_LIMIT,
 					&length, &status);
 		if (ret)
 			return ret;
-		if (length < 0x80 || length > SEP_BIO_A9_BLOB_MAX)
+		if (length < 0x80 || length > SEP_BIO_A9_BLOB_LIMIT)
 			return -EPROTO;
 		*len = length;
 		return 0;
@@ -3712,11 +3712,11 @@ static int mesa_t7000_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 			*len = 0;
 			return 0;
 		}
-		ret = mesa_a9_sbio_xfer(0x56, NULL, 0, data, SEP_BIO_A9_BLOB_MAX,
+		ret = mesa_a9_sbio_xfer(0x56, NULL, 0, data, SEP_BIO_A9_BLOB_LIMIT,
 					&length, &status);
 		if (ret)
 			return ret;
-		if (length < 0x40 || length > SEP_BIO_A9_BLOB_MAX)
+		if (length < 0x40 || length > SEP_BIO_A9_BLOB_LIMIT)
 			return -EPROTO;
 		*len = length;
 		return 0;
@@ -3727,7 +3727,7 @@ static int mesa_t7000_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 		if (*len) {
 			bool submitted = false;
 
-			if (*len < 0x40 || *len > SEP_BIO_A9_BLOB_MAX)
+			if (*len < 0x40 || *len > SEP_BIO_A9_BLOB_LIMIT)
 				return -EINVAL;
 			ret = apple_sep_a9_sbio_transfer_ex(0x55, data, *len, NULL, 0,
 							    &length, &status, &submitted);
@@ -3782,7 +3782,7 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 	put_unaligned_le32(kind == SEP_BIO_A9_GLOBAL ? U32_MAX : MESA_A9_USER_ID, key);
 	switch (cmd) {
 	case SEP_BIO_A9_CATACOMB_PREPARE:
-		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, SEP_BIO_A9_BLOB_MAX,
+		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, SEP_BIO_A9_BLOB_LIMIT,
 					&length, &status);
 		if (ret == -EIO && status == MESA_A9_SEP_INVALID) {
 			/* Not the iPads' sepOS: does it have the single-user set? */
@@ -3795,7 +3795,7 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 				*len = 0;
 			break;
 		}
-		if (!ret && (length < 0x40 || length > SEP_BIO_A9_BLOB_MAX))
+		if (!ret && (length < 0x40 || length > SEP_BIO_A9_BLOB_LIMIT))
 			ret = -EPROTO;
 		if (!ret)
 			*len = length;
