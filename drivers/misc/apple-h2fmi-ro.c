@@ -1423,6 +1423,84 @@ static void ro_shutdown(struct platform_device *pdev)
 	mutex_unlock(&ro->lock);
 }
 
+static int ro_gates_enable(struct ro *ro)
+{
+	int i;
+
+	for (i = 0; i < RO_GATES; i++) {
+		void __iomem *r = ro->ps + 4 * i;
+		u32 v = readl(r);
+
+		if ((v >> 4 & 15) == 15)
+			continue;
+		writel((v & ~0x10fu) | 0xfu, r);
+		if (readl_poll_timeout_atomic(r, v, (v >> 4 & 15) == 15, 1, 10000))
+			return -ETIMEDOUT;
+	}
+	udelay(100);
+	return 0;
+}
+
+static int ro_suspend(struct device *dev)
+{
+	struct ro *ro = dev_get_drvdata(dev);
+
+	/* Quiesce any in-flight NAND transaction before power drop. */
+	mutex_lock(&ro->lock);
+	mutex_unlock(&ro->lock);
+	return 0;
+}
+
+static int ro_resume(struct device *dev)
+{
+	struct ro *ro = dev_get_drvdata(dev);
+	bool need_bringup = false;
+	int i, ret = 0;
+
+	if (!ro || !ro->geom)
+		return 0;
+
+	mutex_lock(&ro->lock);
+	if (!ro_gates_on(ro)) {
+		ret = ro_gates_enable(ro);
+		if (ret) {
+			dev_err(ro->dev, "FMI PMGR gates failed to re-enable on resume: %d\n", ret);
+			ro->failed = true;
+			goto out;
+		}
+		need_bringup = true;
+	}
+
+	for (i = 0; i < RO_BUSES; i++) {
+		if (ro->bus[i].mode == RO_DDR &&
+		    readl(ro->bus[i].fmc + FMC_ON) != FMC_ON_DDR)
+			need_bringup = true;
+		else if (ro->bus[i].mode == RO_SDR &&
+			 readl(ro->bus[i].fmc + FMC_IF_CTRL) != ro->bus[i].if_ctrl)
+			need_bringup = true;
+	}
+
+	if (need_bringup) {
+		for (i = 0; i < RO_BUSES; i++)
+			ro->bus[i].mode = RO_UNKNOWN;
+		ro->res_len = 0;
+		ret = ro_do_bringup(ro);
+		if (ret) {
+			dev_err(ro->dev, "H2FMI SDR resume bring-up failed (%d):\n%.*s",
+				ret, (int)ro->res_len, ro->res);
+			ro->failed = true;
+		} else {
+			dev_info(ro->dev, "H2FMI resumed from cold power-off in SDR mode\n");
+		}
+		ro->res_len = 0;
+	}
+out:
+	mutex_unlock(&ro->lock);
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(ro_pm_ops, ro_suspend, ro_resume);
+
 static const struct of_device_id ro_of_match[] = {
 	{ .compatible = "apple,s5l8945x-fmi" },
 	{ }
@@ -1435,6 +1513,7 @@ static struct platform_driver ro_driver = {
 	.driver = {
 		.name = "apple-h2fmi-ro",
 		.of_match_table = ro_of_match,
+		.pm = pm_sleep_ptr(&ro_pm_ops),
 		/* the MTDs and the SFTL provider are never torn down */
 		.suppress_bind_attrs = true,
 	},
