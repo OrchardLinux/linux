@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPad 2 GSM -- iPad2,2 / K94AP / S5L8940X (Apple A5).
+ *
+ * K94 is K93 plus the GSM/UMTS parts (an "ice" baseband on spi2, uart1
+ * and uart2, and GPS on uart4); Linux leaves the modem unclaimed, so
+ * everything but its identity and its multitouch firmware is in
+ * s5l8940x-ipad2.dtsi.  iOS keeps the digitizer's firmware for this
+ * board in /usr/share/firmware/multitouch/K94.mtprops.
+ */
+
+/dts-v1/;
+
+#include "s5l8940x-ipad2.dtsi"
+
+/ {
+	compatible = "apple,k94ap", "apple,s5l8940x", "apple,arm";
+	model = "Apple iPad 2 (iPad2,2)";
+};
+
+&touch {
+	firmware-name = "K94.mtprops";
+};
