@@ -200,6 +200,8 @@ static int apple_wdt_resume(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
+	writel_relaxed(0, wdt->regs + APPLE_WDT_WD0_CTRL);
+
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		apple_wdt_start(&wdt->wdd);
 
