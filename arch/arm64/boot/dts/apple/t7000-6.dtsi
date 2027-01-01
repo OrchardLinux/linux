@@ -242,7 +242,7 @@
 			regulator-name = "cam-focus";
 		};
 
-		rtc@5c0 {
+		pmu_rtc: rtc@5c0 {
 			compatible = "apple,adi-pmic-rtc", "apple,amber-pmic-rtc";
 			reg = <0x5c0 0x10>;
 			nvmem-cells = <&rtc_offset>;
