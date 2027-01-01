@@ -410,6 +410,24 @@ static int apple_gpio_irq_set_type(struct irq_data *data, unsigned int type)
 	return 0;
 }
 
+static void apple_gpio_mask_unmapped_irq(struct apple_gpio_pinctrl *pctl,
+					 unsigned int pin)
+{
+	if (!gpiochip_line_is_valid(&pctl->gpio_chip, pin))
+		return;
+
+	if (pctl->map) {
+		apple_gpio_set_reg(pctl, pin, REG_GPIOx_MODE,
+				   FIELD_PREP(REG_GPIOx_MODE, REG_GPIOx_IN_IRQ_OFF));
+	} else {
+		u32 val = readl_relaxed(pctl->base + REG_GPIO(pin));
+
+		val = (val & ~REG_GPIOx_MODE) |
+		      FIELD_PREP(REG_GPIOx_MODE, REG_GPIOx_IN_IRQ_OFF);
+		writel_relaxed(val, pctl->base + REG_GPIO(pin));
+	}
+}
+
 static void apple_gpio_irq_handler(struct irq_desc *desc)
 {
 	struct irq_chip *chip = irq_desc_get_chip(desc);
@@ -425,8 +443,13 @@ static void apple_gpio_irq_handler(struct irq_desc *desc)
 	chained_irq_enter(chip, desc);
 	for (pinh = 0; pinh < gc->ngpio; pinh += 32) {
 		pending = readl_relaxed(pctl->base + REG_IRQ(*grpp, pinh));
-		for_each_set_bit(pinl, &pending, 32)
-			generic_handle_domain_irq(gc->irq.domain, pinh + pinl);
+		for_each_set_bit(pinl, &pending, 32) {
+			if (generic_handle_domain_irq(gc->irq.domain, pinh + pinl)) {
+				apple_gpio_mask_unmapped_irq(pctl, pinh + pinl);
+				writel_relaxed(BIT(pinl),
+					       pctl->base + REG_IRQ(*grpp, pinh));
+			}
+		}
 	}
 	chained_irq_exit(chip, desc);
 }
@@ -499,6 +522,21 @@ static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 		girq->per_parent_data = true;
 		girq->default_type = IRQ_TYPE_NONE;
 		girq->handler = handle_level_irq;
+
+		/*
+		 * Clear stale pending bits left by firmware/iOS on AP-claimed
+		 * groups before registering the chained level-triggered parent
+		 * IRQ, so an unmapped pin cannot hold the parent line high.
+		 */
+		for (i = 0; i < girq->num_parents; i++) {
+			unsigned int grp = pctl->single_group ? pctl->irq_group : i;
+			unsigned int pinh;
+
+			for (pinh = 0; pinh < pctl->gpio_chip.ngpio; pinh += 32)
+				writel_relaxed(0xffffffffu,
+					       pctl->base + REG_IRQ(grp, pinh));
+		}
+		mb();
 	}
 
 	ret = devm_gpiochip_add_data(pctl->dev, &pctl->gpio_chip, pctl);
