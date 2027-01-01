@@ -951,12 +951,16 @@ static int apple_spi_transfer_one_legacy_pio(struct spi_controller *ctlr,
 		}
 
 		reg_write(spi, APPLE_SPI_STATUS, status);
-		while (rx_level--) {
-			u8 value = reg_read(spi, APPLE_SPI_RXDATA);
+		if (rx_level) {
+			while (rx_level--) {
+				u8 value = reg_read(spi, APPLE_SPI_RXDATA);
 
-			if (rx)
-				rx[received] = value;
-			received++;
+				if (rx)
+					rx[received] = value;
+				received++;
+			}
+			deadline = jiffies +
+				msecs_to_jiffies(APPLE_SPI_T8010_TIMEOUT_MS);
 		}
 
 		while (sent < t->len && tx_level < APPLE_SPI_FIFO_DEPTH &&
