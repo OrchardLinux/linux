@@ -1952,6 +1952,18 @@ static bool bq27xxx_battery_is_full(struct bq27xxx_device_info *di, int flags)
 		return (flags & BQ27XXX_FLAG_FC);
 }
 
+/*
+ * Whether the gauge flags discharge, on gauges whose flags have the DSC bit.
+ * The BQ27000 and BQ27Z561 flag layouts differ and have none.
+ */
+static bool bq27xxx_battery_dsc(struct bq27xxx_device_info *di, int flags)
+{
+	if (di->opts & (BQ27XXX_O_ZERO | BQ27Z561_O_BITS))
+		return false;
+
+	return flags & BQ27XXX_FLAG_DSC;
+}
+
 static int bq27xxx_battery_voltage(struct bq27xxx_device_info *di,
 				   union power_supply_propval *val);
 static int bq27xxx_battery_pwr_avg(struct bq27xxx_device_info *di,
@@ -2033,6 +2045,8 @@ static int bq27xxx_battery_current_and_status(
 			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		else if (bq27xxx_battery_is_full(di, flags))
 			val_status->intval = POWER_SUPPLY_STATUS_FULL;
+		else if (curr > 0 && bq27xxx_battery_dsc(di, flags))
+			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		else if (curr > 0)
 			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
 		else
