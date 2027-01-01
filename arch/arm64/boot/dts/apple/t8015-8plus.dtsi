@@ -63,3 +63,44 @@
 	firmware-name = "apple/isp-t8015-d21.bin";
 	status = "okay";
 };
+
+/*
+ * Lightning port USB host + wired-audio bring-up (D211 iPhone 8 Plus).
+ *
+ * The CBTL1612 Tristar routes the port pins; the FAN5374x on the AP i2c0
+ * supplies an attached accessory. apple-t8020.ko (which also covers A11)
+ * enters host mode while a known USB accessory is attached, so a
+ * Lightning<->USB-audio dongle enumerates and snd-usb-audio binds it.
+ *
+ * Addresses from the D211 ADT. Unlike the A12, the D211 has no eis-afe /
+ * acc-reset SoC GPIOs, so those are left off and the cbtl1612 driver takes
+ * them as optional; the accessory is powered by the FAN53741 accbuck itself.
+ * The accbuck is a FAN53741 (buck-only), not the FAN53740 the A12 uses, so
+ * it needs its own compatible and register handling in the driver.
+ */
+&i2c0 {
+	accbuck: regulator@52 {
+		compatible = "fcs,fan53741";
+		reg = <0x52>;
+	};
+};
+
+&smc_i2c1 {
+	status = "okay";
+
+	tristar: tristar@1a {
+		compatible = "apple,tristar-cbtl1612";
+		reg = <0x1a>;
+	};
+};
+
+&usb_role {
+	apple,tristar = <&tristar>;
+	apple,accessory-power = <&accbuck>;
+	/*
+	 * No eis-afe / acc-reset GPIOs: on A11/T8015 the accessory is powered by
+	 * the FAN53741 accbuck itself (enabled by the cbtl1612 driver), not by
+	 * the A12's pinctrl_aop lines. The driver treats those GPIOs as optional.
+	 */
+	status = "okay";
+};
