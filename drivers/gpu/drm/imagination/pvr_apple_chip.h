@@ -388,6 +388,8 @@ struct pvr_apple_chip {
 	const char *fw_name;
 	/* End of the image and its runtime data in the window; 0: PVR_APPLE_FW_RUNTIME */
 	u32 fw_runtime;
+	/* The GPU's size, for a firmware that asks the host; 0: it does not */
+	u32 fw_gpu_size;
 	u32 perf_state_max;
 	u32 fixed_perf_state_limit;
 	bool fixed_perf_state;

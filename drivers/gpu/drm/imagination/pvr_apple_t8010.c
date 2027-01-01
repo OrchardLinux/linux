@@ -281,6 +281,7 @@ static int pvr_apple_t8010_start(struct pvr_apple *apple)
 	/* Geometry and fragment queues (work rings 0 and 1) */
 	pvr_apple_layout_build_ta(apple->heap);
 	pvr_apple_layout_build_3d(apple->heap);
+	pvr_apple_layout_set_gpu_size(apple->heap, apple->chip->fw_gpu_size);
 	*(__le32 *)(apple->heap + pvr_apple_layout_debug_flags_offset()) =
 		cpu_to_le32(pvr_apple_fw_debug);
 	wmb();
@@ -572,6 +573,7 @@ const struct pvr_apple_chip pvr_apple_chip_t8011 = {
 	.fw_name = "apple/gfx-t8011.bin",
 	/* Its data ends at 0x8ff04 (start-up literal at 0x470), 0x1000 past the A10's */
 	.fw_runtime = 0x90000,
+	.fw_gpu_size = 2,	/* all 12 clusters, as iPadOS */
 	.perf_state_max = 4,	/* live ADT sgx: 426, 616, 848 and 1086 MHz */
 	.compute_slots = APPLE_JOB_SLOTS,
 	.render_job_size = sizeof(union pvr_apple_t8010_render_job),

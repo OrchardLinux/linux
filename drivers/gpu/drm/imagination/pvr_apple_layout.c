@@ -751,6 +751,16 @@ u32 pvr_apple_layout_debug_flags_offset(void)
 	return HEAP_U;
 }
 
+/*
+ * P+0x994: how much of the GPU is in use. Only the A10X's firmware reads it,
+ * and sets the core up for 4 clusters if it is 0, or leaves all 12 on if it
+ * is 2.
+ */
+void pvr_apple_layout_set_gpu_size(u8 *heap, u32 size)
+{
+	wr32(heap, HEAP_P + 0x994, size);
+}
+
 /* The SKU trace ring: index of the next record, and record @i (36 bytes) */
 u32 pvr_apple_layout_sku_index(void)
 {
