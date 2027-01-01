@@ -224,6 +224,132 @@ static int apple_pmu_power_off_prepare(struct sys_off_data *data)
     return NOTIFY_DONE;
 }
 
+static struct apple_pmu_i2c *apple_pmu_d1974;
+static u8 d1974_hib_saved_masks[10];
+static u8 d1974_hib_saved_reg3f;
+static u8 d1974_hib_saved_bank1_b3;
+static bool d1974_hib_saved;
+
+static const u8 d1974_hib_masks[10] = {
+    0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xae, 0xff, 0xff,
+};
+
+/*
+ * D1974 deep sleep ("pmu go hib"), following AppleD1974PMU (12H321 0x80f42d04):
+ * runs with interrupts off right before KEEPACT (SoC GPIO 58) is driven low.
+ */
+int apple_pmu_i2c_go_hib_atomic(void)
+{
+    struct apple_pmu_i2c *pmu = apple_pmu_d1974;
+    struct i2c_client *client;
+    int i, v, ret;
+
+    if (!pmu)
+        return -ENODEV;
+
+    client = to_i2c_client(pmu->dev);
+
+    v = i2c_smbus_read_byte_data(client, 0x3f);
+    if (v < 0)
+        return v;
+    d1974_hib_saved_reg3f = v;
+
+    for (i = 0; i < ARRAY_SIZE(d1974_hib_masks); i++) {
+        int m = i2c_smbus_read_byte_data(client, 0x15 + i);
+
+        if (m < 0)
+            return m;
+        d1974_hib_saved_masks[i] = m;
+    }
+
+    ret = i2c_smbus_write_byte_data(client, 0x3f, d1974_hib_saved_reg3f | 0x80);
+    if (ret < 0)
+        return ret;
+
+    for (i = 0; i < ARRAY_SIZE(d1974_hib_masks); i++) {
+        ret = i2c_smbus_write_byte_data(client, 0x15 + i, d1974_hib_masks[i]);
+        if (ret < 0)
+            return ret;
+    }
+
+    /* Bank 1 register 0x1b3 &= 0xcf (bank select register is 0x22). */
+    ret = i2c_smbus_write_byte_data(client, 0x22, 0x01);
+    if (ret < 0)
+        return ret;
+    v = i2c_smbus_read_byte_data(client, 0xb3);
+    if (v >= 0) {
+        d1974_hib_saved_bank1_b3 = v;
+        ret = i2c_smbus_write_byte_data(client, 0xb3, v & 0xcf);
+    }
+    i2c_smbus_write_byte_data(client, 0x22, 0x00);
+    if (v < 0)
+        return v;
+    if (ret < 0)
+        return ret;
+
+    d1974_hib_saved = true;
+
+    /* Set Hibernate flag (bit 7) in boot-flags register 0xb6 for LLB. */
+    v = i2c_smbus_read_byte_data(client, 0xb6);
+    if (v < 0)
+        return v;
+    ret = i2c_smbus_write_byte_data(client, 0xb6, (v & 0x2f) | 0x80);
+    if (ret < 0)
+        return ret;
+
+    /* Drain any pending events so nothing immediately aborts hibernate. */
+    for (i = 0; i < 10; i++)
+        i2c_smbus_read_byte_data(client, 0x01 + i);
+
+    v = i2c_smbus_read_byte_data(client, 0x1f);
+    if (v < 0)
+        return v;
+    return i2c_smbus_write_byte_data(client, 0x1f, v | 0x02);
+}
+EXPORT_SYMBOL_GPL(apple_pmu_i2c_go_hib_atomic);
+
+void apple_pmu_i2c_resume_hib_atomic(void)
+{
+    struct apple_pmu_i2c *pmu = apple_pmu_d1974;
+    struct i2c_client *client;
+    int i, v;
+
+    if (!pmu)
+        return;
+
+    client = to_i2c_client(pmu->dev);
+
+    v = i2c_smbus_read_byte_data(client, 0x1f);
+    if (v >= 0 && (v & 0x02))
+        i2c_smbus_write_byte_data(client, 0x1f, v & ~0x02);
+
+    if (d1974_hib_saved) {
+        i2c_smbus_write_byte_data(client, 0x3f, d1974_hib_saved_reg3f);
+        if (!i2c_smbus_write_byte_data(client, 0x22, 0x01)) {
+            i2c_smbus_write_byte_data(client, 0xb3, d1974_hib_saved_bank1_b3);
+            i2c_smbus_write_byte_data(client, 0x22, 0x00);
+        }
+        for (i = 0; i < ARRAY_SIZE(d1974_hib_saved_masks); i++)
+            i2c_smbus_write_byte_data(client, 0x15 + i, d1974_hib_saved_masks[i]);
+        d1974_hib_saved = false;
+    }
+
+    v = i2c_smbus_read_byte_data(client, 0xb6);
+    if (v >= 0)
+        i2c_smbus_write_byte_data(client, 0xb6, (v & 0x2f) | 0x40);
+
+    /* Drain wake events so PMU IRQ line releases for runtime button/VBUS IRQs. */
+    for (i = 0; i < 10; i++)
+        i2c_smbus_read_byte_data(client, 0x01 + i);
+}
+EXPORT_SYMBOL_GPL(apple_pmu_i2c_resume_hib_atomic);
+
+void apple_pmu_i2c_abort_hib_atomic(void)
+{
+    apple_pmu_i2c_resume_hib_atomic();
+}
+EXPORT_SYMBOL_GPL(apple_pmu_i2c_abort_hib_atomic);
+
 static int apple_pmu_power_off(struct sys_off_data *data)
 {
     struct apple_pmu_i2c *pmu = data->cb_data;
@@ -397,6 +523,8 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
     mutex_init(&pmu->adc_lock);
     if (info == &apple_pmu_i2c_d1972_info)
         pmu->config.precious_reg = d1972_precious_reg;
+    else if (info == &apple_pmu_i2c_d1974_info)
+        apple_pmu_d1974 = pmu;
     i2c_set_clientdata(i2c, pmu);
 
     pmu->config.reg_bits = info->reg_bits;

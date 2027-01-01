@@ -25,6 +25,7 @@ void __init apple_s5l_pmccntr_init(unsigned long rate);
 unsigned long __init apple_s5l_calibrate_cpu_hz(void);
 void __init apple_s5l_wdt_clocksource_init(void);
 void __init apple_s5l_pmu_clkevt_init(unsigned long cpu_hz);
+void apple_s5l_cif_l2_restore(void);
 
 /* P105AP recovery scanout address. */
 #define P105_FB_PHYS	0x9f6fc000
@@ -141,6 +142,16 @@ static void __init apple_s5l_init_early(void)
  * under load froze the whole machine, silently, within a minute.
  * init_IRQ() enables the L2 as soon as the machine's init_irq returns.
  */
+static void __iomem *apple_s5l_cif;
+
+void apple_s5l_cif_l2_restore(void)
+{
+	if (!apple_s5l_cif)
+		return;
+	writel(1, apple_s5l_cif + 0x1020);
+	writel(0x80000100, apple_s5l_cif + 0x1120);
+}
+
 static void __init apple_s5l_cif_l2_on(void)
 {
 	struct device_node *np;
@@ -156,9 +167,8 @@ static void __init apple_s5l_cif_l2_on(void)
 	}
 	pr_info("L2 CIF: +0x1020 %#x -> 0x1, +0x1120 %#x -> 0x80000100\n",
 		readl_relaxed(cif + 0x1020), readl_relaxed(cif + 0x1120));
-	writel(1, cif + 0x1020);
-	writel(0x80000100, cif + 0x1120);
-	iounmap(cif);
+	apple_s5l_cif = cif;
+	apple_s5l_cif_l2_restore();
 out:
 	of_node_put(np);
 }

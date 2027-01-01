@@ -72,3 +72,41 @@ ENTRY(apple_s5l_cpu_resume)
 	bl	apple_s5l_scu_inv_self
 	b	cpu_resume
 ENDPROC(apple_s5l_cpu_resume)
+
+/*
+ * Back from full SoC S2R (VDD_CPU = 0 V, VDD_SOC = 0 V) via Apple's signed LLB:
+ * LLB brings LPDDR2 out of self-refresh, validates the reset-page magic and
+ * SleepToken, remaps 0x0 -> 0x80000000, and jumps to physical 0x0 with MMU and
+ * caches off.  Record a wake breadcrumb at 0x800000c4, re-enable the Cortex-A9
+ * SCU, apply A9 errata, invalidate L1, and enter Linux's standard cpu_resume.
+ */
+ENTRY(apple_s5l_s2r_resume)
+	cpsid	aif
+
+	/* Breadcrumb "WAKE" (0x57414b45) at physical 0x800000c4 */
+	movw	r0, #0x00c4
+	movt	r0, #0x8000
+	movw	r1, #0x4b45
+	movt	r1, #0x5741
+	str	r1, [r0]
+	dsb
+
+	/* Re-enable Cortex-A9 SCU (invalidate all tags, set SCU_CTRL.EN) */
+	mrc	p15, 0, r0, c0, c0, 0		@ MIDR
+	ubfx	r1, r0, #4, #12
+	movw	r2, #0xc09
+	cmp	r1, r2
+	bne	1f
+	mrc	p15, 4, r0, c15, c0, 0		@ CBAR (SCU base)
+	movw	r1, #0xffff
+	str	r1, [r0, #0x0c]			@ SCU invalidate all
+	ldr	r1, [r0, #0x00]
+	orr	r1, r1, #1			@ SCU enable
+	str	r1, [r0, #0x00]
+	dsb
+1:
+	bl	apple_s5l_a9_errata
+	bl	v7_invalidate_l1
+	bl	apple_s5l_scu_inv_self
+	b	cpu_resume
+ENDPROC(apple_s5l_s2r_resume)
