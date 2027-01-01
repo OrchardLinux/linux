@@ -114,6 +114,38 @@ static const struct apple_pmu_off_info d1972_off_info = {
     .standby_reg    = 0x1b,
 };
 
+/*
+ * D1974 (iPad 3, S5L8945X, ADT "pmu,d1974"): 8-bit register addressing,
+ * 16 GPIOs at 0x64 + n (bounds-checked at 15 in AppleD1974PMU, 12H321
+ * 0x80f42578), and the same shutdown sequence as D1946 with ten event
+ * registers (AppleD1974PMU::_shutdownGated, 12H321 0x80f44c48):
+ *
+ *   0xd5 = 0                  WLED backlight strings off
+ *   read 0x01..0x0a           clear pending events
+ *   0x15..0x1e = mask table   wake masks (0xae is at byte 7)
+ *   0x5e = 0x01               no RTC wake alarm (0x41 with alarm at 0x5a)
+ *   0xa8 = 0
+ *   0xb6 &= ~0xd0             boot flags for iBoot
+ *   0x64..0x73: bit 1 off     clear wake bit on all 16 input GPIOs (>= 0x60)
+ *   read 0x01..0x0a           clear any event latched during prepare
+ *   0x1f |= 1                 PMU standby
+ */
+static const u8 d1974_off_masks[10] = {
+    0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xae, 0xff, 0xff,
+};
+
+static const struct apple_pmu_off_info d1974_off_info = {
+    .pre_zero_reg   = 0xd5,
+    .events_reg     = 0x01,
+    .masks_reg      = 0x15,
+    .nevents        = ARRAY_SIZE(d1974_off_masks),
+    .off_masks      = d1974_off_masks,
+    .alarm_ctrl_reg = 0x5e,
+    .zero_reg1      = 0xa8,
+    .boot_flags_reg = 0xb6,
+    .standby_reg    = 0x1f,
+};
+
 static const struct apple_pmu_i2c_info apple_pmu_i2c_d2333_info = { .reg_bits = 16, .val_bits = 8 };
 static const struct apple_pmu_i2c_info apple_pmu_i2c_chestnut_info = { .reg_bits = 8, .val_bits = 8 };
 /*
@@ -144,13 +176,15 @@ static const struct apple_pmu_i2c_info apple_pmu_i2c_d1972_info = {
 };
 /*
  * The iPad 3's D1974 (ADT "pmu,d1974") takes the same 8-bit addressing and
- * the same GPIO configuration bits, but its GPIO n is at 0x64 + n: the
- * Wi-Fi's REG_ON (GPIO 3) is 0x67, the Bluetooth reset (GPIO 2) 0x66, the
- * touch clock (GPIO 0) 0x64.  Only the GPIOs are taken from here; the
- * D1946's power-off is not checked against this chip.
+ * the same GPIO configuration bits, with 16 GPIOs at 0x64 + n: the Wi-Fi's
+ * REG_ON (GPIO 3) is 0x67, the Bluetooth reset (GPIO 2) 0x66, the touch
+ * clock (GPIO 0) 0x64. The dump skips 0x01..0x0a, the D1974's read-to-clear
+ * event registers, so that probing clears no pending event.
  */
 static const struct apple_pmu_i2c_info apple_pmu_i2c_d1974_info = {
-    .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x64, .ngpio = 18,
+    .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x64, .ngpio = 16,
+    .off = &d1974_off_info,
+    .dump_skip_first = 0x01, .dump_skip_last = 0x0a,
 };
 /*
  * The iPhone 4S's D1881 (ADT "pmu,d1881", i2c0 0x74) takes one-byte register
@@ -221,6 +255,9 @@ static int apple_pmu_power_off_prepare(struct sys_off_data *data)
     for (i = 0; i < info->ngpio; i++)
         if (!regmap_read(map, info->gpio_cfg + i, &v) && v >= 0x60 && (v & APPLE_PMU_GPIO_WAKE))
             regmap_write(map, info->gpio_cfg + i, v & ~APPLE_PMU_GPIO_WAKE);
+    /* Clear any event latched while masks, RTC alarm, or GPIO wakes were updated. */
+    for (i = 0; i < off->nevents; i++)
+        regmap_read(map, off->events_reg + i, &v);
     return NOTIFY_DONE;
 }
 
@@ -367,10 +404,15 @@ static const struct of_device_id apple_pmu_i2c_of_match[] = {
     { },
 };
 
-/* D1972 event bytes acknowledge all their pending bits on a read. */
+/* D1972/D1974 event bytes acknowledge all their pending bits on a read. */
 static bool d1972_precious_reg(struct device *dev, unsigned int reg)
 {
     return reg >= 0x01 && reg <= 0x09;
+}
+
+static bool d1974_precious_reg(struct device *dev, unsigned int reg)
+{
+    return reg >= 0x01 && reg <= 0x0a;
 }
 
 static int apple_pmu_i2c_probe(struct i2c_client *i2c)
@@ -397,6 +439,8 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
     mutex_init(&pmu->adc_lock);
     if (info == &apple_pmu_i2c_d1972_info)
         pmu->config.precious_reg = d1972_precious_reg;
+    else if (info == &apple_pmu_i2c_d1974_info)
+        pmu->config.precious_reg = d1974_precious_reg;
     i2c_set_clientdata(i2c, pmu);
 
     pmu->config.reg_bits = info->reg_bits;
