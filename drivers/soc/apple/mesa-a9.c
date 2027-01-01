@@ -679,6 +679,7 @@ static int mesa_a9_fresh_optin_next(bool allowed, bool used, bool on,
 #define MESA_A9_PATCH_MAX		(64 * 1024)
 #define MESA_A9_PATCH_POLL_MS		1000
 #define MESA_A9_PATCH_SETUP_MS		20
+#define MESA_A9_PATCH_RETRIES		2
 #define MESA_A9_CAPTURE_WAIT_MS		600000
 #define MESA_A9_POLL_INTERVAL_MS	10
 #define MESA_A9_FRAME_LEN		19668
@@ -2080,6 +2081,22 @@ done:
 	return ret;
 }
 
+/*
+ * LoadPatch in iOS sends 0x19 whenever the patch load fails.  Without it the SEP
+ * refuses the key exchange of a new session (0x15, status 1).
+ */
+static int mesa_a9_session_close_locked(struct mesa_a9 *mesa)
+{
+	size_t out_len = 0;
+	u32 status = 0;
+	int ret;
+
+	ret = mesa_a9_sbio_xfer(0x19, NULL, 0, NULL, 0, &out_len, &status);
+	if (ret)
+		dev_err(mesa->dev, "session not closed: %d (sep_status=%#x)\n", ret, status);
+	return ret;
+}
+
 /* loadPatch normalizes automatic type 4 to LE16 2 for the 0x6e sensor. */
 static int mesa_a9_patch_fetch_locked(struct mesa_a9 *mesa,
 				      struct mesa_a9_flow_result *r)
@@ -2225,6 +2242,7 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 	struct mesa_a9_status st = { };
 	struct mesa_a9_flow_result r = { };
 	enum mesa_a9_step step, ran;
+	unsigned int retries = 0;
 	int ret;
 
 	ret = mesa_a9_guard(mesa, true);
@@ -2278,6 +2296,7 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 	mesa->calibration_gate_met = false;
 	mesa->calibration_params_complete = false;
 
+restart:
 	for (step = mesa_a9_flow_begin(&mesa->flow);
 	     step != MESA_A9_STEP_DONE && step != MESA_A9_STEP_STOP;
 	     step = mesa_a9_flow_next(&mesa->flow, &r)) {
@@ -2318,6 +2337,18 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 		}
 	}
 
+	/* The sensor didn't take its patch: start over, from the rail cycle on. */
+	if (step == MESA_A9_STEP_STOP && mesa->flow.stop_step == MESA_A9_STEP_PATCH_LOAD &&
+	    mesa->flow.stop_ret == -ETIMEDOUT && !mesa->variant->sanddollar &&
+	    retries < MESA_A9_PATCH_RETRIES && !mesa_a9_session_close_locked(mesa)) {
+		retries++;
+		dev_warn(mesa->dev, "patch load timed out, retry %u\n", retries);
+		mesa->patch_attempted = false;
+		mesa->session_exchange_complete = false;
+		mesa->session_counter_complete = false;
+		goto restart;
+	}
+
 	/* A rejected 0x48 is ignored by Apple: the calibration still counts. */
 	mesa->calibration_applied = mesa->flow.calibration_complete;
 	if (mesa->flow.calibration_complete)
@@ -2347,7 +2378,7 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 		return 0;
 	}
 
-	/* One attempt per boot: no retry, rails off, nothing left staged. */
+	/* No further attempt in this boot: rails off, nothing left staged. */
 	mesa_a9_patch_clear_locked(mesa);
 	mesa_a9_power_off_locked(mesa);
 	return mesa->flow.stop_ret ? mesa->flow.stop_ret : -ECANCELED;
