@@ -20,6 +20,7 @@
 #include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/property.h>
@@ -91,9 +92,16 @@
 #define CS42L81_HSDET_CTL3	0x0073
 #define CS42L81_HSDET_CTL4	0x0074
 #define CS42L81_HSDET_CTL5	0x0075
+/* Mikey block mode and comparator reference: iOS MicOpen biases the mic */
+#define CS42L81_HSDET_MODE_MIC	0x1e
+#define CS42L81_HSDET_MODE_OFF	0x03
+#define CS42L81_HSDET_REF_MIC	0x3c
+#define CS42L81_HSDET_REF_OFF	0x36
 #define CS42L81_HSDET_CTL6	0x0076
 #define CS42L81_HSDET_STATUS	0x0077
 #define CS42L81_HSDET_STATUS_PLUG	BIT(7)
+#define CS42L81_HSDET_STATUS2	0x0078
+#define CS42L81_HSDET_STATUS2_NO_MIC	BIT(0)	/* open mic contact: 3-pole plug */
 #define CS42L81_JACK_SETTLE_MS		3000	/* after a core power-up */
 #define CS42L81_HSDET_MASK4	0x0079	/* bits 7:5 mask INT_STATUS4 7:5 */
 #define CS42L81_HSDET_MASK5	0x007a
@@ -123,6 +131,7 @@
 #define CS42L81_ADC_ROUTE_NONE		0xc4
 #define CS42L81_ADC_ROUTE_DMIC1		0xc0
 #define CS42L81_ADC_ROUTE_DMIC1A	0x40	/* DMIC1A only */
+#define CS42L81_ADC_ROUTE_EXTMIC	0x04	/* analog mic2 (headset mic) */
 #define CS42L81_ADC_CTL_A	0x0204	/* [1:0] ADC A +20 dB boost (inferred) */
 #define CS42L81_ADC_RATE_A	0x0205	/* [3:0] rate, [7:4] analog inputs */
 #define CS42L81_ADC_PGA_A	0x0206	/* analog PGA, 0 for DMICs */
@@ -210,6 +219,8 @@ struct cs42l81 {
 	struct gpio_desc *mute_gpio;
 	u8 *xfer_buf;		/* 2 x 5 bytes, DMA-safe */
 	u8 dmic2_src;		/* channel 1's DMIC2A/2B source, 0: DMIC1B */
+	bool extmic;		/* analog mic2 is the headset microphone */
+	bool capture_headset;	/* capture source: false internal, true headset */
 
 	unsigned int rate_code;
 	unsigned int slot_bytes;
@@ -410,14 +421,62 @@ static unsigned int cs42l81_dmic_ctl(struct cs42l81 *cs)
 }
 
 /*
+ * The analog microphone path (mic2-extmic) uses the PGA for gain and the
+ * digital ADC volume at 0 dB.  The PGA register's low six bits are signed
+ * (the iOS formula's piecewise value wraps at v=84 and then repeats lower
+ * gains at v=116); a raw register sweep on the iPad 4 shows three monotonic
+ * blocks: 0x34..0x3f, 0x00..0x13, 0x40..0x53 and 0x80..0x9f.  Keep that
+ * order and stretch it over the 0..128 control so every step is monotonic.
+ */
+static const u8 cs42l81_analog_pga_table[] = {
+	0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b,
+	0x3c, 0x3d, 0x3e, 0x3f,
+	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+	0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+	0x10, 0x11, 0x12, 0x13,
+	0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+	0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+	0x50, 0x51, 0x52, 0x53,
+	0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+	0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+	0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+	0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f,
+};
+
+static u8 cs42l81_analog_pga(unsigned int v)
+{
+	unsigned int last = ARRAY_SIZE(cs42l81_analog_pga_table) - 1;
+
+	if (v >= CS42L81_ADC_VOL_MAX)
+		return cs42l81_analog_pga_table[last];
+	return cs42l81_analog_pga_table[DIV_ROUND_CLOSEST(v * last,
+							 CS42L81_ADC_VOL_MAX)];
+}
+
+/*
  * iOS DMIC gain (control 0x170, 0x60 = 0 dB): from +12 dB on, the ADC
- * +20 dB boost is on and the digital volume carries the rest.
+ * +20 dB boost is on and the digital volume carries the rest.  The analog
+ * headset microphone instead uses the PGA, with the ADC route bits cleared
+ * and the digital volume at 0 dB (or muted by Capture Switch).
  */
 static void cs42l81_apply_adc_volume(struct cs42l81 *cs)
 {
 	struct regmap *map = cs->regmap;
 	int db = (int)cs->adc_vol - CS42L81_ADC_VOL_0DB;
 	unsigned int boost = 0, vol = CS42L81_ADC_VOL_MUTE;
+	u8 pga;
+
+	if (cs->capture_headset) {
+		pga = cs42l81_analog_pga(cs->adc_vol);
+		vol = cs->adc_switch ? 0 : CS42L81_ADC_VOL_MUTE;
+		regmap_update_bits(map, CS42L81_ADC_CTL_A, 0x73, 0);
+		regmap_write(map, CS42L81_ADC_PGA_A, pga);
+		regmap_write(map, CS42L81_ADC_PGA_B, pga);
+		regmap_write(map, CS42L81_ADC_VOL_A, vol);
+		regmap_update_bits(map, CS42L81_ADC_CTL_C, 0x43, 0);
+		regmap_write(map, CS42L81_ADC_VOL_B, vol);
+		return;
+	}
 
 	if (cs->adc_switch) {
 		if (db >= 12) {
@@ -433,6 +492,22 @@ static void cs42l81_apply_adc_volume(struct cs42l81 *cs)
 	regmap_write(map, CS42L81_ADC_VOL_A, vol);
 	regmap_update_bits(map, CS42L81_ADC_CTL_C, 0x43, boost);
 	regmap_write(map, CS42L81_ADC_VOL_B, vol);
+}
+
+/* Select analog mic2 or the DMIC route and apply its gain. */
+static void cs42l81_apply_capture_route(struct cs42l81 *cs)
+{
+	struct regmap *map = cs->regmap;
+
+	regmap_update_bits(map, CS42L81_ADC_RATE_A, 0xf0,
+			   cs->capture_headset ? 0x50 : 0);
+	regmap_write(map, CS42L81_ADC_ROUTE,
+		     cs->capture_headset ? CS42L81_ADC_ROUTE_EXTMIC :
+		     cs->dmic2_src ? CS42L81_ADC_ROUTE_DMIC1A :
+				     CS42L81_ADC_ROUTE_DMIC1);
+	regmap_write(map, CS42L81_ADC_CTL_B,
+		     cs->dmic2_src ? 0 : CS42L81_ADC_CTL_B_DMIC2_PDN);
+	cs42l81_apply_adc_volume(cs);
 }
 
 /*
@@ -474,25 +549,42 @@ static void cs42l81_set_asp_tx(struct cs42l81 *cs)
 			     (lanes >> (24 - 8 * n)) & 0xff);
 }
 
-/* iOS updateRouting with the input stream active: DMIC1A and DMIC1B, 2A or 2B */
+/*
+ * The headset microphone's bias is the Mikey block's MicOpen mode, the same
+ * 0x74/0x75 values as the CS42L63: reference 0x3c and mode 0x1e.  Without
+ * it the analog capture path records exact zeros.  Mode 0x03 with reference
+ * 0x36 is the idle/headphones state the jack init leaves.
+ */
+static void cs42l81_set_mic_bias(struct cs42l81 *cs, bool on)
+{
+	struct regmap *map = cs->regmap;
+
+	if (on) {
+		regmap_update_bits(map, CS42L81_HSDET_CTL5, 0x3f,
+				   CS42L81_HSDET_REF_MIC);
+		regmap_write(map, CS42L81_HSDET_CTL4, CS42L81_HSDET_MODE_MIC);
+		msleep(35);
+	} else {
+		regmap_write(map, CS42L81_HSDET_CTL4, CS42L81_HSDET_MODE_OFF);
+		regmap_update_bits(map, CS42L81_HSDET_CTL5, 0x3f,
+				   CS42L81_HSDET_REF_OFF);
+		msleep(15);
+	}
+}
+
+/* iOS updateRouting with the input stream active */
 static void cs42l81_capture_power_up(struct cs42l81 *cs)
 {
 	struct regmap *map = cs->regmap;
 	unsigned int ch;
 
 	cs42l81_set_asp_tx(cs);
-	for (ch = 0; ch < 2; ch++) {
-		/* digital input: no analog input select bits */
-		regmap_update_bits(map, CS42L81_ADC_RATE_A, ch ? 0xc0 : 0x30, 0);
+	for (ch = 0; ch < 2; ch++)
 		regmap_write(map, CS42L81_ADC_SRC(ch), cs42l81_src(cs, ch));
-	}
-	cs42l81_apply_adc_volume(cs);
+	if (cs->capture_headset)
+		cs42l81_set_mic_bias(cs, true);
+	cs42l81_apply_capture_route(cs);
 	/* CS42L81_ADC_PWR (analog mic bias) stays as it is, as on iOS */
-	/* iOS toggles 0x80 for DMIC1B only */
-	regmap_write(map, CS42L81_ADC_ROUTE, cs->dmic2_src ? CS42L81_ADC_ROUTE_DMIC1A :
-						    CS42L81_ADC_ROUTE_DMIC1);
-	regmap_write(map, CS42L81_ADC_CTL_B,
-		     cs->dmic2_src ? 0 : CS42L81_ADC_CTL_B_DMIC2_PDN);
 	regmap_clear_bits(map, CS42L81_ASP_PWR, CS42L81_ASP_PWR_TX_PDN);
 	regmap_set_bits(map, CS42L81_ASP_CTL, 0x01);
 	cs42l81_set_dmic_ctl(cs);
@@ -511,7 +603,60 @@ static void cs42l81_capture_power_down(struct cs42l81 *cs)
 	regmap_write(map, CS42L81_ADC_CTL_B, CS42L81_ADC_CTL_B_DMIC2_PDN);
 	regmap_set_bits(map, CS42L81_ASP_PWR, CS42L81_ASP_PWR_TX_PDN);
 	regmap_set_bits(map, CS42L81_PATH_PWR, CS42L81_PATH_PWR_ADC_PDN);
+	if (cs->capture_headset)
+		cs42l81_set_mic_bias(cs, false);
 }
+
+static const char * const cs42l81_capture_source_texts[] = {
+	"Internal Mic", "Headset Mic",
+};
+
+static int cs42l81_capture_source_info(struct snd_kcontrol *kcontrol,
+				       struct snd_ctl_elem_info *uinfo)
+{
+	return snd_ctl_enum_info(uinfo, 1,
+				 ARRAY_SIZE(cs42l81_capture_source_texts),
+				 cs42l81_capture_source_texts);
+}
+
+static int cs42l81_capture_source_get(struct snd_kcontrol *kcontrol,
+				      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.enumerated.item[0] = cs->capture_headset;
+	return 0;
+}
+
+static int cs42l81_capture_source_put(struct snd_kcontrol *kcontrol,
+				      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+	unsigned int v = ucontrol->value.enumerated.item[0];
+
+	if (v >= ARRAY_SIZE(cs42l81_capture_source_texts))
+		return -EINVAL;
+	if (v == cs->capture_headset)
+		return 0;
+	cs->capture_headset = v;
+	if (cs->adc_on) {
+		cs42l81_set_mic_bias(cs, cs->capture_headset);
+		cs42l81_apply_capture_route(cs);
+	}
+	return 1;
+}
+
+static const struct snd_kcontrol_new cs42l81_extmic_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Capture Source",
+		.info = cs42l81_capture_source_info,
+		.get = cs42l81_capture_source_get,
+		.put = cs42l81_capture_source_put,
+	},
+};
 
 static void cs42l81_hp_cp_on(struct cs42l81 *cs)
 {
@@ -656,8 +801,12 @@ static int cs42l81_core_power_up(struct cs42l81 *cs)
 	regmap_clear_bits(map, CS42L81_ASP_PWR, 0x10);
 
 	/* iOS enables jack detection here, before taking the core out of PDN */
-	if (cs->spi->irq > 0)
+	if (cs->spi->irq > 0) {
 		cs42l81_jack_init(cs);
+		/* jack_init idles the Mikey block; keep a live headset mic biased. */
+		if (cs->adc_on && cs->capture_headset)
+			cs42l81_set_mic_bias(cs, true);
+	}
 
 	regmap_update_bits(map, CS42L81_PWR_CTL1,
 			   CS42L81_PWR_CTL1_PDN | CS42L81_PWR_CTL1_BIT2,
@@ -681,8 +830,11 @@ static int cs42l81_core_power_up(struct cs42l81 *cs)
 	/* updateRouting: playback-only state */
 	cs42l81_set_asp(cs);
 	regmap_update_bits(map, CS42L81_ADC_PWR, 0x3f, 0);
-	regmap_write(map, CS42L81_ADC_ROUTE, CS42L81_ADC_ROUTE_NONE);
-	regmap_write(map, CS42L81_ADC_CTL_B, CS42L81_ADC_CTL_B_DMIC2_PDN);
+	/* DAPM may power Core after the ADC's capture event: keep its route. */
+	if (!cs->adc_on) {
+		regmap_write(map, CS42L81_ADC_ROUTE, CS42L81_ADC_ROUTE_NONE);
+		regmap_write(map, CS42L81_ADC_CTL_B, CS42L81_ADC_CTL_B_DMIC2_PDN);
+	}
 	regmap_write(map, CS42L81_DRV_CTL2, 0x08);
 	regmap_write(map, CS42L81_DRV_CTL3, 0x09);
 	regmap_set_bits(map, CS42L81_PWR_CTL1, CS42L81_PWR_CTL1_BIT2);
@@ -693,6 +845,10 @@ static int cs42l81_core_power_up(struct cs42l81 *cs)
 	regmap_clear_bits(map, CS42L81_PATH_PWR, CS42L81_PATH_PWR_DAC_PDN |
 			  CS42L81_PATH_PWR_COMMON_PDN);
 	regmap_set_bits(map, CS42L81_PATH_PWR, CS42L81_PATH_PWR_ADC_PDN);
+
+	/* DAPM may power Core after the ADC's capture event: reapply its route. */
+	if (cs->adc_on)
+		cs42l81_apply_capture_route(cs);
 
 	cs->core_on = true;
 	return 0;
@@ -1146,22 +1302,58 @@ static struct snd_soc_dai_driver cs42l81_dai = {
 	.symmetric_sample_bits = 1,
 };
 
+/*
+ * A 4-pole headset pulls the microphone contact down while the Mikey block
+ * biases it; an open contact (3-pole headphones) reads 0x0078 bit 0 set.
+ * Keep an active capture's bias alone, otherwise bias briefly and restore.
+ */
+static bool cs42l81_headset_mic(struct cs42l81 *cs)
+{
+	unsigned int val = CS42L81_HSDET_STATUS2_NO_MIC;
+	bool bias_on = cs->adc_on && cs->capture_headset;
+	bool powered = false;
+
+	/* The Mikey block's bias only works with the codec core powered. */
+	if (!cs->core_on) {
+		if (cs42l81_core_power_up(cs))
+			return false;
+		powered = true;
+	}
+	if (!bias_on) {
+		cs42l81_set_mic_bias(cs, true);
+		/* The unbiased comparator settles about 100 ms after MicOpen. */
+		msleep(120);
+	}
+	if (regmap_read(cs->regmap, CS42L81_HSDET_STATUS2, &val))
+		val = CS42L81_HSDET_STATUS2_NO_MIC;
+	if (!bias_on)
+		cs42l81_set_mic_bias(cs, false);
+	if (powered)
+		cs42l81_core_power_down(cs);
+	return !(val & CS42L81_HSDET_STATUS2_NO_MIC);
+}
+
 /* iOS AppleCSCodecMikey: headphones are in while 0x0077 bit 7 is set */
 static void cs42l81_jack_report(struct cs42l81 *cs)
 {
 	unsigned int val;
+	int status = 0;
 
 	if (regmap_read(cs->regmap, CS42L81_HSDET_STATUS, &val))
 		return;
 
 	dev_dbg(cs->dev, "plug status %#x\n", val);
 
+	if (val & CS42L81_HSDET_STATUS_PLUG) {
+		if (cs->extmic && cs42l81_headset_mic(cs))
+			status = SND_JACK_HEADSET;
+		else
+			status = SND_JACK_HEADPHONE;
+	}
+
 	guard(mutex)(&cs->jack_lock);
 	if (cs->jack)
-		snd_soc_jack_report(cs->jack,
-				    val & CS42L81_HSDET_STATUS_PLUG ?
-				    SND_JACK_HEADPHONE : 0,
-				    SND_JACK_HEADPHONE);
+		snd_soc_jack_report(cs->jack, status, SND_JACK_HEADSET);
 }
 
 /* The control port is only known to work with MCLK running (probe). */
@@ -1215,7 +1407,9 @@ static int cs42l81_get_jack_type(struct snd_soc_component *component)
 {
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
 
-	return cs->spi->irq > 0 ? SND_JACK_HEADPHONE : 0;
+	if (cs->spi->irq <= 0)
+		return 0;
+	return cs->extmic ? SND_JACK_HEADSET : SND_JACK_HEADPHONE;
 }
 
 /*
@@ -1225,6 +1419,15 @@ static int cs42l81_get_jack_type(struct snd_soc_component *component)
 static int cs42l81_component_probe(struct snd_soc_component *component)
 {
 	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	if (cs->extmic) {
+		ret = snd_soc_add_component_controls(component,
+						     cs42l81_extmic_controls,
+						     ARRAY_SIZE(cs42l81_extmic_controls));
+		if (ret)
+			return ret;
+	}
 
 	if (cs->spi->irq <= 0)
 		return 0;
@@ -1373,6 +1576,7 @@ static int cs42l81_spi_probe(struct spi_device *spi)
 					     "cirrus,dmic2a-mic and cirrus,dmic2b-mic\n");
 		cs->dmic2_src = CS42L81_SRC_DMIC2B;
 	}
+	cs->extmic = device_property_read_bool(dev, "cirrus,mic2-extmic");
 	if (!device_property_read_u32(dev, "cirrus,speaker-max-gain",
 				      (u32 *)&max_gain))
 		cs->spk_vol_max = clamp(CS42L81_SPK_VOL_0DB + max_gain / 50, 0,

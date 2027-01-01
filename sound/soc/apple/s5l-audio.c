@@ -948,6 +948,15 @@ static int s5l_codec_card_init(struct snd_soc_pcm_runtime *rtd)
 			dev_err(card->dev, "cannot create headphone jack: %d\n", ret);
 			return ret;
 		}
+		if (type & SND_JACK_MICROPHONE) {
+			ret = snd_jack_add_new_kctl(a->codec_jack.jack, "Headset Mic",
+						    SND_JACK_MICROPHONE);
+			if (ret) {
+				dev_err(card->dev, "cannot create headset mic jack: %d\n",
+					ret);
+				return ret;
+			}
+		}
 		return snd_soc_component_set_jack(codec_dai->component,
 						  &a->codec_jack, NULL);
 	}
