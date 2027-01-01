@@ -1453,12 +1453,52 @@ static const char *isp_h6_setfile(u32 sensor, u16 module, u32 alt)
 	return NULL;
 }
 
+/*
+ * The set-files of the A12X/A12Z (H11ISP, version >= 9) iPad Pros, as iPadOS
+ * 15.7 (19H12) picks them (H10ISP.mediacapture): by the sensor (CH_INFO_GET
+ * u32 at +0x20), the board platform id (J317..J321 0xa7..0xaa, J417..J421
+ * 0x50..0x53), the module (u16 at +0x18), the byte at +0x1b, and the signed
+ * revision byte at +0xde (sign-extended and compared unsigned, as in
+ * AppleH10CamIn).
+ */
+static const char *isp_h11_setfile(struct t8010_isp *isp, const u32 *info)
+{
+	u32 sensor = info[0x20 / 4];
+	u16 module = info[0x18 / 4] & 0xffff;
+	u8 flag = (info[0x18 / 4] >> 24) & 0xff;
+	u32 rev = (u32)(s32)((const s8 *)info)[0xde];
+	bool j3x = isp->platform_id >= 0xa7 && isp->platform_id <= 0xaa;
+	bool j4x = (isp->platform_id & ~3U) == 0x50;
+
+	if (!j3x && !j4x)
+		return NULL;
+
+	switch (sensor) {
+	case 0x405:	/* rear wide (IMX405) */
+		if (j4x)
+			return rev > 2 ? "9711_04xx" : "9711_03xx";
+		return rev > 2 ? "9711_02xx" : "9711_01xx";
+	case 0x414:	/* front RGB (IMX414) */
+		if (flag)
+			return "2561_01xx";
+		if (j4x)
+			return "2561_09xx";
+		return rev > 5 ? "2561_08xx" : "2561_07xx";
+	case 0x505:	/* rear ultra-wide (IMX505, J417..J421) */
+		return j4x ? "3911_01xx" : NULL;
+	case 0xd56:	/* front IR (VD56G0/G2) */
+		return module == 2 ? "6222_01xx" : "6221_01xx";
+	default:
+		return NULL;
+	}
+}
+
 /* the set-file iOS picks for a sensor (by CH_INFO_GET), if installed */
 static void isp_auto_setfile(struct t8010_isp *isp, u32 ch, const u32 *info)
 {
 	const char *name = NULL;
 
-	if (!isp->soc->controls && !isp->soc->controls_3a) {
+	if (!isp->soc->controls && !isp->soc->controls_3a && isp->soc->version < 9) {
 		/*
 		 * The H6ISP firmwares (the A7's, A8's and A8X's adc-athena and
 		 * the A9's adc-poseidon) take the same set-files: one per
@@ -1481,6 +1521,20 @@ static void isp_auto_setfile(struct t8010_isp *isp, u32 ch, const u32 *info)
 		if (isp_load_setfile(isp, ch, buf) == -ENOENT)
 			dev_info(isp->dev, "no %s, default tuning\n", buf);
 		return;
+	}
+	if (isp->soc->version >= 9) {
+		char buf[48];
+
+		name = isp_h11_setfile(isp, info);
+		if (name) {
+			snprintf(buf, sizeof(buf), "apple/isp-t8020-set-%s.bin", name);
+			dev_info(isp->dev, "channel %u: sensor %#x, module %#x, rev %d: %s\n",
+				 ch, info[0x20 / 4], info[0x18 / 4] & 0xffff,
+				 ((const s8 *)info)[0xde], buf);
+			if (isp_load_setfile(isp, ch, buf) == -ENOENT)
+				dev_info(isp->dev, "no %s, default tuning\n", buf);
+			return;
+		}
 	}
 	switch (info[0x20 / 4]) {
 	case 0x303:	/* rear */
@@ -2328,15 +2382,18 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 			dev_dbg(isp->dev, "config: %*ph\n", 0x1c, reply);
 			chans = min_t(u32, reply[3], MAX_CAM_CHANS);
 			for (ch = 0; ch < chans; ch++) {
-				if (isp_cmd_simple(isp, CMD_CH_INFO_GET, 200, &ch, 1, reply))
+				u32 info_len = isp->soc->version >= 9 ? 0xfc : 200;
+
+				if (isp_cmd_simple(isp, CMD_CH_INFO_GET, info_len, &ch, 1, reply))
 					continue;
 				dev_dbg(isp->dev, "channel %u: present %#x, sensor %#x\n", ch,
 					reply[0x60 / 4], reply[0x20 / 4]);
 				/* not at info level: it holds the camera module's serial number */
 				if (isp->soc->chan_pools)
-					for (o = 0; o < 200; o += 32)
+					for (o = 0; o < info_len; o += 32)
 						dev_dbg(isp->dev, "channel %u info +%#04x: %*ph\n",
-							ch, o, min(32U, 200 - o), (u8 *)reply + o);
+							ch, o, min(32U, info_len - o),
+							(u8 *)reply + o);
 				if (reply[0x60 / 4])
 					isp_auto_setfile(isp, ch, reply);
 				if (reply[0x60 / 4] && isp->soc->chan_pools)
