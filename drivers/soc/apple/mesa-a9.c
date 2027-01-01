@@ -328,6 +328,7 @@ static inline u32 mesa_a9_modulation_ratio_f32(u16 raw)
  */
 #define MESA_A9_FAILCODE_COLD		4
 #define MESA_A9_FAILCODE_TYPE1		8
+#define MESA_A9_SEP_INVALID		0x16
 #define MESA_A9_SEP_RELOAD_REQUIRED	0x12d
 #define MESA_A9_SEP_CAL_SIGNATURE	0x12e
 #define MESA_A9_SEP_CAL_SERIAL		0x12f
@@ -844,6 +845,7 @@ struct mesa_a9 {
 	bool irq_requested;
 	bool irq_enabled;
 	bool mode_supported;
+	bool single_user_store;		/* S8000: sepOS has the single-user set */
 	bool configured;		/* spi_setup() done at first transfer */
 
 	u32 bus_hz;			/* DT spi-max-frequency */
@@ -3669,6 +3671,23 @@ static int mesa_t8010_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 	}
 }
 
+/*
+ * iPhones of the A9 family: sepOS refuses the multi-user commands of the
+ * iPads (0x6c: status 22) and has the single-user ones, as on T8010. Unlike
+ * there, the saved blob is confirmed with 0x0d, which is what iOS 15.8.8
+ * sends (ConfirmSaveCatacombSU) and what changes the xART store.
+ */
+static int mesa_s8000_single_user_blob(struct mesa_a9 *mesa, unsigned int cmd,
+				       u32 kind, void *data, u32 *len)
+{
+	size_t length;
+	u32 status;
+
+	if (cmd == SEP_BIO_A9_CATACOMB_CONFIRM && kind == SEP_BIO_A9_USER)
+		return mesa_a9_sbio_xfer(0x0d, NULL, 0, NULL, 0, &length, &status);
+	return mesa_t8010_blob(mesa, cmd, kind, data, len);
+}
+
 static int mesa_t7000_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 			   void *data, u32 *len)
 {
@@ -3753,6 +3772,11 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 		mutex_unlock(&mesa->lock);
 		return ret;
 	case MESA_CATACOMB_S8000:
+		if (mesa->single_user_store) {
+			ret = mesa_s8000_single_user_blob(mesa, cmd, kind, data, len);
+			mutex_unlock(&mesa->lock);
+			return ret;
+		}
 		break;
 	}
 	put_unaligned_le32(kind == SEP_BIO_A9_GLOBAL ? U32_MAX : MESA_A9_USER_ID, key);
@@ -3760,6 +3784,17 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 	case SEP_BIO_A9_CATACOMB_PREPARE:
 		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, SEP_BIO_A9_BLOB_MAX,
 					&length, &status);
+		if (ret == -EIO && status == MESA_A9_SEP_INVALID) {
+			/* Not the iPads' sepOS: does it have the single-user set? */
+			ret = mesa_s8000_single_user_blob(mesa, cmd, SEP_BIO_A9_USER,
+							  data, len);
+			if (ret)
+				break;
+			mesa->single_user_store = true;
+			if (kind == SEP_BIO_A9_GLOBAL)
+				*len = 0;
+			break;
+		}
 		if (!ret && (length < 0x40 || length > SEP_BIO_A9_BLOB_MAX))
 			ret = -EPROTO;
 		if (!ret)
@@ -3778,6 +3813,13 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 		}
 		uid = get_unaligned_le32(data + 8);
 		global = uid == U32_MAX;
+		if (!uid) {
+			/* A single-user blob names no user. */
+			ret = mesa_s8000_single_user_blob(mesa, cmd, kind, data, len);
+			if (!ret)
+				mesa->single_user_store = true;
+			break;
+		}
 
 		if ((!global && uid != MESA_A9_USER_ID) || memchr_inv(data + 12, 0, 20))
 			ret = -EINVAL;

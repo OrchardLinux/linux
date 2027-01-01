@@ -1719,7 +1719,6 @@ static struct sep_a9 *sep_ctrl_sep;
 static struct sep_a9 *sep_a9_instance;
 static bool sep_a9_no_ios_flag;
 static bool sep_a9_shared_nvram_flag;
-static bool sep_a9_single_user_store;
 
 static bool sep_t7000_write_allowed(const struct sep_a9 *sep)
 {
@@ -5067,12 +5066,12 @@ static int sep_bio_blob(unsigned int cmd, struct sep_bio_a9_blob *req)
 	void *buf;
 	int ret;
 
-	/* LOAD has no kind selector. On single-user stores (T8010/T7000) the
-	 * empty global blob is represented solely by its length, with no
-	 * userspace pointer.
+	/* LOAD has no kind selector. On single-user stores the empty global
+	 * blob is represented solely by its length, with no userspace pointer.
+	 * The sensor driver knows which store this is, and refuses an empty
+	 * blob on the others.
 	 */
-	if (load && !req->length && !req->kind &&
-	    READ_ONCE(sep_a9_single_user_store))
+	if (load && !req->length && !req->kind)
 		return bio_ops->blob(bio_priv, cmd, req->kind, NULL, &req->length);
 	if (load && (req->kind || req->length < 0x40 ||
 		     req->length > SEP_BIO_A9_BLOB_MAX))
@@ -7513,8 +7512,6 @@ static int sep_probe(struct platform_device *pdev)
 	sep_ctrl_sep = sep;
 	WRITE_ONCE(sep_a9_no_ios_flag, false);
 	WRITE_ONCE(sep_a9_shared_nvram_flag, false);
-	WRITE_ONCE(sep_a9_single_user_store,
-		   sep->soc == &sep_t8010 || sep->soc == &sep_t7000);
 	up_write(&sep_ctrl_rwsem);
 
 	if (misc_register(&sep_bio_dev)) {
@@ -7562,7 +7559,6 @@ static void sep_remove(struct platform_device *pdev)
 		sep_a9_instance = NULL;
 		WRITE_ONCE(sep_a9_no_ios_flag, false);
 		WRITE_ONCE(sep_a9_shared_nvram_flag, false);
-		WRITE_ONCE(sep_a9_single_user_store, false);
 	}
 	wake_up_all(&sep_ctrl_wq);
 	up_write(&sep_ctrl_rwsem);
