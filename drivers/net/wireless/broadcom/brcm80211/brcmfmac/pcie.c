@@ -1146,6 +1146,7 @@ static int brcmf_pcie_request_irq(struct brcmf_pciedev_info *devinfo)
 	if (request_threaded_irq(pdev->irq, brcmf_pcie_quick_check_isr,
 				 brcmf_pcie_isr_thread, IRQF_SHARED,
 				 "brcmf_pcie_intr", devinfo)) {
+		devinfo->have_msi = false;
 		pci_disable_msi(pdev);
 		brcmf_err(bus, "Failed to request IRQ %d\n", pdev->irq);
 		return -EIO;
@@ -1168,6 +1169,7 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
 	brcmf_pcie_intr_disable(devinfo);
 	free_irq(pdev->irq, devinfo);
 	pci_disable_msi(pdev);
+	devinfo->have_msi = false;
 
 	msleep(50);
 	count = 0;
