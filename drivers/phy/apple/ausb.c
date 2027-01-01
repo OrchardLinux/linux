@@ -759,10 +759,24 @@ static const struct ausb_usbphy_hw ausb_usbphy_t8011 = {
 	.sig_device_bits = true,
 };
 
+/*
+ * A11 (T8015) is the T8011-generation PHY: the AUSB_SIG device bits select
+ * device mode, cleared for host. Kept minimal: the T8020 TRIM jitter errata
+ * and the post-select host relock are NOT applied (unverified on A11).
+ * If an on-device host session fails to relock after the complex selects
+ * host, enable the fallback by adding:
+ *	.errata = ausb_phy_errata_t8020,
+ *	.host_relock = true,
+ */
+static const struct ausb_usbphy_hw ausb_usbphy_t8015 = {
+	.sig_device_bits = true,
+};
+
 static const struct of_device_id ausb_usbphy_of_match[] = {
 	{ .compatible = "apple,t8020-ausb-phy", .data = &ausb_usbphy_t8020 },
 	{ .compatible = "apple,t8027-ausb-phy", .data = &ausb_usbphy_t8027 },
 	{ .compatible = "apple,t8011-ausb-phy", .data = &ausb_usbphy_t8011 },
+	{ .compatible = "apple,t8015-ausb-phy", .data = &ausb_usbphy_t8015 },
 	{ .compatible = "apple,ausb-phy" },
 	{},
 };
