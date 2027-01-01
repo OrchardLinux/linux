@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/regulator/consumer.h>
 #include <linux/timer.h>
 #include <linux/usb/apple-tristar.h>
 
@@ -25,6 +26,13 @@
 #define TRI_STATUS		0x0c
 #define TRI_STATUS_VBUS		GENMASK(1, 0)
 #define TRI_REVISION		0x0f
+
+/* FAN53741 (D211 accbuck): a plain buck, different register map than the 53740. */
+#define FAN41_ID		0x00
+#define FAN41_MODE		0x03
+#define FAN41_ENABLE		BIT(1)
+#define FAN41_VSEL		0x04
+#define FAN41_VSEL_3300		0x7b
 
 /* Time for the whole start, and between two passed checks in a session. */
 #define CAMERA_START_MS		20000
@@ -88,6 +96,7 @@ struct apple_camera {
 	bool acc;
 	bool prepared;
 	bool requested;
+	bool fan41;
 };
 
 /* Bind the two suppliers without touching either bus at boot. */
@@ -101,6 +110,7 @@ static int camera_i2c_probe(struct i2c_client *client)
 static const struct of_device_id camera_i2c_ids[] = {
 	{ .compatible = "apple,tristar-cbtl1612" },
 	{ .compatible = "fcs,fan53740" },
+	{ .compatible = "fcs,fan53741" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, camera_i2c_ids);
@@ -215,6 +225,9 @@ static bool camera_route_ok(struct apple_camera *cam, u8 acc)
 
 static bool camera_fan_idle(struct apple_camera *cam)
 {
+	if (cam->fan41)
+		return (camera_read(cam->fan, FAN41_MODE) & FAN41_ENABLE) == 0 &&
+		       camera_read(cam->fan, FAN41_VSEL) == FAN41_VSEL_3300;
 	return camera_read(cam->fan, FAN_MODE) == FAN_OFF &&
 	       camera_read(cam->fan, FAN_PREPARE) == 1 &&
 	       camera_read(cam->fan, FAN_LDO_VOLTAGE) == FAN_LDO_3300 &&
@@ -337,7 +350,8 @@ int apple_camera_route(struct apple_camera *cam)
 	if (camera_read(cam->tri, TRI_REVISION) != 0x89 ||
 	    camera_read(cam->tri, TRI_DX) != 0 || camera_read(cam->tri, TRI_ACC) != 0 ||
 	    camera_read(cam->tri, 0x04) != 0 || camera_read(cam->tri, 0x07) != 0 ||
-	    gpiod_get_direction(cam->afe) || gpiod_get_direction(cam->reset))
+	    (cam->afe && gpiod_get_direction(cam->afe)) ||
+	    (cam->reset && gpiod_get_direction(cam->reset)))
 		return -EBUSY;
 
 	status = camera_read(cam->tri, TRI_STATUS);
@@ -395,10 +409,13 @@ int apple_camera_route(struct apple_camera *cam)
 
 bool apple_camera_valid(struct apple_camera *cam)
 {
-	return camera_route_ok(cam, cam->pins->acc) &&
-	       camera_read(cam->fan, FAN_MODE) == (cam->type->ldo_only ? FAN_LDO : FAN_BYPASS) &&
-	       camera_read(cam->fan, FAN_LDO_VOLTAGE) == FAN_LDO_3300 &&
-	       camera_supply_ok(cam);
+	if (!camera_route_ok(cam, cam->pins->acc) || !camera_supply_ok(cam))
+		return false;
+	if (cam->fan41)
+		return (camera_read(cam->fan, FAN41_MODE) & FAN41_ENABLE) &&
+		       camera_read(cam->fan, FAN41_VSEL) == FAN41_VSEL_3300;
+	return camera_read(cam->fan, FAN_MODE) == (cam->type->ldo_only ? FAN_LDO : FAN_BYPASS) &&
+	       camera_read(cam->fan, FAN_LDO_VOLTAGE) == FAN_LDO_3300;
 }
 
 /* The cutoff is a watchdog: the role switch renews it while checks pass. */
@@ -426,26 +443,36 @@ int apple_camera_start(struct apple_camera *cam)
 		return ret ?: -EIO;
 
 	cam->prepared = true;
-	ret = i2c_smbus_write_byte_data(cam->fan, FAN_PREPARE, 3);
-	if (ret)
-		return ret;
-	val = camera_read(cam->fan, FAN_PREPARE);
-	if ((val != 1 && val != 3) || camera_read(cam->fan, FAN_MODE) != FAN_OFF ||
-	    !camera_route_ok(cam, cam->pins->acc))
-		return -EIO;
-
-	/* Reassert the verified startup LDO code. Never program the buck. */
-	ret = camera_write(cam->fan, FAN_LDO_VOLTAGE, FAN_LDO_3300);
-	if (ret || !camera_route_ok(cam, cam->pins->acc))
-		return ret ?: -EIO;
-	ret = camera_write(cam->fan, FAN_MODE, FAN_LDO);
-	if (ret || camera_read(cam->fan, FAN_LDO_VOLTAGE) != FAN_LDO_3300 ||
-	    !camera_route_ok(cam, cam->pins->acc))
-		return ret ?: -EIO;
-	if (!cam->type->ldo_only) {
-		ret = camera_write(cam->fan, FAN_MODE, FAN_BYPASS);
+	if (cam->fan41) {
+		/* FAN53741: a plain buck; VSEL is already 3.3 V, just enable it. */
+		ret = camera_write(cam->fan, FAN41_VSEL, FAN41_VSEL_3300);
+		if (ret || !camera_route_ok(cam, cam->pins->acc))
+			return ret ?: -EIO;
+		ret = camera_write(cam->fan, FAN41_MODE, FAN41_ENABLE);
+		if (ret || !camera_route_ok(cam, cam->pins->acc))
+			return ret ?: -EIO;
+	} else {
+		ret = i2c_smbus_write_byte_data(cam->fan, FAN_PREPARE, 3);
 		if (ret)
 			return ret;
+		val = camera_read(cam->fan, FAN_PREPARE);
+		if ((val != 1 && val != 3) || camera_read(cam->fan, FAN_MODE) != FAN_OFF ||
+		    !camera_route_ok(cam, cam->pins->acc))
+			return -EIO;
+
+		/* Reassert the verified startup LDO code. Never program the buck. */
+		ret = camera_write(cam->fan, FAN_LDO_VOLTAGE, FAN_LDO_3300);
+		if (ret || !camera_route_ok(cam, cam->pins->acc))
+			return ret ?: -EIO;
+		ret = camera_write(cam->fan, FAN_MODE, FAN_LDO);
+		if (ret || camera_read(cam->fan, FAN_LDO_VOLTAGE) != FAN_LDO_3300 ||
+		    !camera_route_ok(cam, cam->pins->acc))
+			return ret ?: -EIO;
+		if (!cam->type->ldo_only) {
+			ret = camera_write(cam->fan, FAN_MODE, FAN_BYPASS);
+			if (ret)
+				return ret;
+		}
 	}
 	msleep(135);
 	if (!apple_camera_valid(cam))
@@ -487,7 +514,7 @@ int apple_camera_stop(struct apple_camera *cam)
 
 	/* A lost IDBus ACK must never prevent local power removal. */
 	if (cam->prepared)
-		err = camera_off(cam->fan, FAN_MODE);
+		err = camera_off(cam->fan, cam->fan41 ? FAN41_MODE : FAN_MODE);
 	if (cam->acc && camera_off(cam->tri, TRI_ACC))
 		err = -EIO;
 	timer_delete_sync(&cam->cutoff);
@@ -502,7 +529,7 @@ int apple_camera_stop(struct apple_camera *cam)
 
 	/* PREPARE can stay set after OFF. Reset only after both OFF reads. */
 	cam->prepared = false;
-	if (!camera_fan_idle(cam)) {
+	if (!camera_fan_idle(cam) && cam->reset) {
 		if (gpiod_set_value(cam->reset, 1))
 			return -EIO;
 		msleep(60);
@@ -549,12 +576,16 @@ struct apple_camera *apple_camera_get(struct device *dev)
 	if (IS_ERR(cam->tri))
 		return ERR_CAST(cam->tri);
 	cam->fan = camera_client(dev, "apple,accessory-power", "fcs,fan53740");
+	if (IS_ERR(cam->fan) && PTR_ERR(cam->fan) == -EINVAL) {
+		cam->fan = camera_client(dev, "apple,accessory-power", "fcs,fan53741");
+		cam->fan41 = !IS_ERR(cam->fan);
+	}
 	if (IS_ERR(cam->fan))
 		return ERR_CAST(cam->fan);
-	cam->afe = devm_gpiod_get(dev, "eis-afe", GPIOD_ASIS);
+	cam->afe = devm_gpiod_get_optional(dev, "eis-afe", GPIOD_ASIS);
 	if (IS_ERR(cam->afe))
 		return ERR_CAST(cam->afe);
-	cam->reset = devm_gpiod_get(dev, "acc-reset", GPIOD_ASIS);
+	cam->reset = devm_gpiod_get_optional(dev, "acc-reset", GPIOD_ASIS);
 	if (IS_ERR(cam->reset))
 		return ERR_CAST(cam->reset);
 	if (gpiod_cansleep(cam->reset))
