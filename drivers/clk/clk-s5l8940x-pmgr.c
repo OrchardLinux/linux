@@ -13,6 +13,8 @@
 #include <linux/of_device.h>
 #include <linux/of_address.h>
 #include <linux/delay.h>
+#include <linux/list.h>
+#include <linux/syscore_ops.h>
 #include <asm/io.h>
 
 #define PMGR_GATE       1
@@ -31,7 +33,11 @@ struct clk_hx_pmgr {
     u32 freq_target;
     u32 channel;            /* PMGR_PWM_CLK */
     bool running;           /* PMGR_PWM_CLK: the block reads garbage while it is off */
+    struct list_head node;
+    bool was_enabled;
 };
+
+static LIST_HEAD(clk_hx_pmgr_gates);
 
 #define to_clk_hx_pmgr(_hw) container_of(_hw, struct clk_hx_pmgr, hw)
 
@@ -494,8 +500,46 @@ static int clk_hx_pmgr_driver_probe(struct platform_device *pdev)
         return err;
 
     clk = hw->clk;
-    return of_clk_add_provider(node, of_clk_src_simple_get, clk);
+    err = of_clk_add_provider(node, of_clk_src_simple_get, clk);
+    if(!err && type == PMGR_GATE)
+        list_add_tail(&clk_hx_pmgr->node, &clk_hx_pmgr_gates);
+    return err;
 }
+
+static int clk_hx_pmgr_syscore_suspend(void *data)
+{
+    struct clk_hx_pmgr *clk;
+
+    list_for_each_entry(clk, &clk_hx_pmgr_gates, node)
+        clk->was_enabled = clk_hx_pmgr_gate_is_enabled(&clk->hw);
+    return 0;
+}
+
+static void clk_hx_pmgr_syscore_resume(void *data)
+{
+    struct clk_hx_pmgr *clk;
+
+    list_for_each_entry(clk, &clk_hx_pmgr_gates, node) {
+        if(clk->was_enabled)
+            clk_hx_pmgr_gate_enable(&clk->hw);
+    }
+}
+
+static const struct syscore_ops clk_hx_pmgr_syscore_ops = {
+    .suspend = clk_hx_pmgr_syscore_suspend,
+    .resume = clk_hx_pmgr_syscore_resume,
+};
+
+static struct syscore clk_hx_pmgr_syscore = {
+    .ops = &clk_hx_pmgr_syscore_ops,
+};
+
+static int __init clk_hx_pmgr_syscore_init(void)
+{
+    register_syscore(&clk_hx_pmgr_syscore);
+    return 0;
+}
+core_initcall(clk_hx_pmgr_syscore_init);
 
 static const struct of_device_id clk_hx_pmgr_match_table[] = {
     { .compatible = "apple,s5l8940x-pmgr-clk-gate" },
