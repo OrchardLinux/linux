@@ -2641,6 +2641,9 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
 {
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
 
+	if (di->cache_only && !di->cache_refresh_ms)
+		return;
+
 	/* After charger plug in/out wait 0.5s for things to stabilize */
 	mod_delayed_work(system_freezable_wq, &di->work, HZ / 2);
 }
@@ -2690,8 +2693,7 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 		psy_desc->num_properties = bq27xxx_chip_data[di->chip].props_size;
 	}
 	psy_desc->get_property = bq27xxx_battery_get_property;
-	if (!di->cache_only)
-		psy_desc->external_power_changed = bq27xxx_external_power_changed;
+	psy_desc->external_power_changed = bq27xxx_external_power_changed;
 
 	/* Cancel the poll work after the power_supply is unregistered. */
 	ret = devm_delayed_work_autocancel(di->dev, &di->work,
