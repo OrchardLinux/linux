@@ -367,7 +367,8 @@ static int t8020_probe(struct platform_device *pdev)
 	struct t8020_role *port;
 	int ret;
 
-	if (!node || !of_device_is_compatible(node, "apple,t8020-dwc2"))
+	/* Accept the A12 (t8020) and A11 (t8015) DWC2 via the shared compatible. */
+	if (!node || !of_device_is_compatible(node, "apple,dwc2"))
 		return -EINVAL;
 	port = devm_kzalloc(dev, sizeof(*port), GFP_KERNEL);
 	if (!port)
@@ -453,6 +454,7 @@ static const struct dev_pm_ops t8020_pm_ops = {
 
 static const struct of_device_id t8020_role_ids[] = {
 	{ .compatible = "apple,t8020-usb-role-switch" },
+	{ .compatible = "apple,t8015-usb-role-switch" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, t8020_role_ids);
