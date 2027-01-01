@@ -166,6 +166,12 @@ properties:
       - host
       - otg
 
+  apple,usb-stays-on-in-s2idle:
+    type: boolean
+    description:
+      The controller and its bus are left running in suspend-to-idle, for
+      devices that do not come back from a bus suspend.
+
 required:
   - compatible
   - reg
