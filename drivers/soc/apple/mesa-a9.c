@@ -678,6 +678,7 @@ static int mesa_a9_fresh_optin_next(bool allowed, bool used, bool on,
 /* Proven AppleMesa command frames and bounds. */
 #define MESA_A9_PATCH_MAX		(64 * 1024)
 #define MESA_A9_PATCH_POLL_MS		1000
+#define MESA_A9_PATCH_SETUP_MS		20
 #define MESA_A9_CAPTURE_WAIT_MS		600000
 #define MESA_A9_POLL_INTERVAL_MS	10
 #define MESA_A9_FRAME_LEN		19668
@@ -1309,6 +1310,13 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 				 sizeof(mesa_a9_patch_setup_tx));
 	if (ret)
 		goto done;
+
+	/*
+	 * The sensor raises its interrupt once it has taken the command in, and iOS reads the
+	 * status only then.  A read before that gets nothing but zeroes, and the sensor may then
+	 * refuse the patch until it has been switched off.
+	 */
+	msleep(MESA_A9_PATCH_SETUP_MS);
 
 	/* Apple waits up to one second for kCMDSetupPatchEnable to reach idle. */
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
