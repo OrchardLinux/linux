@@ -540,6 +540,7 @@
 
 		battery: fuel-gauge {
 			compatible = "apple,j120-bq27540", "ti,bq27540-hdq";
+			power-supplies = <&charger>;
 		};
 	};
 };

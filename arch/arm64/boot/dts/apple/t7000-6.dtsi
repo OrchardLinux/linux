@@ -124,6 +124,7 @@
 
 		fuel_gauge: fuel-gauge {
 			compatible = "ti,bq27540-hdq";
+			power-supplies = <&sn2400_charger>;
 		};
 	};
 };

@@ -577,6 +577,7 @@
 
 		fuel-gauge {
 			compatible = "apple,j72-bq27545", "ti,bq27545-hdq";
+			power-supplies = <&tristar_charger>;
 		};
 	};
 };

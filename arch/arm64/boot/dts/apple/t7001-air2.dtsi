@@ -512,6 +512,7 @@
 
 		battery: fuel-gauge {
 			compatible = "ti,bq27545-hdq";
+			power-supplies = <&tristar_charger>;
 			monitored-battery = <&battery_info>;
 		};
 	};
