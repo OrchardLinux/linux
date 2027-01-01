@@ -1669,6 +1669,8 @@ static unsigned int apple_h9p_pcie_bus_to_port(struct apple_h9p_pcie *pcie,
 
 		cfg = readl(pcie->base_config + port * H9P_CFG_PORT_STRIDE +
 			    PCI_PRIMARY_BUS);
+		if (cfg == ~0U)
+			continue;
 		sec = (cfg >> 8) & 0xff;
 		sub = (cfg >> 16) & 0xff;
 
@@ -1685,6 +1687,7 @@ static int apple_h9p_pcie_device_port(struct apple_h9p_pcie *pcie,
 				      struct device *dev)
 {
 	struct pci_dev *pdev;
+	struct pci_bus *bus;
 
 	if (!dev_is_pci(dev))
 		return -ENODEV;
@@ -1692,6 +1695,21 @@ static int apple_h9p_pcie_device_port(struct apple_h9p_pcie *pcie,
 	pdev = to_pci_dev(dev);
 	if (!pdev->bus)
 		return -ENODEV;
+
+	bus = pdev->bus;
+	while (bus->parent && bus->parent->self)
+		bus = bus->parent;
+	if (bus->self && bus->parent && pci_is_root_bus(bus->parent)) {
+		unsigned int port = PCI_SLOT(bus->self->devfn);
+
+		if (port < pcie->num_ports)
+			return port;
+	} else if (pci_is_root_bus(pdev->bus)) {
+		unsigned int port = PCI_SLOT(pdev->devfn);
+
+		if (port < pcie->num_ports)
+			return port;
+	}
 
 	return apple_h9p_pcie_bus_to_port(pcie, pdev->bus->number);
 }
@@ -1769,7 +1787,6 @@ static int apple_h9p_msi_alloc(struct irq_domain *domain, unsigned int virq,
 	msi_alloc_info_t *info = args;
 	struct msi_desc *desc = info ? info->desc : NULL;
 	struct device *msi_dev = desc ? msi_desc_to_dev(desc) : NULL;
-	struct pci_dev *pdev;
 	unsigned long flags;
 	unsigned int port, base, i;
 	int ret, slot;
@@ -1779,16 +1796,13 @@ static int apple_h9p_msi_alloc(struct irq_domain *domain, unsigned int virq,
 	 * aligned to its size: the device ORs the vector index into the
 	 * message data, which is the first vector's hwirq (compose_msg).
 	 */
-	if (!nr_irqs || !is_power_of_2(nr_irqs) || !msi_dev || !dev_is_pci(msi_dev))
+	if (!nr_irqs || !is_power_of_2(nr_irqs) || !msi_dev)
 		return -ENOSPC;
 
-	pdev = to_pci_dev(msi_dev);
-	if (!pdev->bus)
+	ret = apple_h9p_pcie_device_port(pcie, msi_dev);
+	if (ret < 0 || ret >= pcie->num_ports)
 		return -ENOSPC;
-
-	port = apple_h9p_pcie_bus_to_port(pcie, pdev->bus->number);
-	if (port >= pcie->num_ports)
-		return -ENOSPC;
+	port = ret;
 	if (!(pcie->enabled_ports & BIT(port)))
 		return -ENOSPC;
 	if (nr_irqs > pcie->msi_count[port] || pcie->msi_first[port] % nr_irqs)
