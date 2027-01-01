@@ -121,6 +121,7 @@
 
 		fuel-gauge {
 			compatible = "ti,bq27540-hdq";
+			power-supplies = <&tristar_charger>;
 		};
 	};
 };

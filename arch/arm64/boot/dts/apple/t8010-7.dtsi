@@ -476,6 +476,7 @@
 
 		fuel_gauge: fuel-gauge {
 			compatible = "ti,bq27545-hdq";
+			power-supplies = <&sn2400_charger>;
 			monitored-battery = <&battery_info>;
 		};
 	};
