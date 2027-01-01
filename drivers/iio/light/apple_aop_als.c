@@ -16,15 +16,15 @@
  *   IceFish	(CT721)		0x25
  *   IceFish2	(CT723)		0x25 (assumed to match IceFish)
  *
- * The CT709, CT720 and CT721 report without a calibration only in test mode
- * (property 0xd), with the raw counts of their colour channels in the
- * report and no lux. In test mode the CT709 and CT720 take their gain from
- * property 7 (bit n for gain 2^n, at most 2^8 on CT709 and 2^9 on CT720);
- * the driver keeps the clear count between 400 and 40000 with it and offers
- * the clear count normalised to gain 2^11 and 256 integration cycles of
- * 2.78 ms as illuminance, with a scale that defaults to 0.002 lux and can
- * be set to a measured one. The report interval sets their integration
- * time: 256 cycles at most.
+ * The CT709, CT720, CT721 and CT723 report without a calibration only in test
+ * mode (property 0xd), with the raw counts of their colour channels in the
+ * report and no lux. In test mode they take their gain from property 7 (bit n
+ * for gain 2^n, at most 2^8 on CT709 and 2^9 on CT720/CT721/CT723); the driver
+ * keeps the clear count between 400 and 40000 with it and offers the clear
+ * count normalised to gain 2^11 and 256 integration cycles of 2.78 ms as
+ * illuminance, with a scale that defaults to 0.002 lux and can be set to a
+ * measured one. The report interval sets their integration time: 256 cycles at
+ * most.
  *
  * The CT709's firmware on the A11 answers every calibration with the same
  * error, also one that it took. It takes one of 0x91 bytes for 4 channels.
@@ -66,9 +66,12 @@
 #define AOP_ALS_CT721_CAL_LEN		220
 #define AOP_ALS_CT721_CAL_CHANNELS	0x1a
 #define AOP_ALS_CT72X_REPORT_ID		0xec
-#define AOP_ALS_CT721_REPORT_LEN		75
+#define AOP_ALS_CT721_REPORT_LEN	75
 #define AOP_ALS_CT72X_RAW_OFFSET	0x0d
 #define AOP_ALS_CT721_NUM_CHANNELS	6
+#define AOP_ALS_CT721_CLEAR		4
+#define AOP_ALS_CT721_GAIN		0x39	/* le16, the factor */
+#define AOP_ALS_CT721_INTEGRATION	0x3f	/* le32, microseconds */
 #define AOP_ALS_MAX_CHANNELS		6
 
 /* CT720: the report has R, G, B and clear, then the gain and integration time */
@@ -100,8 +103,11 @@ struct apple_aop_als_sensor {
 	unsigned int report_len;
 	unsigned int cal_len;
 	unsigned int max_us;
-	/* CT709/CT720: max gain exponent (2^n) in test mode, 0 if none */
+	/* CT709/CT720/CT721/CT723: max gain exponent (2^n) in test mode, 0 if none */
 	unsigned int gain_max;
+	unsigned int clear_chan;
+	unsigned int gain_offset;
+	unsigned int integration_offset;
 	/* The answer to a calibration even if the firmware took it, 0 if none */
 	u32 cal_status;
 };
@@ -110,13 +116,17 @@ static const struct apple_aop_als_sensor apple_aop_als_sensors[] = {
 	{ "Redbird", 0x28, .max_us = AOP_ALS_MAX_US },
 	{ "FireFish", 0x1d, AOP_ALS_CT720_NUM_CHANNELS, AOP_ALS_CT720_REPORT_LEN,
 	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT709_GAIN_MAX,
+	  AOP_ALS_CT720_CLEAR, AOP_ALS_CT720_GAIN, AOP_ALS_CT720_INTEGRATION,
 	  AOP_ALS_CT709_CAL_STATUS },
 	{ "FireFish2", 0x1d, AOP_ALS_CT720_NUM_CHANNELS, AOP_ALS_CT720_REPORT_LEN,
-	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT720_GAIN_MAX },
+	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT720_GAIN_MAX,
+	  AOP_ALS_CT720_CLEAR, AOP_ALS_CT720_GAIN, AOP_ALS_CT720_INTEGRATION },
 	{ "IceFish", 0x25, AOP_ALS_CT721_NUM_CHANNELS, AOP_ALS_CT721_REPORT_LEN,
-	  AOP_ALS_CT721_CAL_LEN, AOP_ALS_MAX_US },
+	  AOP_ALS_CT721_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT720_GAIN_MAX,
+	  AOP_ALS_CT721_CLEAR, AOP_ALS_CT721_GAIN, AOP_ALS_CT721_INTEGRATION },
 	{ "IceFish2", 0x25, AOP_ALS_CT721_NUM_CHANNELS, AOP_ALS_CT721_REPORT_LEN,
-	  AOP_ALS_CT721_CAL_LEN, AOP_ALS_MAX_US },
+	  AOP_ALS_CT721_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT720_GAIN_MAX,
+	  AOP_ALS_CT721_CLEAR, AOP_ALS_CT721_GAIN, AOP_ALS_CT721_INTEGRATION },
 };
 
 struct apple_aop_als {
@@ -196,8 +206,8 @@ static void apple_aop_als_report(void *cookie, u16 subtype, const void *data, si
 		als->raw[i] = get_unaligned_le32(report + AOP_ALS_CT72X_RAW_OFFSET +
 						 i * sizeof(u32));
 	if (als->sensor->gain_max && !als->calibrated) {
-		als->gain = get_unaligned_le16(report + AOP_ALS_CT720_GAIN);
-		als->integration_us = get_unaligned_le32(report + AOP_ALS_CT720_INTEGRATION);
+		als->gain = get_unaligned_le16(report + als->sensor->gain_offset);
+		als->integration_us = get_unaligned_le32(report + als->sensor->integration_offset);
 	}
 	if (als->calibrated)
 		als->lux = get_unaligned_le32(report + als->sensor->lux_offset);
@@ -218,7 +228,7 @@ static void apple_aop_als_gain_work(struct work_struct *work)
 	__le32 le;
 
 	spin_lock_irqsave(&als->sample_lock, flags);
-	clear = als->raw[AOP_ALS_CT720_CLEAR];
+	clear = als->raw[als->sensor->clear_chan];
 	gain = als->gain;
 	spin_unlock_irqrestore(&als->sample_lock, flags);
 
@@ -237,10 +247,10 @@ static void apple_aop_als_gain_work(struct work_struct *work)
 		als->gain_index = index;
 }
 
-/* CT720: the clear count at gain 2^11 and 256 cycles */
+/* CT709/CT720/CT721/CT723: the clear count at gain 2^11 and 256 cycles */
 static u32 apple_aop_als_ct720_normalised(struct apple_aop_als *als)
 {
-	u64 count = (u64)als->raw[AOP_ALS_CT720_CLEAR] << AOP_ALS_CT720_GAIN_REF;
+	u64 count = (u64)als->raw[als->sensor->clear_chan] << AOP_ALS_CT720_GAIN_REF;
 
 	count = div64_u64(count * 256 * AOP_ALS_CT720_CYCLE_NS,
 			  (u64)max(als->gain, 1U) * max(als->integration_us, 1U) *
@@ -429,7 +439,7 @@ static const struct iio_chan_spec apple_aop_als_channels[] = {
 	AOP_ALS_RAW_CHAN(5),
 };
 
-/* CT720 without calibration: the normalised clear count */
+/* CT709/CT720/CT721/CT723 without calibration: the normalised clear count */
 static const struct iio_chan_spec apple_aop_als_ct720_channels[] = {
 	{
 		.type = IIO_LIGHT,
@@ -440,6 +450,8 @@ static const struct iio_chan_spec apple_aop_als_ct720_channels[] = {
 	AOP_ALS_RAW_CHAN(1),
 	AOP_ALS_RAW_CHAN(2),
 	AOP_ALS_RAW_CHAN(3),
+	AOP_ALS_RAW_CHAN(4),
+	AOP_ALS_RAW_CHAN(5),
 };
 
 static int apple_aop_als_write_raw_get_fmt(struct iio_dev *indio_dev,
@@ -494,11 +506,9 @@ static int apple_aop_als_send_calibration(struct apple_aop_als *als, const u8 *b
 
 	if (!len || len > AOP_ALS_CAL_MAX)
 		return -EINVAL;
-	/* The CT720's calibration goes in as it always has */
-	if (!als->sensor->gain_max && als->sensor->cal_len && len != als->sensor->cal_len)
-		return -EINVAL;
 	if (als->sensor->num_raw == AOP_ALS_CT721_NUM_CHANNELS &&
-	    blob[AOP_ALS_CT721_CAL_CHANNELS] != AOP_ALS_CT721_NUM_CHANNELS)
+	    (len != als->sensor->cal_len ||
+	     blob[AOP_ALS_CT721_CAL_CHANNELS] != AOP_ALS_CT721_NUM_CHANNELS))
 		return -EINVAL;
 	/* The CT709's firmware makes these checks, but does not tell the result */
 	if (als->sensor->cal_status &&
@@ -651,7 +661,7 @@ static int apple_aop_als_probe(struct platform_device *pdev)
 	indio_dev->num_channels = 1;
 	if (als->sensor->gain_max && !als->calibrated) {
 		indio_dev->channels = apple_aop_als_ct720_channels;
-		indio_dev->num_channels = ARRAY_SIZE(apple_aop_als_ct720_channels);
+		indio_dev->num_channels = 1 + als->sensor->num_raw;
 	} else if (als->sensor->num_raw) {
 		indio_dev->num_channels = 1 + als->sensor->num_raw;
 		if (!als->calibrated) {
