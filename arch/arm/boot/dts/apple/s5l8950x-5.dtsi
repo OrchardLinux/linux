@@ -552,6 +552,8 @@
  */
 &ehci {
 	apple,hsic-ports = <0xa>;
+	/* Wi-Fi and the modem do not come back from a bus suspend */
+	apple,usb-stays-on-in-s2idle;
 	status = "okay";
 
 	/*
