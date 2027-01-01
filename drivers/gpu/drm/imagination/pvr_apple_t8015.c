@@ -794,7 +794,10 @@ static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
  * - Powered off (!apple->booted) the coprocessor is reset and holds no VM;
  *   on another VM (root != apple->vm_root) switch_vm() already wrote out
  *   caches and invalidated context 0's MMU. Either way every idle BO may go.
- * - On the active VM, keep BOs named by the last scene (PVR_APPLE_EVICT_UNNAMED)
+ * - On the active VM with two scenes per VM (g10p_joint=1 g10p_scenes=1),
+ *   pvr_vm_bo_unnamed() only checks the newest scene's last_geom/last_frag,
+ *   so return PVR_APPLE_EVICT_NONE (matching S8003).
+ * - Otherwise keep BOs named by the last scene (PVR_APPLE_EVICT_UNNAMED)
  *   so an open TA/3D pair or in-flight job's buffers stay resident while idle
  *   listed BOs can still be reclaimed (pvr_apple_mmu_flush() bumps mmu_gen).
  */
@@ -807,6 +810,8 @@ static enum pvr_apple_evict pvr_apple_t8015_vm_evictable(struct pvr_apple *apple
 	if (!apple->booted ||
 	    pvr_vm_get_page_table_root_addr(vm_ctx) != apple->vm_root)
 		return PVR_APPLE_EVICT_ALL;
+	if (pvr_apple_t8015_two_scenes())
+		return PVR_APPLE_EVICT_NONE;
 	return PVR_APPLE_EVICT_UNNAMED;
 }
 
