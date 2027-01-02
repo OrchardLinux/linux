@@ -37,6 +37,16 @@ config WWAN_HWSIM
 	  To compile this driver as a module, choose M here: the module will be
 	  called wwan_hwsim.  If unsure, say N.
 
+config WWAN_USERPORT
+	tristate "WWAN ports answered by userspace"
+	help
+	  Lets a process add an AT or MBIM control port to an existing WWAN
+	  device and answer it itself. A userspace modem stack can then offer
+	  a standard control protocol for a modem that does not speak one.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called wwan_userport.  If unsure, say N.
+
 config MHI_WWAN_CTRL
 	tristate "MHI WWAN control driver for Qualcomm-based PCIe modems"
 	depends on MHI_BUS
