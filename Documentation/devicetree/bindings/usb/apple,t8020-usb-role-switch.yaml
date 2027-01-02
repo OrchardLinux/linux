@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/usb/apple,t8020-usb-role-switch.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple T8020 Lightning USB role switch
+title: Apple A11 (T8015) / A12 (T8020) Lightning USB role switch
 
 maintainers:
   - Pavel <8691256+smbdsbrain@users.noreply.github.com>
@@ -17,7 +17,9 @@ description: |
 
 properties:
   compatible:
-    const: apple,t8020-usb-role-switch
+    enum:
+      - apple,t8020-usb-role-switch
+      - apple,t8015-usb-role-switch
 
   "#address-cells":
     const: 2
@@ -47,7 +49,7 @@ properties:
 
   apple,accessory-power:
     $ref: /schemas/types.yaml#/definitions/phandle
-    description: FAN53740 accessory power controller.
+    description: FAN5374x accessory power controller.
 
   eis-afe-gpios:
     description: Active high enable for the EIS analog front end.
@@ -71,16 +73,27 @@ required:
   - phy-names
   - apple,usb-device
 
-if:
-  properties:
-    status:
-      const: okay
-then:
-  required:
-    - apple,tristar
-    - apple,accessory-power
-    - eis-afe-gpios
-    - acc-reset-gpios
+allOf:
+  - if:
+      properties:
+        status:
+          const: okay
+    then:
+      required:
+        - apple,tristar
+        - apple,accessory-power
+  # The A12 has the EIS AFE and accessory-reset GPIOs; the A11 (T8015)
+  # does not -- its accessory power is enabled by the FAN5374x itself.
+  - if:
+      properties:
+        compatible:
+          const: apple,t8020-usb-role-switch
+        status:
+          const: okay
+    then:
+      required:
+        - eis-afe-gpios
+        - acc-reset-gpios
 
 additionalProperties: false
 ...

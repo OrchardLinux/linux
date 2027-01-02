@@ -547,21 +547,40 @@
 				wakeup-source;
 			};
 
+			/*
+			 * The device-mode DWC2 and this EHCI+OHCI host pair share
+			 * the one AUSB PHY. The role switch (apple-t8020.ko, which
+			 * also covers A11) is default-off; a board include enables
+			 * it with its Tristar and accessory supply. ehci1 stays
+			 * parked until a second port is needed.
+			 */
+			usb_role: usb-role-switch {
+				compatible = "apple,t8015-usb-role-switch";
+				#address-cells = <2>;
+				#size-cells = <2>;
+				ranges;
+				nonposted-mmio;
+				phys = <&ausbphy0 PHY_TYPE_USB2>;
+				phy-names = "usb2-phy";
+				apple,usb-device = <&usbdev>;
+				status = "disabled";
+
+				ehci0: usb-ehci@230200000 {
+					compatible = "apple,t8015-ehci", "generic-ehci";
+					reg = <0x2 0x30200000 0x0 0x10000>;
+					interrupts = <AIC_IRQ 319 IRQ_TYPE_LEVEL_HIGH>;
+					power-domains = <&ps_usb2host0>;
+				};
+
+				ohci0: usb-ohci@230300000 {
+					compatible = "apple,t8015-ohci", "generic-ohci";
+					reg = <0x2 0x30300000 0x0 0x10000>;
+					interrupts = <AIC_IRQ 320 IRQ_TYPE_LEVEL_HIGH>;
+					power-domains = <&ps_usb2host0_ohci>;
+				};
+			};
+
 #if 0
-			ehci0: usb-ehci@230200000 {
-				compatible = "apple,t8015-ehci", "generic-ehci";
-				reg = <0x2 0x30200000 0x0 0x10000>;
-				interrupts = <AIC_IRQ 319 IRQ_TYPE_LEVEL_HIGH>;
-				power-domains = <&ps_usb2host0>;
-			};
-
-			ohci0: usb-ohci@230300000 {
-				compatible = "apple,t8015-ohci", "generic-ohci";
-				reg = <0x2 0x30300000 0x0 0x10000>;
-				interrupts = <AIC_IRQ 320 IRQ_TYPE_LEVEL_HIGH>;
-				power-domains = <&ps_usb2host0_ohci>;
-			};
-
 			ehci1: usb-ehci@230400000 {
 				compatible = "apple,t8015-ehci", "generic-ehci";
 				reg = <0x2 0x30400000 0x0 0x10000>;
@@ -1115,6 +1134,24 @@
 					"boot_error_count", "panic_count";
 				/* To be filled by loader */
 			};
+		};
+
+		/*
+		 * SMC-side I2C master 1. The CBTL1612 Tristar of the Lightning
+		 * port sits here (a board include enables it). Node values are
+		 * the authoritative ones from linux#706 (lightning_bus.dtso,
+		 * BLTs-Ice): AIC IRQ 185, clkref, ps_smc_i2cm1.
+		 */
+		smc_i2c1: i2c@236d08000 {
+			compatible = "apple,t8015-i2c", "apple,i2c";
+			reg = <0x2 0x36d08000 0 0x1000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 185 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			power-domains = <&ps_smc_i2cm1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
 		};
 
 		pinctrl_smc: pinctrl@236024000 {

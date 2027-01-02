@@ -369,26 +369,36 @@ static int apple_usbcomplex_update(void __iomem *reg, u32 mask, u32 val)
 /*
  * The sole role-switch child serializes this operation. Neither controller
  * may be bound while changing the client. Keep the DMA remap words intact.
+ *
+ * T8020 and T8015 (A11) share the T8011-generation USBX_CTL: bit 2 of the
+ * mode field hands the port to the host controllers. Only the DART-fronted
+ * T8020 needs the EHCI burst (INCR) tweak; the A11 reaches memory 1:1, so
+ * its EHCI config is left alone.
  */
 int apple_usbcomplex_set_host(struct device *dev, struct phy *phy, bool enable)
 {
 	struct apple_usbcomplex *complex;
 	void __iomem *ctl, *cfg;
+	bool incr;
 	int ret, err;
 
 	if (dev->driver != &apple_usbcomplex_driver.driver)
 		return -ENODEV;
 	complex = dev_get_drvdata(dev);
-	if (!complex || complex->hw != &t8020_usbcomplex)
+	if (!complex || (complex->hw != &t8020_usbcomplex &&
+			 complex->hw != &t8015_usbcomplex))
 		return -ENODEV;
 
+	/* Only the T8020 fronts the host controllers with a DART. */
+	incr = complex->hw->behind_iommu;
 	ctl = complex->base + USBX_CTL_T8011;
 	cfg = complex->base + USBX_EHCI_CFG_T8020;
 	if (!enable) {
 		if (!complex->host)
 			return 0;
 		ret = apple_usbcomplex_update(ctl, USBX_CTL_MODE_MASK_T8011, USBX_CTL_EN_T8011);
-		err = apple_usbcomplex_update(cfg, USBX_EHCI_INCR_MASK_T8020, complex->saved_incr);
+		err = incr ? apple_usbcomplex_update(cfg, USBX_EHCI_INCR_MASK_T8020,
+						     complex->saved_incr) : 0;
 		if (!ret && !err)
 			complex->host = false;
 		return ret ?: err;
@@ -397,7 +407,8 @@ int apple_usbcomplex_set_host(struct device *dev, struct phy *phy, bool enable)
 	if (complex->host || (readl(ctl) & USBX_CTL_MODE_MASK_T8011) != USBX_CTL_EN_T8011)
 		return -EBUSY;
 
-	complex->saved_incr = readl(cfg) & USBX_EHCI_INCR_MASK_T8020;
+	if (incr)
+		complex->saved_incr = readl(cfg) & USBX_EHCI_INCR_MASK_T8020;
 	/* The caller unwinds even a failed select before restoring DWC2. */
 	complex->host = true;
 	ret = apple_usbcomplex_update(ctl, USBX_CTL_MODE_MASK_T8011, USBX_CTL_HOST_T8020);
@@ -406,7 +417,8 @@ int apple_usbcomplex_set_host(struct device *dev, struct phy *phy, bool enable)
 	ret = phy_reset(phy);
 	if (ret)
 		return ret;
-	return apple_usbcomplex_update(cfg, USBX_EHCI_INCR_MASK_T8020, USBX_EHCI_INCR_T8020);
+	return incr ? apple_usbcomplex_update(cfg, USBX_EHCI_INCR_MASK_T8020,
+					      USBX_EHCI_INCR_T8020) : 0;
 }
 EXPORT_SYMBOL_GPL(apple_usbcomplex_set_host);
 
