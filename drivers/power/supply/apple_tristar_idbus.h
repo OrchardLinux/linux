@@ -49,6 +49,7 @@ int tristar_idbus_identify(struct tristar_idbus *ib, u8 *id);
 int tristar_idbus_accessory_info(struct tristar_idbus *ib,
 				 const u8 *model, unsigned int model_len,
 				 const u8 *osversion, unsigned int osversion_len);
+int tristar_idbus_accessory_on(struct tristar_idbus *ib);
 int tristar_idbus_power_handshake(struct tristar_idbus *ib, bool acc_on, bool need_vbus);
 int tristar_idbus_host_info(struct tristar_idbus *ib,
 			    const u8 *model, unsigned int model_len,

@@ -35,8 +35,8 @@ config USB_ROLES_APPLE_S8000
 	  Role switch for the Apple A8, A9 and A10 USB complex, which pairs a
 	  device-only DWC2 with a separate EHCI + OHCI host pair behind one
 	  PHY. Device mode is the default; the Lightning accessory policy of
-	  the Tristar charger enters host mode while the camera adapter is
-	  attached.
+	  the Tristar charger enters host mode while a camera adapter or the
+	  Lightning Digital AV Adapter is attached.
 
 	  To compile the driver as a module, choose M here: the module will
 	  be called apple-s8000-usb-role.

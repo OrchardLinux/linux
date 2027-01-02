@@ -461,9 +461,11 @@ config APPLE_TRISTAR_ACCESSORY
 	  while a Lightning-to-USB camera adapter is attached, as iOS does.
 	  On the A10X this includes the Lightning to USB 3 Camera Adapter,
 	  which asks for a USB host over an iAP2 link on the ID bus.
+	  The Lightning Digital AV Adapter (HDMI) gets a USB host, too; its
+	  firmware and the picture come from user space.
 	  A charger on the power port of the older camera adapter is not
-	  identified and is allowed 500 mA; behind the USB 3 adapter it is
-	  allowed 1.5 A.
+	  identified and is allowed 500 mA, as on the HDMI adapter; behind
+	  the USB 3 adapter it is allowed 1.5 A.
 
 	  It needs the port's USB role switch (USB_ROLES_APPLE_S8000) and
 	  is active only on boards whose device tree names that switch for
