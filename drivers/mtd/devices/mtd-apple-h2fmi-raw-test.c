@@ -61,15 +61,32 @@ static void test_bus_preflight(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_h2fmi_raw_bus_preflight(&bad), -ENODEV);
 }
 
-static void test_validate_id(struct kunit *test)
+static void test_find_chip(struct kunit *test)
 {
-	static const u8 good[4] = { 0x98, 0xe7, 0x94, 0x32 };
+	static const u8 toshiba[4] = { 0x98, 0xe7, 0x94, 0x32 };
+	static const u8 sandisk[4] = { 0x45, 0x2d, 0x94, 0x82 };
 	static const u8 wrong[4] = { 0x98, 0xe7, 0x94, 0x33 };
+	static const u8 ppn[4] = { 0x50, 0x50, 0x4e, 0x01 };
+	const struct apple_h2fmi_raw_chip *chip;
 
-	KUNIT_EXPECT_EQ(test, apple_h2fmi_raw_validate_id(good, sizeof(good)), 0);
-	KUNIT_EXPECT_EQ(test, apple_h2fmi_raw_validate_id(wrong, sizeof(wrong)), -ENODEV);
-	KUNIT_EXPECT_EQ(test, apple_h2fmi_raw_validate_id(good, 3), -EINVAL);
-	KUNIT_EXPECT_EQ(test, apple_h2fmi_raw_validate_id(NULL, 4), -EINVAL);
+	chip = apple_h2fmi_raw_find_chip(toshiba, sizeof(toshiba));
+	KUNIT_ASSERT_NOT_NULL(test, chip);
+	KUNIT_EXPECT_EQ(test, chip->ce_bitmap, 0x303U);
+	KUNIT_EXPECT_EQ(test, chip->ces_per_bus, 2U);
+	KUNIT_EXPECT_EQ(test, chip->blocks_per_ce, 4100U);
+	KUNIT_EXPECT_EQ(test, chip->pages_per_block, 128U);
+
+	chip = apple_h2fmi_raw_find_chip(sandisk, sizeof(sandisk));
+	KUNIT_ASSERT_NOT_NULL(test, chip);
+	KUNIT_EXPECT_EQ(test, chip->ce_bitmap, 0x101U);
+	KUNIT_EXPECT_EQ(test, chip->ces_per_bus, 1U);
+	KUNIT_EXPECT_EQ(test, chip->blocks_per_ce, 4096U);
+	KUNIT_EXPECT_EQ(test, chip->pages_per_block, 256U);
+
+	KUNIT_EXPECT_NULL(test, apple_h2fmi_raw_find_chip(wrong, sizeof(wrong)));
+	KUNIT_EXPECT_NULL(test, apple_h2fmi_raw_find_chip(ppn, sizeof(ppn)));
+	KUNIT_EXPECT_NULL(test, apple_h2fmi_raw_find_chip(toshiba, 3));
+	KUNIT_EXPECT_NULL(test, apple_h2fmi_raw_find_chip(NULL, 4));
 }
 
 static void test_fmc_allowlists(struct kunit *test)
@@ -198,7 +215,7 @@ static void test_unwhiten_meta_lcg(struct kunit *test)
 static struct kunit_case apple_h2fmi_raw_test_cases[] = {
 	KUNIT_CASE(test_pmgr_gates_on),
 	KUNIT_CASE(test_bus_preflight),
-	KUNIT_CASE(test_validate_id),
+	KUNIT_CASE(test_find_chip),
 	KUNIT_CASE(test_fmc_allowlists),
 	KUNIT_CASE(test_ecc_decode_and_page_result),
 	KUNIT_CASE(test_unwhiten_meta_lcg),

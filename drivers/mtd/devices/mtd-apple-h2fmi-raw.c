@@ -3,7 +3,7 @@
  * Read-only S5L8940X raw MLC H2FMI platform driver.
  *
  * Drives the two inherited SDR H2FMI buses on Apple A5 raw-MLC boards
- * (e.g. iPad 2 K93AP with 4 Toshiba 8 KiB + BCH-30 CEs) and publishes an
+ * (iPad 2: Toshiba on K93AP, SanDisk on K94AP; 8 KiB + BCH-30) and publishes an
  * apple_ppn provider (APPLE_PPN_FTL_YAFTL) to the shared apple-sftl block
  * driver.
  *
@@ -70,6 +70,7 @@ struct h2fmi_raw_bus {
 
 struct apple_h2fmi_raw {
 	struct device *dev;
+	const struct apple_h2fmi_raw_chip *chip;
 	void __iomem *pmgr;
 	struct h2fmi_raw_bus bus[H2FMI_RAW_BUSES];
 	struct platform_device *sftl;
@@ -173,17 +174,41 @@ int apple_h2fmi_raw_bus_preflight(const struct apple_h2fmi_raw_bus_state *state)
 }
 EXPORT_SYMBOL_GPL(apple_h2fmi_raw_bus_preflight);
 
-int apple_h2fmi_raw_validate_id(const u8 *id, size_t len)
-{
-	static const u8 toshiba_k93[H2FMI_RAW_ID_BYTES] = {
-		0x98, 0xe7, 0x94, 0x32
-	};
+/*
+ * Read-only support is per package: a chip whose READ ID is not listed is
+ * left alone. The numbers are iOS's own (#ce, #ce-blocks, #block-pages,
+ * ce-bitmap and device-readid on the ADT's disk node).
+ */
+static const struct apple_h2fmi_raw_chip h2fmi_raw_chips[] = {
+	{
+		.name = "Toshiba",
+		.id = { 0x98, 0xe7, 0x94, 0x32 },
+		.ce_bitmap = 0x303,
+		.ces_per_bus = 2,
+		.blocks_per_ce = 4100,
+		.pages_per_block = 128,
+	}, {
+		.name = "SanDisk",
+		.id = { 0x45, 0x2d, 0x94, 0x82 },
+		.ce_bitmap = 0x101,
+		.ces_per_bus = 1,
+		.blocks_per_ce = 4096,
+		.pages_per_block = 256,
+	},
+};
 
-	if (!id || len != sizeof(toshiba_k93))
-		return -EINVAL;
-	return memcmp(id, toshiba_k93, sizeof(toshiba_k93)) ? -ENODEV : 0;
+const struct apple_h2fmi_raw_chip *apple_h2fmi_raw_find_chip(const u8 *id, size_t len)
+{
+	unsigned int i;
+
+	if (!id || len != H2FMI_RAW_ID_BYTES)
+		return NULL;
+	for (i = 0; i < ARRAY_SIZE(h2fmi_raw_chips); i++)
+		if (!memcmp(id, h2fmi_raw_chips[i].id, H2FMI_RAW_ID_BYTES))
+			return &h2fmi_raw_chips[i];
+	return NULL;
 }
-EXPORT_SYMBOL_GPL(apple_h2fmi_raw_validate_id);
+EXPORT_SYMBOL_GPL(apple_h2fmi_raw_find_chip);
 
 int apple_h2fmi_raw_fmc_cmd_allowed(u32 cmd)
 {
@@ -407,9 +432,10 @@ static void h2fmi_raw_restore(struct h2fmi_raw_bus *b)
 	writel(b->ecc_bits, b->ecc + H2FMI_RAW_ECC_BITS);
 }
 
-static int h2fmi_raw_read_id(const struct apple_h2fmi_raw *raw,
+static int h2fmi_raw_read_id(struct apple_h2fmi_raw *raw,
 			     struct h2fmi_raw_bus *b, unsigned int ce)
 {
+	const struct apple_h2fmi_raw_chip *chip;
 	u8 id[H2FMI_RAW_ID_BYTES];
 	u32 first;
 	int err;
@@ -443,7 +469,18 @@ static int h2fmi_raw_read_id(const struct apple_h2fmi_raw *raw,
 	(void)readl(b->fmi + H2FMI_RAW_FMI_DATA);
 	writel(0x10fU, b->fmi + H2FMI_RAW_FMI_STATUS);
 	put_unaligned_le32(first, id);
-	err = apple_h2fmi_raw_validate_id(id, sizeof(id));
+	chip = apple_h2fmi_raw_find_chip(id, sizeof(id));
+	if (!chip) {
+		dev_err(raw->dev, "bus %u ce %u: unsupported READ ID %*ph\n",
+			b->index, ce, (int)sizeof(id), id);
+		err = -ENODEV;
+	} else if (raw->chip && raw->chip != chip) {
+		dev_err(raw->dev, "bus %u ce %u: %s next to %s\n",
+			b->index, ce, chip->name, raw->chip->name);
+		err = -ENODEV;
+	} else {
+		raw->chip = chip;
+	}
 
 restore:
 	h2fmi_raw_restore(b);
@@ -593,8 +630,8 @@ static int h2fmi_raw_read_page(struct apple_h2fmi_raw *raw, unsigned int bus,
 	if (status)
 		*status = 0;
 	if (!data || !oob || bus >= H2FMI_RAW_BUSES ||
-	    ce >= H2FMI_RAW_CAUS_PER_BUS ||
-	    row >= H2FMI_RAW_BLOCKS_PER_CE * H2FMI_RAW_PAGES_PER_BLOCK) {
+	    ce >= raw->chip->ces_per_bus ||
+	    row >= raw->chip->blocks_per_ce * raw->chip->pages_per_block) {
 		if (data)
 			memset(data, 0, H2FMI_RAW_DATA_BYTES);
 		if (oob)
@@ -667,7 +704,7 @@ unlock:
 }
 
 /*
- * Dual-bus read-only PIO pair read overlapping Toshiba MLC tR and 1 KiB SDR
+ * Dual-bus read-only PIO pair read overlapping MLC tR and 1 KiB SDR
  * sector drains across bus 0 and bus 1.
  *
  * Returns a negative errno on hard transport/preflight/restore errors (leaving
@@ -679,6 +716,7 @@ static int h2fmi_raw_read_pair(struct apple_h2fmi_raw *raw,
 			       struct apple_ppn_read *p0,
 			       struct apple_ppn_read *p1)
 {
+	const struct apple_h2fmi_raw_chip *chip = raw->chip;
 	struct apple_ppn_read *pg[2] = { p0, p1 };
 	struct h2fmi_raw_bus *b[2];
 	u32 rows[2];
@@ -689,18 +727,18 @@ static int h2fmi_raw_read_pair(struct apple_h2fmi_raw *raw,
 	if (!p0 || !p1 || !p0->data || !p0->oob || !p1->data || !p1->oob ||
 	    p0->bus >= H2FMI_RAW_BUSES || p1->bus >= H2FMI_RAW_BUSES ||
 	    p0->bus == p1->bus ||
-	    p0->cau >= H2FMI_RAW_CAUS_PER_BUS ||
-	    p1->cau >= H2FMI_RAW_CAUS_PER_BUS ||
-	    p0->block >= H2FMI_RAW_BLOCKS_PER_CE ||
-	    p1->block >= H2FMI_RAW_BLOCKS_PER_CE ||
-	    p0->page >= H2FMI_RAW_PAGES_PER_BLOCK ||
-	    p1->page >= H2FMI_RAW_PAGES_PER_BLOCK)
+	    p0->cau >= chip->ces_per_bus ||
+	    p1->cau >= chip->ces_per_bus ||
+	    p0->block >= chip->blocks_per_ce ||
+	    p1->block >= chip->blocks_per_ce ||
+	    p0->page >= chip->pages_per_block ||
+	    p1->page >= chip->pages_per_block)
 		return -EINVAL;
 
 	b[0] = &raw->bus[p0->bus];
 	b[1] = &raw->bus[p1->bus];
-	rows[0] = p0->block * H2FMI_RAW_PAGES_PER_BLOCK + p0->page;
-	rows[1] = p1->block * H2FMI_RAW_PAGES_PER_BLOCK + p1->page;
+	rows[0] = p0->block * chip->pages_per_block + p0->page;
+	rows[1] = p1->block * chip->pages_per_block + p1->page;
 
 	/* Canonical lock order with lockdep subclass prevents AB/BA deadlock. */
 	mutex_lock(&raw->bus[0].lock);
@@ -818,8 +856,8 @@ static int h2fmi_raw_ppn_read_page(void *priv, unsigned int bus,
 {
 	struct apple_h2fmi_raw *raw = priv;
 
-	if (context || block >= H2FMI_RAW_BLOCKS_PER_CE ||
-	    page >= H2FMI_RAW_PAGES_PER_BLOCK) {
+	if (context || block >= raw->chip->blocks_per_ce ||
+	    page >= raw->chip->pages_per_block) {
 		if (status)
 			*status = 0;
 		if (data)
@@ -829,7 +867,7 @@ static int h2fmi_raw_ppn_read_page(void *priv, unsigned int bus,
 		return -EINVAL;
 	}
 	return h2fmi_raw_read_page(raw, bus, cau,
-				   block * H2FMI_RAW_PAGES_PER_BLOCK + page,
+				   block * raw->chip->pages_per_block + page,
 				   data, oob, status);
 }
 
@@ -842,6 +880,7 @@ static int h2fmi_raw_ppn_read_pages(void *priv, struct apple_ppn_read *pages,
 				    unsigned int n)
 {
 	struct apple_h2fmi_raw *raw = priv;
+	const struct apple_h2fmi_raw_chip *chip = raw->chip;
 	unsigned int *bus0_idx, *bus1_idx;
 	unsigned int n0 = 0, n1 = 0, pairs, i;
 	int err = 0;
@@ -851,9 +890,9 @@ static int h2fmi_raw_ppn_read_pages(void *priv, struct apple_ppn_read *pages,
 	for (i = 0; i < n; i++) {
 		if (!pages[i].data || !pages[i].oob ||
 		    pages[i].bus >= H2FMI_RAW_BUSES ||
-		    pages[i].cau >= H2FMI_RAW_CAUS_PER_BUS ||
-		    pages[i].block >= H2FMI_RAW_BLOCKS_PER_CE ||
-		    pages[i].page >= H2FMI_RAW_PAGES_PER_BLOCK)
+		    pages[i].cau >= chip->ces_per_bus ||
+		    pages[i].block >= chip->blocks_per_ce ||
+		    pages[i].page >= chip->pages_per_block)
 			return -EINVAL;
 	}
 
@@ -887,7 +926,7 @@ static int h2fmi_raw_ppn_read_pages(void *priv, struct apple_ppn_read *pages,
 	for (i = pairs; i < n0; i++) {
 		struct apple_ppn_read *p = &pages[bus0_idx[i]];
 		int r = h2fmi_raw_read_page(raw, p->bus, p->cau,
-					    p->block * H2FMI_RAW_PAGES_PER_BLOCK +
+					    p->block * chip->pages_per_block +
 					    p->page, p->data, p->oob, &p->status);
 
 		p->ret = r;
@@ -900,7 +939,7 @@ static int h2fmi_raw_ppn_read_pages(void *priv, struct apple_ppn_read *pages,
 	for (i = pairs; i < n1; i++) {
 		struct apple_ppn_read *p = &pages[bus1_idx[i]];
 		int r = h2fmi_raw_read_page(raw, p->bus, p->cau,
-					    p->block * H2FMI_RAW_PAGES_PER_BLOCK +
+					    p->block * chip->pages_per_block +
 					    p->page, p->data, p->oob, &p->status);
 
 		p->ret = r;
@@ -931,7 +970,7 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 	int err;
 
 	if (!of_property_present(pdev->dev.of_node, "apple,ce-bitmap")) {
-		ce_bitmap = H2FMI_RAW_CE_BITMAP;
+		ce_bitmap = H2FMI_RAW_CE_BITMAP_DEFAULT;
 	} else {
 		err = of_property_read_variable_u32_array(pdev->dev.of_node,
 							  "apple,ce-bitmap",
@@ -941,10 +980,11 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 					     err < 0 ? err : -EINVAL,
 					     "invalid apple,ce-bitmap\n");
 	}
-	if (ce_bitmap != H2FMI_RAW_CE_BITMAP)
-		return dev_err_probe(&pdev->dev, -ENODEV,
-				     "unsupported apple,ce-bitmap 0x%x (expected 0x%x)\n",
-				     ce_bitmap, H2FMI_RAW_CE_BITMAP);
+	if (!(ce_bitmap & 0xffU) || !(ce_bitmap >> H2FMI_RAW_CES_PER_BUS) ||
+	    ce_bitmap >> (H2FMI_RAW_BUSES * H2FMI_RAW_CES_PER_BUS))
+		return dev_err_probe(&pdev->dev, -EINVAL,
+				     "unsupported apple,ce-bitmap 0x%x\n",
+				     ce_bitmap);
 
 	raw = devm_kzalloc(&pdev->dev, sizeof(*raw), GFP_KERNEL);
 	if (!raw)
@@ -993,8 +1033,10 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 		err = apple_h2fmi_raw_bus_preflight(&st);
 		if (err)
 			return dev_err_probe(&pdev->dev, err,
-					     "bus %u is not in inherited SDR BCH-30 state\n",
-					     bus);
+					     "bus %u is not in inherited SDR BCH-30 state (on %#x ce %#x cfg %#x pio %#x ecc %#x)\n",
+					     bus, st.fmc_on, st.fmc_ce,
+					     st.fmi_cfg, st.fmi_pio,
+					     st.ecc_bits);
 		b->cfg = st.fmi_cfg;
 		b->pio = st.fmi_pio;
 		b->ecc_bits = st.ecc_bits;
@@ -1004,7 +1046,7 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 	for (bus = 0; bus < H2FMI_RAW_BUSES; bus++) {
 		struct h2fmi_raw_bus *b = &raw->bus[bus];
 
-		for (ce = 0; ce < H2FMI_RAW_CAUS_PER_BUS; ce++) {
+		for (ce = 0; ce < H2FMI_RAW_CES_PER_BUS; ce++) {
 			if (!(b->ce_mask & BIT(ce)))
 				continue;
 			mutex_lock(&b->lock);
@@ -1017,13 +1059,19 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (ce_bitmap != raw->chip->ce_bitmap)
+		return dev_err_probe(&pdev->dev, -ENODEV,
+				     "apple,ce-bitmap 0x%x, but %s has 0x%x\n",
+				     ce_bitmap, raw->chip->name,
+				     raw->chip->ce_bitmap);
+
 	provider.dev = &pdev->dev;
 	provider.ops = &h2fmi_raw_ppn_ops;
 	provider.priv = raw;
 	provider.buses = H2FMI_RAW_BUSES;
-	provider.caus = H2FMI_RAW_CAUS_PER_BUS;
-	provider.blocks = H2FMI_RAW_BLOCKS_PER_CE;
-	provider.pages = H2FMI_RAW_PAGES_PER_BLOCK;
+	provider.caus = raw->chip->ces_per_bus;
+	provider.blocks = raw->chip->blocks_per_ce;
+	provider.pages = raw->chip->pages_per_block;
 	provider.page_size = H2FMI_RAW_DATA_BYTES;
 	provider.oob_size = H2FMI_RAW_META_BYTES;
 	provider.ftl = APPLE_PPN_FTL_YAFTL;
@@ -1036,7 +1084,9 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 				     "failed to register apple-sftl child\n");
 
 	dev_info(&pdev->dev,
-		 "bound read-only raw MLC H2FMI (4 CEs Toshiba 98 e7 94 32, dual-bus PIO)\n");
+		 "bound read-only raw MLC H2FMI (%u CEs %s %*ph, dual-bus PIO)\n",
+		 H2FMI_RAW_BUSES * raw->chip->ces_per_bus, raw->chip->name,
+		 H2FMI_RAW_ID_BYTES, raw->chip->id);
 	return 0;
 }
 
