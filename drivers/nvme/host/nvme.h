@@ -209,6 +209,12 @@ enum nvme_quirks {
 
 	/* With READ_ONLY: permit only namespace 1 Write/Flush for bring-up. */
 	NVME_QUIRK_PRIMARY_NS_WRITES		= (1 << 27),
+
+	/*
+	 * Only namespace 1 may change: the others hold boot firmware and
+	 * factory data that a restore cannot bring back.
+	 */
+	NVME_QUIRK_SYSTEM_NS_RO			= (1 << 28),
 };
 
 static inline char *nvme_quirk_name(enum nvme_quirks q)
@@ -270,6 +276,8 @@ static inline char *nvme_quirk_name(enum nvme_quirks q)
 		return "read_only";
 	case NVME_QUIRK_PRIMARY_NS_WRITES:
 		return "primary_ns_writes";
+	case NVME_QUIRK_SYSTEM_NS_RO:
+		return "system_ns_ro";
 	}
 
 	return "unknown";

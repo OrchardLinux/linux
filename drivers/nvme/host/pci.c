@@ -1524,6 +1524,42 @@ static bool nvme_primary_write_allowed(u8 opcode, bool admin, u32 nsid)
 	       (opcode == nvme_cmd_write || opcode == nvme_cmd_flush);
 }
 
+/*
+ * Apple ANS: namespace 1 is the data disk (iOS disk0, the APFS container). The
+ * others hold LLB/iBoot, syscfg, NVRAM and the effaceable storage, which a DFU
+ * restore cannot bring back. I/O: anything on namespace 1, only Read and Flush
+ * elsewhere. Admin: queue and event setup, Identify, logs, features (Set
+ * Features only controller-wide or for namespace 1), Abort, Keep Alive and
+ * Format NVM of namespace 1. Sanitize, firmware download/commit, namespace
+ * management, security, directives, self-test and vendor commands (Apple's
+ * NAND tunnel) can reach every namespace and are refused.
+ */
+static bool nvme_system_ns_cmd_allowed(u8 opcode, bool admin, u32 nsid)
+{
+	if (!admin)
+		return nsid == 1 || opcode == nvme_cmd_read || opcode == nvme_cmd_flush;
+
+	switch (opcode) {
+	case nvme_admin_delete_sq:
+	case nvme_admin_create_sq:
+	case nvme_admin_get_log_page:
+	case nvme_admin_delete_cq:
+	case nvme_admin_create_cq:
+	case nvme_admin_identify:
+	case nvme_admin_abort_cmd:
+	case nvme_admin_get_features:
+	case nvme_admin_async_event:
+	case nvme_admin_keep_alive:
+		return true;
+	case nvme_admin_set_features:
+		return nsid == 0 || nsid == 1;
+	case nvme_admin_format_nvm:
+		return nsid == 1;
+	default:
+		return false;
+	}
+}
+
 static blk_status_t nvme_prep_rq(struct request *req)
 {
 	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
@@ -1551,6 +1587,17 @@ static blk_status_t nvme_prep_rq(struct request *req)
 		dev_warn_ratelimited(nvmeq->dev->dev,
 			"read-only bring-up: rejected %s opcode %#x\n",
 			nvmeq->qid ? "I/O" : "admin", iod->cmd.common.opcode);
+		ret = BLK_STS_PROTECTION;
+		goto out_free_cmd;
+	}
+
+	if (unlikely(nvmeq->dev->ctrl.quirks & NVME_QUIRK_SYSTEM_NS_RO) &&
+	    !nvme_system_ns_cmd_allowed(iod->cmd.common.opcode, !nvmeq->qid,
+					le32_to_cpu(iod->cmd.common.nsid))) {
+		dev_err_ratelimited(nvmeq->dev->dev,
+			"refused %s opcode %#x for nsid %u: system namespaces are protected\n",
+			nvmeq->qid ? "I/O" : "admin", iod->cmd.common.opcode,
+			le32_to_cpu(iod->cmd.common.nsid));
 		ret = BLK_STS_PROTECTION;
 		goto out_free_cmd;
 	}
