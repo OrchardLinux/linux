@@ -2228,14 +2228,6 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 				       NULL, DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ret;
-	/* The primary plane is copied straight to the boot framebuffer; the
-	 * 2D engine does not blend its ARGB pixel alpha, so only "None" (ignore
-	 * pixel alpha) is true.  The property also satisfies DRM's validation
-	 * for a plane exposing an alpha format. */
-	ret = drm_plane_create_blend_mode_property(&kms->primary,
-						   BIT(DRM_MODE_BLEND_PIXEL_NONE));
-	if (ret)
-		return ret;
 	drm_plane_enable_fb_damage_clips(&kms->primary);
 	/* (M41) the screen turned: the copies are */
 	ret = drm_plane_create_rotation_property(&kms->primary, DRM_MODE_ROTATE_0,
