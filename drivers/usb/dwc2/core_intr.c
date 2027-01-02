@@ -583,7 +583,15 @@ static void dwc2_handle_usb_suspend_intr(struct dwc2_hsotg *hsotg)
 				 * If neither hibernation nor partial power down are supported,
 				 * clock gating is used to save power.
 				 */
-				if (!hsotg->params.no_clock_gating)
+				/*
+				 * Not with a bus reset waiting to be handled:
+				 * the suspend is over, and the reset handler
+				 * would find the core with its clock stopped.
+				 */
+				if (!hsotg->params.no_clock_gating &&
+				    !(dwc2_readl(hsotg, GINTSTS) &
+				      (GINTSTS_USBRST | GINTSTS_RESETDET |
+				       GINTSTS_ENUMDONE)))
 					dwc2_gadget_enter_clock_gating(hsotg);
 			}
 
