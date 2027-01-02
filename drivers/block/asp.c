@@ -106,6 +106,7 @@
 #define ASP_CMD_FORMAT_CLEAR	0x18
 
 #define ASP_CMD_WRITE_UNLOCK	0x19
+#define ASP_CMD_OPEN		0x1b
 
 #define ASP_CMD_OP_READ_LLB		0x30
 #define ASP_CMD_OP_READ_FW		0x31
@@ -129,6 +130,7 @@
 
 #define ASP_CMD_OP_GET_PPN_FW_VERSION	0x79
 #define ASP_CMD_OP_POWER_CONFIG		0x80
+#define ASP_CMD_OP_POWER_DIES		0x81
 
 /*
  * Auxiliary Storage Sizes
@@ -309,6 +311,7 @@ static bool asp_is_write(struct asp_cmd_hdr *cmd)
 		case ASP_CMD_FORMAT_CLEAR:
 			return true;
 		case ASP_CMD_WRITE_UNLOCK:
+		case ASP_CMD_OPEN:
 			return false;
 		case ASP_CMD_OP_READ_LLB:
 		case ASP_CMD_OP_READ_FW:
@@ -350,8 +353,8 @@ static bool asp_is_write(struct asp_cmd_hdr *cmd)
 		case 0x7d:
 		case 0x7e:
 		case 0x7f:
-		case 0x80:
-		case 0x81:
+		case ASP_CMD_OP_POWER_CONFIG:
+		case ASP_CMD_OP_POWER_DIES:
 		case 0x82:
 		case 0x90:
 			return false;
@@ -398,6 +401,8 @@ static bool asp_cmd_allowed(const struct apple_asp *asp,
 	case ASP_CMD_UNMAP:
 	case ASP_CMD_FLUSH:
 	case ASP_CMD_WRITE_UNLOCK:
+	case ASP_CMD_OPEN:
+	case ASP_CMD_OP_POWER_DIES:
 	case ASP_CMD_OP_READ_LLB:
 	case ASP_CMD_OP_READ_FW:
 	case ASP_CMD_OP_READ_UTILDM:
@@ -787,6 +792,18 @@ static blk_status_t apple_asp_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	if (iod->sg)
 		asp_setup_hw_sgl(asp, iod);
+	else if (iod->cmd.op == ASP_CMD_OP_POWER_DIES) {
+		static const u32 power_dies_payload[13] = {
+			0, 0,
+			6, /* subcmd */
+			3, /* channel_mask */
+			0,
+			1, 1, 1, 1, 1, 1, 1, 1, /* dies */
+		};
+
+		memcpy(asp_q_cmd_data(asp, &iod->cmd), power_dies_payload,
+		       sizeof(power_dies_payload));
+	}
 
 	blk_mq_start_request(req);
 
@@ -1397,6 +1414,35 @@ static int apple_asp_start_disk(struct apple_asp *asp)
 	asp->capacity = identify->num_lba_formatted;
 
 	kfree(identify);
+
+	/*
+	 * After a warm handoff from iOS, ANS1 firmware can reject writes or
+	 * user-area I/O until the NAND dies are powered and the controller is
+	 * explicitly opened (matching iOS's cold-open sequence).
+	 */
+	if (of_chosen && of_property_present(of_chosen, "linux,booted-from-ios")) {
+		memset(cmd, 0, sizeof(*cmd));
+		cmd->op = ASP_CMD_OP_POWER_DIES;
+		status = asp_submit_sync_admin_cmd(asp->admin_rq, cmd, NULL, 0);
+		if (status) {
+			dev_err(asp->dev, "warm cold-open 0x81 failed: %d\n",
+				status);
+			ret = -EIO;
+			goto out_free_cmd;
+		}
+
+		memset(cmd, 0, sizeof(*cmd));
+		cmd->op = ASP_CMD_OPEN;
+		status = asp_submit_sync_admin_cmd(asp->admin_rq, cmd, NULL, 0);
+		if (status) {
+			dev_err(asp->dev, "warm cold-open 0x1b failed: %d\n",
+				status);
+			ret = -EIO;
+			goto out_free_cmd;
+		}
+
+		dev_info(asp->dev, "warm cold-open (0x81 + 0x1b) succeeded\n");
+	}
 
 	memset(cmd, 0, sizeof(*cmd));
 	cmd->op = ASP_CMD_WRITE_UNLOCK;
