@@ -1864,6 +1864,14 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
 	shared->flags3 = brcmf_pcie_read_tcm32(devinfo, sharedram_addr +
 	                                       BRCMF_SHARED_FLAGS3_OFFSET);
 
+	/*
+	 * With HOSTRDY in host_cap the BCM4355 firmware halts on the hostready
+	 * doorbell of brcmf_pcie_preinit(): the receive buffers posted before it
+	 * have brought the link up already. Negotiate nothing, as before.
+	 */
+	if (devinfo->ci->chip == BRCM_CC_4355_CHIP_ID)
+		return 0;
+
 	/* Check which mailbox mechanism to use */
 	if (!(shared->flags & BRCMF_PCIE_SHARED_USE_MAILBOX))
 		shared->mb_via_ctl = true;
