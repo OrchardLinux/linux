@@ -7,7 +7,6 @@
 /* What the supported raw MLC packages behind S5L8940X's H2FMI share. */
 #define H2FMI_RAW_BUSES			2U
 #define H2FMI_RAW_CES_PER_BUS		8U
-#define H2FMI_RAW_CE_BITMAP_DEFAULT	0x303U
 #define H2FMI_RAW_DATA_BYTES		8192U
 #define H2FMI_RAW_META_BYTES		12U
 #define H2FMI_RAW_META_VALID_BYTES	10U
@@ -137,6 +136,8 @@ struct apple_h2fmi_raw_ecc_result {
 int apple_h2fmi_raw_pmgr_gates_on(const u32 gates[H2FMI_RAW_PMGR_GATES]);
 int apple_h2fmi_raw_bus_preflight(const struct apple_h2fmi_raw_bus_state *state);
 const struct apple_h2fmi_raw_chip *apple_h2fmi_raw_find_chip(const u8 *id, size_t len);
+bool apple_h2fmi_raw_ce_bitmap_ok(u32 ce_bitmap);
+u32 apple_h2fmi_raw_bus_ces(u32 ce_bitmap, unsigned int bus);
 int apple_h2fmi_raw_fmc_cmd_allowed(u32 cmd);
 int apple_h2fmi_raw_fmc_rw_allowed(u32 value);
 int apple_h2fmi_raw_fmc_reg_writable(u32 offset);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <kunit/test.h>
+#include <linux/bits.h>
 #include <linux/errno.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -88,6 +89,43 @@ static void test_find_chip(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, apple_h2fmi_raw_find_chip(ppn, sizeof(ppn)));
 	KUNIT_EXPECT_NULL(test, apple_h2fmi_raw_find_chip(toshiba, 3));
 	KUNIT_EXPECT_NULL(test, apple_h2fmi_raw_find_chip(NULL, 4));
+}
+
+/*
+ * Without apple,ce-bitmap the probe takes the layout of the package it
+ * identifies: each listed package's own layout must be one the probe
+ * accepts, with bus 0's first chip enable in it (the one it asks).
+ */
+static void test_ce_layouts(struct kunit *test)
+{
+	static const u8 ids[][4] = {
+		{ 0x98, 0xe7, 0x94, 0x32 },
+		{ 0x45, 0x2d, 0x94, 0x82 },
+	};
+	unsigned int i, bus;
+
+	for (i = 0; i < ARRAY_SIZE(ids); i++) {
+		const struct apple_h2fmi_raw_chip *chip =
+			apple_h2fmi_raw_find_chip(ids[i], sizeof(ids[i]));
+
+		KUNIT_ASSERT_NOT_NULL(test, chip);
+		KUNIT_EXPECT_TRUE(test,
+				  apple_h2fmi_raw_ce_bitmap_ok(chip->ce_bitmap));
+		KUNIT_EXPECT_TRUE(test, chip->ce_bitmap & 1U);
+		for (bus = 0; bus < H2FMI_RAW_BUSES; bus++)
+			KUNIT_EXPECT_EQ(test,
+					apple_h2fmi_raw_bus_ces(chip->ce_bitmap, bus),
+					(u32)BIT(chip->ces_per_bus) - 1U);
+	}
+
+	KUNIT_EXPECT_EQ(test, apple_h2fmi_raw_bus_ces(0x0301U, 0), 0x01U);
+	KUNIT_EXPECT_EQ(test, apple_h2fmi_raw_bus_ces(0x0301U, 1), 0x03U);
+	KUNIT_EXPECT_EQ(test, apple_h2fmi_raw_bus_ces(0x0303U, 2), 0U);
+
+	KUNIT_EXPECT_FALSE(test, apple_h2fmi_raw_ce_bitmap_ok(0));
+	KUNIT_EXPECT_FALSE(test, apple_h2fmi_raw_ce_bitmap_ok(0x0003U));
+	KUNIT_EXPECT_FALSE(test, apple_h2fmi_raw_ce_bitmap_ok(0x0300U));
+	KUNIT_EXPECT_FALSE(test, apple_h2fmi_raw_ce_bitmap_ok(0x10303U));
 }
 
 static void test_fmc_allowlists(struct kunit *test)
@@ -347,6 +385,7 @@ static struct kunit_case apple_h2fmi_raw_test_cases[] = {
 	KUNIT_CASE(test_pmgr_gates_on),
 	KUNIT_CASE(test_bus_preflight),
 	KUNIT_CASE(test_find_chip),
+	KUNIT_CASE(test_ce_layouts),
 	KUNIT_CASE(test_fmc_allowlists),
 	KUNIT_CASE(test_ecc_decode_and_page_result),
 	KUNIT_CASE(test_unwhiten_meta_lcg),
