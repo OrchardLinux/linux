@@ -1805,6 +1805,11 @@ brcmf_usb_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	usb_set_intfdata(intf, devinfo);
 
 	intf->needs_remote_wakeup = 1;
+	/* Here, not in suspend: a wakeup source added while suspending sends a
+	 * uevent, which aborts the suspend where userspace holds a wakeup source
+	 * for its uevent socket (Android).
+	 */
+	device_set_wakeup_enable(devinfo->dev, true);
 
 	/* Check that the device supports only one configuration */
 	if (usb->descriptor.bNumConfigurations != 1) {
@@ -1924,7 +1929,6 @@ static int brcmf_usb_suspend(struct usb_interface *intf, pm_message_t state)
 	brcmf_dbg(USB, "Enter\n");
 	devinfo->bus_pub.state = BRCMFMAC_USB_STATE_SLEEP;
 	brcmf_cancel_all_urbs(devinfo);
-	device_set_wakeup_enable(devinfo->dev, true);
 	return 0;
 }
 
@@ -1940,7 +1944,6 @@ static int brcmf_usb_resume(struct usb_interface *intf)
 
 	devinfo->bus_pub.state = BRCMFMAC_USB_STATE_UP;
 	brcmf_usb_rx_fill_all(devinfo);
-	device_set_wakeup_enable(devinfo->dev, false);
 	return 0;
 }
 

@@ -26,6 +26,8 @@
  */
 
 #include <linux/device.h>
+#include <linux/of.h>
+#include <linux/suspend.h>
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/usb.h>
@@ -1621,10 +1623,28 @@ static void choose_wakeup(struct usb_device *udev, pm_message_t msg)
 }
 
 /* The device lock is held by the PM core */
+/*
+ * A host whose bus has to stay up while the system is suspended to idle: on the
+ * iPhone 5 neither the Wi-Fi chip nor the modem comes back from a suspend.
+ */
+static bool usb_stays_on(struct usb_device *udev)
+{
+#ifdef CONFIG_SUSPEND
+	return pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	       of_property_read_bool(udev->bus->sysdev->of_node,
+				     "apple,usb-stays-on-in-s2idle");
+#else
+	return false;
+#endif
+}
+
 int usb_suspend(struct device *dev, pm_message_t msg)
 {
 	struct usb_device	*udev = to_usb_device(dev);
 	int r;
+
+	if (usb_stays_on(udev))
+		return 0;
 
 	unbind_no_pm_drivers_interfaces(udev);
 
@@ -1661,6 +1681,9 @@ int usb_resume(struct device *dev, pm_message_t msg)
 {
 	struct usb_device	*udev = to_usb_device(dev);
 	int			status;
+
+	if (usb_stays_on(udev))
+		return 0;
 
 	/* For all calls, take the device back to full power and
 	 * tell the PM core in case it was autosuspended previously.
