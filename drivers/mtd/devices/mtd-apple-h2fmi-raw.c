@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Read-only S5L8940X raw MLC H2FMI platform driver.
+ * S5L8940X raw MLC H2FMI platform driver.
  *
  * Drives the two inherited SDR H2FMI buses on Apple A5 raw-MLC boards
  * (iPad 2: Toshiba on K93AP, SanDisk on K94AP; 8 KiB + BCH-30) and publishes an
  * apple_ppn provider (APPLE_PPN_FTL_YAFTL) to the shared apple-sftl block
  * driver.
  *
- * Strictly read-only: FMC_ON and FMC_IF_CTRL are never written, and every
- * FMC_CMD and FMC_RW_CTRL write is restricted at compile time and run time
- * to READ MODE (00h), READ ID (90h), READ STATUS (70h), and READ PAGE (00h/30h).
+ * Read-only unless loaded with write=1: without it FMC_ON and FMC_IF_CTRL
+ * are never written, and every FMC_CMD and FMC_RW_CTRL write is restricted
+ * at compile time and run time to READ MODE (00h), READ ID (90h), READ
+ * STATUS (70h), and READ PAGE (00h/30h). With it the provider also programs
+ * and erases, through a second allowlist that nothing else can use.
  */
 #include <linux/bits.h>
 #include <linux/build_bug.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/io.h>
@@ -36,6 +39,18 @@
 
 #define PPN_ST_GOOD			0x40U
 #define PPN_ST_ERASED			0x49U
+
+/*
+ * Program and erase for the apple-sftl child, off by default: this write
+ * path has not run on a device from this kernel yet. Its register sequence
+ * is the one Project Cascadia's k93nandw ran on an iPad 2 (SanDisk package).
+ * The provider's operations are registered at probe, so the parameter is
+ * read once and cannot change afterwards. Without it no 80h, 10h, 60h/D0h
+ * or FFh leaves the controller and the disk is read-only.
+ */
+static bool h2fmi_raw_write;
+module_param_named(write, h2fmi_raw_write, bool, 0444);
+MODULE_PARM_DESC(write, "Let the YAFTL writer program and erase the raw MLC package (default off: not yet run on a device)");
 
 enum {
 	H2FMI_RAW_FMI_CFG = 0x00,
@@ -65,6 +80,8 @@ struct h2fmi_raw_bus {
 	u32 identified;
 	bool faulted;
 	u32 sectors[H2FMI_RAW_ECC_SECTORS];
+	/* Read-back of a program, under lock; allocated with write=1 only. */
+	u8 *verify;
 	struct mutex lock; /* serializes MMIO transactions on this bus */
 };
 
@@ -72,6 +89,7 @@ struct apple_h2fmi_raw {
 	struct device *dev;
 	const struct apple_h2fmi_raw_chip *chip;
 	void __iomem *pmgr;
+	bool write;	/* write=1 at probe: the only key to the write path */
 	struct h2fmi_raw_bus bus[H2FMI_RAW_BUSES];
 	struct platform_device *sftl;
 };
@@ -297,6 +315,79 @@ void apple_h2fmi_raw_unwhiten_meta(u8 meta[H2FMI_RAW_META_BYTES], u32 row)
 	}
 }
 EXPORT_SYMBOL_GPL(apple_h2fmi_raw_unwhiten_meta);
+
+int apple_h2fmi_raw_fmc_write_cmd_allowed(u32 cmd, bool write_enabled)
+{
+	return write_enabled && H2FMI_RAW_FMC_WRITE_CMD_OK(cmd) ? 0 : -EPERM;
+}
+EXPORT_SYMBOL_GPL(apple_h2fmi_raw_fmc_write_cmd_allowed);
+
+int apple_h2fmi_raw_fmc_write_rw_allowed(u32 value, bool write_enabled)
+{
+	return write_enabled && H2FMI_RAW_FMC_WRITE_RW_OK(value) ? 0 : -EPERM;
+}
+EXPORT_SYMBOL_GPL(apple_h2fmi_raw_fmc_write_rw_allowed);
+
+int apple_h2fmi_raw_fmc_write_reg_writable(u32 offset, bool write_enabled)
+{
+	return write_enabled && H2FMI_RAW_FMC_WRITE_REG_OK(offset) ? 0 : -EPERM;
+}
+EXPORT_SYMBOL_GPL(apple_h2fmi_raw_fmc_write_reg_writable);
+
+/*
+ * The 10 metadata bytes as they go to the flash: the FTL's 12 XOR the same
+ * words the read path takes off again (k93-nand-write.md 3.3: AppleIOPFMI
+ * XORs meta32[i] with T[(row + i) & 0xff] before a write), the first 10.
+ */
+void apple_h2fmi_raw_whiten_meta(const u8 meta[H2FMI_RAW_META_BYTES],
+				 u8 out[H2FMI_RAW_META_VALID_BYTES], u32 row)
+{
+	u8 whitened[H2FMI_RAW_META_BYTES];
+	unsigned int i;
+
+	for (i = 0; i < 3; i++)
+		put_unaligned_le32(get_unaligned_le32(meta + i * 4) ^
+				   h2fmi_raw_meta_lcg[(i + row) & 0xffU],
+				   whitened + i * 4);
+	memcpy(out, whitened, H2FMI_RAW_META_VALID_BYTES);
+}
+EXPORT_SYMBOL_GPL(apple_h2fmi_raw_whiten_meta);
+
+/* Column 0 and three row bytes, as the read path sends them. */
+void apple_h2fmi_raw_page_addr(u32 row, u32 *addr0, u32 *addr1)
+{
+	*addr1 = (row >> 16) & 0xffU;
+	*addr0 = (row & 0xffffU) << 16;
+}
+EXPORT_SYMBOL_GPL(apple_h2fmi_raw_page_addr);
+
+/* An erase has no column: the three row bytes of the block's first page. */
+u32 apple_h2fmi_raw_erase_addr(u32 row)
+{
+	return row & 0xffffffU;
+}
+EXPORT_SYMBOL_GPL(apple_h2fmi_raw_erase_addr);
+
+/*
+ * The status byte after a program or an erase (k93-nand-write.md 3.1): bit 7
+ * clear is a package that is write-protected, bit 0 an operation that failed.
+ */
+int apple_h2fmi_raw_nand_status_result(u8 status)
+{
+	if (!(status & H2FMI_RAW_NAND_ST_UNPROTECTED))
+		return -EROFS;
+	return status & H2FMI_RAW_NAND_ST_FAIL ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(apple_h2fmi_raw_nand_status_result);
+
+/* What a program's read-back has to show: the data and the 10 stored bytes. */
+bool apple_h2fmi_raw_page_matches(const u8 *data, const u8 *oob,
+				  const u8 *read_data, const u8 *read_oob)
+{
+	return !memcmp(data, read_data, H2FMI_RAW_DATA_BYTES) &&
+	       !memcmp(oob, read_oob, H2FMI_RAW_META_VALID_BYTES);
+}
+EXPORT_SYMBOL_GPL(apple_h2fmi_raw_page_matches);
 
 /* Compile-time + run-time allowlist enforcement on all FMC stores. */
 #define h2fmi_raw_fmc_set(b, off, val) do {				\
@@ -618,29 +709,15 @@ static int h2fmi_raw_page_finish(struct h2fmi_raw_bus *b, u8 *meta)
 	return 0;
 }
 
-static int h2fmi_raw_read_page(struct apple_h2fmi_raw *raw, unsigned int bus,
-			       unsigned int ce, u32 row, u8 *data, u8 *oob,
-			       u8 *status)
+/* One page of @b, with the bus lock held. */
+static int h2fmi_raw_read_page_locked(struct apple_h2fmi_raw *raw,
+				      struct h2fmi_raw_bus *b, unsigned int ce,
+				      u32 row, u8 *data, u8 *oob, u8 *status)
 {
 	struct apple_h2fmi_raw_ecc_result ecc;
-	struct h2fmi_raw_bus *b;
 	unsigned int sector;
 	int err;
 
-	if (status)
-		*status = 0;
-	if (!data || !oob || bus >= H2FMI_RAW_BUSES ||
-	    ce >= raw->chip->ces_per_bus ||
-	    row >= raw->chip->blocks_per_ce * raw->chip->pages_per_block) {
-		if (data)
-			memset(data, 0, H2FMI_RAW_DATA_BYTES);
-		if (oob)
-			memset(oob, 0, H2FMI_RAW_META_BYTES);
-		return -EINVAL;
-	}
-
-	b = &raw->bus[bus];
-	mutex_lock(&b->lock);
 	if (b->faulted) {
 		err = -EIO;
 		goto unlock;
@@ -695,11 +772,36 @@ static int h2fmi_raw_read_page(struct apple_h2fmi_raw *raw, unsigned int bus,
 	}
 
 unlock:
-	mutex_unlock(&b->lock);
 	if (err) {
 		memset(data, 0, H2FMI_RAW_DATA_BYTES);
 		memset(oob, 0, H2FMI_RAW_META_BYTES);
 	}
+	return err;
+}
+
+static int h2fmi_raw_read_page(struct apple_h2fmi_raw *raw, unsigned int bus,
+			       unsigned int ce, u32 row, u8 *data, u8 *oob,
+			       u8 *status)
+{
+	struct h2fmi_raw_bus *b;
+	int err;
+
+	if (status)
+		*status = 0;
+	if (!data || !oob || bus >= H2FMI_RAW_BUSES ||
+	    ce >= raw->chip->ces_per_bus ||
+	    row >= raw->chip->blocks_per_ce * raw->chip->pages_per_block) {
+		if (data)
+			memset(data, 0, H2FMI_RAW_DATA_BYTES);
+		if (oob)
+			memset(oob, 0, H2FMI_RAW_META_BYTES);
+		return -EINVAL;
+	}
+
+	b = &raw->bus[bus];
+	mutex_lock(&b->lock);
+	err = h2fmi_raw_read_page_locked(raw, b, ce, row, data, oob, status);
+	mutex_unlock(&b->lock);
 	return err;
 }
 
@@ -955,8 +1057,425 @@ out:
 	return err;
 }
 
+/*
+ * The write path. Its register sequence is Project Cascadia's k93nandw.c
+ * (program_page(), erase_block(), wait_status(), abort_program()) on top of
+ * k93nand.c's fmi_reset(), clear_irqs() and wait_bits(), which replay what
+ * iOS's own H2FMI driver does with the CPU in the place of its two DMA
+ * channels (k93-nand-write.md 2 and 3.4). Every function below runs with the
+ * bus lock held and only when the driver was loaded with write=1; the macros
+ * check each FMC command, cycle pattern and register against the write
+ * allowlist at compile time and against that parameter at run time.
+ */
+#define h2fmi_raw_wfmc_set(raw, b, off, val) do {			\
+	BUILD_BUG_ON(!H2FMI_RAW_FMC_WRITE_REG_OK(off));			\
+	if (!apple_h2fmi_raw_fmc_write_reg_writable((off), (raw)->write)) \
+		writel((val), (b)->fmc + (off));			\
+} while (0)
+
+#define h2fmi_raw_wfmc_cmd(raw, b, cmd) ({				\
+	int __err;							\
+	BUILD_BUG_ON(!H2FMI_RAW_FMC_WRITE_CMD_OK(cmd));			\
+	__err = apple_h2fmi_raw_fmc_write_cmd_allowed((cmd), (raw)->write); \
+	if (!__err)							\
+		writel((cmd), (b)->fmc + H2FMI_RAW_FMC_CMD);		\
+	__err;								\
+})
+
+#define h2fmi_raw_wfmc_trigger(raw, b, rw) ({				\
+	int __err;							\
+	BUILD_BUG_ON(!H2FMI_RAW_FMC_WRITE_RW_OK(rw));			\
+	__err = apple_h2fmi_raw_fmc_write_rw_allowed((rw), (raw)->write); \
+	if (!__err)							\
+		writel((rw), (b)->fmc + H2FMI_RAW_FMC_RW_CTRL);		\
+	__err;								\
+})
+
+/*
+ * Wait for FMC cycle-done bits and write them back, on a timeout too
+ * (k93nand.c wait_bits(), iBoot's h2fmi_wait_done: 100 ms).
+ */
+static int h2fmi_raw_fmc_wait_done(struct h2fmi_raw_bus *b, u32 bits)
+{
+	int err = h2fmi_raw_poll(b->fmc + H2FMI_RAW_FMC_STATUS, bits, bits,
+				 100000);
+
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_STATUS, bits);
+	return err;
+}
+
+/*
+ * h2fmi_reset (k93nand.c fmi_reset(), the first step of iOS's program,
+ * k93-nand-write.md 3.1): the block reset in the bus's PMGR gate register,
+ * the FMI stopped, the FMC on in SDR and the inherited timing back.
+ */
+static void h2fmi_raw_block_reset(struct apple_h2fmi_raw *raw,
+				  struct h2fmi_raw_bus *b)
+{
+	void __iomem *gate = raw->pmgr + b->index * 8;
+
+	if (!raw->write)
+		return;
+	writel(readl(gate) | H2FMI_RAW_PMGR_RESET, gate);
+	usleep_range(100, 200);
+	writel(readl(gate) & ~H2FMI_RAW_PMGR_RESET, gate);
+	writel(6, b->fmi + H2FMI_RAW_FMI_CTRL);
+	h2fmi_raw_wfmc_set(raw, b, H2FMI_RAW_FMC_ON, 1);
+	h2fmi_raw_wfmc_set(raw, b, H2FMI_RAW_FMC_IF_CTRL, b->if_ctrl);
+}
+
+static u32 h2fmi_raw_status_event(const struct h2fmi_raw_bus *b)
+{
+	u32 st = readl(b->fmi + H2FMI_RAW_FMI_STATUS) & 0x100U;
+
+	if (st)
+		return st;
+	return readl(b->fmc + H2FMI_RAW_FMC_STATUS) & 0x20U;
+}
+
+/*
+ * The status byte once the package is ready again (k93nandw.c
+ * wait_status(), iOS's h2fmi_wait_status): 70h, and the FMC polls the
+ * status byte for bit 6. iOS allows a program and an erase 2 s each.
+ */
+static int h2fmi_raw_write_status(struct apple_h2fmi_raw *raw,
+				  struct h2fmi_raw_bus *b, u8 *status)
+{
+	u32 val;
+	int err;
+
+	h2fmi_raw_wfmc_set(raw, b, H2FMI_RAW_FMC_IF_CTRL,
+			   readl(b->fmc + H2FMI_RAW_FMC_IF_CTRL) &
+			   ~H2FMI_RAW_IF_CTRL_POLL);
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_STATUS_MASK, 0x4040U);
+	err = h2fmi_raw_fmc_cmd(b, H2FMI_RAW_FMC_CMD_READ_STATUS);
+	if (!err)
+		err = h2fmi_raw_fmc_trigger(b, 0x01U);
+	if (!err)
+		err = h2fmi_raw_fmc_wait_done(b, 0x01U);
+	if (err)
+		return err;
+	h2fmi_raw_clear(b);
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_DATA_NUM, 0);
+	err = h2fmi_raw_fmc_trigger(b, 0x50U);
+	if (err)
+		return err;
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_INT_EN, 0x20U);
+	writel(0x100U, b->fmi + H2FMI_RAW_FMI_INT_EN);
+	err = read_poll_timeout(h2fmi_raw_status_event, val, val != 0,
+				20, 2000000, false, b);
+	*status = readl(b->fmc + H2FMI_RAW_FMC_NAND_STATUS);
+	h2fmi_raw_clear(b);
+	(void)h2fmi_raw_fmc_trigger(b, 0x00U);
+	return err;
+}
+
+/* After a failed program or erase: the chip off, a block reset. */
+static void h2fmi_raw_write_recover(struct apple_h2fmi_raw *raw,
+				    struct h2fmi_raw_bus *b)
+{
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_CE_CTRL, 0);
+	h2fmi_raw_clear(b);
+	h2fmi_raw_block_reset(raw, b);
+}
+
+/*
+ * A program given up before its 10h (k93nandw.c abort_program()): nothing
+ * was programmed; FFh drops the page register.
+ */
+static void h2fmi_raw_program_abort(struct apple_h2fmi_raw *raw,
+				    struct h2fmi_raw_bus *b, unsigned int ce)
+{
+	h2fmi_raw_write_recover(raw, b);
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_CE_CTRL, BIT(ce));
+	if (!h2fmi_raw_wfmc_cmd(raw, b, H2FMI_RAW_FMC_CMD_RESET) &&
+	    !h2fmi_raw_fmc_trigger(b, 0x01U))
+		(void)h2fmi_raw_fmc_wait_done(b, 0x01U);
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_CE_CTRL, 0);
+}
+
+/*
+ * One page by PIO (k93nandw.c program_page() with the metadata before the
+ * data, the mode that ran on the iPad; k93-nand-write.md 3.4). @data is the
+ * page as the flash holds it, @meta the 10 whitened metadata bytes. The BCH
+ * parity is the engine's own, computed while the data streams out.
+ * -ETIMEDOUT is a bus that did not follow; *@sent says whether 10h went out.
+ */
+static int h2fmi_raw_program_seq(struct apple_h2fmi_raw *raw,
+				 struct h2fmi_raw_bus *b, unsigned int ce,
+				 u32 row, const u8 *data, const u8 *meta,
+				 u8 *status, bool *sent)
+{
+	u32 ifc, addr0, addr1, val;
+	unsigned int i;
+	int err;
+
+	*sent = false;
+	h2fmi_raw_block_reset(raw, b);
+	ifc = readl(b->fmc + H2FMI_RAW_FMC_IF_CTRL);
+	writel(0xffffffffU, b->fmi + H2FMI_RAW_FMI_STATUS);
+	h2fmi_raw_wfmc_set(raw, b, H2FMI_RAW_FMC_IF_CTRL,
+			   ifc | H2FMI_RAW_IF_CTRL_WRITE);
+	/* The page format of a read: BCH-30, 8 x 1 KiB and 10 metadata bytes. */
+	writel(b->cfg, b->fmi + H2FMI_RAW_FMI_CFG);
+	writel(b->pio, b->fmi + H2FMI_RAW_FMI_PIO);
+	writel(b->ecc_bits, b->ecc + H2FMI_RAW_ECC_BITS);
+	writel(0x1a8U, b->ecc + H2FMI_RAW_ECC_SUMMARY);
+	writel(2U, b->fmi + H2FMI_RAW_FMI_INT_EN);
+	/* Host to FIFO, no transfer yet; the metadata FIFO takes its bytes now. */
+	writel(4U, b->fmi + H2FMI_RAW_FMI_CTRL);
+	for (i = 0; i < H2FMI_RAW_META_VALID_BYTES; i++)
+		writeb(meta[i], b->fmi + H2FMI_RAW_FMI_META);
+
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_CE_CTRL, BIT(ce));
+	apple_h2fmi_raw_page_addr(row, &addr0, &addr1);
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_ADDR1, addr1);
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_ADDR0, addr0);
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_ADDR_NUM, 4U);
+	err = h2fmi_raw_wfmc_cmd(raw, b, H2FMI_RAW_FMC_CMD_PROGRAM);
+	if (!err)
+		err = h2fmi_raw_wfmc_trigger(raw, b, 0x09U);
+	if (!err)
+		err = h2fmi_raw_fmc_wait_done(b, 0x09U);
+	if (err)
+		return err;
+
+	/* FIFO to the page register, BCH encoding; 10h loaded, not yet sent. */
+	writel(2U, b->fmi + H2FMI_RAW_FMI_INT_EN);
+	writel(5U, b->fmi + H2FMI_RAW_FMI_CTRL);
+	err = h2fmi_raw_wfmc_cmd(raw, b, H2FMI_RAW_FMC_CMD_PROGRAM_GO);
+	if (err)
+		return err;
+	/* Eight words whenever the FIFO has room, as the DMA's bursts. */
+	for (i = 0; i < H2FMI_RAW_DATA_BYTES; i += 32) {
+		err = h2fmi_raw_fifo_ready(b, 100000);
+		if (err)
+			return err;
+		writesl(b->fmi + H2FMI_RAW_FMI_DATA, data + i, 8);
+	}
+	/* Transfer done. */
+	err = readl_poll_timeout(b->fmi + H2FMI_RAW_FMI_STATUS, val,
+				 val & 0x02U, 0, 100000);
+	writel(0x02U, b->fmi + H2FMI_RAW_FMI_STATUS);
+	if (err)
+		return err;
+	h2fmi_raw_clear(b);
+
+	/* 10h: the package programs. */
+	err = h2fmi_raw_wfmc_trigger(raw, b, 0x02U);
+	if (err)
+		return err;
+	*sent = true;
+	err = h2fmi_raw_fmc_wait_done(b, 0x02U);
+	if (!err)
+		err = h2fmi_raw_write_status(raw, b, status);
+	(void)h2fmi_raw_fmc_trigger(b, 0x00U);
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_CE_CTRL, 0);
+	h2fmi_raw_wfmc_set(raw, b, H2FMI_RAW_FMC_IF_CTRL, ifc);
+	return err;
+}
+
+/* One block (k93nandw.c erase_block(), k93-nand-write.md 2). */
+static int h2fmi_raw_erase_seq(struct apple_h2fmi_raw *raw,
+			       struct h2fmi_raw_bus *b, unsigned int ce,
+			       u32 row, u8 *status)
+{
+	u32 ifc;
+	int err;
+
+	h2fmi_raw_block_reset(raw, b);
+	ifc = readl(b->fmc + H2FMI_RAW_FMC_IF_CTRL);
+	writel(0xffffffffU, b->fmi + H2FMI_RAW_FMI_STATUS);
+	h2fmi_raw_wfmc_set(raw, b, H2FMI_RAW_FMC_IF_CTRL,
+			   ifc | H2FMI_RAW_IF_CTRL_WRITE);
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_CE_CTRL, BIT(ce));
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_ADDR0, apple_h2fmi_raw_erase_addr(row));
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_ADDR_NUM, 2U);
+	err = h2fmi_raw_wfmc_cmd(raw, b, H2FMI_RAW_FMC_CMD_ERASE);
+	if (!err)
+		err = h2fmi_raw_wfmc_trigger(raw, b, 0x0bU);
+	if (!err)
+		err = h2fmi_raw_fmc_wait_done(b, 0x0bU);
+	if (!err)
+		err = h2fmi_raw_write_status(raw, b, status);
+	(void)h2fmi_raw_fmc_trigger(b, 0x00U);
+	h2fmi_raw_fmc_set(b, H2FMI_RAW_FMC_CE_CTRL, 0);
+	h2fmi_raw_wfmc_set(raw, b, H2FMI_RAW_FMC_IF_CTRL, ifc);
+	return err;
+}
+
+/*
+ * Back to the state the read path inherited and checks before every page;
+ * a bus that does not return to it takes nothing more.
+ */
+static int h2fmi_raw_write_done(struct apple_h2fmi_raw *raw,
+				struct h2fmi_raw_bus *b, int err)
+{
+	h2fmi_raw_restore(b);
+	if (!h2fmi_raw_restored(b)) {
+		b->faulted = true;
+		return err ? err : -EIO;
+	}
+	if (err == -ETIMEDOUT)
+		b->faulted = true;
+	return err;
+}
+
+static struct h2fmi_raw_bus *h2fmi_raw_write_bus(struct apple_h2fmi_raw *raw,
+						 unsigned int bus,
+						 unsigned int cau,
+						 unsigned int block,
+						 unsigned int page)
+{
+	if (!raw->write || bus >= H2FMI_RAW_BUSES ||
+	    cau >= raw->chip->ces_per_bus ||
+	    block >= raw->chip->blocks_per_ce ||
+	    page >= raw->chip->pages_per_block)
+		return NULL;
+	return &raw->bus[bus];
+}
+
+static int h2fmi_raw_program(struct apple_h2fmi_raw *raw, unsigned int bus,
+			     unsigned int cau, unsigned int block,
+			     unsigned int page, const u8 *data, const u8 *oob,
+			     bool blank_check)
+{
+	struct h2fmi_raw_bus *b = h2fmi_raw_write_bus(raw, bus, cau, block, page);
+	u32 row = block * raw->chip->pages_per_block + page;
+	u8 meta[H2FMI_RAW_META_VALID_BYTES], back[H2FMI_RAW_META_BYTES];
+	u8 status = 0, nand = 0;
+	bool sent;
+	int err;
+
+	if (!b)
+		return -EROFS;
+	if (!data || !oob)
+		return -EINVAL;
+	apple_h2fmi_raw_whiten_meta(oob, meta, row);
+
+	mutex_lock(&b->lock);
+	if (blank_check) {
+		err = h2fmi_raw_read_page_locked(raw, b, cau, row, b->verify,
+						 back, &status);
+		if (!err && status != PPN_ST_ERASED)
+			err = -EEXIST;
+		if (err)
+			goto unlock;
+	}
+	if (b->faulted) {
+		err = -EIO;
+		goto unlock;
+	}
+	if (!(b->identified & BIT(cau))) {
+		err = -ENODEV;
+		goto unlock;
+	}
+	err = h2fmi_raw_acquire(raw, b);
+	if (err)
+		goto unlock;
+
+	err = h2fmi_raw_program_seq(raw, b, cau, row, data, meta, &nand, &sent);
+	if (err && !sent)
+		h2fmi_raw_program_abort(raw, b, cau);
+	else if (err)
+		h2fmi_raw_write_recover(raw, b);
+	if (err) {
+		dev_err(raw->dev, "bus %u ce %u row %#x: program %s (%d)\n",
+			bus, cau, row,
+			sent ? "did not finish" : "given up before 10h", err);
+		err = -ETIMEDOUT;
+	}
+	err = h2fmi_raw_write_done(raw, b, err);
+	if (!err)
+		err = apple_h2fmi_raw_nand_status_result(nand);
+	if (err) {
+		if (err != -ETIMEDOUT)
+			dev_err(raw->dev, "bus %u ce %u row %#x: program failed, status %#x (%d)\n",
+				bus, cau, row, nand, err);
+		goto unlock;
+	}
+
+	/* The page has to read back as it was sent, through the read path. */
+	err = h2fmi_raw_read_page_locked(raw, b, cau, row, b->verify, back,
+					 &status);
+	if (!err && (status != PPN_ST_GOOD ||
+		     !apple_h2fmi_raw_page_matches(data, oob, b->verify, back)))
+		err = -EIO;
+unlock:
+	mutex_unlock(&b->lock);
+	return err;
+}
+
+static int h2fmi_raw_ppn_program_page(void *priv, unsigned int bus,
+				      unsigned int cau, unsigned int block,
+				      unsigned int page, const u8 *data,
+				      const u8 *oob)
+{
+	return h2fmi_raw_program(priv, bus, cau, block, page, data, oob, true);
+}
+
+/* A page of a block the caller erased: not read blank first (apple-ppn.h). */
+static int h2fmi_raw_ppn_program_erased_page(void *priv, unsigned int bus,
+					     unsigned int cau,
+					     unsigned int block,
+					     unsigned int page, const u8 *data,
+					     const u8 *oob)
+{
+	return h2fmi_raw_program(priv, bus, cau, block, page, data, oob, false);
+}
+
+static int h2fmi_raw_ppn_erase_block(void *priv, unsigned int bus,
+				     unsigned int cau, unsigned int block)
+{
+	struct apple_h2fmi_raw *raw = priv;
+	struct h2fmi_raw_bus *b = h2fmi_raw_write_bus(raw, bus, cau, block, 0);
+	u32 row = block * raw->chip->pages_per_block;
+	u8 nand = 0;
+	int err;
+
+	if (!b)
+		return -EROFS;
+	mutex_lock(&b->lock);
+	if (b->faulted) {
+		err = -EIO;
+		goto unlock;
+	}
+	if (!(b->identified & BIT(cau))) {
+		err = -ENODEV;
+		goto unlock;
+	}
+	err = h2fmi_raw_acquire(raw, b);
+	if (err)
+		goto unlock;
+	err = h2fmi_raw_erase_seq(raw, b, cau, row, &nand);
+	if (err) {
+		h2fmi_raw_write_recover(raw, b);
+		dev_err(raw->dev, "bus %u ce %u block %u: erase did not finish (%d)\n",
+			bus, cau, block, err);
+		err = -ETIMEDOUT;
+	}
+	err = h2fmi_raw_write_done(raw, b, err);
+	if (!err)
+		err = apple_h2fmi_raw_nand_status_result(nand);
+	if (err && err != -ETIMEDOUT)
+		dev_err(raw->dev, "bus %u ce %u block %u: erase failed, status %#x (%d)\n",
+			bus, cau, block, nand, err);
+unlock:
+	mutex_unlock(&b->lock);
+	return err;
+}
+
 static const struct apple_ppn_ops h2fmi_raw_ppn_ops = {
 	.read_page = h2fmi_raw_ppn_read_page,
+	.read_pages = h2fmi_raw_ppn_read_pages,
+};
+
+/* Registered in place of the above only when loaded with write=1. */
+static const struct apple_ppn_ops h2fmi_raw_ppn_write_ops = {
+	.program_page = h2fmi_raw_ppn_program_page,
+	.program_erased_page = h2fmi_raw_ppn_program_erased_page,
+	.read_page = h2fmi_raw_ppn_read_page,
+	.erase_block = h2fmi_raw_ppn_erase_block,
 	.read_pages = h2fmi_raw_ppn_read_pages,
 };
 
@@ -990,6 +1509,7 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 	if (!raw)
 		return -ENOMEM;
 	raw->dev = &pdev->dev;
+	raw->write = h2fmi_raw_write;
 	platform_set_drvdata(pdev, raw);
 
 	/*
@@ -1018,6 +1538,12 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 		b->index = bus;
 		b->ce_mask = (ce_bitmap >> (bus * H2FMI_RAW_CES_PER_BUS)) & 0xffU;
 		mutex_init(&b->lock);
+		if (raw->write) {
+			b->verify = devm_kmalloc(&pdev->dev, H2FMI_RAW_DATA_BYTES,
+						 GFP_KERNEL);
+			if (!b->verify)
+				return -ENOMEM;
+		}
 
 		b->fmi = devm_platform_ioremap_resource(pdev, bus * 3 + 0);
 		if (IS_ERR(b->fmi))
@@ -1066,7 +1592,7 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 				     raw->chip->ce_bitmap);
 
 	provider.dev = &pdev->dev;
-	provider.ops = &h2fmi_raw_ppn_ops;
+	provider.ops = raw->write ? &h2fmi_raw_ppn_write_ops : &h2fmi_raw_ppn_ops;
 	provider.priv = raw;
 	provider.buses = H2FMI_RAW_BUSES;
 	provider.caus = raw->chip->ces_per_bus;
@@ -1084,7 +1610,8 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 				     "failed to register apple-sftl child\n");
 
 	dev_info(&pdev->dev,
-		 "bound read-only raw MLC H2FMI (%u CEs %s %*ph, dual-bus PIO)\n",
+		 "bound %s raw MLC H2FMI (%u CEs %s %*ph, dual-bus PIO)\n",
+		 raw->write ? "read-write (write=1)" : "read-only",
 		 H2FMI_RAW_BUSES * raw->chip->ces_per_bus, raw->chip->name,
 		 H2FMI_RAW_ID_BYTES, raw->chip->id);
 	return 0;
@@ -1125,5 +1652,5 @@ static struct platform_driver apple_h2fmi_raw_driver = {
 };
 module_platform_driver(apple_h2fmi_raw_driver);
 
-MODULE_DESCRIPTION("Read-only Apple S5L8940X raw MLC H2FMI driver");
+MODULE_DESCRIPTION("Apple S5L8940X raw MLC H2FMI driver");
 MODULE_LICENSE("GPL");
