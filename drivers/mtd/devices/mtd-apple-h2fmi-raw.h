@@ -67,6 +67,42 @@ enum {
 	 (o) == H2FMI_RAW_FMC_STATUS ||					\
 	 (o) == H2FMI_RAW_FMC_STATUS_MASK)
 
+/*
+ * The write path's own allowlist, separate from the read-only one above and
+ * open only while the driver was loaded with write=1: PROGRAM (80h, then 10h
+ * once the page is in the page register), ERASE (60h/D0h) and RESET (FFh,
+ * which drops the page register of a program given up before its 10h).
+ */
+#define H2FMI_RAW_FMC_CMD_PROGRAM	0x00000080U
+#define H2FMI_RAW_FMC_CMD_PROGRAM_GO	0x00001000U
+#define H2FMI_RAW_FMC_CMD_ERASE		0x0000d060U
+#define H2FMI_RAW_FMC_CMD_RESET		0x000000ffU
+
+#define H2FMI_RAW_FMC_WRITE_CMD_OK(c)					\
+	((c) == H2FMI_RAW_FMC_CMD_PROGRAM ||				\
+	 (c) == H2FMI_RAW_FMC_CMD_PROGRAM_GO ||				\
+	 (c) == H2FMI_RAW_FMC_CMD_ERASE ||				\
+	 (c) == H2FMI_RAW_FMC_CMD_RESET)
+
+/* 02h: the second command cycle on its own, a program's 10h. */
+#define H2FMI_RAW_FMC_WRITE_RW_OK(v)					\
+	(H2FMI_RAW_FMC_RW_OK(v) || (v) == 0x02U)
+
+#define H2FMI_RAW_FMC_WRITE_REG_OK(o)					\
+	(H2FMI_RAW_FMC_REG_OK(o) || (o) == H2FMI_RAW_FMC_ON ||		\
+	 (o) == H2FMI_RAW_FMC_IF_CTRL)
+
+/* FMC_IF_CTRL: set around every program and erase, as iOS does. */
+#define H2FMI_RAW_IF_CTRL_WRITE		0x00200000U
+/* FMC_IF_CTRL: cleared before the status poll of a program or an erase. */
+#define H2FMI_RAW_IF_CTRL_POLL		0x00100000U
+/* PMGR gate register: the block reset of its device. */
+#define H2FMI_RAW_PMGR_RESET		0x80000000U
+
+/* NAND status byte after a program or an erase. */
+#define H2FMI_RAW_NAND_ST_FAIL		0x01U
+#define H2FMI_RAW_NAND_ST_UNPROTECTED	0x80U
+
 enum apple_h2fmi_raw_ecc_state {
 	H2FMI_RAW_ECC_OK = 0,
 	H2FMI_RAW_ECC_EMPTY_CLEAN = 1,
@@ -109,5 +145,15 @@ apple_h2fmi_raw_decode_ecc_sector(u32 word, unsigned int *flips);
 int apple_h2fmi_raw_ecc_page_result(const u32 sectors[H2FMI_RAW_ECC_SECTORS],
 				    struct apple_h2fmi_raw_ecc_result *ecc);
 void apple_h2fmi_raw_unwhiten_meta(u8 meta[H2FMI_RAW_META_BYTES], u32 row);
+int apple_h2fmi_raw_fmc_write_cmd_allowed(u32 cmd, bool write_enabled);
+int apple_h2fmi_raw_fmc_write_rw_allowed(u32 value, bool write_enabled);
+int apple_h2fmi_raw_fmc_write_reg_writable(u32 offset, bool write_enabled);
+void apple_h2fmi_raw_whiten_meta(const u8 meta[H2FMI_RAW_META_BYTES],
+				 u8 out[H2FMI_RAW_META_VALID_BYTES], u32 row);
+void apple_h2fmi_raw_page_addr(u32 row, u32 *addr0, u32 *addr1);
+u32 apple_h2fmi_raw_erase_addr(u32 row);
+int apple_h2fmi_raw_nand_status_result(u8 status);
+bool apple_h2fmi_raw_page_matches(const u8 *data, const u8 *oob,
+				  const u8 *read_data, const u8 *read_oob);
 
 #endif /* _MTD_APPLE_H2FMI_RAW_H */

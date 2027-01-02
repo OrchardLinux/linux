@@ -245,18 +245,24 @@ config MTD_APPLE_H2FMI
 	  If unsure, say N.
 
 config MTD_APPLE_H2FMI_RAW
-	tristate "Read-only Apple S5L8940X raw MLC H2FMI NAND"
+	tristate "Apple S5L8940X raw MLC H2FMI NAND"
 	depends on (ARCH_APPLE_S5L || COMPILE_TEST) && !CPU_BIG_ENDIAN
 	depends on MTD_APPLE_SFTL && OF
 	help
-	  Read-only platform driver for the dual-bus S5L8940X raw MLC H2FMI
-	  flash controller used on the iPad 2, with Toshiba (K93AP) or
-	  SanDisk (K94AP) 8 KiB BCH-30 packages.
+	  Platform driver for the dual-bus S5L8940X raw MLC H2FMI flash
+	  controller used on the iPad 2, with Toshiba (K93AP) or SanDisk
+	  (K94AP) 8 KiB BCH-30 packages.
 
 	  Inherits the SDR BCH-30 controller state configured by iBoot,
 	  verifies PMGR clock gates before touching controller registers,
 	  enforces a strict read-only FMC command allowlist, and registers
-	  an apple-sftl child using the read-only VSVFL/YAFTL backend.
+	  an apple-sftl child using the VSVFL/YAFTL backend.
+
+	  It is read-only unless mtd_apple_h2fmi_raw.write=1 is on the
+	  kernel command line. Only then does the apple-sftl child get a
+	  program and an erase, through an allowlist of their own, and
+	  Linux can write its own LwVM partitions through iOS's FTL. This
+	  write path has not run on a device from this kernel yet.
 
 	  If unsure, say N.
 
