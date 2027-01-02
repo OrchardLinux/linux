@@ -14,9 +14,11 @@
 #include <linux/i2c.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
+#include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 
@@ -154,6 +156,8 @@ struct mip4_ts {
 	u16 product_id;
 	char ic_name[4];
 	char fw_name[32];
+
+	struct touchscreen_properties prop;
 
 	unsigned int max_x;
 	unsigned int max_y;
@@ -335,6 +339,16 @@ static int mip4_query_device(struct mip4_ts *ts)
 		ts->ppm_y = buf[13];
 		dev_dbg(&ts->client->dev, "ppm_x: %d, ppm_y: %d\n",
 			ts->ppm_x, ts->ppm_y);
+
+		/*
+		 * Some chips report no resolution (0), and now and then a
+		 * stray value for one axis. User space ignores a touchscreen
+		 * that has a resolution for one axis only.
+		 */
+		if (!ts->ppm_x || !ts->ppm_y) {
+			ts->ppm_x = 0;
+			ts->ppm_y = 0;
+		}
 
 		/* Key ts */
 		if (ts->node_key > 0)
@@ -529,8 +543,7 @@ static void mip4_report_touch(struct mip4_ts *ts, u8 *packet)
 	if (input_mt_report_slot_state(ts->input,
 				       palm ? MT_TOOL_PALM : MT_TOOL_FINGER,
 				       state)) {
-		input_report_abs(ts->input, ABS_MT_POSITION_X, x);
-		input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
+		touchscreen_report_pos(ts->input, &ts->prop, x, y, true);
 		input_report_abs(ts->input, ABS_MT_PRESSURE, pressure);
 		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, touch_major);
 		input_report_abs(ts->input, ABS_MT_TOUCH_MINOR, touch_minor);
@@ -1422,6 +1435,13 @@ static int mip4_probe(struct i2c_client *client)
 	if (IS_ERR(ts->gpio_ce))
 		return dev_err_probe(&client->dev, PTR_ERR(ts->gpio_ce), "Failed to get gpio\n");
 
+	/* Boards without a CE line may power the controller from a supply */
+	error = devm_regulator_get_enable_optional(&client->dev, "vdd");
+	if (error && error != -ENODEV)
+		return dev_err_probe(&client->dev, error, "Failed to enable vdd\n");
+	if (!error)
+		msleep(200);
+
 	error = mip4_power_on(ts);
 	if (error)
 		return error;
@@ -1457,6 +1477,8 @@ static int mip4_probe(struct i2c_client *client)
 			     MIP4_TOUCH_MINOR_MIN, MIP4_TOUCH_MINOR_MAX, 0, 0);
 	input_abs_set_res(ts->input, ABS_MT_POSITION_X, ts->ppm_x);
 	input_abs_set_res(ts->input, ABS_MT_POSITION_Y, ts->ppm_y);
+
+	touchscreen_parse_properties(input, true, &ts->prop);
 
 	error = input_mt_init_slots(input, MIP4_MAX_FINGERS, INPUT_MT_DIRECT);
 	if (error)

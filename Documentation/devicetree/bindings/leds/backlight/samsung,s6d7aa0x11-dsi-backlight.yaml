@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/leds/backlight/samsung,s6d7aa0x11-dsi-backlight.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Brightness of the Samsung S6D7AA0X11 panel through a running DSI host
+
+maintainers:
+  - nyg <nyg@users.noreply.github.com>
+
+description:
+  The S6D7AA0X11 panel, as in the Samsung Galaxy Tab A 7.0 (SM-T280), takes its
+  brightness as a DCS command. The bootloader of the Spreadtrum SC7730 sets up
+  the DSI host and the panel, and the commands are sent through the host as the
+  bootloader left it.
+
+allOf:
+  - $ref: common.yaml#
+
+properties:
+  compatible:
+    const: samsung,s6d7aa0x11-dsi-backlight
+
+  reg:
+    maxItems: 1
+    description: Registers of the DSI host
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    backlight@21800000 {
+        compatible = "samsung,s6d7aa0x11-dsi-backlight";
+        reg = <0x21800000 0x1000>;
+    };

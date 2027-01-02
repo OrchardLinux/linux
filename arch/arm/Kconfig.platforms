@@ -159,6 +159,78 @@ config ARCH_RDA
 	help
 	  This enables support for the RDA Micro 8810PL SoC family.
 
+config ARCH_SPRD
+	bool "Spreadtrum/Unisoc 32-bit SoCs (SC7730/SC8830 \"shark\")"
+	depends on ARCH_MULTI_V7
+	select ARM_GIC
+	select HAVE_ARM_ARCH_TIMER
+	select SPRD_SC8830_INTC
+	select SPRD_SC8830_TIMER
+	help
+	  Support for the 32-bit Spreadtrum SC7730/SC8830 ("scx35"/"shark")
+	  family, e.g. the Samsung Galaxy Tab A 7.0 (SM-T280, gtexswifi).
+
+config SPRD_USB_BRINGUP
+	bool "Power up the SC7730 USB PHY for dwc2 (bring-up hack)"
+	depends on ARCH_SPRD && USB_DWC2
+	select SPRD_ADI
+	help
+	  Switches on the SC2723 USB LDO, the USB PHY, its AHB clock and
+	  resets, then writes the PHY tune value, following the vendor
+	  kernel. Stop-gap until clock, PHY and regulator drivers exist.
+
+config SPRD_RESTART
+	bool "Restart through the SC2723 PMIC watchdog"
+	depends on ARCH_SPRD
+	select SPRD_ADI
+	help
+	  Restart handler for the SC7730: leaves the boot mode for the
+	  bootloader ("reboot recovery" boots the recovery partition) and
+	  lets the PMIC watchdog reset the system, as the vendor kernel does.
+
+config SPRD_CLK_GATES
+	bool "SC7730 enable registers as gate clocks (bring-up glue)"
+	depends on ARCH_SPRD && COMMON_CLK
+	help
+	  The 32 enable bits of a gate register as clocks. The microSD slot,
+	  USB, I2C, the keypad and the GPU's power domain need them.
+	  Stop-gap until there is a clock driver for the SC7730.
+
+config SPRD_SC2723_LDO
+	bool "SC2723 PMIC LDOs as regulators (bring-up glue)"
+	depends on ARCH_SPRD && REGULATOR
+	select SPRD_ADI
+	help
+	  LDOs of the SC2723 PMIC, one device tree node each, switched and
+	  set over the ADI bus: the microSD card supply, later the camera
+	  rails.
+
+config SPRD_SC7730_PM_DOMAINS
+	tristate "SC7730 PMU power domains (bring-up glue)"
+	depends on ARCH_SPRD && PM && OF
+	select PM_GENERIC_DOMAINS
+	help
+	  The GPU_TOP and MM_TOP power domains of the SC7730 PMU as generic
+	  PM domains, for lima on the Mali-400 MP2 and later the camera.
+	  Also programs the GPU core clock on power-up. Stop-gap until
+	  there are power domain and clock drivers for this SoC.
+
+config SPRD_SC2723_PMIC
+	tristate "SC2723 PMIC regmap and interrupts (bring-up glue)"
+	depends on ARCH_SPRD && OF
+	select SPRD_ADI
+	select REGMAP
+	select REGMAP_IRQ
+	help
+	  The SC2723 PMIC as a regmap over the ADI bus, with its interrupt
+	  controller, for the mainline sc27xx RTC (RTC_DRV_SC27XX) and PMIC
+	  EIC (GPIO_PMIC_EIC_SPRD, power and volume down keys) drivers.
+	  Stand-in for spi-sprd-adi plus the sc27xx MFD, which do not know
+	  the SC7730/SC2723 yet.
+
+config SPRD_ADI
+	bool
+
 menuconfig ARCH_SUNPLUS
 	bool "Sunplus SoCs"
 	depends on ARCH_MULTI_V7

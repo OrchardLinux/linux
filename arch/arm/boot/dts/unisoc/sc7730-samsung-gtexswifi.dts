@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Samsung Galaxy Tab A 7.0 (2016) Wi-Fi (SM-T280, "gtexswifi")
+ *
+ * Panel: S6D7AA0X11 (BOE), 800x1280 MIPI DSI video mode. Touch: Melfas
+ * MIP4 on I2C. Charger: SM5701. Data from the vendor 3.10 device tree
+ * (sprd-scx35_gtexswifi_rev05.dts).
+ */
+
+/dts-v1/;
+
+#include "sc7730.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	model = "Samsung Galaxy Tab A 7.0 (SM-T280)";
+	compatible = "samsung,gtexswifi", "sprd,sc7730";
+	chassis-type = "tablet";
+
+	/* SBOOT picks the DTB out of dt.img by this id and the board revision */
+	sprd,sc-id = <8830 5 0x20000>;
+
+	aliases {
+		mmc0 = &emmc;
+		mmc1 = &sdio1;
+		mmc2 = &sdio0;
+	};
+
+	chosen {
+		/* The bootloader rewrites this, the kernel appends its own */
+		bootargs = "";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x60000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* Samsung sec_debug and sec_log buffers */
+		sec-log@86a00000 {
+			reg = <0x86a00000 0x200000>;
+			no-map;
+		};
+
+		smem@87800000 {
+			reg = <0x87800000 0x400000>;
+			no-map;
+		};
+
+		cp-modem@88000000 {
+			reg = <0x88000000 0x1d00000>;
+			no-map;
+		};
+
+		/* vendor kernel framebuffer, the first buffer is SBOOT's */
+		framebuffer@9ea48000 {
+			reg = <0x9ea48000 0xbb8000>;
+			no-map;
+		};
+
+		/*
+		 * Kernel log that survives a warm reboot. Not at 0x9f600000: SBOOT
+		 * runs from there and overwrites it on every start.
+		 */
+		ramoops@dc300000 {
+			compatible = "ramoops";
+			reg = <0xdc300000 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x80000>;
+			no-map;
+		};
+
+		/* scan-out and GPU buffers: DISPC has no IOMMU */
+		linux,cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0x8000000>;
+			alloc-ranges = <0x90000000 0xe000000>;
+			linux,cma-default;
+		};
+	};
+
+	/* Scan-out buffer left running by the bootloader */
+	framebuffer@9ea48000 {
+		compatible = "simple-framebuffer";
+		reg = <0x9ea48000 (800 * 1280 * 4)>;
+		width = <800>;
+		height = <1280>;
+		stride = <(800 * 4)>;
+		format = "x8r8g8b8";
+	};
+
+	/* The panel dims itself, on DCS commands through the DSI host */
+	backlight: backlight@21800000 {
+		compatible = "samsung,s6d7aa0x11-dsi-backlight";
+		reg = <0x21800000 0x1000>;
+	};
+
+	/* accelerometer and grip sensor */
+	sensor_vdd: regulator-sensor {
+		compatible = "regulator-fixed";
+		regulator-name = "sensor_vdd";
+		gpio = <&gpio 239 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <20000>;
+		vin-supply = <&vddsdio>;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		key-power {
+			label = "Power";
+			gpios = <&pmic_eic 2 GPIO_ACTIVE_HIGH>;
+			linux,code = <KEY_POWER>;
+			debounce-interval = <50>;
+			wakeup-source;
+		};
+
+		key-volume-down {
+			label = "Volume Down";
+			gpios = <&pmic_eic 10 GPIO_ACTIVE_HIGH>;
+			linux,code = <KEY_VOLUMEDOWN>;
+			debounce-interval = <50>;
+		};
+	};
+};
+
+/* touch controller supply, 3.0 V as the vendor driver sets it */
+&vddsim2 {
+	regulator-min-microvolt = <3000000>;
+	regulator-max-microvolt = <3000000>;
+	status = "okay";
+};
+
+/* microSD card, 3 V signalling only */
+&vddsdcore {
+	regulator-min-microvolt = <3000000>;
+	regulator-max-microvolt = <3000000>;
+	status = "okay";
+};
+
+/*
+ * Only the grip sensor in the vendor tree, which does not use it for the
+ * microSD signals. Without limits it keeps the bootloader's 3.0 V.
+ */
+&vddsdio {
+	status = "okay";
+};
+
+&i2c1 {
+	sprd,pull-up;
+	status = "okay";
+
+	touchscreen@48 {
+		compatible = "melfas,mip4_ts";
+		reg = <0x48>;
+		interrupts-extended = <&gpio 238 IRQ_TYPE_EDGE_FALLING>;
+		vdd-supply = <&vddsim2>;
+		touchscreen-inverted-x;
+		touchscreen-inverted-y;
+	};
+};
+
+&i2c2 {
+	status = "okay";
+
+	/*
+	 * K2HH, Samsung's name for the LIS2HH12. The vendor axis map (x, y,
+	 * -z) as it is, in the frame of the panel, which is mounted upside
+	 * down.
+	 */
+	accelerometer@1d {
+		compatible = "st,lis2hh12";
+		reg = <0x1d>;
+		vdd-supply = <&sensor_vdd>;
+		mount-matrix = "1", "0", "0",
+			       "0", "1", "0",
+			       "0", "0", "-1";
+	};
+};
+
+/* The vendor scans two contacts for Volume Up */
+&keypad {
+	keypad,num-rows = <1>;
+	keypad,num-columns = <3>;
+	linux,keymap = <MATRIX_KEY(0, 0, KEY_VOLUMEUP)
+			MATRIX_KEY(0, 1, KEY_VOLUMEUP)
+			MATRIX_KEY(0, 2, KEY_HOMEPAGE)>;
+	wakeup-source;
+	status = "okay";
+};
+
+/*
+ * Takes over the pipeline the bootloader leaves running. The panel stays
+ * powered when the screen is off: its supplies are PMIC LDOs (vddsim1,
+ * vddsim0), which the driver can't switch.
+ */
+&dispc {
+	backlight = <&backlight>;
+	width-mm = <94>;
+	height-mm = <150>;
+	rotation = <180>;
+	status = "okay";
+};
+
+/* Samsung's kernels for this tablet count the days from 2015 on */
+&pmic_rtc {
+	sprd,epoch-year = <2015>;
+};
+
+&{/soc} {
+	/* Upload magic and restart reason for sboot, in IRAM0 */
+	inform@1a00 {
+		compatible = "samsung,sc7730-inform";
+		reg = <0x1a00 0x20>;
+	};
+};
+
+&usb {
+	sprd,phy-tune = <0x4407ae33>;
+	status = "okay";
+};
+
+&emmc {
+	bus-width = <8>;
+	non-removable;
+	no-sd;
+	no-sdio;
+	no-1-8-v;
+	cap-mmc-highspeed;
+	max-frequency = <52000000>;
+	status = "okay";
+};
+
+&sdio0 {
+	bus-width = <4>;
+	cd-gpios = <&gpio 71 GPIO_ACTIVE_LOW>;
+	cd-debounce-delay-ms = <200>;
+	disable-wp;
+	cap-sd-highspeed;
+	max-frequency = <50000000>;
+	no-1-8-v;
+	sdhci-caps-mask = <0x0 0x05000000>;
+	vmmc-supply = <&vddsdcore>;
+	status = "okay";
+};
