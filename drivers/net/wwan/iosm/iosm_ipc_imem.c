@@ -605,8 +605,9 @@ static bool ipc_imem_configure_port(struct iosm_imem *imem, struct ipc_chnl_cfg 
 		/* The XMM7480 uses RPC for all control traffic. */
 		return type == WWAN_PORT_XMMRPC;
 	case INTEL_CP_DEVICE_7560_ID:
+		/* Apple ICE18 firmware answers neither AT nor MBIM, only ARI. */
 		if (type != WWAN_PORT_XMMRPC)
-			return true;
+			return !imem->pcie->is_apple_ice18;
 		if (!imem->pcie->is_apple_ice18)
 			return false;
 

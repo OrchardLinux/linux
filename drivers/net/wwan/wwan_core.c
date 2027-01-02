@@ -174,6 +174,23 @@ static struct wwan_device *wwan_dev_get_by_name(const char *name)
 	return to_wwan_dev(dev);
 }
 
+/**
+ * wwan_get_dev_by_name - Find a WWAN device by name
+ * @name: WWAN device name, e.g. "wwan0"
+ *
+ * The returned device can be passed as @parent to wwan_create_port() to add a
+ * port to that WWAN device. Release it with put_device().
+ *
+ * Returns: a reference to the WWAN device, or ERR_PTR(-ENODEV).
+ */
+struct device *wwan_get_dev_by_name(const char *name)
+{
+	struct wwan_device *wwandev = wwan_dev_get_by_name(name);
+
+	return IS_ERR(wwandev) ? ERR_CAST(wwandev) : &wwandev->dev;
+}
+EXPORT_SYMBOL_GPL(wwan_get_dev_by_name);
+
 #ifdef CONFIG_WWAN_DEBUGFS
 struct dentry *wwan_get_debugfs_dir(struct device *parent)
 {
