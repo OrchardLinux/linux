@@ -62,15 +62,6 @@ impl BinderError {
             line: ErrorLocation::caller(),
         }
     }
-
-    #[track_caller]
-    pub(crate) fn new_frozen_oneway() -> Self {
-        Self {
-            reply: BR_TRANSACTION_PENDING_FROZEN,
-            source: None,
-            line: ErrorLocation::caller(),
-        }
-    }
 }
 
 /// Convert an errno into a `BinderError` and store the errno used to construct it. The errno

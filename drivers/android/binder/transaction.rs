@@ -564,11 +564,9 @@ impl Transaction {
                     }
                 }
 
-                if process_inner.is_frozen.is_frozen() {
-                    return Err(BinderError::new_frozen_oneway());
-                } else {
-                    return Ok(());
-                }
+                // Android 12 does not know BR_TRANSACTION_PENDING_FROZEN: its system server dies of
+                // it. The transaction is queued, so say what kernels of its time said.
+                return Ok(());
             } else {
                 pr_err_ratelimited!("Failed to submit oneway transaction to node.\n");
             }
