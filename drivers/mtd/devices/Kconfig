@@ -316,7 +316,9 @@ config MTD_APPLE_H2FMI_RAW_KUNIT_TEST
 	help
 	  Test PMGR clock-gate validation, SDR BCH-30 bus preflight, chip
 	  ID matching, read-only FMC allowlists, BCH-30 ECC sector decoding,
-	  and metadata LCG unwhitening for the S5L8940X raw MLC H2FMI driver.
+	  and metadata LCG unwhitening for the S5L8940X raw MLC H2FMI driver,
+	  and the write path's allowlist, metadata whitening, address cycles,
+	  status byte and read-back comparison.
 	  All test inputs are synthetic and do not access hardware.
 
 if MTD_DOCG3
