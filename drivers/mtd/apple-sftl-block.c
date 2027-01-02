@@ -35,6 +35,8 @@ struct sftl_disk {
 	struct page *read_pages[SFTL_PREFETCH_PAGES];
 	unsigned int id;
 	unsigned int lpp;
+	/* Logical pages one apple_sftl_write_pages() takes: lpp, or a stripe's. */
+	unsigned int write_pages;
 	bool dead;
 	bool writable;
 	bool discard;	/* offered to the block layer, see sftl_offer_discard */
@@ -310,8 +312,10 @@ static bool sftl_view_admits(struct sftl_disk *sftl, const struct apple_sftl_lwv
 	return true;
 }
 
-/* Preserve untouched sectors at both ends and collect up to lpp 4 KiB
- * pages per physical program. Request segments can split a logical page.
+/* Preserve untouched sectors at both ends and collect up to write_pages
+ * 4 KiB pages for each call of the writer: the lpp of one physical program,
+ * or where the writer programs the lanes of a stripe together, a stripe's,
+ * which it cuts at the stripes itself. Request segments can split a logical page.
  * With a view, request pages are view pages, each written to the disk
  * page the view maps it to; a program takes only pages that lie back to
  * back on the disk.
@@ -373,9 +377,10 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request,
 						return -EROFS;
 					logical = disk >> 12;
 				}
-				if (count == sftl->lpp || (count && logical != first + count)) {
-					ret = apple_sftl_write(sftl->ftl, first,
-							       sftl->buffer, count);
+				if (count == sftl->write_pages ||
+				    (count && logical != first + count)) {
+					ret = apple_sftl_write_pages(sftl->ftl, first,
+								     sftl->buffer, count);
 					if (ret)
 						return ret;
 					count = 0;
@@ -413,7 +418,7 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request,
 		sftl->view_stale = true;
 	}
 	if (count) {
-		ret = apple_sftl_write(sftl->ftl, first, sftl->buffer, count);
+		ret = apple_sftl_write_pages(sftl->ftl, first, sftl->buffer, count);
 		if (ret)
 			return ret;
 	}
@@ -826,6 +831,19 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		goto free_ftl;
 	}
 	sftl->lpp = info.lpp ? info.lpp : 4;
+	sftl->write_pages = sftl->lpp;
+	/* Room for a stripe where the writer programs its lanes together. */
+	if (info.write_pages > sftl->lpp) {
+		u8 *stripe = kvmalloc_array(info.write_pages, SFTL_LOGICAL_BYTES, GFP_KERNEL);
+
+		if (!stripe) {
+			ret = -ENOMEM;
+			goto free_ftl;
+		}
+		kvfree(sftl->buffer);
+		sftl->buffer = stripe;
+		sftl->write_pages = info.write_pages;
+	}
 	/* Appending continues the journal; it must end where the map does. */
 	journal_current = info.sequence == info.journal_sequence;
 	sftl->writable = provider->ops->program_page && !info.read_only &&
@@ -933,7 +951,7 @@ free_ftl:
 	apple_sftl_free(sftl->ftl);
 free_buffer:
 	kfree(sftl->headers);
-	kfree(sftl->buffer);
+	kvfree(sftl->buffer);
 free_state:
 	kfree(sftl);
 	return ret;
@@ -996,7 +1014,7 @@ static void sftl_disk_remove(struct platform_device *pdev)
 	ida_free(&sftl_disk_ids, sftl->id);
 	apple_sftl_free(sftl->ftl);
 	kfree(sftl->headers);
-	kfree(sftl->buffer);
+	kvfree(sftl->buffer);
 	kfree(sftl);
 }
 
