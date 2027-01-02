@@ -4644,6 +4644,19 @@ struct t16_fixture {
 	bool tail_fault_armed;
 	u32 tail_faults;
 	u32 reads;		/* pages the SFTL read through read_page */
+	/*
+	 * program_erased_page (t16_program_erased_page()): the programs it
+	 * took, the programs program_page took into a block the writer had
+	 * erased, and the SFTL's reads of a block between its erase and its
+	 * first program. With stale_erases every erase of lane 0 leaves page
+	 * 5 programmed; stale_hits counts the programs that met such a page,
+	 * the last one in stale_hit_block.
+	 */
+	DECLARE_BITMAP(unprogrammed, T16_MAX_BLOCKS);
+	u32 erased_programs, checked_in_erased, unprogrammed_reads;
+	bool stale_erases;
+	u16 stale_hit_block;
+	u32 stale_hits;
 	/* A disturb after the stage's readback: the second read of the first
 	 * range page programmed since this was set changes one of its runs.
 	 */
@@ -5149,8 +5162,17 @@ static int t16_erase_block(void *priv, unsigned int bus, unsigned int cau,
 			f->sparse[index] = NULL;
 		}
 	}
+	if (f->sparse && f->stale_erases && !lane) {
+		u8 **slot = &f->sparse[t16_sparse_index(block, lane, 5)];
+
+		*slot = kmalloc(T16_RAW, GFP_KERNEL);
+		if (!*slot)
+			return -ENOMEM;
+		memset(*slot, 0x5a, T16_RAW);
+	}
 	__set_bit(block, f->erased_since);
 	__set_bit(block, f->wiped);
+	__set_bit(block, f->unprogrammed);
 	f->erases++;
 	f->last_erased = block;
 	return 0;
@@ -5161,10 +5183,15 @@ static void t16_vfree(void *p)
 	vfree(p);
 }
 
-/* As the controllers do: only a page that reads back erased is programmed. */
-static int t16_program_page(void *priv, unsigned int bus, unsigned int cau,
-			    unsigned int block, unsigned int page,
-			    const u8 *data, const u8 *oob)
+/*
+ * As the controllers do: only a page that reads back erased is programmed.
+ * Through program_erased_page (erased) nothing is read before: a program
+ * over a page that is not blank fails its readback, and the controller
+ * stops, as apple-h2fmi's does.
+ */
+static int t16_program(void *priv, unsigned int bus, unsigned int cau,
+		       unsigned int block, unsigned int page,
+		       const u8 *data, const u8 *oob, bool erased)
 {
 	struct t16_fixture *f = priv;
 	unsigned int lane = cau * 2 + bus, bit = lane * T16_PAGES + page, i;
@@ -5186,8 +5213,19 @@ static int t16_program_page(void *priv, unsigned int bus, unsigned int cau,
 		     memchr_inv(oob_buf, 0xff, sizeof(oob_buf))))
 		ret = -EEXIST;
 	kfree(page_buf);
+	if (ret == -EEXIST && erased) {
+		f->stale_hits++;
+		f->stale_hit_block = block;
+		f->cut_hit = true;
+		return -EIO;
+	}
 	if (ret)
 		return ret;
+	__clear_bit(block, f->unprogrammed);
+	if (erased)
+		f->erased_programs++;
+	else if (test_bit(block, f->wiped))
+		f->checked_in_erased++;
 	/* A power cut: this and every later context page stays blank. */
 	if (oob[0] == 0x1f && f->cut_context && ++f->context_programs > f->cut_context)
 		return -EIO;
@@ -5236,6 +5274,20 @@ static int t16_program_page(void *priv, unsigned int bus, unsigned int cau,
 	return 0;
 }
 
+static int t16_program_page(void *priv, unsigned int bus, unsigned int cau,
+			    unsigned int block, unsigned int page,
+			    const u8 *data, const u8 *oob)
+{
+	return t16_program(priv, bus, cau, block, page, data, oob, false);
+}
+
+static int t16_program_erased_page(void *priv, unsigned int bus, unsigned int cau,
+				   unsigned int block, unsigned int page,
+				   const u8 *data, const u8 *oob)
+{
+	return t16_program(priv, bus, cau, block, page, data, oob, true);
+}
+
 /* The reads the SFTL itself issues; the program's own blank check is not one. */
 static int t16_counted_read(void *priv, unsigned int bus, unsigned int cau,
 			    unsigned int block, unsigned int page, bool context,
@@ -5244,6 +5296,8 @@ static int t16_counted_read(void *priv, unsigned int bus, unsigned int cau,
 	struct t16_fixture *f = priv;
 
 	f->reads++;
+	if (!context && block < T16_MAX_BLOCKS && test_bit(block, f->unprogrammed))
+		f->unprogrammed_reads++;
 	return t16_read_page(priv, bus, cau, block, page, context, data, oob, status);
 }
 
@@ -7835,6 +7889,122 @@ static void sftl_test_n42_reclaim_batch(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+/*
+ * A block the writer erased is programmed without a read: the provider
+ * offers program_erased_page, so the SFTL leaves out its blank read of the
+ * erased block and the provider its read of each page before the program.
+ * What is left for a written page is the readback of its program. Blocks
+ * taken blank, which nothing erased here, still go through program_page.
+ */
+static void sftl_test_n42_program_erased(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	DECLARE_BITMAP(set_blocks, T16_BLOCKS) = {};
+	u32 off, at, bad, programs;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->ops.program_erased_page = t16_program_erased_page;
+	t16_trimmed_set(test, f, &sftl, data, set_blocks);
+	/* The set went into blank blocks no erase of this writer had proven. */
+	KUNIT_EXPECT_GT(test, f->programs, 0U);
+	programs = f->programs - f->erased_programs;
+	f->unprogrammed_reads = 0;
+	for (off = 0; off < N42_GC_SET; off += 4) {
+		for (at = 0; at < 4; at++)
+			t16_round_page(data + at * 4096, N42_GC_LBA + N42_GC_SET + off + at, 1);
+		KUNIT_ASSERT_EQ(test,
+				apple_sftl_write(sftl, N42_GC_LBA + N42_GC_SET + off, data, 4), 0);
+	}
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GE(test, info.reclaimed, 2U);
+	/* Every program into an erased block skipped the read before it, and
+	 * the SFTL read none of those blocks between erase and program.
+	 */
+	KUNIT_EXPECT_GT(test, f->erased_programs, T16_PAGES);
+	KUNIT_EXPECT_EQ(test, f->checked_in_erased, 0U);
+	/* Not a block's 256 pages: a save reads the last page of an erased
+	 * block it lists (sftl_save_state()).
+	 */
+	KUNIT_EXPECT_LT(test, f->unprogrammed_reads, 8U);
+	KUNIT_EXPECT_EQ(test, f->stale_hits, 0U);
+	kunit_info(test, "%u programs into erased blocks, %u with a read before\n",
+		   f->erased_programs, f->programs - f->erased_programs - programs);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	t16_expect_full_load(test, f, sftl);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	for (off = 0, bad = 0; off < N42_GC_SET; off++) {
+		if (apple_sftl_read(sftl, N42_GC_LBA + N42_GC_SET + off, data) ||
+		    get_unaligned_le32(data) != N42_GC_LBA + N42_GC_SET + off ||
+		    get_unaligned_le32(data + 8) != 1)
+			bad++;
+	}
+	KUNIT_EXPECT_EQ(test, bad, 0U);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * Erases that report success and leave a page programmed. Without
+ * program_erased_page the SFTL's blank read of the first erased block finds
+ * it before anything is programmed there. With it nothing reads the block:
+ * the five pages before the stale one take their programs, and the program
+ * over the stale page fails its readback, which stops the controller and
+ * the writer.
+ */
+static void sftl_test_n42_program_erased_stale(struct kunit *test)
+{
+	unsigned int fast;
+
+	for (fast = 0; fast < 2; fast++) {
+		struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+		struct apple_sftl *sftl = NULL;
+		DECLARE_BITMAP(set_blocks, T16_BLOCKS) = {};
+		u32 off, at, programs, erases;
+		int ret = 0;
+		u8 *data;
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		if (fast)
+			f->ops.program_erased_page = t16_program_erased_page;
+		t16_trimmed_set(test, f, &sftl, data, set_blocks);
+		f->stale_erases = true;
+		programs = f->programs;
+		erases = f->erases;
+		for (off = 0; off < N42_GC_SET && !ret; off += 4) {
+			for (at = 0; at < 4; at++)
+				t16_round_page(data + at * 4096,
+					       N42_GC_LBA + N42_GC_SET + off + at, 1);
+			ret = apple_sftl_write(sftl, N42_GC_LBA + N42_GC_SET + off, data, 4);
+		}
+		KUNIT_EXPECT_NE(test, ret, 0);
+		KUNIT_EXPECT_GT(test, f->erases, erases);
+		KUNIT_EXPECT_EQ(test, f->stale_hits, fast);
+		if (fast) {
+			KUNIT_EXPECT_EQ(test, f->checked_in_erased, 0U);
+			at = t16_sparse_index(f->stale_hit_block, 0, 4);
+			KUNIT_EXPECT_NOT_NULL(test, f->sparse[at]);
+		} else {
+			/* Found by the read after the erase: no program followed it. */
+			KUNIT_EXPECT_NULL(test,
+					  f->sparse[t16_sparse_index(f->last_erased, 0, 0)]);
+		}
+		kunit_info(test, "%s: stopped with %d after %u programs\n",
+			   fast ? "program_erased_page" : "program_page", ret,
+			   f->programs - programs);
+		/* The writer has stopped. */
+		KUNIT_EXPECT_NE(test, apple_sftl_write(sftl, N42_GC_LBA + N42_GC_SET, data, 4), 0);
+		apple_sftl_free(sftl);
+	}
+}
+
 static int t16_tail_fault_read(void *priv, unsigned int bus, unsigned int cau,
 			       unsigned int block, unsigned int page, bool context,
 			       u8 *data, u8 *oob, u8 *status)
@@ -8861,6 +9031,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE_SLOW(sftl_test_n42_trim_fill),
 	KUNIT_CASE_SLOW(sftl_test_n42_reclaim_batch),
 	KUNIT_CASE_SLOW(sftl_test_n42_reclaim_batch_stops),
+	KUNIT_CASE_SLOW(sftl_test_n42_program_erased),
+	KUNIT_CASE_SLOW(sftl_test_n42_program_erased_stale),
 	KUNIT_CASE(sftl_test_64gb_8k_reuse_blank_dirty),
 	KUNIT_CASE(sftl_test_32gb_map_batch_16),
 	KUNIT_CASE(sftl_test_n42_sandisk_read_only),

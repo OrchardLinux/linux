@@ -721,6 +721,12 @@ struct apple_sftl {
 	u32 site_spare;
 	/* The selected base's other name when it names two, or U32_MAX. */
 	u32 base_spare;
+	/*
+	 * Blocks this writer erased with success and has programmed without a
+	 * failure since, where the provider programs such a block's pages
+	 * without reading them first (sftl_erase_trusted()).
+	 */
+	DECLARE_BITMAP(erased_here, SFTL_MAX_BLOCKS);
 	u32 saves, reclaimed;
 	/*
 	 * Retired blocks a reclaim erased, verified blank and accounted beyond
@@ -4186,8 +4192,27 @@ static bool sftl_retired_candidate(struct apple_sftl *sftl, u32 block)
 		sftl_closed_candidate(sftl, block) && !test_bit(block, sftl->checkpoint_used);
 }
 
+/*
+ * Whether an erase's success stands for the read of the block, and the
+ * provider's own read of each page before it programs: the provider offers
+ * program_erased_page and reads a page as the bytes it holds. Every page of
+ * the block then takes its program through that hook, whose exact readback
+ * fails on a page the erase left programmed, and the failed program stops
+ * the writer in that block as any other (sftl_give_up()). Blankness is not
+ * read before a program there, only shown by it.
+ *
+ * With clean_by_status a page the package calls clean may hold data, and
+ * the reads around an erase are part of the sequence those packages have
+ * run with: such a provider keeps both reads, whatever hooks it offers.
+ */
+static bool sftl_erase_trusted(const struct apple_sftl *sftl)
+{
+	return sftl->ppn->ops->program_erased_page && !sftl->ppn->clean_by_status;
+}
+
 /* The core reads the erased block back itself: a provider that reports a
- * false success must not hand out a block that is not blank.
+ * false success must not hand out a block that is not blank. Where the
+ * erase is trusted (sftl_erase_trusted()), each page's program shows it.
  */
 static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long deadline)
 {
@@ -4197,6 +4222,7 @@ static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long
 
 	if (sftl_block_protected(sftl, block))
 		return -EPERM;
+	__clear_bit(block, sftl->erased_here);
 	sftl->cached_page = U32_MAX;
 	sftl_prefetch_drop(sftl);
 	/* Both buses at once where the provider can, each lane as erase_block. */
@@ -4223,6 +4249,13 @@ static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long
 			sftl->known = false;
 			return ret;
 		}
+	}
+	if (sftl_erase_trusted(sftl)) {
+		sftl_known_blank_block(sftl, block);
+		__set_bit(block, sftl->erased_here);
+		__set_bit(block, sftl->erased);
+		__set_bit(block, sftl->wiped);
+		return 0;
 	}
 	ret = sftl_block_blank(sftl, block, deadline, &blank);
 	if (!ret && blank) {
@@ -4569,8 +4602,16 @@ static int sftl_program_address(struct apple_sftl *sftl, u32 address,
 	__clear_bit(block, sftl->wiped);
 	sftl->cached_page = U32_MAX;
 	sftl_prefetch_drop(sftl);
-	ret = sftl->ppn->ops->program_page(sftl->ppn->priv, bus, cau,
-					   block, page, data, oob);
+	/* A block erased here and programmed in order since: see sftl_erase_trusted(). */
+	if (test_bit(block, sftl->erased_here))
+		ret = sftl->ppn->ops->program_erased_page(sftl->ppn->priv, bus, cau,
+							  block, page, data, oob);
+	else
+		ret = sftl->ppn->ops->program_page(sftl->ppn->priv, bus, cau,
+						   block, page, data, oob);
+	/* After a failed program nothing about the block's other pages is assumed. */
+	if (ret)
+		__clear_bit(block, sftl->erased_here);
 	sftl_known_programmed(sftl, address, oob, !ret);
 	return ret;
 }
