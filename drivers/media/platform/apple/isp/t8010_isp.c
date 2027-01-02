@@ -388,6 +388,14 @@ struct isp_soc {
 	bool rate_cmds;
 	/* the frame metadata's layout is known, without the controls (A12) */
 	bool meta_known;
+	/*
+	 * The CPU maps the frames cached and needs no cache maintenance: the
+	 * ISP's DMA snoops the CPU's caches. Measured on the A7, which reads
+	 * them 2 to 4 times as fast this way, and on the A10, where only
+	 * scattered reads gain. The others stay uncached until they are
+	 * measured: one whose ISP does not snoop would show stale pictures.
+	 */
+	bool cached_frames;
 };
 
 /* first-fit allocator over part of the window, units of 1 << order bytes */
@@ -3372,8 +3380,8 @@ static int isp_vb2_mmap(void *priv, struct vm_area_struct *vma)
 	if (!pages)
 		return -ENOMEM;
 	vma->vm_pgoff = 0;
-	/* the window is mapped uncached (the ISP is not coherent): the same here */
-	if (!buf->own)
+	/* the window is mapped uncached: the same here, unless the ISP snoops */
+	if (!buf->own && !buf->isp->soc->cached_frames)
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 	ret = vm_map_pages(vma, pages, buf->size >> PAGE_SHIFT);
 	kvfree(pages);
@@ -3390,13 +3398,13 @@ static int isp_vb2_mmap(void *priv, struct vm_area_struct *vma)
 
 /*
  * dma-buf export: the buffer's pages, mapped for each importer (display,
- * GPU) through its own IOMMU. The CPU only ever sees them uncached, so no
- * cache maintenance. The dma-buf holds a buffer reference.
+ * GPU) through its own IOMMU. The CPU sees them uncached, or cached where DMA
+ * snoops, so no cache maintenance. The dma-buf holds a buffer reference.
  */
 struct isp_dmabuf_attach {
 	struct sg_table sgt;
 	enum dma_data_direction dir;
-	unsigned long attrs;	/* no cache maintenance for the uncached window */
+	unsigned long attrs;	/* no cache maintenance for the window */
 };
 
 static int isp_dmabuf_attach(struct dma_buf *dbuf, struct dma_buf_attachment *at)
@@ -5387,6 +5395,7 @@ static const struct isp_soc isp_t8010 = {
 	.n_boards = ARRAY_SIZE(isp_t8010_boards),
 	.controls = true,
 	.torch_max = 255,
+	.cached_frames = true,
 };
 
 static const char * const isp_t8011_rails[] = {
@@ -5662,6 +5671,7 @@ static const struct isp_soc isp_s5l8960x = {
 	.meta_pool = 1,
 	.preview_pool = 2,
 	.meta_size = 0x2c40,
+	.cached_frames = true,
 };
 
 /*
