@@ -6422,7 +6422,36 @@ struct s32_fixture {
 	 */
 	char cut[2][S32_LANES];
 	u64 cut_seq[2][S32_LANES];
+	/*
+	 * A provider that writes (s32_writer()): the pages programmed since,
+	 * at ((block * S32_LANES) + lane) * 256 + page, and the blocks erased,
+	 * which have lost what the medium above held. S32_FREE_COUNT blocks
+	 * from S32_FREE_FIRST are blank and saved dirty-free.
+	 */
+	u8 **store;
+	DECLARE_BITMAP(erased, 2064);
+	u32 programs, erases, batches, batch_rows;
+	/*
+	 * program_erased_pages: row fail_row of the next call fails, leaving
+	 * the page blank or (fail_torn) programmed with no record, and the
+	 * bus of that row starts no later row, as a controller's bus stops;
+	 * -1 for none. With cut_armed only the rows in cut_mask reach the
+	 * medium and power is gone: nothing programs or erases afterwards.
+	 */
+	int fail_row;
+	bool fail_torn;
+	bool cut_armed, dead;
+	u16 cut_mask;
 };
+
+#define S32_FREE_FIRST		400U
+#define S32_FREE_COUNT		8U
+#define S32_RAW			(S32_PAGE_SIZE + S32_OOB_SIZE)
+
+static u32 s32_index(unsigned int block, unsigned int lane, unsigned int page)
+{
+	return (block * S32_LANES + lane) * 256 + page;
+}
 
 static int s32_vfl_read(const struct s32_fixture *f, unsigned int lane, unsigned int page,
 			u8 *data, u8 *oob, u8 *status)
@@ -6459,6 +6488,8 @@ static int s32_vfl_read(const struct s32_fixture *f, unsigned int lane, unsigned
 	put_unaligned_le16(0, data + S32_CTX_BLOCK * 2);
 	put_unaligned_le16(0, data + S32_CTX_SPARE * 2);
 	put_unaligned_le16(0, data + S32_OPEN_BLOCK * 2);
+	for (i = 0; f->store && i < S32_FREE_COUNT; i++)
+		put_unaligned_le16(0, data + (S32_FREE_FIRST + i) * 2);
 	oob[1] = page - 1;
 	return 0;
 }
@@ -6477,6 +6508,18 @@ static int s32_read_page(void *priv, unsigned int bus, unsigned int cau,
 	if (context)
 		return block == S32_VFL_BLOCK ?
 			s32_vfl_read(f, lane, page, data, oob, status) : 0;
+	if (f->store && block < 2064 && page < 256) {
+		const u8 *raw = f->store[s32_index(block, lane, page)];
+
+		if (raw) {
+			memcpy(data, raw, S32_PAGE_SIZE);
+			memcpy(oob, raw + S32_PAGE_SIZE, S32_OOB_SIZE);
+			*status = 0x40;
+			return 0;
+		}
+		if (test_bit(block, f->erased))
+			return 0;
+	}
 	if (block == S32_CTX_BLOCK && rec < S32_CTX_RECORDS) {
 		for (c = 0; c < S32_LPP; c++) {
 			memcpy(data + c * APPLE_SFTL_CHUNK, f->ctx[rec + c].data, APPLE_SFTL_CHUNK);
@@ -6512,6 +6555,127 @@ static int s32_program_page(void *priv, unsigned int bus, unsigned int cau,
 			    const u8 *data, const u8 *oob)
 {
 	return -EROFS;
+}
+
+/* Put a page on the medium. checked: as program_page, only over a blank one. */
+static int s32_store_page(struct s32_fixture *f, unsigned int bus, unsigned int cau,
+			  unsigned int block, unsigned int page,
+			  const u8 *data, const u8 *oob, bool checked)
+{
+	unsigned int lane = cau * 2 + bus;
+	u8 *raw, status;
+	int ret = 0;
+
+	if (bus >= 2 || cau >= 4 || block >= 2064 || page >= 256)
+		return -EINVAL;
+	if (f->dead)
+		return -EIO;
+	raw = kmalloc(S32_RAW, GFP_KERNEL);
+	if (!raw)
+		return -ENOMEM;
+	s32_read_page(f, bus, cau, block, page, false, raw, raw + S32_PAGE_SIZE, &status);
+	if (status != 0x49) {
+		/* Not blank: refused before, or found by the readback after. */
+		ret = checked ? -EEXIST : -EIO;
+		f->dead |= !checked;
+		kfree(raw);
+		return ret;
+	}
+	memcpy(raw, data, S32_PAGE_SIZE);
+	memcpy(raw + S32_PAGE_SIZE, oob, S32_OOB_SIZE);
+	f->store[s32_index(block, lane, page)] = raw;
+	f->programs++;
+	return 0;
+}
+
+static int s32_store_program(void *priv, unsigned int bus, unsigned int cau,
+			     unsigned int block, unsigned int page,
+			     const u8 *data, const u8 *oob)
+{
+	return s32_store_page(priv, bus, cau, block, page, data, oob, true);
+}
+
+static int s32_store_program_erased(void *priv, unsigned int bus, unsigned int cau,
+				    unsigned int block, unsigned int page,
+				    const u8 *data, const u8 *oob)
+{
+	return s32_store_page(priv, bus, cau, block, page, data, oob, false);
+}
+
+static int s32_store_program_erased_pages(void *priv, struct apple_ppn_program *pages,
+					  unsigned int n)
+{
+	struct s32_fixture *f = priv;
+	bool stopped[2] = {};
+	unsigned int i;
+	int first = 0;
+
+	f->batches++;
+	for (i = 0; i < n; i++) {
+		struct apple_ppn_program *p = &pages[i];
+
+		p->ret = -ECANCELED;
+		if (p->bus >= 2 || (f->cut_armed ? !(f->cut_mask & BIT(i)) : stopped[p->bus]))
+			continue;
+		if (!f->cut_armed && f->fail_row == (int)i) {
+			f->fail_row = -1;
+			stopped[p->bus] = true;
+			p->ret = -EIO;
+			if (f->fail_torn && !f->dead) {
+				u8 *raw = kmalloc(S32_RAW, GFP_KERNEL);
+
+				if (!raw)
+					return -ENOMEM;
+				memset(raw, 0x77, S32_RAW);
+				f->store[s32_index(p->block, p->cau * 2 + p->bus, p->page)] = raw;
+			}
+			continue;
+		}
+		p->ret = s32_store_page(f, p->bus, p->cau, p->block, p->page, p->data, p->oob,
+					false);
+		if (p->ret)
+			stopped[p->bus] = true;
+		else
+			f->batch_rows++;
+	}
+	/* Power is gone: no row is answered for. */
+	if (f->cut_armed) {
+		f->dead = true;
+		for (i = 0; i < n; i++)
+			if (!pages[i].ret)
+				pages[i].ret = -EIO;
+	}
+	for (i = 0; i < n && !first; i++)
+		first = pages[i].ret;
+	return first;
+}
+
+static int s32_store_erase(void *priv, unsigned int bus, unsigned int cau, unsigned int block)
+{
+	struct s32_fixture *f = priv;
+	unsigned int lane = cau * 2 + bus, page;
+
+	if (bus >= 2 || cau >= 4 || !block || block >= S32_SUBBLOCKS)
+		return -EINVAL;
+	if (f->dead)
+		return -EIO;
+	for (page = 0; page < 256; page++) {
+		kfree(f->store[s32_index(block, lane, page)]);
+		f->store[s32_index(block, lane, page)] = NULL;
+	}
+	__set_bit(block, f->erased);
+	f->erases++;
+	return 0;
+}
+
+static void s32_store_free(void *data)
+{
+	struct s32_fixture *f = data;
+	u32 i;
+
+	for (i = 0; i < 2064 * S32_LANES * 256; i++)
+		kfree(f->store[i]);
+	kvfree(f->store);
 }
 
 static struct s32_fixture *s32_fixture_init(struct kunit *test)
@@ -6572,6 +6736,78 @@ static struct s32_fixture *s32_fixture_init(struct kunit *test)
 		.page_size = S32_PAGE_SIZE, .oob_size = S32_OOB_SIZE,
 	};
 	return f;
+}
+
+/* The medium with a provider that programs and erases, and blocks to write to. */
+static struct s32_fixture *s32_writer(struct kunit *test)
+{
+	struct s32_fixture *f = s32_fixture_init(test);
+	u32 i;
+
+	if (!f)
+		return NULL;
+	f->store = kvcalloc(2064 * S32_LANES * 256, sizeof(*f->store), GFP_KERNEL);
+	if (!f->store || kunit_add_action_or_reset(test, s32_store_free, f))
+		return NULL;
+	for (i = S32_FREE_FIRST; i < S32_FREE_FIRST + S32_FREE_COUNT; i++) {
+		u8 *entry = f->ctx[4 + i / 512].data + (i % 512) * 8;
+
+		entry[0] = 9;
+		put_unaligned_le16(1, entry + 6);
+	}
+	f->fail_row = -1;
+	f->ops.program_page = s32_store_program;
+	f->ops.program_erased_page = s32_store_program_erased;
+	f->ops.program_erased_pages = s32_store_program_erased_pages;
+	f->ops.erase_block = s32_store_erase;
+	return f;
+}
+
+/*
+ * program_erased_pages as the fixture's provider answers it: every row has
+ * its own outcome, a failed row stops its bus and not the other, and a row
+ * that was not started says so.
+ */
+static void sftl_test_32gb_2064_program_rows(struct kunit *test)
+{
+	struct s32_fixture *f = s32_writer(test);
+	struct apple_ppn_program rows[S32_LANES];
+	u8 *data = kunit_kzalloc(test, S32_RAW, GFP_KERNEL);
+	u8 *back = kunit_kzalloc(test, S32_RAW, GFP_KERNEL);
+	unsigned int lane;
+	u8 status;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, back);
+	memset(data, 0x3c, S32_RAW);
+	for (lane = 0; lane < S32_LANES; lane++) {
+		KUNIT_ASSERT_EQ(test,
+				f->ops.erase_block(f, lane & 1, lane >> 1, S32_FREE_FIRST), 0);
+		rows[lane] = (struct apple_ppn_program) {
+			.bus = lane & 1, .cau = lane >> 1, .block = S32_FREE_FIRST, .page = 3,
+			.data = data, .oob = data + S32_PAGE_SIZE, .ret = 1,
+		};
+	}
+	f->fail_row = 2;
+	KUNIT_EXPECT_EQ(test, f->ops.program_erased_pages(f, rows, S32_LANES), -EIO);
+	for (lane = 0; lane < S32_LANES; lane++) {
+		int want = lane == 2 ? -EIO : (lane & 1 || lane < 2 ? 0 : -ECANCELED);
+
+		KUNIT_EXPECT_EQ_MSG(test, rows[lane].ret, want, "lane %u", lane);
+		KUNIT_ASSERT_EQ(test, f->ops.read_page(f, lane & 1, lane >> 1, S32_FREE_FIRST, 3,
+						       false, back, back + S32_PAGE_SIZE, &status),
+				0);
+		KUNIT_EXPECT_EQ_MSG(test, status, want ? 0x49 : 0x40, "lane %u", lane);
+		if (!want)
+			KUNIT_EXPECT_MEMEQ(test, back, data, S32_RAW);
+	}
+	KUNIT_EXPECT_EQ(test, f->batches, 1U);
+	KUNIT_EXPECT_EQ(test, f->batch_rows, 5U);
+	/* Over the pages now programmed: what a readback finds, on every row. */
+	KUNIT_EXPECT_EQ(test, f->ops.program_erased_pages(f, rows, 2), -EIO);
+	KUNIT_EXPECT_EQ(test, rows[0].ret, -EIO);
+	KUNIT_EXPECT_TRUE(test, f->dead);
 }
 
 static void sftl_test_32gb_2064_load(struct kunit *test)
@@ -6707,9 +6943,9 @@ static void sftl_test_32gb_2064_stripe_cut(struct kunit *test)
 		KUNIT_EXPECT_EQ_MSG(test, info.sequence, S32_OPEN_FIRST_SEQ + cases[i].sequence,
 				    "%s", cases[i].name);
 		for (lane = 2; lane < S32_LANES; lane++) {
-			if (apple_sftl_read(sftl, 200 + lane * S32_LPP, buf) || buf[0] != 0xc0 + lane)
-				continue;
-			mapped++;
+			if (!apple_sftl_read(sftl, 200 + lane * S32_LPP, buf) &&
+			    buf[0] == 0xc0 + lane)
+				mapped++;
 		}
 		KUNIT_EXPECT_EQ_MSG(test, mapped, (u32)cases[i].mapped, "%s", cases[i].name);
 		/* The records before the stripe's gaps are still there. */
@@ -9102,6 +9338,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_32gb_2064_load),
 	KUNIT_CASE(sftl_test_32gb_2064_stripe_hole),
 	KUNIT_CASE(sftl_test_32gb_2064_stripe_cut),
+	KUNIT_CASE(sftl_test_32gb_2064_program_rows),
 	KUNIT_CASE(sftl_test_32gb_2064_refusals),
 	KUNIT_CASE(sftl_test_live_refs_8k_map),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),

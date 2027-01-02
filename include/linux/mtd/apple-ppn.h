@@ -24,6 +24,13 @@ struct apple_ppn_read {
 	int ret;
 };
 
+/* One page of a program_erased_pages call. ret is set by the provider. */
+struct apple_ppn_program {
+	unsigned int bus, cau, block, page;
+	const u8 *data, *oob;
+	int ret;
+};
+
 /* All buffers have canonical data/OOB layout, including context reads. */
 struct apple_ppn_ops {
 	/* Success means the complete page and metadata passed exact readback. */
@@ -42,6 +49,19 @@ struct apple_ppn_ops {
 	int (*program_erased_page)(void *priv, unsigned int bus, unsigned int cau,
 				   unsigned int block, unsigned int page,
 				   const u8 *data, const u8 *oob);
+	/* Optional, with program_erased_page and under its conditions for
+	 * every row: the same page of one block on up to 16 distinct lanes
+	 * (lane = cau * buses + bus), in ascending lane order, which the
+	 * provider may program on its buses at once. On return every row's
+	 * ret is set: 0 for a page that passed the same exact readback, an
+	 * error for one that failed, whatever it left on the media, and
+	 * -ECANCELED for one the provider did not start. A row's outcome does
+	 * not depend on the rows before it: a later row may be programmed
+	 * where an earlier one failed or was not started. Returns 0 if every
+	 * row's ret is 0, else the first row error.
+	 */
+	int (*program_erased_pages)(void *priv, struct apple_ppn_program *pages,
+				    unsigned int n);
 	int (*read_page)(void *priv, unsigned int bus, unsigned int cau,
 			 unsigned int block, unsigned int page, bool context,
 			 u8 *data, u8 *oob, u8 *status);
