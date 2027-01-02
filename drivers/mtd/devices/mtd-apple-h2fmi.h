@@ -107,6 +107,23 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 		*geometry = g;
 		return 0;
 	}
+	/*
+	 * Both 16 GB packages also come reporting cau-bits 1, in the
+	 * parameters and in the ADT's flash-controller0/disk: the 1056-block
+	 * one on an iPhone 5 (N42, iOS 10.3.4) and two iPad 4 (P101),
+	 * the 1064-block one on an iPad mini 1 (P105, iOS 9.3.5). CAU 1
+	 * stays at bit 19; only the SLC view's bit moves, from 23 to 20
+	 * (h2fmi_slc_row()). With it there, the iPhone 5's VFL, its maps
+	 * (1048 superblocks) and its LwVM and HFS+ headers read through
+	 * m1n1, which runs this code (2027-01-02).
+	 */
+	if (g.caus == 2 && g.cau_bits == 1 &&
+	    (g.blocks == 1056 || g.blocks == 1064) &&
+	    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
+	    g.page_bits == 8) {
+		*geometry = g;
+		return 0;
+	}
 	return -EOPNOTSUPP;
 }
 
@@ -131,10 +148,15 @@ static inline bool h2fmi_clean_by_status_package(const struct h2fmi_geometry *g)
  * round trips on the iPhone 5. It is the package that is programmed, so
  * it is writable on every SoC it is fitted to (an iPad mini 1, linux#333).
  * Any other accepted profile is read-only whatever the platform
- * compatible says.
+ * compatible says. The 1064-block package reporting cau-bits 1 is one:
+ * no unit has read its VFL through the SLC bit at 20 yet, and a package
+ * is written only once it was read (the 1056-block one was, on an
+ * iPhone 5).
  */
 static inline bool h2fmi_geometry_writable(const struct h2fmi_geometry *g)
 {
+	if (g->caus == 2 && g->blocks == 1064 && g->cau_bits == 1)
+		return false;
 	return (g->caus == 2 && g->blocks == 1064) ||
 	       (g->caus == 8 && g->blocks == 2088) ||
 	       (g->caus == 2 && g->blocks == 1056) ||
