@@ -1368,4 +1368,28 @@ config MACSMC_POWER
 
 	  Say Y or M here if you have an Apple Silicon based Mac.
 
+config MACSMC_D211_LIGHTNING_PD
+	tristate "Experimental D211 Lightning PD session"
+	depends on m && EXPERT && ARCH_APPLE
+	depends on MACSMC_POWER && I2C_APPLE && APPLE_TRISTAR_CHARGER
+	depends on OF_OVERLAY
+	help
+	  Build a development module for a single supervised Lightning
+	  attach on D211. This temporarily routes the CC line and can
+	  interrupt USB and input power. It requires explicit opt-in at
+	  load time and only accepts one fixed 5 V source profile.
+
+	  The optional higher input limit is experimental. It has not
+	  been validated on hardware. Keep this disabled for normal use.
+
+config MACSMC_PD_BUDGET_KUNIT_TEST
+	tristate "KUnit tests for the Apple SMC Lightning budget" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Check profile matching and the limits for starting and renewing
+	  a Lightning input budget using synthetic data only. Exercise
+	  stale events, source changes and battery thresholds without
+	  enabling the experimental controller or accessing hardware.
+
 endif # POWER_SUPPLY

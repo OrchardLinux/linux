@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/interrupt-controller/apple-aic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/* No PMGR reset, no pin mux, no labels and no automatic client binding. */
+&{/soc} {
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	i2c@236d08000 {
+		compatible = "apple,t8015-i2c", "apple,i2c";
+		reg = <0x2 0x36d08000 0 0x1000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 185 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		clock-frequency = <100000>;
+		power-domains = <&ps_smc_i2cm1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};

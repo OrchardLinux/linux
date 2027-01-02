@@ -2818,6 +2818,12 @@ F:	drivers/pci/controller/pcie-apple-h9p.c
 F:	drivers/phy/apple/
 F:	drivers/pinctrl/pinctrl-apple-gpio.c
 F:	drivers/power/reset/macsmc-reboot.c
+F:	drivers/power/supply/lightning-*
+F:	drivers/power/supply/lightning_bus.dtso
+F:	drivers/power/supply/macsmc-ccg2.h
+F:	drivers/power/supply/macsmc-pd-budget-test.c
+F:	drivers/power/supply/macsmc-pd-budget.h
+F:	drivers/power/supply/macsmc-pd-port.h
 F:	drivers/power/supply/macsmc-power.c
 F:	drivers/pwm/pwm-apple-s5l8920x.c
 F:	drivers/pwm/pwm-apple.c
