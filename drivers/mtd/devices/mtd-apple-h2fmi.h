@@ -647,6 +647,40 @@ static inline int h2fmi_program_rows(const struct apple_ppn_program *pages, unsi
 	return 0;
 }
 
+/*
+ * A wait whose length repeats (a package busy with a program or an erase, a
+ * CDMA run of a page) is slept through for three quarters of an estimate of
+ * its length, once the estimate says it is long enough to be worth giving
+ * the CPU away.  The estimate keeps to the short waits: a wait shorter than
+ * it replaces it, a longer one moves it up by a sixteenth of the difference,
+ * and one that was already over when its sleep ended says only that the
+ * sleep was too long and shortens it.  A package's waits need not be alike,
+ * and a sleep sized by their average overshoots the short ones.  The
+ * rest of a package's wait is slept through in steps of a sixteenth of the
+ * time waited so far, so it ends at most that much late.
+ */
+#define H2FMI_NAP_MIN_US	200
+#define H2FMI_NAP_STEP_MIN_US	40
+
+static inline u32 h2fmi_nap_us(u32 estimate)
+{
+	return estimate >= H2FMI_NAP_MIN_US ? estimate - estimate / 4 : 0;
+}
+
+static inline u32 h2fmi_nap_learn(u32 estimate, bool over, u32 took)
+{
+	if (over)
+		return estimate - estimate / 8;
+	if (!estimate || took < estimate)
+		return took;
+	return estimate + (took - estimate) / 16;
+}
+
+static inline u32 h2fmi_nap_step_us(u32 waited)
+{
+	return max_t(u32, waited / 16, H2FMI_NAP_STEP_MIN_US);
+}
+
 /* CMD 79 reports ready at bit 6 and program failure at bits 0 and 4. */
 static inline int h2fmi_program_status(u8 status)
 {
