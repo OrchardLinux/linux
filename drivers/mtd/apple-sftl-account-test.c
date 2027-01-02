@@ -303,6 +303,7 @@ static void account_64gb_8k_lpp2(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, layout.user_seq_start, 10U);
 	KUNIT_EXPECT_EQ(test, layout.read_count_start, 20U);
 	KUNIT_EXPECT_EQ(test, layout.opaque_records, APPLE_SFTL_64GB_8K_ACCOUNT_RECORDS);
+	KUNIT_EXPECT_TRUE(test, layout.cached_stats);
 
 	/* 24 opaque + 32 map = 56 records (matches measured live 64 GB iPad3,3). */
 	image.count = APPLE_SFTL_64GB_8K_ACCOUNT_RECORDS + 32;

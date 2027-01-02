@@ -346,6 +346,15 @@ static const struct sftl_geometry sftl_64gb_8k = {
 	.hidden_tail_type2 = true, .lpp = 2,
 	.reused_names = true, .moved_epochs = true,
 	.older_epoch_subtype1 = true,
+	.torn_in_place = true,
+	.stale_context_role = true,
+	.type_lba_records = true,
+	.torn_context_loses = true,
+	.targeted_reload = true,
+	.retire_tokens = true,
+	.checkpoint = &apple_sftl_12h321_checkpoint_ops,
+	.gc_reserve = 6,
+	.spare_site = true,
 };
 
 /*
