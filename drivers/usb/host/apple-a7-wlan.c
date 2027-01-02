@@ -132,6 +132,14 @@ static u32 low_window_samples, low_window_ready;
 static bool device_ready_stale;
 static u32 ehci_caps[3], ehci_initial[7], ehci_high[7], ehci_low[7], ehci_reset_state[7];
 static bool ehci_valid;
+static bool warm_reset, warm_mode, warm_quiesced;
+static u32 warm_phy_control_before, warm_phy_control_after;
+static u32 warm_phy_config_before, warm_phy_config_after;
+static u32 warm_pmu_before, warm_pmu_after;
+static u32 warm_host_ready_before, warm_host_ready_after;
+static u32 warm_device_ready_before, warm_device_ready_after;
+static u32 warm_ehci_before[7], warm_ehci_after[7];
+static u32 warm_ports_before[HCS_N_PORTS_MAX], warm_ports_after[HCS_N_PORTS_MAX];
 static bool retain_controller;
 static bool consumer_driver_registered;
 static int consumer_probe(struct platform_device *pdev) { return 0; }
@@ -217,6 +225,7 @@ static int acquire_pmu(void)
  return regmap_read_bypassed(pmu_map, board->pmu_reg, &pmu_before);
 }
 module_param(confirm_native, bool, 0400);
+module_param(warm_reset, bool, 0400);
 
 static void states(void __iomem *phy, void __iomem *host, u32 *values)
 {
@@ -274,7 +283,15 @@ static int status_get(char *buf, const struct kernel_param *unused)
         "dma_checked=%u\nhcd_attempted=%u\nhcd_stopped=%u\ncontroller_restored=%u\nretain_controller=%u\n"
         "enumerate_result=%d\nradio_vid=%04x\nradio_pid=%04x\nradio_speed=%u\nrom_result=%d\n"
         "rom_identity=%08x,%08x,%08x,%08x,%08x,%08x\n"
-        "device_ready_stale=%u\n",
+        "device_ready_stale=%u\n"
+        "warm_reset=%u\nwarm_mode=%u\nwarm_quiesced=%u\n"
+        "warm_phy_control_before=%08x\nwarm_phy_control_after=%08x\n"
+        "warm_phy_config_before=%08x\nwarm_phy_config_after=%08x\n"
+        "warm_pmu_before=%02x\nwarm_pmu_after=%02x\n"
+        "warm_host_ready_before=%08x\nwarm_host_ready_after=%08x\n"
+        "warm_device_ready_before=%08x\nwarm_device_ready_after=%08x\n"
+        "warm_ehci_before=%08x,%08x,%08x,%08x,%08x,%08x,%08x\n"
+        "warm_ehci_after=%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
 		board ? board->name : "none",
 		result, observed, restored, consumer_removed, phy_touched, phy_restored, original_control, running_control,
         reset_touched, reset_restored, pmu_before, pmu_released, pmu_after,
@@ -284,10 +301,24 @@ static int status_get(char *buf, const struct kernel_param *unused)
         dma_checked, hcd_attempted, hcd_stopped, controller_restored, retain_controller,
         enumerate_result, radio_vid, radio_pid, radio_speed, rom_result,
         rom_words[0],rom_words[1],rom_words[2],rom_words[3],rom_words[4],rom_words[5],
-        device_ready_stale);
+        device_ready_stale,
+        warm_reset, warm_mode, warm_quiesced,
+        warm_phy_control_before, warm_phy_control_after,
+        warm_phy_config_before, warm_phy_config_after,
+        warm_pmu_before, warm_pmu_after,
+        warm_host_ready_before, warm_host_ready_after,
+        warm_device_ready_before, warm_device_ready_after,
+        warm_ehci_before[0], warm_ehci_before[1], warm_ehci_before[2],
+        warm_ehci_before[3], warm_ehci_before[4], warm_ehci_before[5],
+        warm_ehci_before[6],
+        warm_ehci_after[0], warm_ehci_after[1], warm_ehci_after[2],
+        warm_ehci_after[3], warm_ehci_after[4], warm_ehci_after[5],
+        warm_ehci_after[6]);
 
 	len = ports_get(buf, len, "saved_ports", saved_ports);
 	len = ports_get(buf, len, "live_ports", live_ports);
+	len = ports_get(buf, len, "warm_ports_before", warm_ports_before);
+	len = ports_get(buf, len, "warm_ports_after", warm_ports_after);
 	len += scnprintf(buf + len, PAGE_SIZE - len,
         "ehci_valid=%u\nehci_caps=%08x,%08x,%08x\n"
         "ehci_initial=%08x,%08x,%08x,%08x,%08x,%08x,%08x\n"
@@ -476,6 +507,248 @@ out:
 	return ret;
 }
 
+static void warm_log_ports(const char *when, const u32 *ports)
+{
+	unsigned int i, n = min_t(unsigned int, n_ports, HCS_N_PORTS_MAX);
+
+	for (i = 0; i < n; i++)
+		pr_debug(DRV_NAME ": %s warm EHCI %s port%u PORTSC=%08x (J72 cold %08x)\n",
+			board->name, when, i + 1, ports[i], PORT_OWNER);
+}
+
+static int warm_quiesce_ehci(void)
+{
+	u32 cmd, sts, inten;
+	unsigned int i;
+
+	for (i = 0; i < 3; i++)
+		ehci_caps[i] = readl(ehci + i * 4);
+	if (ehci_caps[0] != J72_EHCI_CAPLENGTH) {
+		pr_warn(DRV_NAME ": %s warm EHCI caps %08x,%08x,%08x (expected caplength %08x); refusing EHCI reset\n",
+			board->name, ehci_caps[0], ehci_caps[1], ehci_caps[2],
+			J72_EHCI_CAPLENGTH);
+		return -EPROTO;
+	}
+	n_ports = HCS_N_PORTS(ehci_caps[1]);
+	ehci_state(ehci, warm_ehci_before);
+	for (i = 0; i < n_ports && i < HCS_N_PORTS_MAX; i++)
+		warm_ports_before[i] = readl(ehci + 0x54 + i * 4);
+	pr_debug(DRV_NAME ": %s warm EHCI before caps=%08x,%08x,%08x cmd=%08x sts=%08x inten=%08x per=%08x async=%08x cfg=%08x\n",
+		board->name, ehci_caps[0], ehci_caps[1], ehci_caps[2],
+		warm_ehci_before[0], warm_ehci_before[1], warm_ehci_before[2],
+		warm_ehci_before[3], warm_ehci_before[4], warm_ehci_before[5]);
+	warm_log_ports("before", warm_ports_before);
+
+	cmd = warm_ehci_before[0];
+	if (cmd & CMD_RUN) {
+		pr_debug(DRV_NAME ": %s warm EHCI running (cmd=%08x sts=%08x); halting\n",
+			board->name, cmd, warm_ehci_before[1]);
+		writel(cmd & ~CMD_RUN, ehci + 0x10);
+		for (i = 0; i < 100; i++) {
+			sts = readl(ehci + 0x14);
+			if (sts & STS_HALT)
+				break;
+			usleep_range(1000, 1500);
+		}
+		if (i == 100) {
+			pr_warn(DRV_NAME ": %s warm EHCI did not halt: cmd=%08x sts=%08x\n",
+				board->name, readl(ehci + 0x10), sts);
+			return -ETIMEDOUT;
+		}
+		pr_debug(DRV_NAME ": %s warm EHCI halted cmd=%08x sts=%08x\n",
+			board->name, readl(ehci + 0x10), sts);
+		cmd = readl(ehci + 0x10);
+		writel(cmd | CMD_RESET, ehci + 0x10);
+		for (i = 0; i < 100; i++) {
+			cmd = readl(ehci + 0x10);
+			if (!(cmd & CMD_RESET))
+				break;
+			usleep_range(1000, 1500);
+		}
+		if (i == 100) {
+			pr_warn(DRV_NAME ": %s warm EHCI HCRESET did not clear: cmd=%08x sts=%08x\n",
+				board->name, cmd, readl(ehci + 0x14));
+			return -ETIMEDOUT;
+		}
+		pr_debug(DRV_NAME ": %s warm EHCI HCRESET complete cmd=%08x sts=%08x\n",
+			board->name, cmd, readl(ehci + 0x14));
+	} else if (cmd & CMD_RESET) {
+		for (i = 0; i < 100; i++) {
+			cmd = readl(ehci + 0x10);
+			if (!(cmd & CMD_RESET))
+				break;
+			usleep_range(1000, 1500);
+		}
+		if (i == 100) {
+			pr_warn(DRV_NAME ": %s warm EHCI HCRESET already pending did not clear: cmd=%08x sts=%08x\n",
+				board->name, cmd, readl(ehci + 0x14));
+			return -ETIMEDOUT;
+		}
+		pr_debug(DRV_NAME ": %s warm EHCI pending HCRESET complete cmd=%08x sts=%08x\n",
+			board->name, cmd, readl(ehci + 0x14));
+	} else {
+		pr_debug(DRV_NAME ": %s warm EHCI already halted (cmd=%08x sts=%08x); issuing HCRESET to clear stale port state\n",
+			board->name, cmd, warm_ehci_before[1]);
+		writel(cmd | CMD_RESET, ehci + 0x10);
+		for (i = 0; i < 100; i++) {
+			cmd = readl(ehci + 0x10);
+			if (!(cmd & CMD_RESET))
+				break;
+			usleep_range(1000, 1500);
+		}
+		if (i == 100) {
+			pr_warn(DRV_NAME ": %s warm EHCI HCRESET did not clear: cmd=%08x sts=%08x\n",
+				board->name, cmd, readl(ehci + 0x14));
+			return -ETIMEDOUT;
+		}
+		pr_debug(DRV_NAME ": %s warm EHCI HCRESET complete cmd=%08x sts=%08x\n",
+			board->name, cmd, readl(ehci + 0x14));
+	}
+
+	inten = readl(ehci + 0x18);
+	if (inten) {
+		writel(0, ehci + 0x18);
+		pr_debug(DRV_NAME ": %s warm EHCI USBINTR %08x -> %08x\n",
+			board->name, inten, readl(ehci + 0x18));
+	}
+	cmd = readl(ehci + 0x10);
+	sts = readl(ehci + 0x14);
+	if ((cmd & (CMD_RUN | CMD_RESET)) || !(sts & STS_HALT)) {
+		pr_warn(DRV_NAME ": %s warm EHCI not at cold halted baseline: cmd=%08x sts=%08x\n",
+			board->name, cmd, sts);
+		return -EBUSY;
+	}
+	ehci_state(ehci, warm_ehci_after);
+	for (i = 0; i < n_ports && i < HCS_N_PORTS_MAX; i++)
+		warm_ports_after[i] = readl(ehci + 0x54 + i * 4);
+	pr_debug(DRV_NAME ": %s warm EHCI after cmd=%08x sts=%08x inten=%08x per=%08x async=%08x cfg=%08x\n",
+		board->name, warm_ehci_after[0], warm_ehci_after[1],
+		warm_ehci_after[2], warm_ehci_after[3], warm_ehci_after[4],
+		warm_ehci_after[5]);
+	warm_log_ports("after", warm_ports_after);
+	return 0;
+}
+
+static int warm_quiesce_ready(void)
+{
+	int ret;
+
+	warm_host_ready_before = host_ready_reg(gpio);
+	warm_device_ready_before = readl(gpio + board->device_ready_gpio * 4);
+	pr_debug(DRV_NAME ": %s warm HOST_READY=%08x (J72 config %08x) DEVICE_READY=%08x (J72 config %08x)\n",
+		board->name, warm_host_ready_before, J72_HOST_READY_CFG,
+		warm_device_ready_before, J72_DEVICE_READY_CFG);
+	if (warm_host_ready_before & 1) {
+		ret = gpiod_set_raw_value_cansleep(host_ready, 0);
+		if (ret) {
+			pr_warn(DRV_NAME ": %s warm HOST_READY low write failed: %d\n",
+				board->name, ret);
+			return ret;
+		}
+		msleep(20);
+	}
+	warm_host_ready_after = host_ready_reg(gpio);
+	pr_debug(DRV_NAME ": %s warm HOST_READY after=%08x\n",
+		board->name, warm_host_ready_after);
+	if (warm_host_ready_after & 1) {
+		pr_warn(DRV_NAME ": %s warm HOST_READY still high after low write: %08x\n",
+			board->name, warm_host_ready_after);
+		return -EIO;
+	}
+	return 0;
+}
+
+static int warm_quiesce_pmu(void)
+{
+	int ret;
+
+	warm_pmu_before = pmu_before;
+	pr_debug(DRV_NAME ": %s warm PMU reset before=%02x (J72 released=%02x asserted=%02x)\n",
+		board->name, warm_pmu_before, J72_PMU_RELEASED, J72_PMU_RESET);
+	if (pmu_before != J72_PMU_RESET) {
+		reset_touched = true;
+		reset_restored = false;
+		ret = regmap_write(pmu_map, board->pmu_reg, J72_PMU_RESET);
+		if (ret) {
+			pr_warn(DRV_NAME ": %s warm PMU reset write %02x failed: %d\n",
+				board->name, J72_PMU_RESET, ret);
+			return ret;
+		}
+		msleep(100);
+	}
+	ret = regmap_read_bypassed(pmu_map, board->pmu_reg, &warm_pmu_after);
+	if (ret) {
+		pr_warn(DRV_NAME ": %s warm PMU reset read failed: %d\n",
+			board->name, ret);
+		return ret;
+	}
+	reset_restored = warm_pmu_after == J72_PMU_RESET;
+	warm_device_ready_after = readl(gpio + board->device_ready_gpio * 4);
+	pr_debug(DRV_NAME ": %s warm PMU reset after=%02x (expected %02x) DEVICE_READY after=%08x\n",
+		board->name, warm_pmu_after, J72_PMU_RESET, warm_device_ready_after);
+	if (warm_pmu_after != J72_PMU_RESET) {
+		pr_warn(DRV_NAME ": %s warm PMU reset did not assert: %02x\n",
+			board->name, warm_pmu_after);
+		return -EPROTO;
+	}
+	return 0;
+}
+
+static int warm_quiesce_phy(void)
+{
+	u32 ctl = readl(base);
+
+	warm_phy_control_before = ctl;
+	warm_phy_config_before = readl(base + 8);
+	pr_debug(DRV_NAME ": %s warm PHY before control=%08x (J72 cold %08x) config=%08x (J72 cold %08x)\n",
+		board->name, warm_phy_control_before, J72_PHY_CONTROL,
+		warm_phy_config_before, J72_PHY_CONFIG);
+	/* AUSB_CTL: RESET bit 0, PWRDOWN bit 2.  Set both, then release RESET
+	 * so the PHY rests at the cold iBoot baseline (PWRDOWN only).
+	 */
+	writel(ctl | 0x5U, base);
+	udelay(20);
+	writel(readl(base) & ~0x9U, base);
+	udelay(20);
+	warm_phy_control_after = readl(base);
+	warm_phy_config_after = readl(base + 8);
+	pr_debug(DRV_NAME ": %s warm PHY after control=%08x config=%08x\n",
+		board->name, warm_phy_control_after, warm_phy_config_after);
+	if (warm_phy_control_after != J72_PHY_CONTROL) {
+		pr_warn(DRV_NAME ": %s warm PHY control %08x did not reach cold baseline %08x\n",
+			board->name, warm_phy_control_after, J72_PHY_CONTROL);
+		return -EPROTO;
+	}
+	return 0;
+}
+
+static int warm_quiesce(void)
+{
+	int ret;
+
+	pr_debug(DRV_NAME ": %s warm quiesce start widgets before=%08x,%08x,%08x,%08x active=%08x,%08x,%08x,%08x\n",
+		board->name,
+		widgets_before[0], widgets_before[1], widgets_before[2], widgets_before[3],
+		widgets_active[0], widgets_active[1], widgets_active[2], widgets_active[3]);
+	ret = warm_quiesce_ehci();
+	if (ret)
+		return ret;
+	ret = warm_quiesce_ready();
+	if (ret)
+		return ret;
+	ret = warm_quiesce_pmu();
+	if (ret)
+		return ret;
+	ret = warm_quiesce_phy();
+	if (ret)
+		return ret;
+	warm_quiesced = true;
+	pr_info(DRV_NAME ": %s warm quiesce done: EHCI halted/reset, HOST_READY low, PMU reset=%02x, PHY control=%08x config=%08x\n",
+		board->name, warm_pmu_after, warm_phy_control_after,
+		warm_phy_config_after);
+	return 0;
+}
+
 static int __init observer_init(void)
 {
  int ret, i;
@@ -561,6 +834,20 @@ static int __init observer_init(void)
     result = platform_driver_register(&consumer_driver);
     if (result) goto cleanup;
     consumer_driver_registered = true;
+	warm_mode = warm_reset ||
+		(of_chosen && of_property_present(of_chosen, "linux,booted-from-ios"));
+	if (warm_mode) {
+		pr_info(DRV_NAME ": %s warm-boot quiesce enabled (warm_reset=%u, chosen.booted-from-ios=%u)\n",
+			board->name, warm_reset,
+			of_chosen && of_property_present(of_chosen, "linux,booted-from-ios"));
+		host_restored = true;
+		result = acquire_pmu();
+		if (result) goto cleanup;
+		result = acquire_host_ready(&pdev->dev);
+		if (result) goto cleanup;
+		result = warm_quiesce();
+		if (result) goto cleanup;
+	}
 	/* Only the control/config offsets used by the exact native port driver.
 	 * Do not sweep the unknown +4/+12 words or any operational EHCI state.
 	 */
@@ -571,24 +858,36 @@ static int __init observer_init(void)
     original_config = config;
     phy_restored = true;
     /* The native PHY transition below was qualified from this baseline. */
-    if (!gate("PHY control", control, J72_PHY_CONTROL) ||
-        !gate("PHY config", config, J72_PHY_CONFIG)) {
-        result = -EPROTO;
-        goto cleanup;
-    }
-    /* The usb_widget remap words decide where EHCI DMA lands. */
-    for (i = 0; i < 4; i++) {
-        if (!gate("usb_widget", widgets_before[i], J72_WIDGET) ||
-            !gate("usb_widget active", widgets_active[i], J72_WIDGET)) {
+    {
+        bool phy_ok = gate("PHY control", control, J72_PHY_CONTROL);
+        phy_ok &= gate("PHY config", config, J72_PHY_CONFIG);
+        if (!phy_ok) {
             result = -EPROTO;
             goto cleanup;
         }
     }
-    result = acquire_pmu();
-    if (result) goto cleanup;
+    /* The usb_widget remap words decide where EHCI DMA lands. */
+    {
+        bool widgets_ok = true;
+        for (i = 0; i < 4; i++) {
+            if (!gate("usb_widget", widgets_before[i], J72_WIDGET))
+                widgets_ok = false;
+            if (!gate("usb_widget active", widgets_active[i], J72_WIDGET))
+                widgets_ok = false;
+        }
+        if (!widgets_ok) {
+            result = -EPROTO;
+            goto cleanup;
+        }
+    }
+    if (!warm_mode) {
+        result = acquire_pmu();
+        if (result) goto cleanup;
+    }
     host_ready_before = host_ready_reg(gpio);
     device_ready_before = readl(gpio + board->device_ready_gpio * 4);
-	if (pmu_before != J72_PMU_RELEASED && !gate("PMU reset", pmu_before, J72_PMU_RESET)) {
+	if (pmu_before != J72_PMU_RELEASED &&
+	    !gate("PMU reset", warm_mode ? J72_PMU_RESET : pmu_before, J72_PMU_RESET)) {
 		result = -EPROTO;
 		goto cleanup;
 	}
@@ -601,11 +900,14 @@ static int __init observer_init(void)
         result = -EPROTO;
         goto cleanup;
     }
-	reset_restored = pmu_before == J72_PMU_RESET;
+	reset_restored = pmu_before == J72_PMU_RESET ||
+		(warm_mode && warm_pmu_after == J72_PMU_RESET);
     host_restored = true;
-    result = acquire_host_ready(&pdev->dev);
-    if (host_ready) host_restored = host_ready_reg(gpio) == host_ready_before;
-    if (result) goto cleanup;
+    if (!host_ready) {
+        result = acquire_host_ready(&pdev->dev);
+        if (result) goto cleanup;
+    }
+    host_restored = host_ready_reg(gpio) == host_ready_before;
     if (!host_restored) { result = -EPROTO; goto cleanup; }
     /* Exact native transition: no cfg property => leave config unchanged.
      * PHY settling precedes the bounded release below; no host registration.
@@ -635,6 +937,8 @@ static int __init observer_init(void)
     }
     ehci_state(ehci, ehci_initial);
     if ((ehci_initial[0] & 3) || !(ehci_initial[1] & 0x1000) || ehci_initial[2]) {
+        pr_warn(DRV_NAME ": %s EHCI initial state is not the cold halted baseline: cmd=%08x sts=%08x inten=%08x (need RUN/RESET clear, HCHalted set, USBINTR 0)\n",
+                board->name, ehci_initial[0], ehci_initial[1], ehci_initial[2]);
         result = -EBUSY;
         goto cleanup;
     }
@@ -642,7 +946,7 @@ static int __init observer_init(void)
     pr_info(DRV_NAME ": phase prepare bound HCD\n");
     result = hcd_prepare(pdev, ehci);
     if (result) goto cleanup;
-	if (pmu_before == J72_PMU_RELEASED) {
+	if (!warm_mode && pmu_before == J72_PMU_RELEASED) {
 		u32 pmu_reset, ready;
 
 		/* HOST_READY is held low and EHCI is halted. Change only the level. */
