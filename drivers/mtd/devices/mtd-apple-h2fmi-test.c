@@ -682,6 +682,7 @@ static void h2fmi_cdma_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 4, 64, false, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0x40, 4, 32, false, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_csr_start(CDMA_ATTR_V5_TX), 0x0b1c0009U);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_csr_start(CDMA_ATTR_V3), 0x021c0009U);
 
 	/* dma_continue_async: one segment that halts, then a zero command */
 	memset(cmds, 0xa5, sizeof(cmds));
