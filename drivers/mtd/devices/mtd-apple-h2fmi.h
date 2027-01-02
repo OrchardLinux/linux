@@ -650,9 +650,11 @@ static inline int h2fmi_program_status(u8 status)
 #define CDMA_CSR_CMD_IRQ	BIT(20)
 #define CDMA_CSR_CLEAR		(BIT(18) | BIT(19) | BIT(20))
 /* The attribute, bits 24-27 of the CSR and of a memory command, depends on
- * the engine's version (the ADT's cdma-version).  Version 5: 0xb in the CSR
- * and in memory-to-device commands, 6 in device-to-memory commands (iBEC's
- * per-channel defaults). */
+ * the engine's version (the ADT's cdma-version).  Versions 3 and 4: 2
+ * everywhere (s5l-audio.c on the A5 and A5X, apple-h2fmi-ro.c on the A5X).
+ * Version 5: 0xb in the CSR and in memory-to-device commands, 6 in
+ * device-to-memory commands (iBEC's per-channel defaults). */
+#define CDMA_ATTR_V3		0x2
 #define CDMA_ATTR_V5_TX		0xb
 #define CDMA_ATTR_V5_RX		0x6
 #define CDMA_DCR_TX		BIT(1)	/* memory to device */

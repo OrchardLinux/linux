@@ -85,8 +85,12 @@ struct h2fmi_soc {
 	u8 cdma_tx, cdma_rx;
 };
 
-/* A5 (P105): the measured platform, writes and SDR recovery as before. */
-static const struct h2fmi_soc h2fmi_s5l8940x = { };
+/* A5 (P105): the measured platform, writes and SDR recovery as before.
+ * Its engine is cdma-version 3. */
+static const struct h2fmi_soc h2fmi_s5l8940x = {
+	.cdma_tx = CDMA_ATTR_V3,
+	.cdma_rx = CDMA_ATTR_V3,
+};
 
 /* A6 (iPhone 5, N42): cdma-version 5. */
 static const struct h2fmi_soc h2fmi_s5l8950x = {
@@ -102,7 +106,9 @@ static const struct h2fmi_soc h2fmi_s5l8950x = {
  * the sequence of iBEC's raw page receive (h2fmi_read_raw_page), programs
  * through the same engine and FIFO the other way (iBEC only transmits
  * through the FMI sequencer, so this pairing is inferred). The iPhone 5 has
- * moved its page data this way since its installs of 2026-11-30. Without
+ * moved its page data this way since its installs of 2026-11-30. A package
+ * that runs in SDR has its page reads moved the same way, as
+ * apple-h2fmi-ro.c moves them on the A5X; its programs stay PIO. Without
  * the CDMA window and "apple,dma-channels" in the node, PIO.
  */
 #define H2FMI_DMA_READ		BIT(0)
@@ -310,6 +316,7 @@ static void h2fmi_seq_pause(void)
 #define ECC_INIT		0x14	/* FMI + 0x80014 */
 #define FMI_ALL_EVENTS		0x10f
 #define FMI_POLL_DONE		BIT(8)
+#define FMI_CTRL_SDR_RX		BIT(13)	/* with a CDMA receive in SDR */
 #define FMC_ON_SDR		1
 #define FMC_ON_DDR		5
 
@@ -806,7 +813,9 @@ static void h2fmi_cdma_start(struct h2fmi *fmi, unsigned int channel, u32 dcr,
  * One run of page data between the FMI FIFO and memory, in iBEC's order
  * (0xbff063ac): start the channel (dma_execute_cmd, dma_continue_async),
  * start the FMI, wait for its last sector, then for the channel, which
- * iBEC polls for 2 s with the interrupt masked.  Caller holds b->lock and
+ * iBEC polls for 2 s with the interrupt masked.  In SDR the FMI's events
+ * are cleared first and a receive is started with bit 13, as
+ * apple-h2fmi-ro.c's ro_dma_run() does on the A5X.  Caller holds b->lock and
  * has mapped the memory.  -EAGAIN: the run failed and the channel is
  * stopped; -EIO: the channel would not stop, and CDMA is off until reboot.
  */
@@ -828,9 +837,11 @@ static int h2fmi_dma_run(struct h2fmi *fmi, struct h2fmi_bus *b, u32 addr,
 
 	h2fmi_cdma_start(fmi, b->dma_ch, dcr, b->fifo, len, b->cmds_bus);
 
+	if (b->sdr)
+		writel(FMI_ALL_EVENTS, b->fmi + FMI_STATUS);
 	writel(config, b->fmi + FMI_CONFIG);
 	writel(size, b->fmi + FMI_PIO_CONFIG);
-	writel(tx ? 5 : 3, b->fmi + FMI_CONTROL);
+	writel(tx ? 5 : b->sdr ? 3 | FMI_CTRL_SDR_RX : 3, b->fmi + FMI_CONTROL);
 	ret = h2fmi_wait(fmi, b->fmi, FMI_STATUS, 2, 2);
 	if (!ret)
 		ret = readl_poll_timeout(ch + CDMA_CSR, csr,
@@ -1451,9 +1462,14 @@ static int h2fmi_lock(struct h2fmi *fmi, struct h2fmi_bus *b)
 	return 0;
 }
 
-/* Caller holds b->lock. A page read in SDR, or the parameters. */
+/*
+ * Caller holds b->lock. A page read in SDR, or the parameters.  by_dma: the
+ * page's data phase moves by CDMA where that is on (ro_sdr_page() in
+ * apple-h2fmi-ro.c).  -EAGAIN: the CDMA data phase failed but the operation
+ * ended cleanly (77); the caller reads the page again by PIO.
+ */
 static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row,
-			  u8 *buffer, u32 length, u8 *status)
+			  u8 *buffer, u32 length, u8 *status, bool by_dma)
 {
 	u32 addr0, addr1;
 	int ret, end_ret = 0;
@@ -1485,22 +1501,30 @@ static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row
 	if (!ret && !(*status & BIT(4))) {
 		ret = h2fmi_cmd1(fmi, b, 0x7a);
 		if (!ret) {
+			bool dma = by_dma && h2fmi_dma_ok(fmi, b, buffer, length,
+							  H2FMI_DMA_READ);
 			ktime_t start = ktime_get();
 
-			ret = h2fmi_sdr_receive(fmi, b, buffer, length);
+			ret = dma ? h2fmi_dma_page_in(fmi, b, buffer) :
+				    h2fmi_sdr_receive(fmi, b, buffer, length);
 			if (!ret)
-				h2fmi_count(&xfer_read_us[0], &xfer_read_pages[0], start);
+				h2fmi_count(&xfer_read_us[dma], &xfer_read_pages[dma], start);
+			/* Stop the FMI behind a CDMA run, as ro_sdr_page() does. */
+			if (dma)
+				writel(6, b->fmi + FMI_CONTROL);
 		}
 		end_ret = h2fmi_cmd1(fmi, b, 0x77);
 	}
 	writel(0, b->fmc + FMC_CE_CTRL);
 	h2fmi_sdr_reset(b);
+	if (ret == -EAGAIN && end_ret)
+		return end_ret;
 	return ret ? ret : end_ret;
 }
 
 /*
  * Caller holds b->lock. All exits release CE and restore inherited state.
- * by_dma: a whole raw page read in DDR moves by CDMA.  -EAGAIN: the CDMA
+ * by_dma: a whole raw page read moves by CDMA.  -EAGAIN: the CDMA
  * data phase failed but the operation still ended cleanly (77), so the
  * package is not suspect and no reset is asked for; the caller reads the
  * page again by PIO.
@@ -1518,10 +1542,11 @@ static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 	if (b->failed)
 		return -EIO;
 	if (b->sdr) {
-		ret = h2fmi_sdr_read(fmi, b, op, address, buffer, length, status);
-		if (ret)
+		ret = h2fmi_sdr_read(fmi, b, op, address, buffer, length, status,
+				     by_dma);
+		if (ret && !(by_dma && ret == -EAGAIN))
 			h2fmi_fail(fmi);
-		else if (op == 0x0a)
+		else if (!ret && op == 0x0a)
 			h2fmi_count(&xfer_page_us, &xfer_pages, start);
 		return ret;
 	}
