@@ -1474,8 +1474,13 @@ static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row
 	/* The package has committed to the data unless it reports a general error. */
 	if (!ret && !(*status & BIT(4))) {
 		ret = h2fmi_cmd1(fmi, b, 0x7a);
-		if (!ret)
+		if (!ret) {
+			ktime_t start = ktime_get();
+
 			ret = h2fmi_sdr_receive(fmi, b, buffer, length);
+			if (!ret)
+				h2fmi_count(&xfer_read_us[0], &xfer_read_pages[0], start);
+		}
 		end_ret = h2fmi_cmd1(fmi, b, 0x77);
 	}
 	writel(0, b->fmc + FMC_CE_CTRL);
@@ -1506,6 +1511,8 @@ static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 		ret = h2fmi_sdr_read(fmi, b, op, address, buffer, length, status);
 		if (ret)
 			h2fmi_fail(fmi);
+		else if (op == 0x0a)
+			h2fmi_count(&xfer_page_us, &xfer_pages, start);
 		return ret;
 	}
 	h2fmi_save_ddr(b, &state);
@@ -1754,8 +1761,13 @@ static int h2fmi_program_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 		writel(1u << H2FMI_CE, b->fmc + FMC_CE_CTRL);
 		h2fmi_sdr_clear(b);
 		ret = h2fmi_write_address(fmi, b, row);
-		if (!ret)
+		if (!ret) {
+			ktime_t start = ktime_get();
+
 			ret = h2fmi_sdr_transmit(fmi, b, raw);
+			if (!ret)
+				h2fmi_count(&xfer_prog_us[0], &xfer_prog_pages[0], start);
+		}
 		if (!ret)
 			ret = h2fmi_cmd1(fmi, b, 0x17);
 		if (!ret)
