@@ -47,10 +47,12 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-resv.h>
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/iosys-map.h>
 #include <linux/log2.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
@@ -66,19 +68,22 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_file.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem.h>
+#include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_modes.h>
+#include <drm/drm_plane.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_rect.h>
 #include <drm/drm_print.h>
-#include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
 #include <drm/apple_sgx_drm.h>
 
@@ -110,9 +115,54 @@
 #define SGX_DP_INT_EN		0x28
 #define SGX_DP_INT_STAT		0x2c
 #define SGX_DP_ENABLE		0x38
+#define SGX_DP_ENABLE_PIPE	BIT(0)
+#define SGX_DP_ENABLE_UI0	BIT(8)
+#define SGX_DP_ENABLE_UI1	BIT(9)
+#define SGX_DP_H4G_PKT		0x3c
 #define SGX_DP_INT_VBI		BIT(0)
 /* how long a flip waits for the VBI before it writes the base itself */
 #define SGX_KMS_VBI_WAIT_MS	40
+
+/*
+ * (A5X, S5L8945X / j2a) AppleH4GDisplayPipe blend unit and UI1 hardware
+ * cursor registers, verified from iOS 8.4.1 (12H321) kernelcache.release.j2a
+ * AppleH4GDisplayPipe (printDPRegs, program_hardware_gated,
+ * disableAllLayers_gated, setStrideRequirementsProperties,
+ * setPlaneBaseAlignmentProperties).  All offsets are relative to kms->dp
+ * (ADP+0x1000, physical 0x3a101000..0x3a106fff).
+ */
+#define SGX_DP_BLEND_BG		0x103c	/* ADP 0x203c */
+#define SGX_DP_BLEND_UI0	0x1040	/* ADP 0x2040: [23:16]=alpha [9:8]=mode [1:0]=zpos */
+#define SGX_DP_BLEND_VID	0x1044	/* ADP 0x2044 */
+#define SGX_DP_BLEND_UI1	0x1048	/* ADP 0x2048 */
+#define SGX_DP_BLEND_UI0_ON	0x00ff0202u	/* alpha=0xff, premult(2), zpos=2 */
+#define SGX_DP_BLEND_UI1_ON	0x00ff0203u	/* alpha=0xff, premult(2), zpos=3 (top) */
+
+#define SGX_DP_UI1_FORMAT	0x4040	/* ADP 0x5040 */
+#define SGX_DP_UI1_FMT_ARGB8888	0x00001001u	/* BIT(12) | BIT(0) linear | 0<<8 BGRA */
+#define SGX_DP_UI1_BASE		0x4044	/* ADP 0x5044: 128-byte aligned PA (MMU off) */
+#define SGX_DP_UI1_STRIDE	0x4048	/* ADP 0x5048: (bytes & ~0x7f) | burst_tag(3) */
+#define SGX_DP_UI1_STRIDE_TAG	3u
+#define SGX_DP_UI1_SRC_POS	0x404c	/* ADP 0x504c: (src_x << 16) | src_y (13b each) */
+#define SGX_DP_UI1_SRC_SIZE	0x4050	/* ADP 0x5050: (src_w << 16) | src_h (min 32x16) */
+#define SGX_DP_UI1_DST_POS	0x4054	/* ADP 0x5054: (dst_x << 16) | dst_y (12b each) */
+#define SGX_DP_UI1_DST_SIZE	0x4058	/* ADP 0x5058: (dst_w << 16) | dst_h (12b each) */
+#define SGX_DP_UI1_CTRL		0x405c	/* ADP 0x505c: BIT(0)=1 */
+#define SGX_DP_UI1_CROP_START	0x4060	/* ADP 0x5060: (x0 << 16) | y0 (14b each) */
+#define SGX_DP_UI1_CROP_END	0x4070	/* ADP 0x5070: (x1 << 16) | y1 (14b each) */
+#define SGX_DP_UI1_DDA_X_INIT	0x4080	/* ADP 0x5080: 16.16 fixed */
+#define SGX_DP_UI1_DDA_Y_INIT	0x4084	/* ADP 0x5084: 16.16 fixed */
+#define SGX_DP_UI1_DDA_X_STEP	0x4088	/* ADP 0x5088: 12.20 fixed (1.0 = 0x00100000) */
+#define SGX_DP_UI1_DDA_Y_STEP	0x408c	/* ADP 0x508c: 12.20 fixed (1.0 = 0x00100000) */
+#define SGX_DP_UI1_DDA_ONE	0x00100000u
+#define SGX_DP_UI1_MMU		0x4090	/* ADP 0x5090: 0 = bypass (PA in UI1_BASE) */
+#define SGX_DP_UI1_FETCH	0x4094	/* ADP 0x5094: live fetch ptr */
+
+#define SGX_DP_UI1_MIN_SRC_W	32u
+#define SGX_DP_UI1_MIN_SRC_H	16u
+#define SGX_KMS_CURSOR_SIZE	64u
+#define SGX_KMS_CURSOR_STRIDE	(SGX_KMS_CURSOR_SIZE * 4u)
+#define SGX_KMS_CURSOR_BYTES	(SGX_KMS_CURSOR_STRIDE * SGX_KMS_CURSOR_SIZE)
 
 /* eDP transmitter registers (A7 adbe_h4's save/restore list; the A6X block
  * at 0x9500000 reads the same registers; 0 is a msleep(50) marker)
@@ -177,9 +227,17 @@ module_param(direct_scanout, bool, 0644);
 MODULE_PARM_DESC(direct_scanout,
 		 "show a flip to a contiguous buffer by moving the display's base, not copying it");
 
+static bool hw_cursor = true;
+module_param(hw_cursor, bool, 0444);
+MODULE_PARM_DESC(hw_cursor,
+		 "expose CLCD UI1 as a DRM hardware cursor plane (S5L8945X)");
+
 struct apple_sgx_kms {
 	struct apple_sgx *sgx;
-	struct drm_simple_display_pipe pipe;
+	struct drm_plane primary;
+	struct drm_plane cursor;
+	struct drm_crtc crtc;
+	struct drm_encoder encoder;
 	struct drm_connector connector;
 	struct drm_display_mode mode;
 	struct hrtimer vblank_timer;
@@ -187,7 +245,8 @@ struct apple_sgx_kms {
 
 	/* the layer's base and the line counter (NULL: always copies); the
 	 * boot framebuffer, and what the layer reads now; flipped: this
-	 * commit moved the base (its event waits for the next frame) */
+	 * commit moved the base or UI1 cursor (its event waits for the next frame)
+	 */
 	void __iomem *clcd, *clcd_pos;
 	dma_addr_t boot_pa, shown;
 	bool flipped;
@@ -211,6 +270,7 @@ struct apple_sgx_kms {
 	 * lands on (flip_vbi: this commit's flip waits for that).  For debugfs: VBIs, the time between the last
 	 * two, flips done at a VBI and flips whose VBI did not come in time. */
 	void __iomem *dp;
+	resource_size_t dp_len;
 	int vbi_irq;
 	spinlock_t vbi_lock;
 	wait_queue_head_t vbi_wq;
@@ -228,6 +288,23 @@ struct apple_sgx_kms {
 	ktime_t vbi_last;
 	u32 vbi_period_us, vbi_min_us, vbi_max_us;
 
+	/* (A5X) CLCD UI1 hardware cursor plane: two 16 KiB ping-pong WC CMA
+	 * shadow buffers (128 B+ aligned, stride 256 B), staged and latched at
+	 * VBI under vbi_lock alongside UI0_BASE.
+	 */
+	bool has_ui1;
+	u32 orig_blend_ui0, orig_blend_ui1;
+	void *cur_va[2];
+	dma_addr_t cur_pa[2];
+	unsigned int cur_slot;
+	u32 cur_fb_id, cur_src_x, cur_src_y;
+	bool cur_valid;
+	/* staged under vbi_lock */
+	bool ui1_pending, ui1_vref, ui1_en, ui1_active;
+	dma_addr_t ui1_pa;
+	u32 ui1_x, ui1_y, ui1_w, ui1_h;
+	unsigned long n_cursor_commits, n_cursor_moves, n_cursor_copies;
+
 	/* the overlay: its buffer, owner and rectangles (the plane's source
 	 * coordinates less its origin, out to 16 pixels); the lock keeps them
 	 * still through the copies of one commit */
@@ -240,6 +317,11 @@ struct apple_sgx_kms {
 };
 
 static const u32 sgx_kms_formats[] = { DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888 };
+static const u32 sgx_kms_cursor_formats[] = { DRM_FORMAT_ARGB8888 };
+static const u64 sgx_kms_cursor_modifiers[] = {
+	DRM_FORMAT_MOD_LINEAR,
+	DRM_FORMAT_MOD_INVALID,
+};
 
 static int sgx_kms_get_modes(struct drm_connector *connector)
 {
@@ -259,25 +341,69 @@ static const struct drm_connector_funcs sgx_kms_connector_funcs = {
 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
 };
 
-static enum drm_mode_status sgx_kms_mode_valid(struct drm_simple_display_pipe *pipe,
+static enum drm_mode_status sgx_kms_mode_valid(struct drm_crtc *crtc,
 					       const struct drm_display_mode *mode)
 {
-	struct apple_sgx_kms *kms = container_of(pipe, struct apple_sgx_kms, pipe);
+	struct apple_sgx_kms *kms = container_of(crtc, struct apple_sgx_kms, crtc);
 
 	if (mode->hdisplay != kms->mode.hdisplay || mode->vdisplay != kms->mode.vdisplay)
 		return MODE_ONE_SIZE;
 	return MODE_OK;
 }
 
-static int sgx_kms_check(struct drm_simple_display_pipe *pipe,
-			 struct drm_plane_state *plane_state, struct drm_crtc_state *crtc_state)
+static int sgx_kms_crtc_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
-	/* a pan across has to keep the copies' alignment -- down too, turned
-	 * a quarter (the screen's x is then the framebuffer's y) */
-	if (plane_state->fb && ((plane_state->src.x1 >> 16) % SGX_KMS_ALIGN_PX ||
-				(drm_rotation_90_or_270(plane_state->rotation) &&
-				 (plane_state->src.y1 >> 16) % SGX_KMS_ALIGN_PX)))
-		return -EINVAL;
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	int ret;
+
+	if (!crtc_state->enable)
+		goto out;
+
+	ret = drm_atomic_helper_check_crtc_primary_plane(crtc_state);
+	if (ret)
+		return ret;
+out:
+	return drm_atomic_add_affected_planes(state, crtc);
+}
+
+static int sgx_kms_primary_atomic_check(struct drm_plane *plane,
+					struct drm_atomic_commit *state)
+{
+	struct apple_sgx_kms *kms = container_of(plane, struct apple_sgx_kms, primary);
+	struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state;
+	u32 min_dim = min(kms->sgx->fb_w, kms->sgx->fb_h);
+	int ret;
+
+	if (!plane_state->crtc) {
+		plane_state->visible = false;
+		return 0;
+	}
+	crtc_state = drm_atomic_get_new_crtc_state(state, plane_state->crtc);
+	if (!crtc_state) {
+		crtc_state = drm_atomic_get_crtc_state(state, plane_state->crtc);
+		if (IS_ERR(crtc_state))
+			return PTR_ERR(crtc_state);
+	}
+	ret = drm_atomic_helper_check_plane_state(plane_state, crtc_state,
+						  DRM_PLANE_NO_SCALING,
+						  DRM_PLANE_NO_SCALING,
+						  false, false);
+	if (ret)
+		return ret;
+	if (!plane_state->visible)
+		return 0;
+	if (plane_state->fb) {
+		if (plane_state->fb->width < min_dim || plane_state->fb->height < min_dim)
+			return -EINVAL;
+		/* a pan across has to keep the copies' alignment -- down too, turned
+		 * a quarter (the screen's x is then the framebuffer's y)
+		 */
+		if ((plane_state->src.x1 >> 16) % SGX_KMS_ALIGN_PX ||
+		    (drm_rotation_90_or_270(plane_state->rotation) &&
+		     (plane_state->src.y1 >> 16) % SGX_KMS_ALIGN_PX))
+			return -EINVAL;
+	}
 	return 0;
 }
 
@@ -369,7 +495,8 @@ static int sgx_kms_show(struct apple_sgx_kms *kms, const struct drm_plane_state 
  * vbi_lock. */
 static void sgx_kms_vbi_want(struct apple_sgx_kms *kms)
 {
-	u32 want = !kms->vbi_dead && (kms->vbl_irq || kms->base_pending || kms->vbi_test) ?
+	u32 want = !kms->vbi_dead &&
+		   (kms->vbl_irq || kms->base_pending || kms->ui1_pending || kms->vbi_test) ?
 		   SGX_DP_INT_VBI : 0;
 
 	if (readl(kms->dp + SGX_DP_INT_EN) == want)
@@ -397,7 +524,7 @@ static void sgx_kms_point(struct apple_sgx_kms *kms, dma_addr_t pa)
 	if (kms->flip_vbi) {
 		/* (written at the next VBI: sgx_kms_vbi; the vblanks on until
 		 * then -- none for a CRTC going off) */
-		ref = !drm_crtc_vblank_get(&kms->pipe.crtc);
+		ref = !drm_crtc_vblank_get(&kms->crtc);
 		spin_lock_irqsave(&kms->vbi_lock, flags);
 		kms->base_pa = pa;
 		kms->base_pending = true;
@@ -408,7 +535,7 @@ static void sgx_kms_point(struct apple_sgx_kms *kms, dma_addr_t pa)
 		sgx_kms_vbi_want(kms);
 		spin_unlock_irqrestore(&kms->vbi_lock, flags);
 		if (extra)
-			drm_crtc_vblank_put(&kms->pipe.crtc);
+			drm_crtc_vblank_put(&kms->crtc);
 		return;
 	}
 	writel(pa, kms->clcd + SGX_CLCD_L0_BASE);
@@ -425,6 +552,139 @@ static bool sgx_kms_base_now(struct apple_sgx_kms *kms)
 	kms->base_pending = false;
 	kms->base_vref = false;
 	return put;
+}
+
+/* Program or disable CLCD UI1 + H4G blender.  Under vbi_lock. */
+static void sgx_kms_ui1_hw_write_locked(struct apple_sgx_kms *kms, bool en)
+{
+	u32 pipe_en;
+
+	if (!kms->has_ui1 || !kms->dp || (kms->display_pm && kms->display_off))
+		return;
+
+	pipe_en = readl(kms->dp + SGX_DP_ENABLE);
+	if (en) {
+		u32 src_w = max_t(u32, kms->ui1_w, SGX_DP_UI1_MIN_SRC_W);
+		u32 src_h = max_t(u32, kms->ui1_h, SGX_DP_UI1_MIN_SRC_H);
+		u32 b0 = kms->orig_blend_ui0;
+
+		/* Keep UI0 underneath UI1 (zpos 3) with blending active. */
+		if ((b0 & 0x3) == 3 || !(b0 & 0x300))
+			b0 = SGX_DP_BLEND_UI0_ON;
+
+		writel(0, kms->dp + SGX_DP_UI1_MMU);
+		writel(SGX_DP_UI1_FMT_ARGB8888, kms->dp + SGX_DP_UI1_FORMAT);
+		writel(lower_32_bits(kms->ui1_pa), kms->dp + SGX_DP_UI1_BASE);
+		writel(SGX_KMS_CURSOR_STRIDE | SGX_DP_UI1_STRIDE_TAG,
+		       kms->dp + SGX_DP_UI1_STRIDE);
+		writel(0, kms->dp + SGX_DP_UI1_SRC_POS);
+		writel(((src_w & 0xfff) << 16) | (src_h & 0xfff),
+		       kms->dp + SGX_DP_UI1_SRC_SIZE);
+		writel(((kms->ui1_x & 0xfff) << 16) | (kms->ui1_y & 0xfff),
+		       kms->dp + SGX_DP_UI1_DST_POS);
+		writel(((kms->ui1_w & 0xfff) << 16) | (kms->ui1_h & 0xfff),
+		       kms->dp + SGX_DP_UI1_DST_SIZE);
+		writel(1, kms->dp + SGX_DP_UI1_CTRL);
+		writel(0, kms->dp + SGX_DP_UI1_CROP_START);
+		writel(((kms->ui1_w & 0x3fff) << 16) | (kms->ui1_h & 0x3fff),
+		       kms->dp + SGX_DP_UI1_CROP_END);
+		writel(0, kms->dp + SGX_DP_UI1_DDA_X_INIT);
+		writel(0, kms->dp + SGX_DP_UI1_DDA_Y_INIT);
+		writel(SGX_DP_UI1_DDA_ONE, kms->dp + SGX_DP_UI1_DDA_X_STEP);
+		writel(SGX_DP_UI1_DDA_ONE, kms->dp + SGX_DP_UI1_DDA_Y_STEP);
+		writel(b0, kms->dp + SGX_DP_BLEND_UI0);
+		writel(SGX_DP_BLEND_UI1_ON, kms->dp + SGX_DP_BLEND_UI1);
+		writel(pipe_en | SGX_DP_ENABLE_UI1, kms->dp + SGX_DP_ENABLE);
+		kms->ui1_active = true;
+	} else {
+		writel(pipe_en & ~SGX_DP_ENABLE_UI1, kms->dp + SGX_DP_ENABLE);
+		writel(kms->orig_blend_ui1, kms->dp + SGX_DP_BLEND_UI1);
+		writel(kms->orig_blend_ui0, kms->dp + SGX_DP_BLEND_UI0);
+		writel(0, kms->dp + SGX_DP_UI1_BASE);
+		writel(0, kms->dp + SGX_DP_UI1_STRIDE);
+		writel(0, kms->dp + SGX_DP_UI1_CROP_START);
+		writel(0, kms->dp + SGX_DP_UI1_CROP_END);
+		kms->ui1_active = false;
+	}
+}
+
+/* Flush pending UI1 cursor state now; under vbi_lock.  true: put vblank ref. */
+static bool sgx_kms_ui1_now(struct apple_sgx_kms *kms)
+{
+	bool put = kms->ui1_vref;
+
+	if (kms->ui1_pending)
+		sgx_kms_ui1_hw_write_locked(kms, kms->ui1_en);
+	kms->ui1_pending = false;
+	kms->ui1_vref = false;
+	return put;
+}
+
+static void sgx_kms_ui1_stage(struct apple_sgx_kms *kms, bool en, dma_addr_t pa,
+			      u32 x, u32 y, u32 w, u32 h)
+{
+	unsigned long flags;
+	bool ref, extra = false;
+
+	if (!kms->has_ui1)
+		return;
+	if (!en && !kms->ui1_active && !READ_ONCE(kms->ui1_pending))
+		return;
+
+	if (sgx_kms_use_vbi(kms)) {
+		kms->flipped = true;
+		kms->flip_vbi = true;
+		ref = !drm_crtc_vblank_get(&kms->crtc);
+		spin_lock_irqsave(&kms->vbi_lock, flags);
+		kms->ui1_en = en;
+		kms->ui1_pa = pa;
+		kms->ui1_x = x;
+		kms->ui1_y = y;
+		kms->ui1_w = w;
+		kms->ui1_h = h;
+		kms->ui1_pending = true;
+		if (ref && kms->ui1_vref)
+			extra = true;
+		else if (ref)
+			kms->ui1_vref = true;
+		sgx_kms_vbi_want(kms);
+		spin_unlock_irqrestore(&kms->vbi_lock, flags);
+		if (extra)
+			drm_crtc_vblank_put(&kms->crtc);
+		return;
+	}
+
+	spin_lock_irqsave(&kms->vbi_lock, flags);
+	kms->ui1_en = en;
+	kms->ui1_pa = pa;
+	kms->ui1_x = x;
+	kms->ui1_y = y;
+	kms->ui1_w = w;
+	kms->ui1_h = h;
+	sgx_kms_ui1_hw_write_locked(kms, en);
+	spin_unlock_irqrestore(&kms->vbi_lock, flags);
+}
+
+static void sgx_kms_ui1_disable_sync(struct apple_sgx_kms *kms)
+{
+	unsigned long flags;
+	bool put;
+
+	if (!kms->has_ui1)
+		return;
+	spin_lock_irqsave(&kms->vbi_lock, flags);
+	put = kms->ui1_vref;
+	kms->ui1_pending = false;
+	kms->ui1_vref = false;
+	kms->ui1_en = false;
+	if (kms->ui1_active)
+		sgx_kms_ui1_hw_write_locked(kms, false);
+	if (kms->vbi_irq > 0 && kms->dp && !(kms->display_pm && kms->display_off))
+		sgx_kms_vbi_want(kms);
+	spin_unlock_irqrestore(&kms->vbi_lock, flags);
+	if (put)
+		drm_crtc_vblank_put(&kms->crtc);
+	kms->cur_valid = false;
 }
 
 /* Whether the plane can be shown by pointing the layer at its buffer, and
@@ -468,16 +728,17 @@ static void sgx_kms_to_boot(struct apple_sgx_kms *kms, const struct drm_plane_st
 /* The plane onto the screen before the commit's event goes: a flip to a
  * buffer the display can read, by pointing it there; otherwise its damage,
  * copied. */
-static void sgx_kms_update(struct drm_simple_display_pipe *pipe,
-			   struct drm_plane_state *old_state)
+static void sgx_kms_primary_atomic_update(struct drm_plane *plane,
+					  struct drm_atomic_commit *commit)
 {
-	struct apple_sgx_kms *kms = container_of(pipe, struct apple_sgx_kms, pipe);
-	struct drm_plane_state *state = pipe->plane.state;
+	struct apple_sgx_kms *kms = container_of(plane, struct apple_sgx_kms, primary);
+	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(commit, plane);
+	struct drm_plane_state *state = drm_atomic_get_new_plane_state(commit, plane);
 	struct drm_atomic_helper_damage_iter iter;
 	struct drm_rect clip;
 	dma_addr_t pa;
 
-	if (!state->fb || !state->visible || !pipe->crtc.state->active)
+	if (!state->fb || !state->visible || !kms->crtc.state->active)
 		return;
 	mutex_lock(&kms->ov_lock);
 	/* (the same framebuffer again, e.g. a commit that changes only the
@@ -494,13 +755,173 @@ static void sgx_kms_update(struct drm_simple_display_pipe *pipe,
 		 * a pointed one is -- not as soon as the copy is queued; an
 		 * async flip is) */
 		if (state->fb != old_state->fb && sgx_kms_use_vbi(kms) &&
-		    !pipe->crtc.state->async_flip)
+		    !kms->crtc.state->async_flip)
 			kms->copy_flip = true;
 		drm_atomic_helper_damage_iter_init(&iter, old_state, state);
 		drm_atomic_for_each_plane_damage(&iter, &clip)
 			sgx_kms_show(kms, state, &clip);
 	}
 	mutex_unlock(&kms->ov_lock);
+}
+
+static int sgx_kms_cursor_atomic_check(struct drm_plane *plane,
+				       struct drm_atomic_commit *commit)
+{
+	struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(commit, plane);
+	struct drm_crtc_state *crtc_state;
+	u32 src_w, src_h, dst_w, dst_h;
+	int ret;
+
+	if (!plane_state->crtc) {
+		plane_state->visible = false;
+		return 0;
+	}
+	crtc_state = drm_atomic_get_new_crtc_state(commit, plane_state->crtc);
+	if (!crtc_state) {
+		crtc_state = drm_atomic_get_crtc_state(commit, plane_state->crtc);
+		if (IS_ERR(crtc_state))
+			return PTR_ERR(crtc_state);
+	}
+	ret = drm_atomic_helper_check_plane_state(plane_state, crtc_state,
+						  DRM_PLANE_NO_SCALING,
+						  DRM_PLANE_NO_SCALING,
+						  true, true);
+	if (ret || !plane_state->fb || !plane_state->visible)
+		return ret;
+	if (plane_state->fb->format->format != DRM_FORMAT_ARGB8888)
+		return -EINVAL;
+	if ((plane_state->src_w >> 16) > SGX_KMS_CURSOR_SIZE ||
+	    (plane_state->src_h >> 16) > SGX_KMS_CURSOR_SIZE)
+		return -EINVAL;
+	src_w = drm_rect_width(&plane_state->src) >> 16;
+	src_h = drm_rect_height(&plane_state->src) >> 16;
+	dst_w = drm_rect_width(&plane_state->dst);
+	dst_h = drm_rect_height(&plane_state->dst);
+	if (src_w > SGX_KMS_CURSOR_SIZE || src_h > SGX_KMS_CURSOR_SIZE ||
+	    dst_w > SGX_KMS_CURSOR_SIZE || dst_h > SGX_KMS_CURSOR_SIZE)
+		return -EINVAL;
+	return 0;
+}
+
+/*
+ * Copy cursor pixels into the inactive 16 KiB ping-pong WC shadow buffer,
+ * cropping top/left off-screen origins into (0, 0) so UI1_BASE always stays
+ * 128-byte aligned and UI1_SRC_SIZE >= 32x16 stays within the buffer.
+ */
+static int sgx_kms_cursor_copy(struct apple_sgx_kms *kms, struct drm_framebuffer *fb,
+			       u32 src_x, u32 src_y, u32 copy_w, u32 copy_h,
+			       unsigned int next_slot)
+{
+	struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, 0);
+	struct iosys_map map[DRM_FORMAT_MAX_PLANES];
+	struct iosys_map data[DRM_FORMAT_MAX_PLANES];
+	u8 *dst = kms->cur_va[next_slot];
+	u32 y;
+	int ret;
+
+	if (!obj)
+		return -EINVAL;
+	/* Wait for any pending GPU render writing the cursor buffer. */
+	dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_WRITE, false,
+			      msecs_to_jiffies(2000));
+
+	ret = drm_gem_fb_vmap(fb, map, data);
+	if (ret)
+		return ret;
+	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
+	if (ret) {
+		drm_gem_fb_vunmap(fb, map);
+		return ret;
+	}
+
+	for (y = 0; y < copy_h; y++) {
+		size_t src_off = (size_t)(src_y + y) * fb->pitches[0] + (size_t)src_x * 4;
+		u8 *row = dst + y * SGX_KMS_CURSOR_STRIDE;
+
+		iosys_map_memcpy_from(row, &data[0], src_off, copy_w * 4);
+		if (copy_w < SGX_KMS_CURSOR_SIZE)
+			memset(row + copy_w * 4, 0, (SGX_KMS_CURSOR_SIZE - copy_w) * 4);
+	}
+	if (copy_h < SGX_KMS_CURSOR_SIZE)
+		memset(dst + copy_h * SGX_KMS_CURSOR_STRIDE, 0,
+		       (SGX_KMS_CURSOR_SIZE - copy_h) * SGX_KMS_CURSOR_STRIDE);
+
+	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+	drm_gem_fb_vunmap(fb, map);
+	/* Flush WC store buffers before UI1 DMA reads the inactive slot at VBI. */
+	wmb();
+	return 0;
+}
+
+static void sgx_kms_cursor_atomic_update(struct drm_plane *plane,
+					 struct drm_atomic_commit *commit)
+{
+	struct apple_sgx_kms *kms = container_of(plane, struct apple_sgx_kms, cursor);
+	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(commit, plane);
+	struct drm_plane_state *state = drm_atomic_get_new_plane_state(commit, plane);
+	struct drm_framebuffer *fb = state->fb;
+	u32 src_x, src_y, dst_x, dst_y, vis_w, vis_h, copy_w, copy_h;
+	bool need_copy;
+
+	kms->n_cursor_commits++;
+	if (!fb || !state->visible || !kms->crtc.state->active) {
+		sgx_kms_ui1_stage(kms, false, 0, 0, 0, 0, 0);
+		return;
+	}
+
+	src_x = state->src.x1 >> 16;
+	src_y = state->src.y1 >> 16;
+	dst_x = state->dst.x1;
+	dst_y = state->dst.y1;
+	vis_w = drm_rect_width(&state->dst);
+	vis_h = drm_rect_height(&state->dst);
+	if (!vis_w || !vis_h) {
+		sgx_kms_ui1_stage(kms, false, 0, 0, 0, 0, 0);
+		return;
+	}
+
+	need_copy = !kms->cur_valid || fb != old_state->fb ||
+		    fb->base.id != kms->cur_fb_id ||
+		    src_x != kms->cur_src_x || src_y != kms->cur_src_y;
+	if (need_copy) {
+		unsigned int next_slot = kms->cur_slot ^ 1;
+
+		/*
+		 * When uncropped at (0,0), mirror the full cursor image (up to
+		 * 64x64) so subsequent right/bottom-edge moves stay zero-copy.
+		 */
+		if (!src_x && !src_y) {
+			copy_w = min_t(u32, fb->width, SGX_KMS_CURSOR_SIZE);
+			copy_h = min_t(u32, fb->height, SGX_KMS_CURSOR_SIZE);
+		} else {
+			copy_w = min_t(u32, vis_w, fb->width - src_x);
+			copy_h = min_t(u32, vis_h, fb->height - src_y);
+		}
+		if (sgx_kms_cursor_copy(kms, fb, src_x, src_y, copy_w, copy_h, next_slot)) {
+			drm_err_ratelimited(plane->dev, "cursor buffer copy failed\n");
+			return;
+		}
+		kms->cur_slot = next_slot;
+		kms->cur_fb_id = fb->base.id;
+		kms->cur_src_x = src_x;
+		kms->cur_src_y = src_y;
+		kms->cur_valid = true;
+		kms->n_cursor_copies++;
+	} else {
+		kms->n_cursor_moves++;
+	}
+
+	sgx_kms_ui1_stage(kms, true, kms->cur_pa[kms->cur_slot],
+			  dst_x, dst_y, vis_w, vis_h);
+}
+
+static void sgx_kms_cursor_atomic_disable(struct drm_plane *plane,
+					  struct drm_atomic_commit *commit)
+{
+	struct apple_sgx_kms *kms = container_of(plane, struct apple_sgx_kms, cursor);
+
+	kms->n_cursor_commits++;
+	sgx_kms_ui1_stage(kms, false, 0, 0, 0, 0, 0);
 }
 
 /* The line the display scans.  The second window's first word is not it
@@ -522,7 +943,7 @@ static u32 sgx_kms_line(struct apple_sgx_kms *kms)
  * then.  The same hang guard as a pointed flip's. */
 static void sgx_kms_wait_vbi(struct apple_sgx_kms *kms)
 {
-	bool ref = !drm_crtc_vblank_get(&kms->pipe.crtc);
+	bool ref = !drm_crtc_vblank_get(&kms->crtc);
 	unsigned long seq = READ_ONCE(kms->vbi_seq);
 
 	if (wait_event_timeout(kms->vbi_wq, READ_ONCE(kms->vbi_seq) != seq,
@@ -531,7 +952,7 @@ static void sgx_kms_wait_vbi(struct apple_sgx_kms *kms)
 	else
 		kms->n_timeout++;
 	if (ref)
-		drm_crtc_vblank_put(&kms->pipe.crtc);
+		drm_crtc_vblank_put(&kms->crtc);
 }
 
 static void sgx_kms_wait_frame(struct apple_sgx_kms *kms)
@@ -542,24 +963,31 @@ static void sgx_kms_wait_frame(struct apple_sgx_kms *kms)
 	bool wrapped = false;
 	unsigned long flags;
 
-	/* (A6) the base goes in at the next VBI; then the display no longer
-	 * reads the buffer before.  No VBI in two frames and more (a guard
-	 * against a hang only: jiffies are 10 ms here): the base written now,
-	 * and a frame waited out as below. */
+	/*
+	 * (A6) the base and/or UI1 cursor go in at the next VBI; then the
+	 * display no longer reads the buffer before.  No VBI in two frames and
+	 * more (a guard against a hang only: jiffies are 10 ms here): written
+	 * now, and a frame waited out as below.
+	 */
 	if (kms->flip_vbi) {
-		bool put;
+		bool put_base, put_ui1;
 
-		if (wait_event_timeout(kms->vbi_wq, !READ_ONCE(kms->base_pending),
+		if (wait_event_timeout(kms->vbi_wq,
+				       !READ_ONCE(kms->base_pending) &&
+				       !READ_ONCE(kms->ui1_pending),
 				       msecs_to_jiffies(SGX_KMS_VBI_WAIT_MS) + 1))
 			return;
 		spin_lock_irqsave(&kms->vbi_lock, flags);
-		put = sgx_kms_base_now(kms);
+		put_base = sgx_kms_base_now(kms);
+		put_ui1 = sgx_kms_ui1_now(kms);
 		sgx_kms_vbi_want(kms);
 		kms->n_timeout++;
 		spin_unlock_irqrestore(&kms->vbi_lock, flags);
-		if (put)
-			drm_crtc_vblank_put(&kms->pipe.crtc);
-		drm_err_ratelimited(kms->pipe.crtc.dev, "no display VBI in %u ms: base written at once\n",
+		if (put_base)
+			drm_crtc_vblank_put(&kms->crtc);
+		if (put_ui1)
+			drm_crtc_vblank_put(&kms->crtc);
+		drm_err_ratelimited(kms->crtc.dev, "no display VBI in %u ms: base/cursor written at once\n",
 				    SGX_KMS_VBI_WAIT_MS);
 	}
 
@@ -577,21 +1005,21 @@ static void sgx_kms_wait_frame(struct apple_sgx_kms *kms)
 	}
 }
 
-static void sgx_kms_enable(struct drm_simple_display_pipe *pipe,
-			   struct drm_crtc_state *crtc_state, struct drm_plane_state *plane_state)
+static void sgx_kms_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
-	/* what is shown comes with the plane's update */
-	drm_crtc_vblank_on(&pipe->crtc);
+	/* what is shown comes with the planes' updates */
+	drm_crtc_vblank_on(crtc);
 }
 
-static void sgx_kms_disable(struct drm_simple_display_pipe *pipe)
+static void sgx_kms_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
-	struct apple_sgx_kms *kms = container_of(pipe, struct apple_sgx_kms, pipe);
+	struct apple_sgx_kms *kms = container_of(crtc, struct apple_sgx_kms, crtc);
 
+	sgx_kms_ui1_disable_sync(kms);
 	/* the boot framebuffer back (fbcon's; stale until it draws) */
 	if (kms->clcd)
 		sgx_kms_point(kms, kms->boot_pa);
-	drm_crtc_vblank_off(&pipe->crtc);
+	drm_crtc_vblank_off(crtc);
 }
 
 /* The vblank that is not there, at the mode's refresh while anyone waits
@@ -601,19 +1029,21 @@ static enum hrtimer_restart sgx_kms_vblank(struct hrtimer *timer)
 {
 	struct apple_sgx_kms *kms = container_of(timer, struct apple_sgx_kms, vblank_timer);
 
-	if (!drm_crtc_handle_vblank(&kms->pipe.crtc))
+	if (!drm_crtc_handle_vblank(&kms->crtc))
 		return HRTIMER_NORESTART;
 	hrtimer_forward_now(timer, kms->vblank_period);
 	return HRTIMER_RESTART;
 }
 
-/* (A6) The display pipe's VBI: the vertical blank.  A base waiting goes
- * in now (the display reads it from the frame to come; the buffer before
- * is read no more), its flip done; the vblank counted. */
+/*
+ * (A6) The display pipe's VBI: the vertical blank.  A base or UI1 cursor
+ * waiting goes in now (the display reads it from the frame to come; the
+ * buffer before is read no more), its flip done; the vblank counted.
+ */
 static irqreturn_t sgx_kms_vbi(int irq, void *data)
 {
 	struct apple_sgx_kms *kms = data;
-	bool put = false, vbl;
+	bool put_base = false, put_ui1 = false, vbl;
 	ktime_t now;
 	u32 st;
 	s64 us;
@@ -627,9 +1057,11 @@ static irqreturn_t sgx_kms_vbi(int irq, void *data)
 		return st ? IRQ_HANDLED : IRQ_NONE;
 	}
 	if (kms->base_pending) {
-		put = sgx_kms_base_now(kms);
+		put_base = sgx_kms_base_now(kms);
 		kms->n_at_vbi++;
 	}
+	if (kms->ui1_pending)
+		put_ui1 = sgx_kms_ui1_now(kms);
 	now = ktime_get();
 	us = ktime_us_delta(now, kms->vbi_last);
 	/* (a status that does not clear, or not a VBI: 64 in a row under a
@@ -660,17 +1092,19 @@ static irqreturn_t sgx_kms_vbi(int irq, void *data)
 	/* (the count first: the flip's event, sent by the woken commit,
 	 * carries it) */
 	if (vbl)
-		drm_crtc_handle_vblank(&kms->pipe.crtc);
-	/* (flips waiting for their base, and copy flips for the blank) */
+		drm_crtc_handle_vblank(&kms->crtc);
+	/* (flips waiting for their base/cursor, and copy flips for the blank) */
 	wake_up_all(&kms->vbi_wq);
-	if (put)
-		drm_crtc_vblank_put(&kms->pipe.crtc);
+	if (put_base)
+		drm_crtc_vblank_put(&kms->crtc);
+	if (put_ui1)
+		drm_crtc_vblank_put(&kms->crtc);
 	return IRQ_HANDLED;
 }
 
-static int sgx_kms_enable_vblank(struct drm_simple_display_pipe *pipe)
+static int sgx_kms_enable_vblank(struct drm_crtc *crtc)
 {
-	struct apple_sgx_kms *kms = container_of(pipe, struct apple_sgx_kms, pipe);
+	struct apple_sgx_kms *kms = container_of(crtc, struct apple_sgx_kms, crtc);
 	unsigned long flags;
 
 	if (sgx_kms_use_vbi(kms)) {
@@ -684,9 +1118,9 @@ static int sgx_kms_enable_vblank(struct drm_simple_display_pipe *pipe)
 	return 0;
 }
 
-static void sgx_kms_disable_vblank(struct drm_simple_display_pipe *pipe)
+static void sgx_kms_disable_vblank(struct drm_crtc *crtc)
 {
-	struct apple_sgx_kms *kms = container_of(pipe, struct apple_sgx_kms, pipe);
+	struct apple_sgx_kms *kms = container_of(crtc, struct apple_sgx_kms, crtc);
 	unsigned long flags;
 
 	if (kms->vbi_irq > 0) {
@@ -699,14 +1133,55 @@ static void sgx_kms_disable_vblank(struct drm_simple_display_pipe *pipe)
 	hrtimer_try_to_cancel(&kms->vblank_timer);
 }
 
-static const struct drm_simple_display_pipe_funcs sgx_kms_pipe_funcs = {
+static bool sgx_kms_format_mod_supported(struct drm_plane *plane,
+					 u32 format, u64 modifier)
+{
+	return modifier == DRM_FORMAT_MOD_LINEAR;
+}
+
+static const struct drm_plane_funcs sgx_kms_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	.atomic_create_state = drm_atomic_helper_plane_create_state,
+	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+	.format_mod_supported = sgx_kms_format_mod_supported,
+};
+
+static const struct drm_plane_helper_funcs sgx_kms_primary_helper_funcs = {
+	.prepare_fb = drm_gem_plane_helper_prepare_fb,
+	.atomic_check = sgx_kms_primary_atomic_check,
+	.atomic_update = sgx_kms_primary_atomic_update,
+};
+
+static const struct drm_plane_helper_funcs sgx_kms_cursor_helper_funcs = {
+	.prepare_fb = drm_gem_plane_helper_prepare_fb,
+	.atomic_check = sgx_kms_cursor_atomic_check,
+	.atomic_update = sgx_kms_cursor_atomic_update,
+	.atomic_disable = sgx_kms_cursor_atomic_disable,
+};
+
+static const struct drm_crtc_helper_funcs sgx_kms_crtc_helper_funcs = {
 	.mode_valid = sgx_kms_mode_valid,
-	.check = sgx_kms_check,
-	.enable = sgx_kms_enable,
-	.disable = sgx_kms_disable,
-	.update = sgx_kms_update,
+	.atomic_check = sgx_kms_crtc_check,
+	.atomic_enable = sgx_kms_crtc_enable,
+	.atomic_disable = sgx_kms_crtc_disable,
+};
+
+static const struct drm_crtc_funcs sgx_kms_crtc_funcs = {
+	.atomic_create_state = drm_atomic_helper_crtc_create_state,
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
 	.enable_vblank = sgx_kms_enable_vblank,
 	.disable_vblank = sgx_kms_disable_vblank,
+};
+
+static const struct drm_encoder_funcs sgx_kms_encoder_funcs = {
+	.destroy = drm_encoder_cleanup,
 };
 
 /* drm_atomic_helper_commit_tail() but for the vblank: the planes' copies
@@ -727,7 +1202,7 @@ static void sgx_kms_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_commit_planes(drm, state, 0);
 	drm_atomic_helper_commit_modeset_enables(drm, state);
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
-		struct apple_sgx_kms *kms = container_of(crtc, struct apple_sgx_kms, pipe.crtc);
+		struct apple_sgx_kms *kms = container_of(crtc, struct apple_sgx_kms, crtc);
 
 		/* the layer moved: the event, and the old buffer, once the
 		 * display no longer reads it */
@@ -752,8 +1227,11 @@ static void sgx_kms_commit_tail(struct drm_atomic_commit *state)
 	}
 	drm_atomic_helper_commit_hw_done(state);
 	for_each_oldnew_plane_in_state(state, plane, old_ps, new_ps, i) {
-		struct apple_sgx_kms *kms = container_of(plane, struct apple_sgx_kms, pipe.plane);
+		struct apple_sgx_kms *kms;
 
+		if (plane->type != DRM_PLANE_TYPE_PRIMARY)
+			continue;
+		kms = container_of(plane, struct apple_sgx_kms, primary);
 		if (old_ps->fb && old_ps->fb != new_ps->fb)
 			apple_sgx_blt_sync(kms->sgx);
 	}
@@ -789,29 +1267,34 @@ static void sgx_kms_vbi_fini(struct drm_device *drm, void *data)
 {
 	struct apple_sgx_kms *kms = data;
 	unsigned long flags;
-
-	bool put;
+	bool put_base, put_ui1;
 
 	spin_lock_irqsave(&kms->vbi_lock, flags);
 	kms->vbl_irq = false;
-	put = sgx_kms_base_now(kms);
+	put_base = sgx_kms_base_now(kms);
+	put_ui1 = sgx_kms_ui1_now(kms);
 	writel(0, kms->dp + SGX_DP_INT_EN);
 	writel(~0u, kms->dp + SGX_DP_INT_STAT);
 	spin_unlock_irqrestore(&kms->vbi_lock, flags);
 	free_irq(kms->vbi_irq, kms);
-	if (put)
-		drm_crtc_vblank_put(&kms->pipe.crtc);
+	if (put_base)
+		drm_crtc_vblank_put(&kms->crtc);
+	if (put_ui1)
+		drm_crtc_vblank_put(&kms->crtc);
 	kms->vbi_irq = 0;
 }
 
 static void sgx_kms_fini(struct drm_device *drm, void *data)
 {
 	struct apple_sgx_kms *kms = data;
+	unsigned int i;
 
 	kms->sgx->kms = NULL;
 	sgx_kms_overlay_drop(kms);
 
 	hrtimer_cancel(&kms->vblank_timer);
+	if (kms->has_ui1 && !(kms->display_pm && kms->display_off))
+		sgx_kms_ui1_disable_sync(kms);
 	if (kms->clcd && !(kms->display_pm && kms->display_off))
 		writel(kms->boot_pa, kms->clcd + SGX_CLCD_L0_BASE);
 	if (kms->display_pm) {
@@ -826,6 +1309,13 @@ static void sgx_kms_fini(struct drm_device *drm, void *data)
 		clk_put(kms->clcd_clks[1]);
 		clk_put(kms->clcd_clks[0]);
 		clk_put(kms->edp_clk);
+	}
+	for (i = 0; i < 2; i++) {
+		if (kms->cur_va[i]) {
+			dma_free_wc(drm->dev, SGX_KMS_CURSOR_BYTES,
+				    kms->cur_va[i], kms->cur_pa[i]);
+			kms->cur_va[i] = NULL;
+		}
 	}
 	if (kms->edp)
 		iounmap(kms->edp);
@@ -850,11 +1340,11 @@ static void sgx_kms_fini(struct drm_device *drm, void *data)
 static void sgx_kms_overlay_redraw(struct apple_sgx_kms *kms, const struct drm_rect *rects,
 				   unsigned int n)
 {
-	struct drm_plane_state *state = kms->pipe.plane.state;
+	struct drm_plane_state *state = kms->primary.state;
 	struct drm_rect r;
 	unsigned int i;
 
-	if (!state || !state->fb || !state->visible || !kms->pipe.crtc.state->active)
+	if (!state || !state->fb || !state->visible || !kms->crtc.state->active)
 		return;
 	/* (the layer on the plane's buffer: the boot framebuffer back, whole) */
 	if (kms->clcd && kms->shown != kms->boot_pa && kms->ov_obj && kms->ov_n) {
@@ -896,7 +1386,7 @@ int apple_sgx_kms_overlay(struct apple_sgx *sgx, struct drm_file *file,
 
 	if (!kms)
 		return -ENODEV;
-	drm = kms->pipe.plane.dev;
+	drm = kms->primary.dev;
 	if (args->flags & ~APPLE_SGX_OVERLAY_QUERY || args->nrects > APPLE_SGX_OVERLAY_MAX_RECTS)
 		return -EINVAL;
 	if (!(args->flags & APPLE_SGX_OVERLAY_QUERY) && args->handle) {
@@ -959,7 +1449,7 @@ int apple_sgx_kms_overlay(struct apple_sgx *sgx, struct drm_file *file,
 			sgx_kms_overlay_redraw(kms, kms->ov_rects, kms->ov_n);
 		}
 	}
-	state = kms->pipe.plane.state;
+	state = kms->primary.state;
 	if (state && state->fb && state->visible) {
 		args->out_width = drm_rect_width(&state->src) >> 16;
 		args->out_height = drm_rect_height(&state->src) >> 16;
@@ -1018,6 +1508,21 @@ static int sgx_kms_screen_show(struct seq_file *m, void *unused)
 	} else {
 		seq_puts(m, "no display VBI: flips wait on the line counter\n");
 	}
+	if (kms->has_ui1) {
+		u32 en = 0, b0 = 0, b1 = 0;
+
+		if (!(kms->display_pm && kms->display_off)) {
+			en = readl(kms->dp + SGX_DP_ENABLE);
+			b0 = readl(kms->dp + SGX_DP_BLEND_UI0);
+			b1 = readl(kms->dp + SGX_DP_BLEND_UI1);
+		}
+		seq_printf(m, "hardware cursor (UI1): active=%d cursor_commits=%lu cursor_moves=%lu cursor_copies=%lu enable=0x%08x blend0=0x%08x blend1=0x%08x\n",
+			   READ_ONCE(kms->ui1_active),
+			   READ_ONCE(kms->n_cursor_commits),
+			   READ_ONCE(kms->n_cursor_moves),
+			   READ_ONCE(kms->n_cursor_copies),
+			   en, b0, b1);
+	}
 	/* (the line counter, a millisecond apart: on the A5 the line, 0 to
 	 * the height - 1 over a frame, at bit 9) */
 	seq_puts(m, "position (+0x54):");
@@ -1040,7 +1545,7 @@ static int sgx_kms_screen_show(struct seq_file *m, void *unused)
  */
 static int sgx_kms_test_vbi(struct apple_sgx_kms *kms, unsigned int ms)
 {
-	struct drm_device *drm = kms->pipe.crtc.dev;
+	struct drm_device *drm = kms->crtc.dev;
 	unsigned long flags, n;
 
 	if (kms->vbi_irq <= 0)
@@ -1088,7 +1593,7 @@ static u32 sgx_kms_test_point(struct apple_sgx_kms *kms, dma_addr_t pa)
 		writel(pa, kms->clcd + SGX_CLCD_L0_BASE);
 	}
 	if (put)
-		drm_crtc_vblank_put(&kms->pipe.crtc);
+		drm_crtc_vblank_put(&kms->crtc);
 	kms->shown = pa;
 	msleep(ktime_to_ms(kms->vblank_period) + 1);
 	return readl(kms->clcd + SGX_CLCD_L0_BASE);
@@ -1096,7 +1601,7 @@ static u32 sgx_kms_test_point(struct apple_sgx_kms *kms, dma_addr_t pa)
 
 static int sgx_kms_test_flip(struct apple_sgx_kms *kms)
 {
-	struct drm_device *drm = kms->pipe.crtc.dev;
+	struct drm_device *drm = kms->crtc.dev;
 	struct apple_sgx *sgx = kms->sgx;
 	size_t size = (size_t)sgx->fb_stride * 4 * sgx->fb_h;
 	struct drm_modeset_acquire_ctx ctx;
@@ -1186,6 +1691,7 @@ static bool sgx_kms_pipe_plain(u32 off)
 	case SGX_DP_INT_STAT:
 	case SGX_DP_FRAME:
 	case SGX_DP_ENABLE:
+	case SGX_DP_H4G_PKT:
 	case SGX_DP_FIFO_PTR:
 	case SGX_DP_FIFO_LEVEL:
 	case SGX_DP_TOKEN:
@@ -1193,6 +1699,7 @@ static bool sgx_kms_pipe_plain(u32 off)
 	case SGX_DP_FIFO_FLUSH:
 	case SGX_DP_PKT:
 	case SGX_DP_UI0_FETCH:
+	case SGX_DP_UI1_FETCH:
 		return false;
 	}
 	return true;
@@ -1442,14 +1949,19 @@ static int sgx_kms_find_clcd(struct apple_sgx_kms *kms, const struct resource *f
 	}
 	if (kms->clcd && kms->clcd_pos && readl(kms->clcd + SGX_CLCD_L0_BASE) == fb->start &&
 	    kms->sgx->fb_stride * 4 * kms->sgx->fb_h <= resource_size(fb)) {
+		struct resource dp_res;
+
 		kms->boot_pa = fb->start;
 		kms->shown = fb->start;
 		/* (A6) the pipe's general control and VBI, if named */
 		kms->dp = of_iomap(np, 2);
+		if (kms->dp && !of_address_to_resource(np, 2, &dp_res))
+			kms->dp_len = resource_size(&dp_res);
 		kms->vbi_irq = kms->dp ? of_irq_get(np, 0) : 0;
 		if (kms->vbi_irq <= 0 && kms->dp) {
 			iounmap(kms->dp);
 			kms->dp = NULL;
+			kms->dp_len = 0;
 		}
 		if (kms->dp) {
 			int ret = sgx_kms_display_power_init(kms, np);
@@ -1457,6 +1969,13 @@ static int sgx_kms_find_clcd(struct apple_sgx_kms *kms, const struct resource *f
 			if (ret) {
 				of_node_put(np);
 				return ret;
+			}
+			if (hw_cursor &&
+			    of_device_is_compatible(np, "apple,s5l8945x-clcd") &&
+			    kms->dp_len >= 0x6000 && kms->vbi_irq > 0) {
+				kms->orig_blend_ui0 = readl(kms->dp + SGX_DP_BLEND_UI0);
+				kms->orig_blend_ui1 = readl(kms->dp + SGX_DP_BLEND_UI1);
+				kms->has_ui1 = true;
 			}
 		}
 		of_node_put(np);
@@ -1474,9 +1993,25 @@ static int sgx_kms_find_clcd(struct apple_sgx_kms *kms, const struct resource *f
 int apple_sgx_kms_display_suspend(struct apple_sgx *sgx)
 {
 	struct apple_sgx_kms *kms = sgx->kms;
+	unsigned long flags;
+	bool put_base = false, put_ui1 = false;
 
 	if (!kms || !kms->display_pm || kms->display_off)
 		return 0;
+
+	/*
+	 * Quiesce any pending VBI-staged base or UI1 cursor updates before
+	 * saving pipe state and gating display clocks.
+	 */
+	spin_lock_irqsave(&kms->vbi_lock, flags);
+	put_base = sgx_kms_base_now(kms);
+	put_ui1 = sgx_kms_ui1_now(kms);
+	sgx_kms_vbi_want(kms);
+	spin_unlock_irqrestore(&kms->vbi_lock, flags);
+	if (put_base)
+		drm_crtc_vblank_put(&kms->crtc);
+	if (put_ui1)
+		drm_crtc_vblank_put(&kms->crtc);
 
 	sgx_kms_display_save(kms);
 	writel(0, kms->dp + SGX_DP_ENABLE);
@@ -1545,7 +2080,7 @@ err_clk:
 void apple_sgx_kms_shutdown(struct apple_sgx *sgx)
 {
 	struct apple_sgx_kms *kms = sgx->kms;
-	bool display_gated;
+	bool display_gated, wait_frame = false;
 	unsigned long flags;
 
 	if (!kms)
@@ -1555,10 +2090,15 @@ void apple_sgx_kms_shutdown(struct apple_sgx *sgx)
 		spin_lock_irqsave(&kms->vbi_lock, flags);
 		kms->vbl_irq = false;
 		kms->base_pending = false;
+		kms->ui1_pending = false;
 		kms->vbi_test = false;
 		if (!display_gated) {
 			writel(0, kms->dp + SGX_DP_INT_EN);
 			writel(~0u, kms->dp + SGX_DP_INT_STAT);
+			if (kms->has_ui1 && kms->ui1_active) {
+				sgx_kms_ui1_hw_write_locked(kms, false);
+				wait_frame = true;
+			}
 		}
 		spin_unlock_irqrestore(&kms->vbi_lock, flags);
 	}
@@ -1570,8 +2110,10 @@ void apple_sgx_kms_shutdown(struct apple_sgx *sgx)
 	     readl(kms->clcd + SGX_CLCD_L0_BASE) != lower_32_bits(kms->boot_pa))) {
 		writel(kms->boot_pa, kms->clcd + SGX_CLCD_L0_BASE);
 		kms->shown = kms->boot_pa;
-		msleep(20);
+		wait_frame = true;
 	}
+	if (wait_frame)
+		msleep(20);
 }
 
 /* Before the device is registered.  -ENODEV: no framebuffer, no screen. */
@@ -1613,11 +2155,16 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 	ret = drmm_mode_config_init(drm);
 	if (ret)
 		return ret;
-	/* (the screen on its side, M41: 1024 x 768 buffers too) */
-	drm->mode_config.min_width = min(sgx->fb_w, sgx->fb_h);
-	drm->mode_config.min_height = min(sgx->fb_w, sgx->fb_h);
+	/*
+	 * min_width/min_height=1 allows 64x64 cursor FBs through AddFB2;
+	 * primary plane minimum size is enforced in sgx_kms_primary_atomic_check().
+	 */
+	drm->mode_config.min_width = 1;
+	drm->mode_config.min_height = 1;
 	drm->mode_config.max_width = SGX_KMS_MAX_SIZE;
 	drm->mode_config.max_height = SGX_KMS_MAX_SIZE;
+	drm->mode_config.cursor_width = SGX_KMS_CURSOR_SIZE;
+	drm->mode_config.cursor_height = SGX_KMS_CURSOR_SIZE;
 	drm->mode_config.preferred_depth = 24;
 	drm->mode_config.funcs = &sgx_kms_mode_config_funcs;
 	drm->mode_config.helper_private = &sgx_kms_mode_config_helpers;
@@ -1628,6 +2175,45 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 	 * the screen instead, a render of the X server's each frame */
 	drm->mode_config.async_page_flip = true;
 
+	/* the vblank's timer: a frame of the mode (clock in kHz) */
+	kms->vblank_period = ns_to_ktime(div_u64((u64)m->htotal * m->vtotal * 1000000, m->clock));
+	hrtimer_setup(&kms->vblank_timer, sgx_kms_vblank, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	spin_lock_init(&kms->vbi_lock);
+	init_waitqueue_head(&kms->vbi_wq);
+	ret = drmm_add_action_or_reset(drm, sgx_kms_fini, kms);
+	if (ret)
+		return ret;
+
+	/* Probe CLCD before creating planes/CRTC so we know whether UI1 is available. */
+	ret = sgx_kms_find_clcd(kms, &fb);
+	if (ret)
+		return ret;
+
+	if (kms->has_ui1) {
+		unsigned int i;
+
+		for (i = 0; i < 2; i++) {
+			kms->cur_va[i] = dma_alloc_wc(drm->dev, SGX_KMS_CURSOR_BYTES,
+						      &kms->cur_pa[i], GFP_KERNEL);
+			if (!kms->cur_va[i]) {
+				drm_warn(drm, "hardware cursor: no %u bytes CMA, falling back to primary only\n",
+					 SGX_KMS_CURSOR_BYTES);
+				while (i--) {
+					dma_free_wc(drm->dev, SGX_KMS_CURSOR_BYTES,
+						    kms->cur_va[i], kms->cur_pa[i]);
+					kms->cur_va[i] = NULL;
+				}
+				kms->has_ui1 = false;
+				break;
+			}
+			memset(kms->cur_va[i], 0, SGX_KMS_CURSOR_BYTES);
+		}
+		if (kms->has_ui1) {
+			/* Flush initial zeroed WC shadow buffers before UI1 DMA. */
+			wmb();
+		}
+	}
+
 	ret = drmm_connector_init(drm, &kms->connector, &sgx_kms_connector_funcs,
 				  DRM_MODE_CONNECTOR_Unknown, NULL);
 	if (ret)
@@ -1636,41 +2222,63 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 	kms->connector.display_info.width_mm = m->width_mm;
 	kms->connector.display_info.height_mm = m->height_mm;
 
-	ret = drm_simple_display_pipe_init(drm, &kms->pipe, &sgx_kms_pipe_funcs, sgx_kms_formats,
-					   ARRAY_SIZE(sgx_kms_formats), NULL, &kms->connector);
+	drm_plane_helper_add(&kms->primary, &sgx_kms_primary_helper_funcs);
+	ret = drm_universal_plane_init(drm, &kms->primary, 0, &sgx_kms_plane_funcs,
+				       sgx_kms_formats, ARRAY_SIZE(sgx_kms_formats),
+				       NULL, DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ret;
 	/* The primary plane is copied straight to the boot framebuffer; the
 	 * 2D engine does not blend its ARGB pixel alpha, so only "None" (ignore
 	 * pixel alpha) is true.  The property also satisfies DRM's validation
 	 * for a plane exposing an alpha format. */
-	ret = drm_plane_create_blend_mode_property(&kms->pipe.plane,
+	ret = drm_plane_create_blend_mode_property(&kms->primary,
 						   BIT(DRM_MODE_BLEND_PIXEL_NONE));
 	if (ret)
 		return ret;
-	drm_plane_enable_fb_damage_clips(&kms->pipe.plane);
+	drm_plane_enable_fb_damage_clips(&kms->primary);
 	/* (M41) the screen turned: the copies are */
-	ret = drm_plane_create_rotation_property(&kms->pipe.plane, DRM_MODE_ROTATE_0,
+	ret = drm_plane_create_rotation_property(&kms->primary, DRM_MODE_ROTATE_0,
 						 DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_90 |
 						 DRM_MODE_ROTATE_180 | DRM_MODE_ROTATE_270);
 	if (ret)
 		return ret;
 
-	/* the vblank's timer: a frame of the mode (clock in kHz) */
-	kms->vblank_period = ns_to_ktime(div_u64((u64)m->htotal * m->vtotal * 1000000, m->clock));
-	hrtimer_setup(&kms->vblank_timer, sgx_kms_vblank, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	ret = drmm_add_action_or_reset(drm, sgx_kms_fini, kms);
+	if (kms->has_ui1) {
+		drm_plane_helper_add(&kms->cursor, &sgx_kms_cursor_helper_funcs);
+		ret = drm_universal_plane_init(drm, &kms->cursor, 0, &sgx_kms_plane_funcs,
+					       sgx_kms_cursor_formats,
+					       ARRAY_SIZE(sgx_kms_cursor_formats),
+					       sgx_kms_cursor_modifiers,
+					       DRM_PLANE_TYPE_CURSOR, NULL);
+		if (ret)
+			return ret;
+		ret = drm_plane_create_blend_mode_property(&kms->cursor,
+							   BIT(DRM_MODE_BLEND_PREMULTI));
+		if (ret)
+			return ret;
+	}
+
+	drm_crtc_helper_add(&kms->crtc, &sgx_kms_crtc_helper_funcs);
+	ret = drm_crtc_init_with_planes(drm, &kms->crtc, &kms->primary,
+					kms->has_ui1 ? &kms->cursor : NULL,
+					&sgx_kms_crtc_funcs, NULL);
 	if (ret)
 		return ret;
+
+	kms->encoder.possible_crtcs = drm_crtc_mask(&kms->crtc);
+	ret = drm_encoder_init(drm, &kms->encoder, &sgx_kms_encoder_funcs,
+			       DRM_MODE_ENCODER_NONE, NULL);
+	if (ret)
+		return ret;
+	ret = drm_connector_attach_encoder(&kms->connector, &kms->encoder);
+	if (ret)
+		return ret;
+
 	ret = drm_vblank_init(drm, 1);
 	if (ret)
 		return ret;
 	drm_mode_config_reset(drm);
-	spin_lock_init(&kms->vbi_lock);
-	init_waitqueue_head(&kms->vbi_wq);
-	ret = sgx_kms_find_clcd(kms, &fb);
-	if (ret)
-		return ret;
 	if (kms->vbi_irq > 0) {
 		drm_dbg(drm, "display pipe interrupts as found (VBI on IRQ %d): enable 0x%08x status 0x%08x\n",
 			kms->vbi_irq, readl(kms->dp + SGX_DP_INT_EN),
@@ -1692,8 +2300,9 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 	if (sgx->debugfs)
 		debugfs_create_file("screen", 0600, sgx->debugfs, kms, &sgx_kms_screen_fops);
 	sgx->kms = kms;
-	drm_info(drm, "screen: %ux%u at %pa, through the 2D engine%s%s\n", sgx->fb_w, sgx->fb_h,
+	drm_info(drm, "screen: %ux%u at %pa, through the 2D engine%s%s%s\n", sgx->fb_w, sgx->fb_h,
 		 &fb.start, kms->clcd ? " or the display's layer base" : "",
-		 kms->vbi_irq > 0 ? ", flips at the display's VBI" : "");
+		 kms->vbi_irq > 0 ? ", flips at the display's VBI" : "",
+		 kms->has_ui1 ? ", UI1 hardware cursor" : "");
 	return 0;
 }
