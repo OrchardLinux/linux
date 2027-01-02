@@ -724,6 +724,39 @@ static void h2fmi_cdma_test(struct kunit *test)
 }
 
 /* A stripe's rows go to their buses; anything else is refused whole. */
+/* A long wait is slept through for three quarters of what it last took. */
+static void h2fmi_nap_test(struct kunit *test)
+{
+	u32 est = 0;
+	unsigned int i;
+
+	/* Nothing is known at first, and a short wait is never slept through. */
+	KUNIT_EXPECT_EQ(test, h2fmi_nap_us(0), 0U);
+	KUNIT_EXPECT_EQ(test, h2fmi_nap_us(H2FMI_NAP_MIN_US - 1), 0U);
+	KUNIT_EXPECT_EQ(test, h2fmi_nap_us(1300), 975U);
+
+	/* The first wait sets the estimate; a longer one moves it up a
+	 * sixteenth of the difference and a shorter one replaces it.
+	 */
+	est = h2fmi_nap_learn(est, false, 1300);
+	KUNIT_EXPECT_EQ(test, est, 1300U);
+	KUNIT_EXPECT_EQ(test, h2fmi_nap_learn(est, false, 2100), 1350U);
+	KUNIT_EXPECT_EQ(test, h2fmi_nap_learn(est, false, 500), 500U);
+
+	/* A wait that was over when its sleep ended only shortens it ... */
+	KUNIT_EXPECT_EQ(test, h2fmi_nap_learn(1600, true, 5000), 1400U);
+	/* ... down to where the waits poll again and are measured. */
+	est = 1600;
+	for (i = 0; i < 32; i++)
+		est = h2fmi_nap_learn(est, true, 5000);
+	KUNIT_EXPECT_EQ(test, h2fmi_nap_us(est), 0U);
+	KUNIT_EXPECT_GT(test, est, 0U);
+
+	/* The rest of a wait: steps of a sixteenth of what it has taken. */
+	KUNIT_EXPECT_EQ(test, h2fmi_nap_step_us(1600), 100U);
+	KUNIT_EXPECT_EQ(test, h2fmi_nap_step_us(400), (u32)H2FMI_NAP_STEP_MIN_US);
+}
+
 static void h2fmi_program_rows_test(struct kunit *test)
 {
 	struct apple_ppn_program pages[17];
@@ -790,6 +823,7 @@ static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_narrow_test),
 	KUNIT_CASE(h2fmi_sftl_package_test),
 	KUNIT_CASE(h2fmi_cdma_test),
+	KUNIT_CASE(h2fmi_nap_test),
 	KUNIT_CASE(h2fmi_program_rows_test),
 	{}
 };

@@ -37,6 +37,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/fault-inject.h>
+#include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/io.h>
@@ -396,6 +397,17 @@ struct h2fmi_dma_irq {
 	struct completion done;
 };
 
+/* The long waits of an SDR bus, each with its own estimate (h2fmi_nap()). */
+enum {
+	H2FMI_NAP_NONE = -1,
+	H2FMI_NAP_PROGRAM,	/* 79 after a program's confirm */
+	H2FMI_NAP_ERASE_QUEUED,	/* 79 after an erase */
+	H2FMI_NAP_ERASED,	/* 77 7D after an erase */
+	H2FMI_NAP_DMA_IN,	/* a page's sectors from the FMI by CDMA */
+	H2FMI_NAP_DMA_OUT,	/* and to it */
+	H2FMI_NAPS
+};
+
 struct h2fmi_bus {
 	struct h2fmi_dma_irq dma_irq[2];
 	struct h2fmi_multi *multi;
@@ -416,6 +428,7 @@ struct h2fmi_bus {
 	bool seq_loaded;
 	struct h2fmi_geometry geometry;
 	u32 if_ctrl;		/* SDR timing restored by every software reset */
+	u32 nap[H2FMI_NAPS];	/* estimated length of each long wait, us; under lock */
 	bool sdr;		/* this driver reset the package to SDR */
 	bool failed;		/* block further I/O in this driver instance */
 	int irq;		/* FMC interrupt; 0: none requested */
@@ -804,6 +817,35 @@ static int h2fmi_pio_read(struct h2fmi *fmi, struct h2fmi_bus *b,
 	return 0;
 }
 
+/*
+ * In SDR the waits for a package that programs or erases, and for a CDMA
+ * run of a page, sleep through most of their expected length instead of
+ * polling through all of it, so the core is free for the other bus and for
+ * whoever feeds the flash: sleep through most of the wait @which if its
+ * estimate says it is long.  Without high-resolution timers a sleep lasts a
+ * tick, far longer than any of these waits, so they poll.  Caller holds
+ * b->lock.
+ */
+static bool h2fmi_nap(const struct h2fmi_bus *b, int which)
+{
+	u32 us = which == H2FMI_NAP_NONE ? 0 : h2fmi_nap_us(b->nap[which]);
+
+	if (!us || hrtimer_resolution > 50 * NSEC_PER_USEC)
+		return false;
+	usleep_range(us, us + us / 16);
+	return true;
+}
+
+/* The wait @which began at @start and has ended; @over: it had by the time
+ * its sleep ended.
+ */
+static void h2fmi_nap_done(struct h2fmi_bus *b, int which, bool over, ktime_t start)
+{
+	if (which != H2FMI_NAP_NONE)
+		b->nap[which] = h2fmi_nap_learn(b->nap[which], over,
+						ktime_us_delta(ktime_get(), start));
+}
+
 static void h2fmi_cdma_clock(struct h2fmi *fmi, unsigned int channel, bool on)
 {
 	writel(BIT(channel % 32),
@@ -859,7 +901,10 @@ static int h2fmi_dma_run(struct h2fmi *fmi, struct h2fmi_bus *b, u32 addr,
 			 u32 len, bool tx, u32 config, u32 burst)
 {
 	void __iomem *ch = fmi->cdma + CDMA_CH(b->dma_ch);
+	int nap = H2FMI_NAP_NONE;
 	u32 dcr, size, csr = 0;
+	ktime_t start = 0;
+	bool over;
 	int ret;
 
 	ret = h2fmi_cdma_dcr(b->dma_req, 4, burst, tx, &dcr);
@@ -878,7 +923,15 @@ static int h2fmi_dma_run(struct h2fmi *fmi, struct h2fmi_bus *b, u32 addr,
 	writel(config, b->fmi + FMI_CONFIG);
 	writel(size, b->fmi + FMI_PIO_CONFIG);
 	writel(tx ? 5 : b->sdr ? 3 | FMI_CTRL_SDR_RX : 3, b->fmi + FMI_CONTROL);
+	/* A page's whole sectors take a few hundred microseconds in SDR. */
+	if (b->sdr && len >= H2FMI_DMA_SECTOR) {
+		nap = tx ? H2FMI_NAP_DMA_OUT : H2FMI_NAP_DMA_IN;
+		start = ktime_get();
+	}
+	over = h2fmi_nap(b, nap) && (readl(b->fmi + FMI_STATUS) & 2);
 	ret = h2fmi_wait(fmi, b->fmi, FMI_STATUS, 2, 2);
+	if (!ret)
+		h2fmi_nap_done(b, nap, over, start);
 	if (!ret)
 		ret = readl_poll_timeout(ch + CDMA_CSR, csr,
 					 csr & (CDMA_CSR_ERROR | CDMA_CSR_HALTED),
@@ -1052,9 +1105,15 @@ static void h2fmi_sdr_clear(struct h2fmi_bus *b)
 	writel(FMI_ALL_EVENTS, b->fmi + FMI_STATUS);
 }
 
-static int h2fmi_sdr_poll(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *status)
+/*
+ * Let the FMC poll the package's status until it is ready.  @nap names the
+ * wait if it is one of the long ones: most of it is then slept through.
+ */
+static int h2fmi_sdr_poll(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *status, int nap)
 {
-	ktime_t end = ktime_add_us(ktime_get(), 2000000);
+	ktime_t start = ktime_get();
+	ktime_t end = ktime_add_us(start, 2000000);
+	bool slept, over;
 
 	h2fmi_sdr_clear(b);
 	writel(b->if_ctrl & ~0x100000u, b->fmc + FMC_IF_CTRL);
@@ -1062,15 +1121,27 @@ static int h2fmi_sdr_poll(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *status)
 	writel(0, b->fmc + FMC_DATANUM);
 	writel(0x20, b->fmc + FMC_INTMASK);
 	writel(0x50, b->fmc + FMC_RW_CTRL);
+	slept = h2fmi_nap(b, nap);
+	over = slept && (readl(b->fmi + FMI_STATUS) & FMI_POLL_DONE);
 	while (!(readl(b->fmi + FMI_STATUS) & FMI_POLL_DONE)) {
-		if (ktime_after(ktime_get(), end)) {
+		ktime_t now = ktime_get();
+
+		if (ktime_after(now, end)) {
 			writel(0, b->fmc + FMC_RW_CTRL);
 			writel(b->if_ctrl, b->fmc + FMC_IF_CTRL);
 			dev_err(fmi->dev, "SDR status timeout\n");
 			return -ETIMEDOUT;
 		}
-		cpu_relax();
+		/* A wait that was worth a sleep is slept through to its end. */
+		if (slept) {
+			u32 us = h2fmi_nap_step_us(ktime_us_delta(now, start));
+
+			usleep_range(us, us + us / 4);
+		} else {
+			cpu_relax();
+		}
 	}
+	h2fmi_nap_done(b, nap, over, start);
 	*status = readl(b->fmc + FMC_NAND_STATUS);
 	writel(FMI_POLL_DONE, b->fmi + FMI_STATUS);
 	writel(0, b->fmc + FMC_RW_CTRL);
@@ -1079,7 +1150,7 @@ static int h2fmi_sdr_poll(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *status)
 }
 
 /* Operation status (77 7D) and its poll. */
-static int h2fmi_sdr_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *status)
+static int h2fmi_sdr_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *status, int nap)
 {
 	int ret = h2fmi_cmd_write(fmi, b, 0x77, 0x7d);
 
@@ -1087,7 +1158,7 @@ static int h2fmi_sdr_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *status)
 		return ret;
 	writel(3, b->fmc + FMC_RW_CTRL);
 	ret = h2fmi_wait(fmi, b->fmc, FMC_STATUS, 3, 3);
-	return ret ? ret : h2fmi_sdr_poll(fmi, b, status);
+	return ret ? ret : h2fmi_sdr_poll(fmi, b, status, nap);
 }
 
 static int h2fmi_sdr_fifo(struct h2fmi *fmi, struct h2fmi_bus *b)
@@ -1203,7 +1274,7 @@ static int h2fmi_sdr_get(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u8 op2, 
 	h2fmi_sdr_clear(b);
 	ret = h2fmi_cmd_addr_cmd(fmi, b, op, op2, address, naddr);
 	if (!ret)
-		ret = h2fmi_sdr_status(fmi, b, &status);
+		ret = h2fmi_sdr_status(fmi, b, &status, H2FMI_NAP_NONE);
 	if (!ret && status != PPN_ST_GOOD)
 		ret = -EIO;
 	if (!ret)
@@ -1245,7 +1316,7 @@ static int h2fmi_sdr_set(struct h2fmi *fmi, struct h2fmi_bus *b, u16 feature, u3
 	if (!ret)
 		ret = h2fmi_cmd1(fmi, b, 0xe7);
 	if (!ret)
-		ret = h2fmi_sdr_status(fmi, b, &status);
+		ret = h2fmi_sdr_status(fmi, b, &status, H2FMI_NAP_NONE);
 	if (!ret && status != PPN_ST_GOOD)
 		ret = -EIO;
 	if (!ret)
@@ -1532,7 +1603,7 @@ static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row
 		ret = h2fmi_wait(fmi, b->fmc, FMC_STATUS, 0xb, 0xb);
 	}
 	if (!ret)
-		ret = h2fmi_sdr_status(fmi, b, status);
+		ret = h2fmi_sdr_status(fmi, b, status, H2FMI_NAP_NONE);
 	/* The package has committed to the data unless it reports a general error. */
 	if (!ret && !(*status & BIT(4))) {
 		ret = h2fmi_cmd1(fmi, b, 0x7a);
@@ -1845,7 +1916,7 @@ static int h2fmi_program_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 		if (!ret)
 			ret = h2fmi_cmd1(fmi, b, 0x79);
 		if (!ret)
-			ret = h2fmi_sdr_poll(fmi, b, &status);
+			ret = h2fmi_sdr_poll(fmi, b, &status, H2FMI_NAP_PROGRAM);
 		if (!ret)
 			ret = h2fmi_program_status(status);
 		writel(0, b->fmc + FMC_CE_CTRL);
@@ -2807,9 +2878,9 @@ static int h2fmi_erase_transaction(struct h2fmi *fmi, struct h2fmi_bus *b, u32 r
 		if (!ret)
 			ret = h2fmi_cmd1(fmi, b, 0x79);
 		if (!ret)
-			ret = h2fmi_sdr_poll(fmi, b, &queued);
+			ret = h2fmi_sdr_poll(fmi, b, &queued, H2FMI_NAP_ERASE_QUEUED);
 		if (!ret)
-			ret = h2fmi_sdr_status(fmi, b, &completed);
+			ret = h2fmi_sdr_status(fmi, b, &completed, H2FMI_NAP_ERASED);
 		if (!ret)
 			ret = h2fmi_cmd1(fmi, b, 0x77);
 		writel(0, b->fmc + FMC_CE_CTRL);
