@@ -1330,6 +1330,11 @@
 			interrupts = <AIC_IRQ 270 IRQ_TYPE_LEVEL_HIGH>;
 			mboxes = <&ans_mbox>;
 			apple,sart = <&sart>;
+			/*
+			 * Namespace 5 is iBoot's NVRAM: writable, so that the
+			 * system can ask for a restart into recovery mode.
+			 */
+			apple,write-ranges = <1 0 0 0 0>, <5 0 0 0 0>;
 			power-domains = <&ps_ans2>, <&ps_pcie>;
 			power-domain-names = "ans", "apcie0";
 			resets = <&ps_ans2>;
