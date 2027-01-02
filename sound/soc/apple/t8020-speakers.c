@@ -578,9 +578,13 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 	unsigned int fe_no, be_no, n;
 	int ncpus, ret;
 
-	if (of_property_read_bool(np, "apple,needs-speaker-protection") && !unsafe_speakers) {
-		dev_warn(dev, "speakers not enabled: they need protection (limiter, V/I sense feedback, crossover) that this driver does not give, so loud audio can damage them; boot with snd_soc_apple_t8020_speakers.unsafe_speakers=1 to enable them anyway\n");
-		return -ENODEV;
+	if (of_property_read_bool(np, "apple,needs-speaker-protection")) {
+		if (!unsafe_speakers) {
+			dev_warn(dev, "speakers not enabled: they need protection (limiter, V/I sense feedback, crossover) that this driver does not give, so loud audio can damage them; boot with snd_soc_apple_t8020_speakers.unsafe_speakers=1 to enable them anyway\n");
+			return -ENODEV;
+		}
+		/* asked for: say so, the amplifiers' volume limits are all there is */
+		dev_warn(dev, "speakers enabled without speaker protection (unsafe_speakers=1): only the amplifiers' volume limits keep them safe\n");
 	}
 
 	sp = devm_kzalloc(dev, sizeof(*sp), GFP_KERNEL);

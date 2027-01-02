@@ -54,6 +54,176 @@
 	};
 };
 
+/ {
+	aliases {
+		aop = &aop; /* m1n1 passes the AOP its boot arguments and calibration */
+	};
+};
+
+&dart_aop {
+	status = "okay";
+};
+
+&aop_mbox {
+	status = "okay";
+};
+
+/* The AOP firmware comes from the IPSW (Firmware/AOP/aopfw-iphone12aop). */
+&aop {
+	firmware-name = "apple/aop-iphone12.bin";
+	/* From the ADT's iop-aop-nub; iBoot passes them to the firmware */
+	apple,aop-memory-alignment = <0x80>;
+	apple,has-baseband;
+	/*
+	 * The bottom speaker amplifier's reset is PMU GPIO 0x13, not AOP GPIO 22
+	 * (which no function in the ADT uses): the firmware's "pBSP".
+	 */
+	apple,pmu-bottom-speaker-reset;
+	status = "okay";
+};
+
+/*
+ * The speakers (ADT /arm-io/mca5/mca5b audio-speaker-top, i2c2/audio-speaker-top).
+ * Both CS35L27 speaker amplifiers listen on one TDM bus on MCA switch port 5:
+ * 48 kHz frames of 250 bit clocks (12 MHz), 15 slots of 16 bits. iOS sends
+ * the bottom loudspeaker slot 1 and the top speaker (earpiece) slot 2, and
+ * reads the amplifiers' voltage and current sense data back in slots 6, 7,
+ * 11 and 12 (the audio-data reg).
+ *
+ * The SoC does not clock that bus. Its pads are in the AOP's domain (port 5's
+ * data out is AOP GPIO 36, and its bit clock and frame outputs reach no pad),
+ * and the bit clock and frame come from the audio codec, the CS42L77 (spi3),
+ * on its second serial port: the AOP firmware sets that port to 48 kHz with
+ * 250 bit clocks a frame when its speaker manager is asked for power (ADT
+ * aop-audio/audio-speaker, the amplifier's function-secSpeaker_control). The
+ * MCA is a clock consumer there, as on the iPhone XR's speaker link, whose
+ * audio-data reg the D421's matches word for word but for the slot masks.
+ * The codec's samples do not pass through this bus.
+ *
+ * The earpiece's amplifier is Linux's, on I2C2; the loudspeaker's is run by
+ * the AOP and comes up with the same request.
+ *
+ * iOS protects the speakers in software from that sense data, which this card
+ * does not read, so the card binds only when asked for (unsafe_speakers).
+ * That protection is a thermal and excursion model in iOS's user space, fed
+ * by both amplifiers' VMON/IMON and the speakers' calibration (product/audio
+ * speaker-thiele-small, syscfg SpTS); the amplifiers' own DSP (PAC) only
+ * prevents battery brownout. Until Linux has such a model, both amplifiers'
+ * volume controls stop at -12 dB, 12 dB under iOS's level, whatever the
+ * signal: the earpiece's by cirrus,volume-limit-db, the loudspeaker's in the
+ * AOP audio driver.
+ */
+&i2c2 {
+	status = "okay";
+
+	/*
+	 * ADT i2c2/audio-speaker-top ("audio-control,cs35l27") at 0x40: reset
+	 * AP GPIO 109, encoded as the iPhone XR's active-low amplifier reset
+	 * (function-reset 0x10001); no interrupt listed. Its MCLK is MCA
+	 * generator 5 on switch pin 0 (ADT mca5b mclk-config 5); its slot-config
+	 * puts ASP RX1 at bit 32 (slot 2) and VMON and IMON at slots 11 and 12.
+	 */
+	speaker_top: amplifier@40 {
+		compatible = "cirrus,cs35l27";
+		reg = <0x40>;
+		reset-gpios = <&pinctrl_ap 109 GPIO_ACTIVE_LOW>;
+		clocks = <&mca 0>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Top";
+		/* no speaker protection: see above */
+		cirrus,volume-limit-db = <(-12)>;
+	};
+};
+
+/*
+ * Linux sends from cluster 2's TX A, whose endpoint and shim record the ADT
+ * gives (mca2/mca2a dma-channels; iOS uses that unit for its loopback), and
+ * routes it to port 5. iOS sends from cluster 5's TX B (endpoint 0x7a), which
+ * the MCA driver does not drive.
+ */
+&sio {
+	apple,dma-configs = <0x30 0x21 0x0 0x480 0x360 0x0 0x0 0x0>;
+};
+
+&mca {
+	dmas = <&sio 0x30>;
+	dma-names = "tx2a";
+	/* ADT mca5b mclk-config 5: generator 5 on pin 0 */
+	apple,mclk-outputs = <0 5>;
+	status = "okay";
+};
+
+/*
+ * The AOP's audio service. Its manager 'acmm' is the codec's MCLK (the
+ * clock here); asked for power, its speaker manager 'apac' switches the
+ * bottom speaker's amplifier on, on the bus the codec clocks. The AOP talks
+ * to the codec over I2C and needs it out of reset with its control I2C port
+ * on, which the codec's node below sees to.
+ */
+&aop {
+	aop_audio: aop-audio {
+		compatible = "apple,t8030-aop-audio";
+		#clock-cells = <0>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Bottom";
+	};
+};
+
+/*
+ * The audio codec (ADT spi3/audio-codec, "audio-control,cs42l77"): chip
+ * select AP GPIO 66 (function-spi_cs0), reset AOP GPIO 20 (function-reset,
+ * encoded as the amplifier's active-low reset). The driver sets up its SPI
+ * bridge and the control I2C port the AOP talks to it on, and, while the
+ * speakers play, has the codec clock their bus from port 2 (a supply the
+ * card routes the amplifiers to).
+ */
+&spi3 {
+	cs-gpios = <&pinctrl_ap 66 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	audio_codec: codec@0 {
+		compatible = "cirrus,cs42l77";
+		reg = <0>;
+		spi-max-frequency = <4000000>;
+		spi-cs-setup-delay-ns = <20000>;
+		spi-cs-hold-delay-ns = <20000>;
+		reset-gpios = <&pinctrl_aop 20 GPIO_ACTIVE_LOW>;
+		clocks = <&aop_audio>;
+		clock-names = "mclk";
+		/* ADT audio-codec "AOP" route: port 2, drive 3 for sync, clock, data */
+		cirrus,asp-drive-strength = <2 3 3 3>;
+	};
+};
+
+/ {
+	sound: sound {
+		compatible = "apple,t8020-speakers";
+		model = "iPhone 11 Pro Speakers";
+		apple,bclk-ratio = <250>;
+		apple,tdm-slots = <15>;
+		apple,tdm-slot-width = <16>;
+		apple,needs-speaker-protection;
+		/* The CS42L77 drives the bus's clocks: both amplifiers need them */
+		apple,codec-clock-provider;
+		aux-devs = <&audio_codec>;
+		audio-routing = "Bottom AMP", "Speaker Bus",
+				"Top AMP", "Speaker Bus";
+
+		cpu {
+			sound-dai = <&mca 8>, <&mca 5>;
+			/* slot 1 the loudspeaker (left), slot 2 the earpiece (right) */
+			dai-tdm-slot-tx-mask = <0 1 1 0 0 0 0 0 0 0 0 0 0 0 0>;
+		};
+
+		codec {
+			/* the top amplifier (slot 2); the AOP's bus clock and bottom amplifier */
+			sound-dai = <&speaker_top>, <&aop_audio>;
+			dai-tdm-slot-rx-mask = <0 0 1>;
+		};
+	};
+};
+
 /* ADT /arm-io/wlan module-instance */
 &wifi0 {
 	brcm,board-type = "apple,hei";

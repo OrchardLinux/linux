@@ -20,7 +20,11 @@
  *
  * Kept out: the on-chip DSP (PAC) firmware and the IMON calibration that
  * iOS loads on revisions after A0, memory playback, and the status
- * interrupt.
+ * interrupt. The PAC runs the amplifier's VP brownout prevention (VPBR:
+ * thresholds, attack and maximum attenuation on the battery rail), not
+ * speaker protection; iOS protects the speakers in user space from the
+ * VMON/IMON sense data. Where that protection is missing, the device tree
+ * caps the volume control (cirrus,volume-limit-db).
  */
 
 #include <linux/clk.h>
@@ -127,6 +131,9 @@ struct cs35l27 {
 	unsigned int rx1_loc;
 	unsigned int tx_loc[2];		/* VMON, IMON */
 	bool sense;			/* drive VMON and IMON back */
+	unsigned int vol_max;		/* volume control limit, 0: none */
+	unsigned int vol_start;		/* AMP_VOL_PCM at configuration */
+	struct snd_kcontrol_new *vol_ctl;	/* with vol_max as its limit */
 };
 
 struct cs35l27_update {
@@ -315,9 +322,12 @@ static int cs35l27_configure(struct cs35l27 *cs)
 			    ARRAY_SIZE(cs35l27_cfg_post_classg));
 	if (ret)
 		return ret;
-	/* AMP_PCM_CONTROL (0x90f514): iOS writes 0x1007fd under 0x1177ff */
+	/*
+	 * AMP_PCM_CONTROL (0x90f514): iOS writes 0x1007fd under 0x1177ff; a
+	 * limited amplifier starts lower (cs35l27_parse_limit()).
+	 */
 	ret = regmap_update_bits(map, CS35L27_AMP_PCM_CONTROL, 0x1177ff,
-				 0x100000 | CS35L27_VOL_IOS);
+				 0x100000 | cs->vol_start);
 	if (ret)
 		return ret;
 	ret = cs35l27_apply(cs, cs35l27_cfg_pcm, ARRAY_SIZE(cs35l27_cfg_pcm));
@@ -440,14 +450,27 @@ static int cs35l27_amp_event(struct snd_soc_dapm_widget *w,
  * cs35l45 does). The amp could go above 0 dB, but without speaker
  * protection 0 dB is the top.
  */
+#define CS35L27_VOL_MIN_QDB		(-409)	/* -102.25 dB in 1/4 dB */
+#define CS35L27_VOL_START_LIMITED_DB	(-30)
+
 static const DECLARE_TLV_DB_SCALE(cs35l27_vol_tlv, -10225, 25, 0);
 
-static const struct snd_kcontrol_new cs35l27_controls[] = {
+/* Added at component probe, per amplifier, with that amplifier's limit */
+static const struct snd_kcontrol_new cs35l27_vol_control =
 	SOC_SINGLE_S_TLV("Speaker Volume", CS35L27_AMP_PCM_CONTROL, 1,
-			 -409, 0, 9, 0, cs35l27_vol_tlv),
+			 CS35L27_VOL_MIN_QDB, 0, 9, 0, cs35l27_vol_tlv);
+
+static const struct snd_kcontrol_new cs35l27_controls[] = {
 	/* _muteOutput (0x912634): AMP_MUTE bit 0 set mutes */
 	SOC_SINGLE("Speaker Switch", CS35L27_AMP_MUTE, 0, 1, 1),
 };
+
+static int cs35l27_component_probe(struct snd_soc_component *component)
+{
+	struct cs35l27 *cs = snd_soc_component_get_drvdata(component);
+
+	return snd_soc_add_component_controls(component, cs->vol_ctl, 1);
+}
 
 static const struct snd_soc_dapm_widget cs35l27_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("ASPRX1", "Playback", 0, SND_SOC_NOPM, 0, 0),
@@ -542,6 +565,7 @@ static struct snd_soc_dai_driver cs35l27_dai = {
 };
 
 static const struct snd_soc_component_driver cs35l27_component = {
+	.probe = cs35l27_component_probe,
 	.controls = cs35l27_controls,
 	.num_controls = ARRAY_SIZE(cs35l27_controls),
 	.dapm_widgets = cs35l27_widgets,
@@ -551,6 +575,53 @@ static const struct snd_soc_component_driver cs35l27_component = {
 	.use_pmdown_time = 1,
 	.endianness = 1,
 };
+
+/*
+ * cirrus,volume-limit-db: the highest volume in whole dB (-102 to 0), for a
+ * speaker nothing else protects. Without it the control goes to 0 dB and
+ * the amplifier starts at iOS's -0.375 dB, as before; with it the amplifier
+ * starts at -30 dB or the limit, whichever is lower.
+ */
+static int cs35l27_parse_limit(struct cs35l27 *cs)
+{
+	s32 db, start;
+	int ret;
+
+	cs->vol_max = 0;
+	cs->vol_start = CS35L27_VOL_IOS;
+	ret = of_property_read_s32(cs->dev->of_node, "cirrus,volume-limit-db", &db);
+	if (ret == -EINVAL)
+		return 0;
+	if (ret || db < -102 || db > 0)
+		return dev_err_probe(cs->dev, -EINVAL, "bad cirrus,volume-limit-db\n");
+	/* control value: 1/4 dB steps from -102.25 dB; 0 means no limit */
+	cs->vol_max = db * 4 - CS35L27_VOL_MIN_QDB;
+	start = min(db, CS35L27_VOL_START_LIMITED_DB);
+	/* AMP_VOL_PCM: 1/8 dB, two's complement in 11 bits */
+	cs->vol_start = (start * 8) & CS35L27_AMP_VOL_PCM;
+	dev_info(cs->dev, "volume limited to %d dB, starting at %d dB\n", db, start);
+	return 0;
+}
+
+/*
+ * This amplifier's own copy of the volume control, with its limit as the
+ * platform maximum: ASoC's info reports that as the top, and its put refuses
+ * anything above it, so no mixer, PipeWire or alsactl restore can pass it.
+ */
+static int cs35l27_make_vol_ctl(struct cs35l27 *cs)
+{
+	struct soc_mixer_control *mc;
+
+	cs->vol_ctl = devm_kmemdup(cs->dev, &cs35l27_vol_control,
+				   sizeof(*cs->vol_ctl), GFP_KERNEL);
+	mc = devm_kmemdup(cs->dev, (void *)cs35l27_vol_control.private_value,
+			  sizeof(*mc), GFP_KERNEL);
+	if (!cs->vol_ctl || !mc)
+		return -ENOMEM;
+	mc->platform_max = cs->vol_max;
+	cs->vol_ctl->private_value = (unsigned long)mc;
+	return 0;
+}
 
 /* 32-bit big-endian register addresses and values (AOP _readMRegs 0x106afc4) */
 static const struct regmap_config cs35l27_regmap = {
@@ -599,6 +670,10 @@ static int cs35l27_i2c_probe(struct i2c_client *client)
 		gpiod_set_value_cansleep(cs->reset, 0);
 		usleep_range(2000, 2100);
 	}
+
+	ret = cs35l27_parse_limit(cs) ?: cs35l27_make_vol_ctl(cs);
+	if (ret)
+		return ret;
 
 	ret = regmap_read(cs->regmap, CS35L27_DEVID, &devid);
 	if (ret)

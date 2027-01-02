@@ -75,6 +75,8 @@ config COMMON_CLK_APPLE_AOP_AUDIO
 	  service generates: the PDM microphones' on Apple A10 devices, the
 	  audio codec's second MCLK on the A12. On the A12 it also switches the
 	  bottom speaker amplifier the AOP runs.
+	  On the A13 it has the AOP start the clocks of the speakers' bus,
+	  offers the audio codec's MCLK and sets the bottom amplifier's level.
 
 config COMMON_CLK_APPLE_S5L8960X_TOUCH
 	bool "Clock driver for Apple S5L8960X touchscreens"

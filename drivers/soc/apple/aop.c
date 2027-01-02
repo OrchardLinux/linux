@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple S8000 to T8020 Always-On Processor (AOP)
+ * Apple S8000 to T8030 Always-On Processor (AOP)
  *
  * The AOP runs RTKit firmware that the operating system loads: a main image
  * into the AOP's SRAM and an external segment into system memory, with boot
@@ -126,6 +126,7 @@
 #define APPLE_AOP_BOOTARG_V8FQ		APPLE_AOP_FOURCC('v', '8', 'F', 'q')
 #define APPLE_AOP_BOOTARG_BBON		APPLE_AOP_FOURCC('b', 'b', 'O', 'n')
 #define APPLE_AOP_BOOTARG_PARC		APPLE_AOP_FOURCC('p', 'A', 'R', 'C')
+#define APPLE_AOP_BOOTARG_PBSP		APPLE_AOP_FOURCC('p', 'B', 'S', 'P')
 #define APPLE_AOP_BOOTARG_ALIG		APPLE_AOP_FOURCC('a', 'l', 'i', 'g')
 #define APPLE_AOP_BOOTARG_CPAD		APPLE_AOP_FOURCC('C', 'p', 'A', 'd')
 
@@ -145,7 +146,7 @@
 #define APPLE_AOP_ETEXT_IOVA		0x0
 #define APPLE_AOP_EDATA_IOVA		0x20000
 #define APPLE_AOP_IOVA_PAGE		SZ_16K
-#define APPLE_AOP_IOVA_LIMIT		SZ_1G
+#define APPLE_AOP_IOVA_LIMIT		SZ_1G	/* unless the match data gives another */
 
 #define APPLE_AOP_HALT_TIMEOUT_US	10000
 #define APPLE_AOP_EP_ACK_TIMEOUT_MS	500
@@ -317,14 +318,20 @@ struct apple_aop_hw {
 	bool macho;
 	/* Its __ETEXT and __EDATA run from DRAM; its __MISC registers are mapped */
 	bool dram_segments;
+	/* The IOVAs below this are the loader's (default 1 GiB, APPLE_AOP_IOVA_LIMIT) */
+	u64 iova_limit;
 	/* The "control" registers hold the reset vector base, not a boot flag */
 	bool rvbar;
 	/* SOC_ and SOCR boot arguments, which select the chip's tunables */
 	bool chip_bootargs;
 	/* v8Fq: the timebase frequency, which the firmware's timer needs */
 	bool timebase_bootarg;
-	/* alig, bbOn, pARC: from the AOP nub, as iBoot passes them */
+	/* alig and bbOn: from the AOP nub, as iBoot passes them */
 	bool board_bootargs;
+	/* pARC, from the AOP nub; the A13's firmware no longer takes it */
+	bool parc_bootarg;
+	/* pBSP: the bottom speaker amplifier's reset is a PMU GPIO (A13) */
+	bool pbsp_bootarg;
 	/* Only the bbOn boot argument, from "apple,has-baseband" */
 	bool baseband_bootarg;
 	/* CpAd, WrAd and nCal, as iBoot passes them to an ASCWrapV2 coprocessor */
@@ -709,6 +716,11 @@ static int apple_aop_map_segment(struct apple_aop *aop, unsigned int index, u64 
 	return 0;
 }
 
+static u64 apple_aop_iova_limit(struct apple_aop *aop)
+{
+	return aop->hw->iova_limit ?: APPLE_AOP_IOVA_LIMIT;
+}
+
 static int apple_aop_map_registers(struct apple_aop *aop, const u8 *misc, u64 len)
 {
 	for (; len >= 16 && get_unaligned_le64(misc); misc += 16, len -= 16) {
@@ -724,7 +736,7 @@ static int apple_aop_map_registers(struct apple_aop *aop, const u8 *misc, u64 le
 
 			if (old == addr)
 				continue;
-			if (old || iova >= APPLE_AOP_IOVA_LIMIT ||
+			if (old || iova >= apple_aop_iova_limit(aop) ||
 			    iova < APPLE_AOP_EDATA_IOVA + APPLE_AOP_IOVA_PAGE) {
 				dev_err(aop->dev, "register %#llx: IOVA %#x in use or not reserved\n",
 					addr, iova);
@@ -747,7 +759,7 @@ static void apple_aop_unmap_dram(struct apple_aop *aop)
 
 	if (!aop->domain)
 		return;
-	for (iova = 0; iova < APPLE_AOP_IOVA_LIMIT; iova += APPLE_AOP_IOVA_PAGE)
+	for (iova = 0; iova < apple_aop_iova_limit(aop); iova += APPLE_AOP_IOVA_PAGE)
 		if (iommu_iova_to_phys(aop->domain, iova))
 			iommu_unmap(aop->domain, iova, APPLE_AOP_IOVA_PAGE);
 	for (i = 0; i < ARRAY_SIZE(aop->seg_pages); i++) {
@@ -758,7 +770,7 @@ static void apple_aop_unmap_dram(struct apple_aop *aop)
 }
 
 /* The IOVAs below 1 GiB must be kept from the DMA allocator */
-static bool apple_aop_iova_reserved(struct device *dev)
+static bool apple_aop_iova_reserved(struct device *dev, u64 limit)
 {
 	struct iommu_resv_region *region;
 	bool reserved = false;
@@ -766,7 +778,7 @@ static bool apple_aop_iova_reserved(struct device *dev)
 
 	iommu_get_resv_regions(dev, &regions);
 	list_for_each_entry(region, &regions, list)
-		if (region->start == 0 && region->length >= APPLE_AOP_IOVA_LIMIT)
+		if (region->start == 0 && region->length >= limit)
 			reserved = true;
 	iommu_put_resv_regions(dev, &regions);
 	return reserved;
@@ -784,9 +796,10 @@ static int apple_aop_map_dram(struct apple_aop *aop, const u8 *data, size_t size
 		dev_err(aop->dev, "no translating dart-aop domain\n");
 		return -ENODEV;
 	}
-	if (!apple_aop_iova_reserved(aop->dev)) {
+	if (!apple_aop_iova_reserved(aop->dev, apple_aop_iova_limit(aop))) {
 		aop->domain = NULL;
-		dev_err(aop->dev, "IOVAs below 1 GiB not reserved (iommu-addresses)\n");
+		dev_err(aop->dev, "IOVAs below %#llx not reserved (iommu-addresses)\n",
+			apple_aop_iova_limit(aop));
 		return -EINVAL;
 	}
 
@@ -830,7 +843,7 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 	__le64 ecid_le = cpu_to_le64(ecid), ext_le, wrapper_le, coproc_le, edata_le;
 	__le32 target_le = 0, chip_le, revision_le, timebase_le, align_le, baseband_le;
 	__le32 doppler_le;
-	u8 arc;
+	u8 arc, bsp;
 	unsigned int count = 0;
 	bool has_target = aop->hw->target_bootarg &&
 			  of_property_present(np, "apple,aop-target");
@@ -961,12 +974,18 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 		of_property_read_u32(np, "apple,aop-memory-alignment", &align);
 		align_le = cpu_to_le32(align);
 		baseband_le = cpu_to_le32(of_property_read_bool(np, "apple,has-baseband"));
-		arc = of_property_read_bool(np, "apple,pmu-arc-reset");
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_ALIG,
 				      &align_le, sizeof(align_le));
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_BBON,
 				      &baseband_le, sizeof(baseband_le));
+	}
+	if (aop->hw->parc_bootarg) {
+		arc = of_property_read_bool(np, "apple,pmu-arc-reset");
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_PARC, &arc, sizeof(arc));
+	}
+	if (aop->hw->pbsp_bootarg) {
+		bsp = of_property_read_bool(np, "apple,pmu-bottom-speaker-reset");
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_PBSP, &bsp, sizeof(bsp));
 	}
 	if (aop->hw->baseband_bootarg) {
 		baseband_le = cpu_to_le32(of_property_read_bool(np, "apple,has-baseband"));
@@ -2279,6 +2298,7 @@ static const struct apple_aop_hw apple_aop_t8020_hw = {
 	.nonce = true,
 	.timebase_bootarg = true,
 	.board_bootargs = true,
+	.parc_bootarg = true,
 	.ascv2_bootargs = true,
 	.macho = true,
 	.rvbar = true,
@@ -2297,6 +2317,7 @@ static const struct apple_aop_hw apple_aop_t8027_hw = {
 	.nonce = true,
 	.timebase_bootarg = true,
 	.board_bootargs = true,
+	.parc_bootarg = true,
 	.target_bootarg = true,
 	.ascv2_bootargs = true,
 	.macho = true,
@@ -2307,6 +2328,39 @@ static const struct apple_aop_hw apple_aop_t8027_hw = {
 	.ap_sleep = true,
 };
 
+/*
+ * The A13's AOP is the A12's core behind the same ASCWrapV2 (reset vector
+ * base, KIC, mailbox) at the same addresses. Its firmware (iphone12aop) has
+ * grown: __TEXT and __DATA alone take 0x1d5000 of the 0x1e0000 bytes of
+ * SRAM the Apple device tree gives, so __ETEXT (0x1b000 bytes) cannot follow
+ * them there as on the A12. It runs from DRAM through dart-aop, as on the
+ * A12X/Z, at the IOVA EC0p gives; the registers its __MISC lists are mapped
+ * the same way; one of them, 0x24a85c000, lands above 1 GiB, so the loader
+ * keeps the IOVAs below 2 GiB. Its boot arguments are the A12's without pARC.
+ *
+ * In pARC's place it has pBSP, one byte, which only the firmware's speaker
+ * amplifier code reads: where the bottom speaker amplifier's reset line is.
+ * With it set, the firmware has the SMC drive PMU GPIO 0x13 (key gP13: pin
+ * mode output, then high) before it first talks to the amplifier; without
+ * it, it drives AOP GPIO 22. The Taptic Engine's amplifier always goes
+ * through the SMC (gP06 and gP05).
+ */
+static const struct apple_aop_hw apple_aop_t8030_hw = {
+	.header = 0x204,
+	.boot_wait_s = 70,
+	.nonce = true,
+	.timebase_bootarg = true,
+	.board_bootargs = true,
+	.pbsp_bootarg = true,
+	.ascv2_bootargs = true,
+	.macho = true,
+	.dram_segments = true,
+	.iova_limit = SZ_2G,
+	.sram_32bit = true,
+	.rvbar = true,
+	.chip_bootargs = true,
+};
+
 static const struct of_device_id apple_aop_of_match[] = {
 	{ .compatible = "apple,s8000-aop", .data = &apple_aop_s8000_hw },
 	{ .compatible = "apple,d10-aop", .data = &apple_aop_d10_hw },
@@ -2315,6 +2369,7 @@ static const struct of_device_id apple_aop_of_match[] = {
 	{ .compatible = "apple,t8015-aop", .data = &apple_aop_t8015_hw },
 	{ .compatible = "apple,t8020-aop", .data = &apple_aop_t8020_hw },
 	{ .compatible = "apple,t8027-aop", .data = &apple_aop_t8027_hw },
+	{ .compatible = "apple,t8030-aop", .data = &apple_aop_t8030_hw },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_aop_of_match);
