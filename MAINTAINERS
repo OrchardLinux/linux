@@ -2137,6 +2137,13 @@ F:	drivers/mtd/devices/mtd-apple-h2fmi*
 F:	drivers/mtd/devices/mtd-apple-sftl*
 F:	include/linux/mtd/apple-ppn*
 
+APPLE ORION BELLATRIX SMART CONNECTOR DRIVER
+M:	N0mad <39080654+n0mahd@users.noreply.github.com>
+S:	Maintained
+F:	Documentation/devicetree/bindings/misc/apple,orion-bellatrix.yaml
+F:	drivers/misc/apple-orion-bellatrix.c
+F:	include/linux/apple-orion.h
+
 APPLE PCIE CONTROLLER DRIVER
 M:	Marc Zyngier <maz@kernel.org>
 L:	linux-pci@vger.kernel.org

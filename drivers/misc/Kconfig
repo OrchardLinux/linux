@@ -653,4 +653,17 @@ config APPLE_H2FMI_RO
 
 	  If unsure, say N.
 
+config APPLE_ORION_BELLATRIX
+	tristate "Apple Orion Bellatrix Smart Connector controller"
+	depends on I2C && OF && GPIOLIB
+	depends on MFD_MACSMC || !MFD_MACSMC
+	help
+	  Support for the Apple Orion Bellatrix Smart Connector controller IC
+	  found on Apple iPad Pro devices (e.g. T8027 J320). Handles accessory
+	  attach/detach interrupts, safe 5V accessory power ramping, Low-Speed
+	  IDBus 0xF0/0xF1 HSAID link upgrade, and High-Speed UART mux control.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called apple-orion-bellatrix.
+
 endmenu
