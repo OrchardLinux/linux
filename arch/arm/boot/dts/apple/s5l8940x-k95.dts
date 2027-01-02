@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPad 2 CDMA -- iPad2,3 / K95AP / S5L8940X (Apple A5).
+ *
+ * K95 is K93 plus the CDMA parts (the baseband on spi2, uart1 and uart2,
+ * and GPS on uart4); Linux leaves the modem unclaimed, so everything but
+ * its identity and its multitouch firmware is in s5l8940x-ipad2.dtsi.
+ * The firmware's name follows iOS's per-board K9x.mtprops.
+ */
+
+/dts-v1/;
+
+#include "s5l8940x-ipad2.dtsi"
+
+/ {
+	compatible = "apple,k95ap", "apple,s5l8940x", "apple,arm";
+	model = "Apple iPad 2 (iPad2,3)";
+};
+
+&touch {
+	firmware-name = "K95.mtprops";
+};
