@@ -40,9 +40,10 @@
  * to 5 GT/s. Each board sets the module (ADT /arm-io/wlan module-instance).
  */
 &pcie0 {
-	iommu-map = <0x100 &dart_apcie2 0 1>;
+	iommu-map = <0x100 &dart_apcie2 0 1>,
+		    <0x200 &dart_apcie3 0 1>;
 	iommu-map-mask = <0xff00>;
-	pinctrl-0 = <&wifi_clkreq>;
+	pinctrl-0 = <&wifi_clkreq>, <&bb_clkreq>;
 	pinctrl-names = "default";
 	status = "okay";
 
@@ -107,6 +108,8 @@
 
 /* The XS and XS Max have the XR's speakers and microphone wiring. */
 #include "t8020-iphone-audio.dtsi"
+/* and its cellular modem on PCIe port 3 */
+#include "t8020-iphone-baseband.dtsi"
 
 /* Input and battery rails, 48.16 fixed point ("ioft") */
 &smc_hwmon {
