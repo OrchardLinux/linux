@@ -80,6 +80,8 @@
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_panel.h>
+#include <drm/drm_panic.h>
+#include <drm/drm_panic_helper.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
@@ -519,9 +521,48 @@ static void h10p_plane_atomic_update(struct drm_plane *plane,
 	h10p->next_dirty = true;
 }
 
+static int h10p_plane_get_scanout_buffer(struct drm_plane *plane,
+					 struct drm_scanout_buffer *sb)
+{
+	struct h10p *h10p = to_h10p(plane->dev);
+
+	if (!h10p->boot_va || !h10p->format ||
+	    pm_runtime_suspended(h10p->drm.dev))
+		return -ENODEV;
+
+	iosys_map_set_vaddr(&sb->map[0], h10p->boot_va);
+	sb->format = drm_format_info(h10p->format);
+	sb->width = h10p->mode.hdisplay;
+	sb->height = h10p->mode.vdisplay;
+	sb->pitch[0] = h10p->pitch;
+	return 0;
+}
+
+static void h10p_plane_panic_flush(struct drm_plane *plane)
+{
+	struct h10p *h10p = to_h10p(plane->dev);
+	unsigned int bank;
+
+	/* Ensure WC writes to boot_va hit DRAM before switching the pipe. */
+	wmb();
+	for (bank = 0; bank < H10P_BANKS; bank++) {
+		if (h10p->srgb) {
+			writel(h10p->boot_color[bank],
+			       h10p_gp0(h10p, bank, GP_COLOR));
+			writel(h10p->boot_format[bank],
+			       h10p_gp0(h10p, bank, GP_FORMAT));
+		}
+		h10p_write_layer(h10p, bank, h10p->boot_base[bank],
+				 h10p->boot_stride[bank]);
+	}
+	h10p->layer_srgb = false;
+}
+
 static const struct drm_plane_helper_funcs h10p_plane_helper_funcs = {
 	.atomic_check = h10p_plane_atomic_check,
 	.atomic_update = h10p_plane_atomic_update,
+	.get_scanout_buffer = h10p_plane_get_scanout_buffer,
+	.panic_flush = h10p_plane_panic_flush,
 };
 
 static const struct drm_plane_funcs h10p_plane_funcs = {
@@ -531,6 +572,7 @@ static const struct drm_plane_funcs h10p_plane_funcs = {
 	.atomic_create_state = drm_atomic_helper_plane_create_state,
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+	DRM_PANIC_PLANE_FUNCS,
 };
 
 static const u64 h10p_modifiers[] = {
