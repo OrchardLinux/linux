@@ -6431,6 +6431,7 @@ struct s32_fixture {
 	u8 **store;
 	DECLARE_BITMAP(erased, 2064);
 	u32 programs, erases, batches, batch_rows;
+	u32 batch_sizes[S32_LANES + 1];	/* calls by their number of rows */
 	/*
 	 * program_erased_pages: row fail_row of the next call fails, leaving
 	 * the page blank or (fail_torn) programmed with no record, and the
@@ -6611,6 +6612,8 @@ static int s32_store_program_erased_pages(void *priv, struct apple_ppn_program *
 	int first = 0;
 
 	f->batches++;
+	if (n <= S32_LANES)
+		f->batch_sizes[n]++;
 	for (i = 0; i < n; i++) {
 		struct apple_ppn_program *p = &pages[i];
 
@@ -6955,6 +6958,48 @@ static void sftl_test_32gb_2064_write_across_block(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, info.batch_pages, f->batch_rows);
 	KUNIT_EXPECT_EQ(test, s32_filled(sftl, page, S32_LBA, 6 + count, 0), 6 + count);
 	s32_expect_cold(test, f, sftl, "across the block");
+	apple_sftl_free(sftl);
+}
+
+/*
+ * A sequential stream that starts inside a stripe, handed over as the block
+ * driver does it: as many pages at a time as the writer says it programs
+ * together next. The first call fills the stripe, every later one is a whole
+ * stripe. Handed over a stripe's worth at a time from where the stream
+ * starts, every stripe would be cut in two.
+ */
+static void sftl_test_32gb_2064_write_room(struct kunit *test)
+{
+	const u32 count = 20 * S32_LANES * S32_LPP;
+	struct s32_fixture *f = s32_writer(test);
+	u8 *data = kunit_kmalloc(test, S32_LANES * S32_LPP * APPLE_SFTL_CHUNK, GFP_KERNEL);
+	struct apple_sftl *sftl = NULL;
+	u32 done, room;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, s32_load_writer(f, &sftl), 0);
+	/* No block is open: a whole stripe. */
+	KUNIT_EXPECT_EQ(test, apple_sftl_write_room(sftl), S32_LANES * S32_LPP);
+	s32_fill(data, S32_LBA, 6, 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, S32_LBA, data, 2), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, S32_LBA + 2, data + 2 * 4096, 2), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, S32_LBA + 4, data + 4 * 4096, 2), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write_room(sftl), 5 * S32_LPP);
+	for (done = 0; done < count; done += room) {
+		room = min(apple_sftl_write_room(sftl), count - done);
+		KUNIT_ASSERT_GT(test, room, 0U);
+		s32_fill(data, S32_LBA + 6 + done, room, 0);
+		KUNIT_ASSERT_EQ(test,
+				apple_sftl_write_pages(sftl, S32_LBA + 6 + done, data, room), 0);
+	}
+	/* Five rows, 19 whole stripes, and the stream's last three. */
+	KUNIT_EXPECT_EQ(test, f->batches, 21U);
+	KUNIT_EXPECT_EQ(test, f->batch_sizes[5], 1U);
+	KUNIT_EXPECT_EQ(test, f->batch_sizes[8], 19U);
+	KUNIT_EXPECT_EQ(test, f->batch_sizes[3], 1U);
+	KUNIT_EXPECT_EQ(test, s32_filled(sftl, data, S32_LBA, 6 + count, 0), 6 + count);
+	s32_expect_cold(test, f, sftl, "by the writer's room");
 	apple_sftl_free(sftl);
 }
 
@@ -9586,6 +9631,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_32gb_2064_program_rows),
 	KUNIT_CASE(sftl_test_32gb_2064_write_stripes),
 	KUNIT_CASE(sftl_test_32gb_2064_write_across_block),
+	KUNIT_CASE(sftl_test_32gb_2064_write_room),
 	KUNIT_CASE(sftl_test_32gb_2064_stripe_row_fails),
 	KUNIT_CASE_SLOW(sftl_test_32gb_2064_stripe_power_cut),
 	KUNIT_CASE(sftl_test_32gb_2064_refusals),

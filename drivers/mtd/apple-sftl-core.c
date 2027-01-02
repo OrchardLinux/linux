@@ -6663,6 +6663,36 @@ out:
 }
 EXPORT_SYMBOL_GPL(apple_sftl_write_pages);
 
+/*
+ * How many logical pages the next apple_sftl_write_pages() programs
+ * together at most: the rest of the stripe the writer's append point is in,
+ * which is where a write lands whatever its logical address, or a whole
+ * stripe when no block is open, and lpp without program_erased_pages. A
+ * caller that hands over this many at a time ends each call on a stripe's
+ * end, so a sequential stream is cut once and then goes out in whole
+ * stripes.
+ */
+unsigned int apple_sftl_write_room(struct apple_sftl *sftl)
+{
+	unsigned int pages;
+	u32 lanes;
+
+	if (!sftl)
+		return 0;
+	mutex_lock(&sftl->lock);
+	pages = sftl->lpp;
+	if (sftl_batch_provider(sftl)) {
+		pages = sftl->geo->lanes * sftl->lpp;
+		if (sftl->append_block != U32_MAX) {
+			lanes = hweight16(sftl->lanes[sftl->append_block]);
+			pages = (lanes - sftl->append_position / sftl->lpp % lanes) * sftl->lpp;
+		}
+	}
+	mutex_unlock(&sftl->lock);
+	return pages;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_write_room);
+
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count)
 {
