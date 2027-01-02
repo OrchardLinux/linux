@@ -685,6 +685,306 @@ static void lwvm_fence_table_update(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(foreign, APPLE_SFTL_LWVM_CHUNKS));
 }
 
+static const u8 whole_type_hfs[16] = {
+	0x48, 0x46, 0x53, 0x00, 0x00, 0x00, 0x11, 0xaa,
+	0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
+};
+
+static const u8 whole_type_linux[16] = {
+	0x0f, 0xc6, 0x3d, 0xaf, 0x84, 0x83, 0x47, 0x72,
+	0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
+};
+
+#define WHOLE_MEDIA	(15625000ULL * 4096ULL)	/* 953 chunks of 64 MiB */
+#define WHOLE_PER	16384U			/* pages in a chunk */
+
+/* A 64 GB table: @count entries, each a run of whole chunks. */
+struct whole_entry {
+	const u8 *type;
+	unsigned int first, chunks;
+};
+
+static void whole_table(u8 *h, const struct whole_entry *e, unsigned int count)
+{
+	u64 at = 24576;
+	unsigned int i, k;
+
+	header_init(h, WHOLE_MEDIA, count);
+	h[0x10] = 0xa1;
+	for (k = WHOLE_MEDIA >> 26; k < APPLE_SFTL_LWVM_CHUNKS; k++)
+		put_unaligned_le16(0xf3ff, h + 0x800 + 2 * k);
+	for (i = 0; i < count; i++) {
+		header_part(h, i, at, at + ((u64)e[i].chunks << 26), "Part");
+		memcpy(h + 0x200 + 0x80 * i, e[i].type, 16);
+		header_run(h, i, 0, e[i].first, e[i].chunks);
+		at += (u64)e[i].chunks << 26;
+	}
+	header_seal(h);
+}
+
+/* System 1..41, Data 42..681, Linux 682..938: the disk before the erase. */
+static const struct whole_entry whole_shared[] = {
+	{ whole_type_hfs, 1, 41 },
+	{ whole_type_hfs, 42, 640 },
+	{ whole_type_linux, 682, 257 },
+};
+
+/* Linux's two partitions over everything iOS had, and no other entry. */
+static const struct whole_entry whole_linux[] = {
+	{ whole_type_linux, 1, 681 },
+	{ whole_type_linux, 682, 257 },
+};
+
+struct whole_fixture {
+	u8 *old, *new;
+	unsigned long *foreign;
+	struct apple_sftl_lwvm_fence *fence;
+};
+
+/* A disk that booted with iOS on it: its chunks 1..681 are foreign. */
+static struct whole_fixture *whole_boot(struct kunit *test)
+{
+	struct whole_fixture *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	bool released = true;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	w->old = kunit_kzalloc(test, APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
+	w->new = kunit_kzalloc(test, APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
+	w->foreign = kunit_kzalloc(test, BITS_TO_LONGS(APPLE_SFTL_LWVM_CHUNKS) * sizeof(long),
+				   GFP_KERNEL);
+	w->fence = kunit_kzalloc(test, sizeof(*w->fence), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, w->old);
+	KUNIT_ASSERT_NOT_NULL(test, w->new);
+	KUNIT_ASSERT_NOT_NULL(test, w->foreign);
+	KUNIT_ASSERT_NOT_NULL(test, w->fence);
+	whole_table(w->old, whole_shared, ARRAY_SIZE(whole_shared));
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_fence_update(w->old, w->old, WHOLE_MEDIA, w->fence,
+							   w->foreign, &released), 0);
+	KUNIT_ASSERT_FALSE(test, released);
+	KUNIT_ASSERT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 681U);
+	KUNIT_ASSERT_EQ(test, w->fence->writable_count, 257U);
+	KUNIT_ASSERT_FALSE(test, apple_sftl_lwvm_lba_writable(w->fence, 681 * WHOLE_PER));
+	KUNIT_ASSERT_TRUE(test, apple_sftl_lwvm_lba_writable(w->fence, 682 * WHOLE_PER));
+	return w;
+}
+
+/*
+ * An install that takes the whole disk: after System, Data and Linux, a
+ * verified table of Linux's partitions alone opens every chunk it gives
+ * them in the same boot.
+ */
+static void lwvm_fence_whole_disk(struct kunit *test)
+{
+	struct whole_fixture *w = whole_boot(test);
+	bool released = false;
+	u32 k;
+
+	whole_table(w->new, whole_linux, ARRAY_SIZE(whole_linux));
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_fence_update(w->new, w->new, WHOLE_MEDIA, w->fence,
+							   w->foreign, &released), 0);
+	KUNIT_EXPECT_TRUE(test, released);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(w->foreign, APPLE_SFTL_LWVM_CHUNKS));
+	KUNIT_EXPECT_EQ(test, w->fence->writable_count, 938U);
+	for (k = 1; k <= 938; k++)
+		if (!apple_sftl_lwvm_range_writable(w->fence, k * WHOLE_PER, WHOLE_PER))
+			break;
+	KUNIT_EXPECT_EQ(test, k, 939U);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_range_writable(w->fence, WHOLE_PER,
+							       681 * WHOLE_PER));
+	/* Not the header chunk, and not what the table leaves free. */
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(w->fence, 1));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(w->fence, 939 * WHOLE_PER));
+
+	/* The same table read again releases nothing more. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_fence_update(w->new, w->new, WHOLE_MEDIA, w->fence,
+							   w->foreign, &released), 0);
+	KUNIT_EXPECT_FALSE(test, released);
+}
+
+/*
+ * A torn update: while the two copies differ nothing opens and nothing is
+ * forgotten, whichever copy is the new one, and also when both are tables
+ * of Linux alone.
+ */
+static void lwvm_fence_whole_disk_torn(struct kunit *test)
+{
+	struct whole_fixture *w = whole_boot(test);
+	bool released = true;
+	int ret;
+
+	whole_table(w->new, whole_linux, ARRAY_SIZE(whole_linux));
+	ret = apple_sftl_lwvm_fence_update(w->old, w->new, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_EQ(test, ret, -EUCLEAN);
+	KUNIT_EXPECT_FALSE(test, released);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 681U);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(w->fence, WHOLE_PER));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(w->fence, 682 * WHOLE_PER));
+	released = true;
+	ret = apple_sftl_lwvm_fence_update(w->new, w->old, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_EQ(test, ret, -EUCLEAN);
+	KUNIT_EXPECT_FALSE(test, released);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 681U);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(w->fence, WHOLE_PER));
+
+	/* Two sound tables of Linux alone that are not the same table. */
+	memcpy(w->old, w->new, APPLE_SFTL_LWVM_HEADER_BYTES);
+	w->old[0x10] ^= 1;
+	header_seal(w->old);
+	KUNIT_ASSERT_TRUE(test, apple_sftl_lwvm_header_sound(w->old, WHOLE_MEDIA));
+	ret = apple_sftl_lwvm_fence_update(w->new, w->old, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_EQ(test, ret, -EUCLEAN);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 681U);
+	/* A damaged copy beside a good one. */
+	memcpy(w->old, w->new, APPLE_SFTL_LWVM_HEADER_BYTES);
+	w->old[0x900] ^= 1;
+	ret = apple_sftl_lwvm_fence_update(w->new, w->old, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_NE(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, released);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 681U);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(w->fence, WHOLE_PER));
+}
+
+/*
+ * A table that still has one entry that is not Linux's forgets nothing:
+ * that entry's chunks and every chunk iOS had before stay shut. The entry
+ * can be iOS's, of a type nobody knows, or Linux's type marked encrypted;
+ * a table without entries is no table.
+ */
+static void lwvm_fence_whole_disk_keeps_foreign(struct kunit *test)
+{
+	static const u8 type_unknown[16] = {
+		0x77, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+		0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+	};
+	/* Data given to Linux, System kept. */
+	const struct whole_entry kept[] = {
+		{ whole_type_hfs, 1, 41 },
+		{ whole_type_linux, 42, 640 },
+		{ whole_type_linux, 682, 257 },
+	};
+	/* Everything given to Linux, and a new iOS entry over free chunks. */
+	const struct whole_entry added[] = {
+		{ whole_type_linux, 1, 681 },
+		{ whole_type_linux, 682, 257 },
+		{ whole_type_hfs, 939, 2 },
+	};
+	const struct whole_entry unknown[] = {
+		{ whole_type_linux, 1, 681 },
+		{ whole_type_linux, 682, 257 },
+		{ type_unknown, 939, 2 },
+	};
+	struct whole_fixture *w = whole_boot(test);
+	bool released = true;
+	int ret;
+
+	whole_table(w->new, kept, ARRAY_SIZE(kept));
+	ret = apple_sftl_lwvm_fence_update(w->new, w->new, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_EQ(test, ret, -EPERM);
+	KUNIT_EXPECT_FALSE(test, released);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 681U);
+	KUNIT_EXPECT_TRUE(test, test_bit(1, w->foreign));
+	KUNIT_EXPECT_TRUE(test, test_bit(42, w->foreign));
+	KUNIT_EXPECT_TRUE(test, test_bit(681, w->foreign));
+
+	whole_table(w->new, added, ARRAY_SIZE(added));
+	ret = apple_sftl_lwvm_fence_update(w->new, w->new, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_EQ(test, ret, -EPERM);
+	KUNIT_EXPECT_FALSE(test, released);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 683U);
+	KUNIT_EXPECT_TRUE(test, test_bit(940, w->foreign));
+
+	whole_table(w->new, unknown, ARRAY_SIZE(unknown));
+	ret = apple_sftl_lwvm_fence_update(w->new, w->new, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_EQ(test, ret, -EPERM);
+	KUNIT_EXPECT_FALSE(test, released);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 683U);
+
+	/* Linux's type with iOS's encrypted attribute is not Linux's. */
+	whole_table(w->new, whole_linux, ARRAY_SIZE(whole_linux));
+	put_unaligned_le64(0x1000000000000ULL, w->new + 0x200 + 48);
+	header_seal(w->new);
+	ret = apple_sftl_lwvm_fence_update(w->new, w->new, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_EQ(test, ret, -EPERM);
+	KUNIT_EXPECT_FALSE(test, released);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 683U);
+
+	/* Linux's entries and a chunk of an owner the table does not list. */
+	whole_table(w->new, whole_linux, ARRAY_SIZE(whole_linux));
+	header_map(w->new, 945, 5, 0);
+	header_seal(w->new);
+	ret = apple_sftl_lwvm_fence_update(w->new, w->new, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_NE(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, released);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 684U);
+
+	/* No entries: not a header, nothing opens, nothing is forgotten. */
+	whole_table(w->new, whole_linux, 0);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_header_sound(w->new, WHOLE_MEDIA));
+	ret = apple_sftl_lwvm_fence_update(w->new, w->new, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_NE(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, released);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 684U);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(w->fence, WHOLE_PER));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(w->fence, 682 * WHOLE_PER));
+}
+
+/*
+ * After the whole disk was Linux's, a table that has an iOS entry again
+ * shuts that entry's chunks for the rest of the boot, as before.
+ */
+static void lwvm_fence_whole_disk_foreign_again(struct kunit *test)
+{
+	/* A foreign entry over chunks 42..681 that Linux just had. */
+	const struct whole_entry back[] = {
+		{ whole_type_linux, 1, 41 },
+		{ whole_type_hfs, 42, 640 },
+		{ whole_type_linux, 682, 257 },
+	};
+	/* And a table that hands them to Linux once more, System kept. */
+	const struct whole_entry wrong[] = {
+		{ whole_type_hfs, 1, 41 },
+		{ whole_type_linux, 42, 640 },
+		{ whole_type_linux, 682, 257 },
+	};
+	struct whole_fixture *w = whole_boot(test);
+	bool released = false;
+	int ret;
+
+	whole_table(w->new, whole_linux, ARRAY_SIZE(whole_linux));
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_fence_update(w->new, w->new, WHOLE_MEDIA, w->fence,
+							   w->foreign, &released), 0);
+	KUNIT_ASSERT_TRUE(test, released);
+	KUNIT_ASSERT_TRUE(test, apple_sftl_lwvm_lba_writable(w->fence, 42 * WHOLE_PER));
+
+	whole_table(w->new, back, ARRAY_SIZE(back));
+	ret = apple_sftl_lwvm_fence_update(w->new, w->new, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, released);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 640U);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(w->fence, 42 * WHOLE_PER));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(w->fence, 681 * WHOLE_PER));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(w->fence, 41 * WHOLE_PER));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(w->fence, 682 * WHOLE_PER));
+
+	whole_table(w->new, wrong, ARRAY_SIZE(wrong));
+	ret = apple_sftl_lwvm_fence_update(w->new, w->new, WHOLE_MEDIA, w->fence, w->foreign,
+					   &released);
+	KUNIT_EXPECT_EQ(test, ret, -EPERM);
+	KUNIT_EXPECT_FALSE(test, released);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(w->foreign, APPLE_SFTL_LWVM_CHUNKS), 681U);
+}
+
 /*
  * The 16 GB iPad mini 1 as iOS 9 left it (see lwvm_p105_16gb), with
  * Linux scattered over three runs: every one of Linux's chunks is
@@ -815,6 +1115,10 @@ static struct kunit_case lwvm_cases[] = {
 	KUNIT_CASE(lwvm_p105_16gb),
 	KUNIT_CASE(lwvm_64gb_write_fence),
 	KUNIT_CASE(lwvm_fence_table_update),
+	KUNIT_CASE(lwvm_fence_whole_disk),
+	KUNIT_CASE(lwvm_fence_whole_disk_torn),
+	KUNIT_CASE(lwvm_fence_whole_disk_keeps_foreign),
+	KUNIT_CASE(lwvm_fence_whole_disk_foreign_again),
 	KUNIT_CASE(lwvm_scattered_write_fence),
 	{}
 };

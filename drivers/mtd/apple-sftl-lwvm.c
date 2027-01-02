@@ -15,6 +15,7 @@
  * A map entry is the partition index in the top four bits and the partition
  * chunk in the low twelve; owner 0xf is the header chunk or a free chunk.
  */
+#include <linux/bitmap.h>
 #include <linux/bitops.h>
 #include <linux/crc32.h>
 #include <linux/ctype.h>
@@ -454,6 +455,65 @@ int apple_sftl_lwvm_foreign_chunks(const u8 *header, u64 media_bytes,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_lwvm_foreign_chunks);
+
+/*
+ * Whether a sound header lists Linux's partitions and nothing else: every
+ * entry is a Linux or XBOOTLDR one without attributes (iOS marks an
+ * encrypted partition there), and the map gives no chunk to anything else.
+ */
+static bool lwvm_all_linux(const u8 *header, u64 media_bytes)
+{
+	DECLARE_BITMAP(foreign, APPLE_SFTL_LWVM_CHUNKS);
+	u32 count, i;
+
+	bitmap_zero(foreign, APPLE_SFTL_LWVM_CHUNKS);
+	if (apple_sftl_lwvm_foreign_chunks(header, media_bytes, foreign) ||
+	    !bitmap_empty(foreign, APPLE_SFTL_LWVM_CHUNKS))
+		return false;
+	count = get_unaligned_le32(header + LWVM_COUNT_OFFSET);
+	for (i = 0; i < count; i++) {
+		const u8 *e = header + LWVM_PARTS_OFFSET + i * LWVM_PART_BYTES;
+
+		if (!lwvm_writable_type(e) || get_unaligned_le64(e + 48))
+			return false;
+	}
+	return true;
+}
+
+int apple_sftl_lwvm_fence_update(const u8 *primary, const u8 *backup,
+				 u64 media_bytes,
+				 struct apple_sftl_lwvm_fence *fence,
+				 unsigned long *foreign, bool *released)
+{
+	int ret;
+
+	if (released)
+		*released = false;
+	if (!primary || !backup || !fence || !foreign)
+		return -EINVAL;
+	/* What either copy gives iOS stays iOS's, whatever the other says. */
+	apple_sftl_lwvm_foreign_chunks(primary, media_bytes, foreign);
+	apple_sftl_lwvm_foreign_chunks(backup, media_bytes, foreign);
+	ret = apple_sftl_lwvm_build_fence(primary, backup, media_bytes, fence);
+	if (ret)
+		return ret;
+	/*
+	 * The pair is verified here: both copies are the same valid table.
+	 * One that has Linux's partitions and no other has no iOS left to
+	 * protect, so what earlier tables gave iOS is released. A table with
+	 * a single entry or chunk that is not Linux's releases nothing, and
+	 * neither do copies that differ: those never get this far.
+	 */
+	if (fence->writable_count && lwvm_all_linux(primary, media_bytes)) {
+		if (released)
+			*released = !bitmap_empty(foreign, APPLE_SFTL_LWVM_CHUNKS);
+		bitmap_zero(foreign, APPLE_SFTL_LWVM_CHUNKS);
+	}
+	if (!apple_sftl_lwvm_fence_spares(fence, foreign))
+		return -EPERM;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_fence_update);
 
 bool apple_sftl_lwvm_fence_spares(const struct apple_sftl_lwvm_fence *fence,
 				  const unsigned long *foreign)

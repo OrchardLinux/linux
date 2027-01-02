@@ -47,7 +47,13 @@ struct sftl_disk {
 	 * fence_open). A header write makes the fence stale; it is built again
 	 * from the medium before the next write that needs it. foreign holds
 	 * every chunk a header gave to an iOS partition since this disk was
-	 * probed: no later header opens those for writing before a reboot.
+	 * probed, or since the last verified header pair that listed Linux's
+	 * partitions and no other. A chunk is never written while any header
+	 * in force gives it, or has given it since the last table without
+	 * foreign entries, to an entry that is not Linux's: a table that keeps
+	 * any iOS partition opens none of them before a reboot, and only one
+	 * that gives the whole disk to Linux forgets them, so that an install
+	 * that erases iOS writes the disk in the boot that wrote the table.
 	 * A header write makes the view's map stale too (view_stale).
 	 */
 	bool fenced;
@@ -230,11 +236,13 @@ static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
 /*
  * Read both header pages and build the fence from them. Called with the
  * I/O lock held. Without a verified pair, or with one that gives Linux a
- * chunk iOS owned since the probe, only the header pages stay writable.
+ * chunk iOS owns or owned (see foreign), only the header pages stay
+ * writable.
  */
 static void sftl_build_fence(struct sftl_disk *sftl, struct device *dev)
 {
 	u8 *primary = sftl->headers, *backup = primary + SFTL_LOGICAL_BYTES;
+	bool released;
 	int ret;
 
 	sftl->fence_open = false;
@@ -249,23 +257,22 @@ static void sftl_build_fence(struct sftl_disk *sftl, struct device *dev)
 				     ret);
 		return;
 	}
-	/* What either copy gives iOS stays iOS's until the next boot. */
-	apple_sftl_lwvm_foreign_chunks(primary, sftl->media_bytes, sftl->foreign);
-	apple_sftl_lwvm_foreign_chunks(backup, sftl->media_bytes, sftl->foreign);
-	ret = apple_sftl_lwvm_build_fence(primary, backup, sftl->media_bytes, &sftl->fence);
+	ret = apple_sftl_lwvm_fence_update(primary, backup, sftl->media_bytes,
+					   &sftl->fence, sftl->foreign, &released);
+	if (ret == -EPERM) {
+		dev_warn(dev, "LwVM header gives Linux chunks that iOS owned and keeps an iOS partition, partitions read-only until a reboot\n");
+		return;
+	}
 	if (ret) {
 		dev_warn(dev, "LwVM write fence rejected the header pair (%d), partitions read-only\n",
 			 ret);
 		return;
 	}
-	if (!apple_sftl_lwvm_fence_spares(&sftl->fence, sftl->foreign)) {
-		dev_warn(dev, "LwVM header gives Linux chunks that iOS owned at boot, partitions read-only until a reboot\n");
-		return;
-	}
 	sftl->fence_open = true;
 	if (sftl->fence.writable_count)
-		dev_info(dev, "LwVM write fence: %u Linux-owned chunks and the header pages are writable\n",
-			 sftl->fence.writable_count);
+		dev_info(dev, "LwVM write fence: %u Linux-owned chunks and the header pages are writable%s\n",
+			 sftl->fence.writable_count,
+			 released ? ", no iOS partition is left: its chunks are released" : "");
 	else
 		dev_info(dev, "LwVM write fence: no contiguous Linux or XBOOTLDR partition, only the header pages are writable\n");
 }
