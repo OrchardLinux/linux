@@ -56,6 +56,8 @@ enum sftl_block_role {
 
 #define SFTL_FOOTER_CHUNKS 32U
 #define SFTL_FAIL_MAX 8U	/* program failures per session before the writer stops */
+/* Pages with missing sequences a load accounts: a stripe's for each failure. */
+#define SFTL_MISSING_MAX (SFTL_FAIL_MAX * 16U)
 #define SFTL_RETRY 1		/* the block was given up: offer the page again */
 #define SFTL_CLAIM_TIMEOUT (500U * HZ)
 /*
@@ -204,6 +206,12 @@ struct sftl_geometry {
 	 * its own stripe (the same page of later lanes). The blank page keeps
 	 * its sequences, as a torn page does, and the block is torn. Seen on
 	 * an iPhone 4s (sftl_32gb_2064), one page in the last stripe written.
+	 *
+	 * The last stripe written may then hold any of it: several blank
+	 * pages before programmed ones, torn pages, and programmed pages
+	 * behind a torn one. That is what a stop leaves while the lanes of a
+	 * stripe are programmed on both buses at once. Nothing may follow in a
+	 * later stripe, and no gap may reach across stripes.
 	 */
 	bool stripe_holes;
 };
@@ -680,7 +688,7 @@ struct apple_sftl {
 	 * sequences may be missing from the journal.
 	 */
 	DECLARE_BITMAP(torn, SFTL_MAX_BLOCKS);
-	u64 torn_after[SFTL_FAIL_MAX];
+	u64 torn_after[SFTL_MISSING_MAX];
 	u32 nr_torn;
 	u32 failures;
 	bool evacuate;
@@ -2636,7 +2644,7 @@ static int sftl_add_journal(const struct apple_sftl *sftl, struct sftl_records *
  */
 static int sftl_note_missing(struct apple_sftl *sftl, u32 block, u64 after)
 {
-	if (sftl->nr_torn == SFTL_FAIL_MAX)
+	if (sftl->nr_torn == (sftl->geo->stripe_holes ? SFTL_MISSING_MAX : SFTL_FAIL_MAX))
 		return -EBADMSG;
 	__set_bit(block, sftl->torn);
 	sftl->torn_after[sftl->nr_torn++] = after;
@@ -2664,18 +2672,43 @@ static int sftl_note_torn(struct apple_sftl *sftl, u32 block, u64 after)
  * loaded checkpoint (a newer save was made since) hides nothing and reserves
  * nothing.
  */
+static bool sftl_torn_at(const struct apple_sftl *sftl, u32 i, u64 last)
+{
+	return sftl->torn_after[i] <= last &&
+	       !(sftl->geo->torn_in_place && sftl->torn_after[i] &&
+		 sftl->torn_after[i] < sftl->checkpoint_sequence);
+}
+
 static bool sftl_take_torn(struct apple_sftl *sftl, u64 last)
 {
 	u32 i;
 
 	for (i = 0; i < sftl->nr_torn; i++)
-		if (sftl->torn_after[i] <= last &&
-		    !(sftl->geo->torn_in_place && sftl->torn_after[i] &&
-		      sftl->torn_after[i] < sftl->checkpoint_sequence)) {
+		if (sftl_torn_at(sftl, i, last)) {
 			sftl->torn_after[i] = U64_MAX;
 			return true;
 		}
 	return false;
+}
+
+/*
+ * Whether the pages noted missing after the given sequence account for a
+ * gap of exactly @pages pages' sequences, and take them if so. More than
+ * one only where a stripe may hold several (geo->stripe_holes).
+ */
+static bool sftl_take_missing(struct apple_sftl *sftl, u64 last, u64 pages)
+{
+	u32 i, have = 0;
+
+	if (!pages || (pages > 1 && !sftl->geo->stripe_holes))
+		return false;
+	for (i = 0; i < sftl->nr_torn; i++)
+		have += sftl_torn_at(sftl, i, last);
+	if (have < pages)
+		return false;
+	while (pages--)
+		sftl_take_torn(sftl, last);
+	return true;
 }
 
 /* Read a page of an open block; one retry after a provider error. */
@@ -2983,6 +3016,8 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		bool blank_seen = false, hole = false;
 		u64 base = sftl_sequence(head), next = base, last = 0;
 		u32 filled = 0, blank_at = 0, blanks = 0, lanes;
+		/* The stripe of the block's missing pages, with stripe_holes. */
+		u32 missing_stripe = U32_MAX;
 		u64 blank_after = 0;
 
 		/* Read the next data blocks' last pages ahead, as one command. */
@@ -3065,23 +3100,32 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			for (chunk = 0; records && chunk < sftl->lpp; chunk++)
 				if (!sftl_journal_meta(sftl, sftl->oob + chunk * SFTL_META))
 					ret = -EBADMSG;
-			/* Nothing may follow a torn page in its block. */
-			if (torn && (ret || !erased)) {
+			lanes = hweight16(sftl->lanes[block]);
+			/* Nothing may follow a torn page in its block, but, with
+			 * stripe_holes, the rest of its stripe.
+			 */
+			if (torn && (ret || !erased) &&
+			    !(sftl->geo->stripe_holes && missing_stripe == position / lanes)) {
 				ret = -EBADMSG;
 				goto out;
 			}
 			if (ret) {
-				ret = sftl_note_torn(sftl, block, last);
+				/* A second one only in the stripe of the first. */
+				if (sftl->geo->stripe_holes && missing_stripe == position / lanes)
+					ret = sftl_note_missing(sftl, block, last);
+				else
+					ret = sftl_note_torn(sftl, block, last);
 				if (ret)
 					goto out;
 				torn = true;
+				missing_stripe = position / lanes;
 				complete_prefix = false;
 				continue;
 			}
 			/* Programmed pages behind blank ones of the same stripe. */
-			lanes = hweight16(sftl->lanes[block]);
 			if (records && blanks && sftl->geo->stripe_holes &&
 			    blank_at / lanes == position / lanes) {
+				missing_stripe = position / lanes;
 				dev_info(sftl->ppn->dev,
 					 "block %u: %u blank pages from page %u, lane position %u, before programmed pages of that stripe; taken as torn\n",
 					 block, blanks, blank_at / lanes, blank_at % lanes);
@@ -3147,8 +3191,13 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		u64 sequence = record->stamp & SFTL_SEQUENCE;
 
 		ret = -EBADMSG;
-		if (sequence == expected + sftl->lpp && sftl_take_torn(sftl, expected - 1))
-			expected = sequence;
+		if (sequence > expected) {
+			u32 odd;
+			u64 pages = div_u64_rem(sequence - expected, sftl->lpp, &odd);
+
+			if (!odd && sftl_take_missing(sftl, expected - 1, pages))
+				expected = sequence;
+		}
 		if (sftl->geo->equal_sequences && prev &&
 		    sequence == (prev->stamp & SFTL_SEQUENCE)) {
 			sftl->nr_equal++;
@@ -3218,8 +3267,12 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 	}
 	sftl->journal_sequence = expected - 1;
 	/* A torn page after the last record keeps its sequences reserved. */
-	if (sftl_take_torn(sftl, sftl->journal_sequence) && floor <= sftl->journal_sequence + sftl->lpp)
+	while (sftl_take_torn(sftl, sftl->journal_sequence) &&
+	       floor <= sftl->journal_sequence + sftl->lpp) {
 		sftl->journal_sequence += sftl->lpp;
+		if (!sftl->geo->stripe_holes)
+			break;
+	}
 	sftl->sequence = max(sftl->journal_sequence, floor);
 	ret = 0;
 out:
