@@ -8,12 +8,12 @@
 #include "apple-sftl.h"
 
 #define APPLE_YAFTL_BUSES		2U
-#define APPLE_YAFTL_CES			4U
-#define APPLE_YAFTL_BANKS		8U
 #define APPLE_YAFTL_BANKS_PER_CE	2U
-#define APPLE_YAFTL_BLOCKS_PER_CE	4100U
-#define APPLE_YAFTL_PAGES_PER_BLOCK	128U
-#define APPLE_YAFTL_SUBLK_PAGES		(APPLE_YAFTL_BANKS * APPLE_YAFTL_PAGES_PER_BLOCK)
+/* Array bounds; struct apple_yaftl_geom has the package's own numbers. */
+#define APPLE_YAFTL_MAX_CES		4U
+#define APPLE_YAFTL_MAX_BLOCKS_PER_CE	4100U
+/* The same on every supported package: 8 banks x 128 or 4 banks x 256. */
+#define APPLE_YAFTL_SUBLK_PAGES		1024U
 #define APPLE_YAFTL_PAGE_BYTES		8192U
 #define APPLE_YAFTL_PAGE_SHIFT		13U
 #define APPLE_YAFTL_META_BYTES		12U
@@ -45,6 +45,13 @@
 
 struct apple_yaftl;
 
+struct apple_yaftl_geom {
+	u32 ces;		/* across both buses */
+	u32 banks;		/* ces * APPLE_YAFTL_BANKS_PER_CE */
+	u32 blocks_per_ce;
+	u32 pages_per_block;
+};
+
 struct apple_vsvfl_cxt_summary {
 	u32 usn_inc;
 	u32 usn_dec;
@@ -62,6 +69,7 @@ struct apple_vsvfl_remap {
 	u32 rsvd_start;
 	u32 per_bank_rsvd;
 	u32 usable_blks;
+	u32 blocks_per_ce;
 	bool ready;
 };
 
@@ -98,16 +106,22 @@ struct apple_yaftl_replay {
 
 /* Pure helpers (exported for KUnit tests). */
 void apple_yaftl_lfsr_iv(u32 row, u8 iv[16]);
-int apple_vsvfl_parse_context(const u8 raw[APPLE_YAFTL_VSVFL_CXT_BYTES],
+int apple_yaftl_geom_init(u32 ces, u32 blocks_per_ce, u32 pages_per_block,
+			  struct apple_yaftl_geom *out);
+int apple_vsvfl_parse_context(const struct apple_yaftl_geom *geom,
+			      const u8 raw[APPLE_YAFTL_VSVFL_CXT_BYTES],
 			      struct apple_vsvfl_cxt_summary *out);
-int apple_vsvfl_v2p_150011(u32 vbank, u32 vpage, u32 *pce, u32 *ppage);
-int apple_vsvfl_load_remap(const u8 raw[APPLE_YAFTL_VSVFL_CXT_BYTES],
+int apple_vsvfl_v2p_150011(const struct apple_yaftl_geom *geom, u32 vbank,
+			   u32 vpage, u32 *pce, u32 *ppage);
+int apple_vsvfl_load_remap(const struct apple_yaftl_geom *geom,
+			   const u8 raw[APPLE_YAFTL_VSVFL_CXT_BYTES],
 			   struct apple_vsvfl_remap *out);
 int apple_vsvfl_remap_pblock(const struct apple_vsvfl_remap *remap,
 			     u32 pblock, u32 *out_pblock);
 int apple_vsvfl_build_remap_lut(const struct apple_vsvfl_remap *remap,
-				u16 lut[APPLE_YAFTL_BLOCKS_PER_CE]);
-int apple_vsvfl_vpn_to_phys_150011(const struct apple_vsvfl_remap remap[APPLE_YAFTL_CES],
+				u16 *lut);
+int apple_vsvfl_vpn_to_phys_150011(const struct apple_yaftl_geom *geom,
+				   const struct apple_vsvfl_remap *remap,
 				   u32 vpn, u32 *pce, u32 *row);
 void apple_yaftl_decode_spare(const u8 meta[APPLE_YAFTL_META_VALID_BYTES],
 			      struct apple_yaftl_spare *out);

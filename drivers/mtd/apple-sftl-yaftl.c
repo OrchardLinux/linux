@@ -8,10 +8,10 @@
  * duplicating any block or volume layer.
  *
  * Mount sequence:
- *   1. Locate DEVICEINFOBBT on blocks 4099..4095 of each of the 4 pCEs.
+ *   1. Locate DEVICEINFOBBT in the last five blocks of each pCE.
  *   2. Seed vfl_cxt_blks[4] from blocks 16..31, scan all 4 ring blocks with
  *      8-copy slot redundancy, and elect the highest-usn_inc VSVFL context
- *      across all 4 CEs.
+ *      across all CEs.
  *   3. Locate the newest CX01 checkpoint (PAGETYPE_CXT = 0x20) across
  *      control_blks[0..2], load the tocArray baseline (poisoning out-of-range
  *      VPNs) and blockArray statuses (0x20/0x40/0x80).
@@ -63,6 +63,7 @@ struct yaftl_cache_slot {
 
 struct apple_yaftl {
 	struct apple_ppn *ppn;
+	struct apple_yaftl_geom geom;
 	struct mutex lock; /* serializes FTL caches, crypto bounce buf and I/O */
 	struct crypto_skcipher *sys_tfm;
 	struct crypto_skcipher *usr_tfm;
@@ -70,8 +71,8 @@ struct apple_yaftl {
 	struct skcipher_request *usr_req;
 	u8 *aes_buf; /* 8 KiB kmalloc buffer for scatterlist crypto */
 
-	struct apple_vsvfl_remap remap[APPLE_YAFTL_CES];
-	u16 *remap_lut[APPLE_YAFTL_CES];
+	struct apple_vsvfl_remap remap[APPLE_YAFTL_MAX_CES];
+	u16 *remap_lut[APPLE_YAFTL_MAX_CES];
 	u32 usable_blks;
 	u32 max_vpn;
 	u16 control_blks[3];
@@ -126,13 +127,31 @@ void apple_yaftl_lfsr_iv(u32 row, u8 iv[16])
 }
 EXPORT_SYMBOL_GPL(apple_yaftl_lfsr_iv);
 
-int apple_vsvfl_parse_context(const u8 raw[APPLE_YAFTL_VSVFL_CXT_BYTES],
+int apple_yaftl_geom_init(u32 ces, u32 blocks_per_ce, u32 pages_per_block,
+			  struct apple_yaftl_geom *out)
+{
+	if (!out || !ces || ces > APPLE_YAFTL_MAX_CES || ces % APPLE_YAFTL_BUSES ||
+	    !blocks_per_ce || blocks_per_ce > APPLE_YAFTL_MAX_BLOCKS_PER_CE ||
+	    blocks_per_ce % APPLE_YAFTL_BANKS_PER_CE || !pages_per_block ||
+	    ces * APPLE_YAFTL_BANKS_PER_CE * pages_per_block !=
+	    APPLE_YAFTL_SUBLK_PAGES)
+		return -EINVAL;
+	out->ces = ces;
+	out->banks = ces * APPLE_YAFTL_BANKS_PER_CE;
+	out->blocks_per_ce = blocks_per_ce;
+	out->pages_per_block = pages_per_block;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_yaftl_geom_init);
+
+int apple_vsvfl_parse_context(const struct apple_yaftl_geom *geom,
+			      const u8 raw[APPLE_YAFTL_VSVFL_CXT_BYTES],
 			      struct apple_vsvfl_cxt_summary *out)
 {
 	u32 sum = 0, xsum = 0, c1, c2;
 	unsigned int i;
 
-	if (!raw || !out)
+	if (!geom || !raw || !out)
 		return -EINVAL;
 
 	for (i = 0; i < 510; i++) {
@@ -161,49 +180,52 @@ int apple_vsvfl_parse_context(const u8 raw[APPLE_YAFTL_VSVFL_CXT_BYTES],
 	if (out->version != 2U ||
 	    out->vendor_type != APPLE_YAFTL_VENDOR_TOSHIBA_2B ||
 	    !out->usable_blks ||
-	    out->usable_blks > APPLE_YAFTL_BLOCKS_PER_CE / APPLE_YAFTL_BANKS_PER_CE)
+	    out->usable_blks > geom->blocks_per_ce / APPLE_YAFTL_BANKS_PER_CE)
 		return -EBADMSG;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_vsvfl_parse_context);
 
-int apple_vsvfl_v2p_150011(u32 vbank, u32 vpage, u32 *pce, u32 *ppage)
+int apple_vsvfl_v2p_150011(const struct apple_yaftl_geom *geom, u32 vbank,
+			   u32 vpage, u32 *pce, u32 *ppage)
 {
 	u32 pblock;
 
-	if (!pce || !ppage || vbank >= APPLE_YAFTL_BANKS)
+	if (!geom || !pce || !ppage || vbank >= geom->banks)
 		return -EINVAL;
-	if (vpage >= (APPLE_YAFTL_BLOCKS_PER_CE / APPLE_YAFTL_BANKS_PER_CE) *
-		     APPLE_YAFTL_PAGES_PER_BLOCK)
+	if (vpage >= (geom->blocks_per_ce / APPLE_YAFTL_BANKS_PER_CE) *
+		     geom->pages_per_block)
 		return -EINVAL;
 
-	pblock = 2U * (vpage / APPLE_YAFTL_PAGES_PER_BLOCK);
-	if (vbank >= APPLE_YAFTL_CES)
+	pblock = 2U * (vpage / geom->pages_per_block);
+	if (vbank >= geom->ces)
 		pblock++;
-	*pce = vbank % APPLE_YAFTL_CES;
-	*ppage = pblock * APPLE_YAFTL_PAGES_PER_BLOCK +
-		 (vpage % APPLE_YAFTL_PAGES_PER_BLOCK);
+	*pce = vbank % geom->ces;
+	*ppage = pblock * geom->pages_per_block +
+		 (vpage % geom->pages_per_block);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_vsvfl_v2p_150011);
 
-int apple_vsvfl_load_remap(const u8 raw[APPLE_YAFTL_VSVFL_CXT_BYTES],
+int apple_vsvfl_load_remap(const struct apple_yaftl_geom *geom,
+			   const u8 raw[APPLE_YAFTL_VSVFL_CXT_BYTES],
 			   struct apple_vsvfl_remap *out)
 {
 	struct apple_vsvfl_cxt_summary sum;
-	u32 half = APPLE_YAFTL_BLOCKS_PER_CE / APPLE_YAFTL_BANKS_PER_CE;
-	u8 seen[(APPLE_YAFTL_BLOCKS_PER_CE + 7) / 8] = { };
+	u8 seen[(APPLE_YAFTL_MAX_BLOCKS_PER_CE + 7) / 8] = { };
 	unsigned int i, walk;
+	u32 half;
 	int err;
 
 	if (!out)
 		return -EINVAL;
 	out->ready = false;
-	if (!raw)
+	if (!geom || !raw)
 		return -EINVAL;
-	err = apple_vsvfl_parse_context(raw, &sum);
+	err = apple_vsvfl_parse_context(geom, raw, &sum);
 	if (err)
 		return err;
+	half = geom->blocks_per_ce / APPLE_YAFTL_BANKS_PER_CE;
 	if (sum.rsvd_pool_start >= half ||
 	    2U * (half - sum.rsvd_pool_start) > APPLE_YAFTL_RSVD_MAP_ENTRIES)
 		return -EBADMSG;
@@ -213,6 +235,7 @@ int apple_vsvfl_load_remap(const u8 raw[APPLE_YAFTL_VSVFL_CXT_BYTES],
 	out->rsvd_start = sum.rsvd_pool_start;
 	out->per_bank_rsvd = half - sum.rsvd_pool_start;
 	out->usable_blks = sum.usable_blks;
+	out->blocks_per_ce = geom->blocks_per_ce;
 	for (i = 0; i < APPLE_YAFTL_RSVD_MAP_ENTRIES; i++)
 		out->rsvd_map[i] = get_unaligned_le16(raw + APPLE_YAFTL_RSVD_MAP_OFFSET + i * 2);
 
@@ -222,7 +245,7 @@ int apple_vsvfl_load_remap(const u8 raw[APPLE_YAFTL_VSVFL_CXT_BYTES],
 
 		if (orig >= APPLE_YAFTL_RSVD_SENTINEL_MIN)
 			continue;
-		if (orig >= APPLE_YAFTL_BLOCKS_PER_CE)
+		if (orig >= geom->blocks_per_ce)
 			return -EINVAL;
 		if (seen[orig / 8] & BIT(orig % 8))
 			return -EBADMSG;
@@ -246,7 +269,7 @@ int apple_vsvfl_remap_pblock(const struct apple_vsvfl_remap *remap,
 	unsigned int i;
 
 	if (!remap || !remap->ready || !out_pblock ||
-	    pblock >= APPLE_YAFTL_BLOCKS_PER_CE)
+	    pblock >= remap->blocks_per_ce)
 		return -EINVAL;
 	for (i = 0; i < 2U * remap->per_bank_rsvd; i++) {
 		if (remap->rsvd_map[i] == pblock) {
@@ -260,48 +283,51 @@ int apple_vsvfl_remap_pblock(const struct apple_vsvfl_remap *remap,
 EXPORT_SYMBOL_GPL(apple_vsvfl_remap_pblock);
 
 int apple_vsvfl_build_remap_lut(const struct apple_vsvfl_remap *remap,
-				u16 lut[APPLE_YAFTL_BLOCKS_PER_CE])
+				u16 *lut)
 {
 	unsigned int i;
 
 	if (!remap || !remap->ready || !lut)
 		return -EINVAL;
-	for (i = 0; i < APPLE_YAFTL_BLOCKS_PER_CE; i++)
+	for (i = 0; i < remap->blocks_per_ce; i++)
 		lut[i] = i;
 	for (i = 0; i < 2U * remap->per_bank_rsvd; i++) {
 		u32 orig = remap->rsvd_map[i];
 
-		if (orig < APPLE_YAFTL_BLOCKS_PER_CE)
+		if (orig < remap->blocks_per_ce)
 			lut[orig] = yaftl_rsvd_spare_block(remap, i);
 	}
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_vsvfl_build_remap_lut);
 
-int apple_vsvfl_vpn_to_phys_150011(const struct apple_vsvfl_remap remap[APPLE_YAFTL_CES],
+int apple_vsvfl_vpn_to_phys_150011(const struct apple_yaftl_geom *geom,
+				   const struct apple_vsvfl_remap *remap,
 				   u32 vpn, u32 *pce, u32 *row)
 {
-	u32 vbank = vpn % APPLE_YAFTL_BANKS;
-	u32 vpage = vpn / APPLE_YAFTL_BANKS;
-	u32 ce = vbank % APPLE_YAFTL_CES;
-	u32 page, pblock;
+	u32 vbank, vpage, ce, page, pblock;
 	int err;
 
-	if (!remap || !pce || !row || !remap[ce].ready)
+	if (!geom || !remap || !pce || !row)
 		return -EINVAL;
-	if (vpage / APPLE_YAFTL_PAGES_PER_BLOCK >= remap[ce].usable_blks)
+	vbank = vpn % geom->banks;
+	vpage = vpn / geom->banks;
+	ce = vbank % geom->ces;
+	if (!remap[ce].ready)
+		return -EINVAL;
+	if (vpage / geom->pages_per_block >= remap[ce].usable_blks)
 		return -ERANGE;
-	err = apple_vsvfl_v2p_150011(vbank, vpage, &ce, &page);
+	err = apple_vsvfl_v2p_150011(geom, vbank, vpage, &ce, &page);
 	if (err)
 		return err;
 	err = apple_vsvfl_remap_pblock(&remap[ce],
-				       page / APPLE_YAFTL_PAGES_PER_BLOCK,
+				       page / geom->pages_per_block,
 				       &pblock);
 	if (err)
 		return err;
 	*pce = ce;
-	*row = pblock * APPLE_YAFTL_PAGES_PER_BLOCK +
-	       (page % APPLE_YAFTL_PAGES_PER_BLOCK);
+	*row = pblock * geom->pages_per_block +
+	       (page % geom->pages_per_block);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_vsvfl_vpn_to_phys_150011);
@@ -470,8 +496,8 @@ static int yaftl_read_phys(struct apple_yaftl *yaftl, u32 pce, u32 row,
 {
 	unsigned int bus = pce % APPLE_YAFTL_BUSES;
 	unsigned int cau = pce / APPLE_YAFTL_BUSES;
-	unsigned int block = row / APPLE_YAFTL_PAGES_PER_BLOCK;
-	unsigned int page = row % APPLE_YAFTL_PAGES_PER_BLOCK;
+	unsigned int block = row / yaftl->geom.pages_per_block;
+	unsigned int page = row % yaftl->geom.pages_per_block;
 	u8 status = 0;
 	int err;
 
@@ -490,28 +516,29 @@ static int yaftl_read_phys(struct apple_yaftl *yaftl, u32 pce, u32 row,
 static int yaftl_vpn_to_phys(const struct apple_yaftl *yaftl, u32 vpn,
 			     u32 *pce, u32 *row)
 {
-	u32 vbank = vpn % APPLE_YAFTL_BANKS;
-	u32 vpage = vpn / APPLE_YAFTL_BANKS;
-	u32 ce = vbank % APPLE_YAFTL_CES;
+	const struct apple_yaftl_geom *geom = &yaftl->geom;
+	u32 vbank = vpn % geom->banks;
+	u32 vpage = vpn / geom->banks;
+	u32 ce = vbank % geom->ces;
 	u32 pblock, page;
 
 	if (yaftl->remap_lut[ce]) {
 		if (!yaftl->remap[ce].ready)
 			return -EINVAL;
-		if (vpage / APPLE_YAFTL_PAGES_PER_BLOCK >=
+		if (vpage / geom->pages_per_block >=
 		    yaftl->remap[ce].usable_blks)
 			return -ERANGE;
-		pblock = 2U * (vpage / APPLE_YAFTL_PAGES_PER_BLOCK) +
-			 (vbank >= APPLE_YAFTL_CES ? 1U : 0U);
-		if (pblock >= APPLE_YAFTL_BLOCKS_PER_CE)
+		pblock = 2U * (vpage / geom->pages_per_block) +
+			 (vbank >= geom->ces ? 1U : 0U);
+		if (pblock >= geom->blocks_per_ce)
 			return -EINVAL;
-		page = vpage % APPLE_YAFTL_PAGES_PER_BLOCK;
+		page = vpage % geom->pages_per_block;
 		*pce = ce;
 		*row = (u32)yaftl->remap_lut[ce][pblock] *
-		       APPLE_YAFTL_PAGES_PER_BLOCK + page;
+		       geom->pages_per_block + page;
 		return 0;
 	}
-	return apple_vsvfl_vpn_to_phys_150011(yaftl->remap, vpn, pce, row);
+	return apple_vsvfl_vpn_to_phys_150011(geom, yaftl->remap, vpn, pce, row);
 }
 
 static int yaftl_read_vpn(struct apple_yaftl *yaftl, u32 vpn, u32 *row_out)
@@ -532,6 +559,7 @@ static int yaftl_load_vsvfl(struct apple_yaftl *yaftl, u32 pce,
 			    struct apple_vsvfl_cxt_summary *best)
 {
 	static const char bbt_magic[] = "DEVICEINFOBBT";
+	const struct apple_yaftl_geom *geom = &yaftl->geom;
 	struct apple_vsvfl_cxt_summary sum;
 	struct apple_vsvfl_remap *scratch;
 	u16 cxt_blks[4] = { YAFTL_VFL_CXT_START_BLK, 0xffff, 0xffff, 0xffff };
@@ -544,9 +572,9 @@ static int yaftl_load_vsvfl(struct apple_yaftl *yaftl, u32 pce,
 	if (!scratch)
 		return -ENOMEM;
 
-	for (block = APPLE_YAFTL_BLOCKS_PER_CE - 1;
-	     block + 5 >= APPLE_YAFTL_BLOCKS_PER_CE; block--) {
-		u32 row = block * APPLE_YAFTL_PAGES_PER_BLOCK;
+	for (block = geom->blocks_per_ce - 1;
+	     block + 5 >= geom->blocks_per_ce; block--) {
+		u32 row = block * geom->pages_per_block;
 
 		err = yaftl_read_phys(yaftl, pce, row, yaftl->raw_buf,
 				      yaftl->oob_buf);
@@ -571,7 +599,7 @@ static int yaftl_load_vsvfl(struct apple_yaftl *yaftl, u32 pce,
 	/* Seed vfl_cxt_blks[4] from the first readable context in blocks 16..31. */
 	for (block = YAFTL_VFL_CXT_START_BLK; block < 32 && !seeded; block++) {
 		for (copy = 0; copy < 8; copy++) {
-			u32 row = block * APPLE_YAFTL_PAGES_PER_BLOCK + copy;
+			u32 row = block * geom->pages_per_block + copy;
 
 			err = yaftl_read_phys(yaftl, pce, row, yaftl->raw_buf,
 					      yaftl->oob_buf);
@@ -585,7 +613,8 @@ static int yaftl_load_vsvfl(struct apple_yaftl *yaftl, u32 pce,
 					    yaftl->raw_buf, yaftl->plain_buf);
 			if (err)
 				goto out;
-			if (!apple_vsvfl_parse_context(yaftl->plain_buf, &sum)) {
+			if (!apple_vsvfl_parse_context(geom, yaftl->plain_buf,
+						       &sum)) {
 				memcpy(cxt_blks, sum.vfl_cxt_blks,
 				       sizeof(cxt_blks));
 				seeded = true;
@@ -601,7 +630,7 @@ static int yaftl_load_vsvfl(struct apple_yaftl *yaftl, u32 pce,
 		unsigned int prev;
 		bool dup = false;
 
-		if (blk >= APPLE_YAFTL_BLOCKS_PER_CE)
+		if (blk >= geom->blocks_per_ce)
 			continue;
 		for (prev = 0; prev < bi; prev++) {
 			if (cxt_blks[prev] == blk) {
@@ -612,11 +641,11 @@ static int yaftl_load_vsvfl(struct apple_yaftl *yaftl, u32 pce,
 		if (dup)
 			continue;
 
-		for (page = 0; page < APPLE_YAFTL_PAGES_PER_BLOCK; page += 8) {
+		for (page = 0; page < geom->pages_per_block; page += 8) {
 			bool slot_blank = false;
 
 			for (copy = 0; copy < 8; copy++) {
-				u32 row = blk * APPLE_YAFTL_PAGES_PER_BLOCK +
+				u32 row = blk * geom->pages_per_block +
 					  page + copy;
 
 				err = yaftl_read_phys(yaftl, pce, row,
@@ -636,9 +665,10 @@ static int yaftl_load_vsvfl(struct apple_yaftl *yaftl, u32 pce,
 						    yaftl->plain_buf);
 				if (err)
 					goto out;
-				if (apple_vsvfl_load_remap(yaftl->plain_buf,
+				if (apple_vsvfl_load_remap(geom, yaftl->plain_buf,
 							   scratch) ||
-				    apple_vsvfl_parse_context(yaftl->plain_buf,
+				    apple_vsvfl_parse_context(geom,
+							      yaftl->plain_buf,
 							      &sum))
 					continue;
 				if (!found || sum.usn_inc > best->usn_inc) {
@@ -844,10 +874,10 @@ static bool yaftl_index_listed(const struct apple_yaftl *yaftl, u32 vblk)
 /*
  * Row-0 superblock classification for unlisted blocks (OpeniBoot YAFTL_Restore).
  *
- * Toshiba MLC NAND requires sequential page programming within each erase
- * block (page 0 before page 1..127), and YAFTL allocates homogeneous
- * superblocks starting at row 0 (offsets 0..APPLE_YAFTL_BANKS - 1, one page
- * per bank). We always probe all 8 banks of row 0 before concluding a block is
+ * MLC NAND requires sequential page programming within each erase block (page
+ * 0 before page 1), and YAFTL allocates homogeneous superblocks starting at
+ * row 0 (offsets 0..banks - 1, one page per bank). We always probe every bank
+ * of row 0 before concluding a block is
  * genuinely free (-ENODATA), even when CX01 recorded it as BLK_FREE.
  *
  * If any bank in row 0 is uncorrectable (-EBADMSG) and no readable page proves
@@ -868,7 +898,7 @@ static int yaftl_probe_sublk(struct apple_yaftl *yaftl, u32 vblk)
 			saw_bad = true;
 			continue;
 		}
-		if (err == -ENODATA && off + 1 >= APPLE_YAFTL_BANKS)
+		if (err == -ENODATA && off + 1 >= yaftl->geom.banks)
 			return saw_bad ? -EBADMSG : -ENODATA;
 		if (err != -ENODATA)
 			return err;
@@ -1176,7 +1206,7 @@ void apple_yaftl_free(struct apple_yaftl *yaftl)
 		return;
 	for (i = 0; i < YAFTL_MAX_TOC; i++)
 		kfree(yaftl->toc_pages[i]);
-	for (i = 0; i < APPLE_YAFTL_CES; i++)
+	for (i = 0; i < APPLE_YAFTL_MAX_CES; i++)
 		kvfree(yaftl->remap_lut[i]);
 	for (i = 0; i < YAFTL_PREFETCH_SLOTS; i++)
 		kfree_sensitive(yaftl->batch_raw[i]);
@@ -1210,6 +1240,7 @@ int apple_yaftl_load_with_keys(struct apple_ppn *provider,
 			       struct apple_yaftl **out)
 {
 	struct apple_vsvfl_cxt_summary sum, best = { };
+	struct apple_yaftl_geom geom;
 	struct apple_yaftl *yaftl;
 	unsigned int pce, i;
 	bool have = false;
@@ -1221,9 +1252,8 @@ int apple_yaftl_load_with_keys(struct apple_ppn *provider,
 	    !keys || !out)
 		return -EINVAL;
 	if (provider->buses != APPLE_YAFTL_BUSES ||
-	    provider->caus != APPLE_YAFTL_CES / APPLE_YAFTL_BUSES ||
-	    provider->blocks != APPLE_YAFTL_BLOCKS_PER_CE ||
-	    provider->pages != APPLE_YAFTL_PAGES_PER_BLOCK ||
+	    apple_yaftl_geom_init(provider->buses * provider->caus,
+				  provider->blocks, provider->pages, &geom) ||
 	    provider->page_size != APPLE_YAFTL_PAGE_BYTES ||
 	    provider->oob_size != APPLE_YAFTL_META_BYTES)
 		return -EINVAL;
@@ -1232,6 +1262,7 @@ int apple_yaftl_load_with_keys(struct apple_ppn *provider,
 	if (!yaftl)
 		return -ENOMEM;
 	yaftl->ppn = provider;
+	yaftl->geom = geom;
 	mutex_init(&yaftl->lock);
 
 	yaftl->slots = kvcalloc(APPLE_YAFTL_TOC_ENTRIES, sizeof(*yaftl->slots),
@@ -1259,8 +1290,8 @@ int apple_yaftl_load_with_keys(struct apple_ppn *provider,
 	if (err)
 		goto fail;
 
-	/* Elect the newest VSVFL context across all 4 CEs (matches iOS/reference). */
-	for (pce = 0; pce < APPLE_YAFTL_CES; pce++) {
+	/* Elect the newest VSVFL context across all CEs (matches iOS/reference). */
+	for (pce = 0; pce < geom.ces; pce++) {
 		err = yaftl_load_vsvfl(yaftl, pce, &sum);
 		if (err)
 			goto fail;
@@ -1268,7 +1299,7 @@ int apple_yaftl_load_with_keys(struct apple_ppn *provider,
 			best = sum;
 			have = true;
 		}
-		yaftl->remap_lut[pce] = kvmalloc(APPLE_YAFTL_BLOCKS_PER_CE *
+		yaftl->remap_lut[pce] = kvmalloc(geom.blocks_per_ce *
 						 sizeof(u16), GFP_KERNEL);
 		if (!yaftl->remap_lut[pce]) {
 			err = -ENOMEM;
@@ -1397,8 +1428,8 @@ void apple_yaftl_prefetch(struct apple_yaftl *yaftl, const u32 *logical,
 		memset(&yaftl->batch_reqs[n], 0, sizeof(yaftl->batch_reqs[n]));
 		yaftl->batch_reqs[n].bus = pce % APPLE_YAFTL_BUSES;
 		yaftl->batch_reqs[n].cau = pce / APPLE_YAFTL_BUSES;
-		yaftl->batch_reqs[n].block = row / APPLE_YAFTL_PAGES_PER_BLOCK;
-		yaftl->batch_reqs[n].page = row % APPLE_YAFTL_PAGES_PER_BLOCK;
+		yaftl->batch_reqs[n].block = row / yaftl->geom.pages_per_block;
+		yaftl->batch_reqs[n].page = row % yaftl->geom.pages_per_block;
 		yaftl->batch_reqs[n].data = yaftl->batch_raw[n];
 		yaftl->batch_reqs[n].oob = yaftl->batch_oob[n];
 		req_lpn[n] = lpn;
