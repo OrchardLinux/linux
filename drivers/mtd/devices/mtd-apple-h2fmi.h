@@ -671,10 +671,8 @@ static inline u32 h2fmi_cdma_csr_start(u32 attr)
 /* FMI data FIFO channels and request lines out of iBEC's table at
  * 0xbff42c3c: FMI0 data 5/0 (meta 6/1), FMI1 data 7/2 (meta 8/3). */
 #define H2FMI_DMA_SECTOR	1024
-#define H2FMI_DMA_BODY		16384	/* sixteen sectors, burst 32 */
 /* h2fmi_wait_done (0xbff052d4) is (register, mask, value) and writes the
  * value back; h2fmi_read_raw_page waits FMI +0xc for 2/2, then the channel. */
-#define H2FMI_DMA_TAIL		(H2FMI_PAGE_RAW - H2FMI_DMA_BODY)
 
 /* DCR: request line, word size and burst as dma_execute_cmd encodes them. */
 static inline int h2fmi_cdma_dcr(u32 req, u32 word, u32 burst, bool tx, u32 *dcr)
