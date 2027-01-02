@@ -128,6 +128,8 @@ int apple_yaftl_load_with_keys(struct apple_ppn *provider,
 			       struct apple_yaftl **out);
 void apple_yaftl_free(struct apple_yaftl *yaftl);
 int apple_yaftl_read(struct apple_yaftl *yaftl, u32 logical_page, u8 *data);
+int apple_yaftl_read_pages(struct apple_yaftl *yaftl, const u32 *logical,
+			   struct page **pages, unsigned int count);
 void apple_yaftl_prefetch(struct apple_yaftl *yaftl, const u32 *logical,
 			  unsigned int count);
 void apple_yaftl_get_info(const struct apple_yaftl *yaftl,

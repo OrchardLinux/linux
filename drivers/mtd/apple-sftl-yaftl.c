@@ -32,6 +32,7 @@
 #include <linux/errno.h>
 #include <linux/export.h>
 #include <linux/firmware.h>
+#include <linux/highmem.h>
 #include <linux/kernel.h>
 #include <linux/mutex.h>
 #include <linux/scatterlist.h>
@@ -1440,6 +1441,43 @@ void apple_yaftl_prefetch(struct apple_yaftl *yaftl, const u32 *logical,
 	mutex_unlock(&yaftl->lock);
 }
 EXPORT_SYMBOL_GPL(apple_yaftl_prefetch);
+
+/*
+ * Read whole 4 KiB pages, in any order, into the caller's pages. A request can
+ * be longer than the cache, so it is read ahead and copied out one cache at a
+ * time.
+ */
+int apple_yaftl_read_pages(struct apple_yaftl *yaftl, const u32 *logical,
+			   struct page **pages, unsigned int count)
+{
+	unsigned int i, n;
+	int err = 0;
+
+	if (!yaftl || !logical || !pages)
+		return -EINVAL;
+	for (i = 0; i < count; i++)
+		if (!pages[i] || logical[i] >= yaftl->disk_4k_pages)
+			return -EINVAL;
+
+	for (; count && !err; logical += n, pages += n, count -= n) {
+		n = min(count, 2U * YAFTL_PREFETCH_SLOTS);
+		apple_yaftl_prefetch(yaftl, logical, n);
+		mutex_lock(&yaftl->lock);
+		for (i = 0; i < n; i++) {
+			struct yaftl_cache_slot *slot;
+
+			err = yaftl_read_lpn(yaftl, logical[i] >> 1, &slot);
+			if (err)
+				break;
+			memcpy_to_page(pages[i], 0,
+				       slot->data + (logical[i] & 1U) * 4096U,
+				       4096U);
+		}
+		mutex_unlock(&yaftl->lock);
+	}
+	return err;
+}
+EXPORT_SYMBOL_GPL(apple_yaftl_read_pages);
 
 void apple_yaftl_get_info(const struct apple_yaftl *yaftl,
 			  struct apple_sftl_info *info)

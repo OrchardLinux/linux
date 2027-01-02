@@ -3943,6 +3943,8 @@ int apple_sftl_read_pages(struct apple_sftl *sftl, const u32 *logical,
 		return -EINVAL;
 	if (!count)
 		return 0;
+	if (sftl->yaftl)
+		return apple_yaftl_read_pages(sftl->yaftl, logical, pages, count);
 	for (i = 0; i < count; i++) {
 		if (!pages[i] || logical[i] >= sftl->geo->lpages)
 			return -EINVAL;

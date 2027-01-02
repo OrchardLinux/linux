@@ -3,6 +3,8 @@
 #include <kunit/test.h>
 #include <linux/crc32.h>
 #include <linux/errno.h>
+#include <linux/gfp.h>
+#include <linux/highmem.h>
 #include <linux/mtd/apple-ppn.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -746,6 +748,68 @@ static void test_yaftl_synthetic_mount_and_prefetch(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, read_buf, expected_buf, 4096);
 }
 
+#define SYNTH_READ_PAGES		40U
+
+static void synth_free_page(void *page)
+{
+	__free_page(page);
+}
+
+/* A request longer than the cache, out of order, with unmapped pages in it. */
+static void test_yaftl_read_pages(struct kunit *test)
+{
+	u32 logical[SYNTH_READ_PAGES];
+	struct page *pages[SYNTH_READ_PAGES];
+	struct apple_yaftl *yaftl = NULL;
+	struct apple_sftl_info info;
+	struct apple_ppn provider;
+	struct synth_flash *sf;
+	u8 *expected, *got;
+	unsigned int i;
+
+	sf = synth_build_valid_media(test, &provider);
+	expected = kunit_kzalloc(test, APPLE_YAFTL_PAGE_BYTES, GFP_KERNEL);
+	got = kunit_kzalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, expected);
+	KUNIT_ASSERT_NOT_NULL(test, got);
+	KUNIT_ASSERT_EQ(test, apple_yaftl_load_with_keys(&provider, synth_keys, &yaftl), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, yaftl_kunit_free, yaftl), 0);
+
+	for (i = 0; i < SYNTH_READ_PAGES; i++) {
+		pages[i] = alloc_page(GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, pages[i]);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, synth_free_page,
+								pages[i]), 0);
+		memset_page(pages[i], 0, 0x5a, 4096);
+		/* LPNs 6..1, odd half first, then unmapped ones. */
+		logical[i] = i < 12 ? 13 - i : 200 + i;
+	}
+	/* In the last, short round: LPNs 2048 and 4096. */
+	logical[SYNTH_READ_PAGES - 2] = 2048U * 2 + 1;
+	logical[SYNTH_READ_PAGES - 1] = 4096U * 2;
+
+	sf->read_pages_calls = 0;
+	KUNIT_ASSERT_EQ(test, apple_yaftl_read_pages(yaftl, logical, pages,
+						     SYNTH_READ_PAGES), 0);
+	KUNIT_EXPECT_EQ(test, sf->read_pages_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, sf->saw_ascending_bus_violation);
+	for (i = 0; i < SYNTH_READ_PAGES; i++) {
+		memset(expected, 0, APPLE_YAFTL_PAGE_BYTES);
+		if (i < 12 || i >= SYNTH_READ_PAGES - 2)
+			synth_fill_user_page(expected, logical[i] >> 1);
+		memcpy_from_page(got, pages[i], 0, 4096);
+		KUNIT_EXPECT_MEMEQ(test, got, expected + (logical[i] & 1U) * 4096, 4096);
+	}
+
+	/* A page past the disk or a missing target fails the whole request. */
+	apple_yaftl_get_info(yaftl, &info);
+	logical[1] = info.disk_pages;
+	KUNIT_EXPECT_EQ(test, apple_yaftl_read_pages(yaftl, logical, pages, 2), -EINVAL);
+	logical[1] = 2;
+	pages[1] = NULL;
+	KUNIT_EXPECT_EQ(test, apple_yaftl_read_pages(yaftl, logical, pages, 2), -EINVAL);
+}
+
 static void test_yaftl_cx01_selection_and_bounds(struct kunit *test)
 {
 	struct apple_ppn provider;
@@ -1008,6 +1072,7 @@ static struct kunit_case apple_sftl_yaftl_test_cases[] = {
 	KUNIT_CASE(test_vsvfl_parse_and_remap),
 	KUNIT_CASE(test_replay_engine),
 	KUNIT_CASE(test_yaftl_synthetic_mount_and_prefetch),
+	KUNIT_CASE(test_yaftl_read_pages),
 	KUNIT_CASE(test_yaftl_cx01_selection_and_bounds),
 	KUNIT_CASE(test_yaftl_rejects_uncorrectable_and_malformed_index),
 	KUNIT_CASE(test_yaftl_rejects_invalid_lwvm_partition_range),
