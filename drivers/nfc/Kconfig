@@ -60,6 +60,21 @@ config NFC_VIRTUAL_NCI
 
 	  If unsure, say N.
 
+config NFC_APPLE_STOCKHOLM
+	tristate "NXP 66V10 NFC controller of Apple iPhones (reader only)"
+	depends on NFC_NCI
+	depends on SERIAL_DEV_BUS
+	depends on GPIOLIB
+	depends on ARCH_APPLE || COMPILE_TEST
+	help
+	  The NXP 66V10 NFC controller of the iPhone 6s Plus, "Stockholm"
+	  in Apple's device tree, on a UART. The driver only reads tags: it
+	  cannot update the controller's firmware, reach its secure element
+	  or emulate a card.
+
+	  Say Y or M here to read NFC tags with it; the module is called
+	  apple-stockholm. If unsure, say N.
+
 source "drivers/nfc/fdp/Kconfig"
 source "drivers/nfc/pn544/Kconfig"
 source "drivers/nfc/pn533/Kconfig"

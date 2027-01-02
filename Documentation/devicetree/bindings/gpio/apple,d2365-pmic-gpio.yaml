@@ -79,7 +79,7 @@ properties:
 
   gpio-reserved-ranges:
     minItems: 1
-    maxItems: 3
+    maxItems: 6
 
   interrupt-controller: true
 
