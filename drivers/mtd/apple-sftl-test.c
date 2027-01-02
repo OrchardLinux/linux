@@ -6919,6 +6919,46 @@ static void sftl_test_32gb_2064_write_stripes(struct kunit *test)
 }
 
 /*
+ * One request from inside a stripe to past the end of its block, as the
+ * block layer hands a large write on: the stripe's other five pages, the
+ * block's 254 further stripes, the block's summary page by page, and in
+ * the next block, which the writer erases first, a stripe and a half.
+ */
+static void sftl_test_32gb_2064_write_across_block(struct kunit *test)
+{
+	const u32 block_pages = S32_LANES * 256 - 16 / S32_LPP;
+	const u32 count = (block_pages - 3 + 12) * S32_LPP;
+	struct s32_fixture *f = s32_writer(test);
+	u8 *page = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	data = kvmalloc_array(count, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, s32_load_writer(f, &sftl), 0);
+	s32_fill(data, S32_LBA, 6, 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, S32_LBA, data, 2), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, S32_LBA + 2, data + 2 * 4096, 2), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, S32_LBA + 4, data + 4 * 4096, 2), 0);
+	s32_fill(data, S32_LBA + 6, count, 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write_pages(sftl, S32_LBA + 6, data, count), 0);
+	kvfree(data);
+	KUNIT_EXPECT_EQ(test, f->batches, 1U + 254 + 2);
+	KUNIT_EXPECT_EQ(test, f->batch_rows, block_pages - 3 + 12);
+	/* Three pages one at a time, the rows, and the summary's eight pages. */
+	KUNIT_EXPECT_EQ(test, f->programs, 3 + f->batch_rows + 16 / S32_LPP);
+	KUNIT_EXPECT_EQ(test, f->erases, 2 * S32_LANES);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.batch_pages, f->batch_rows);
+	KUNIT_EXPECT_EQ(test, s32_filled(sftl, page, S32_LBA, 6 + count, 0), 6 + count);
+	s32_expect_cold(test, f, sftl, "across the block");
+	apple_sftl_free(sftl);
+}
+
+/*
  * One row of a stripe fails, blank or torn, at every position. Its bus
  * starts no later row; the other bus's rows are programmed, also behind the
  * failed one, and are published. The block is given up, its pages move out,
@@ -9545,6 +9585,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_32gb_2064_stripe_cut),
 	KUNIT_CASE(sftl_test_32gb_2064_program_rows),
 	KUNIT_CASE(sftl_test_32gb_2064_write_stripes),
+	KUNIT_CASE(sftl_test_32gb_2064_write_across_block),
 	KUNIT_CASE(sftl_test_32gb_2064_stripe_row_fails),
 	KUNIT_CASE_SLOW(sftl_test_32gb_2064_stripe_power_cut),
 	KUNIT_CASE(sftl_test_32gb_2064_refusals),
