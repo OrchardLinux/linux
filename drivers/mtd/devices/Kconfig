@@ -240,9 +240,7 @@ config MTD_APPLE_H2FMI
 
 	  Packages with the 3-byte row (PPN 1.4 and older) are read. The
 	  iPhone 4s's 32 GB package is also programmed and erased, for the
-	  SFTL only, when mtd_apple_h2fmi.narrow_write=1 is on the kernel
-	  command line; no whole install has run on it yet. Its raw MTDs
-	  stay read-only.
+	  SFTL only. Its raw MTDs stay read-only.
 
 	  If unsure, say N.
 

@@ -125,18 +125,6 @@ static const struct h2fmi_soc h2fmi_s5l8950x = {
 #define H2FMI_DMA		(H2FMI_DMA_READ | H2FMI_DMA_PROGRAM)
 
 /*
- * Program and erase on the one package with the narrow address that has
- * them, the iPhone 4s's 32 GB package (h2fmi_narrow_superblocks()). Off
- * unless mtd_apple_h2fmi.narrow_write=1 is on the kernel command line: the
- * SFTL provider then gets its program and erase, which are registered at
- * probe, so the parameter is read once and cannot change afterwards. The
- * raw MTDs of such a package never program and never erase.
- */
-static bool narrow_write;
-module_param(narrow_write, bool, 0444);
-MODULE_PARM_DESC(narrow_write, "Let the SFTL program and erase the iPhone 4s's 32 GB PPN 1.0 package (default off)");
-
-/*
  * The first H2FMI_DMA_VERIFY good pages each bus reads by CDMA one at a
  * time are read again by PIO and compared.  A CDMA transfer that fails,
  * or a page that differs, turns CDMA off until the next boot and the page
@@ -3157,9 +3145,9 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 	bool both;
 
 	/*
-	 * No other package has a disk (h2fmi_sftl_package()). A package with
-	 * the narrow address is written only when asked (narrow_write):
-	 * without that its provider has neither program nor erase and its
+	 * No other package has a disk (h2fmi_sftl_package()). Of the packages
+	 * with the narrow address one is written (h2fmi_narrow_superblocks());
+	 * the provider of any other has neither program nor erase and its
 	 * disk is read-only.
 	 */
 	if (!IS_ENABLED(CONFIG_MTD_APPLE_SFTL) ||
@@ -3665,15 +3653,14 @@ static int h2fmi_probe(struct platform_device *pdev)
 	}
 	/*
 	 * Program and erase are measured on PPN 1.5 packages of 16 KiB pages.
-	 * Of the narrow-address packages one has them, for the SFTL only and
-	 * only with narrow_write (h2fmi_narrow_superblocks()); any other is
-	 * read, whatever its geometry. No raw MTD of a narrow-address package
-	 * programs.
+	 * Of the narrow-address packages one has them, for the SFTL only
+	 * (h2fmi_narrow_superblocks()); any other is read, whatever its
+	 * geometry. No raw MTD of a narrow-address package programs.
 	 */
 	if (h2fmi_ppn_narrow(fmi->version)) {
 		fmi->narrow_blocks = h2fmi_narrow_superblocks(&fmi->bus[0].geometry,
 							      fmi->page_raw);
-		fmi->read_only = !fmi->narrow_blocks || !narrow_write;
+		fmi->read_only = !fmi->narrow_blocks;
 	} else {
 		fmi->read_only = !h2fmi_geometry_writable(&fmi->bus[0].geometry) ||
 				 fmi->page_raw != H2FMI_PAGE_RAW;
@@ -3717,7 +3704,6 @@ static int h2fmi_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "%u CAUs, %u blocks of %u KiB each%s\n",
 		 fmi->ndies, fmi->bus[0].geometry.blocks,
 		 fmi->mtd[0].erasesize / 1024,
-		 fmi->read_only && fmi->narrow_blocks ? ", read-only without narrow_write" :
 		 fmi->read_only ? ", read-only" :
 		 fmi->raw_read_only ? ", program and erase for the SFTL only" : "");
 	return 0;
