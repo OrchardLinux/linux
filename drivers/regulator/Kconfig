@@ -153,6 +153,14 @@ config REGULATOR_APPLE_PMIC_TOUCH
 	  inside the driver instead of describing register programming in the
 	  device tree.
 
+config REGULATOR_APPLE_D2365_MESA
+	bool "Apple D2365 Mesa enable-only supplies"
+	depends on OF && REGMAP
+	help
+	  Enable-only D2365 supplies for the Mesa (Touch ID) sensor of the
+	  A9 iPads. The driver accepts only registers 0x0312 and 0x0319,
+	  bit zero.
+
 config REGULATOR_ANATOP
 	tristate "Freescale i.MX on-chip ANATOP LDO regulators"
 	depends on ARCH_MXC || COMPILE_TEST
