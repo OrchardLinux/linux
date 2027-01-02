@@ -58,6 +58,12 @@ enum sftl_block_role {
 #define SFTL_FAIL_MAX 8U	/* program failures per session before the writer stops */
 #define SFTL_RETRY 1		/* the block was given up: offer the page again */
 #define SFTL_CLAIM_TIMEOUT (500U * HZ)
+/*
+ * Retired blocks one reclaim erases behind a single replay of the media
+ * (sftl_reclaim_retired()), and how long it may go on starting another.
+ */
+#define SFTL_RECLAIM_BATCH 16U
+#define SFTL_RECLAIM_BATCH_TIME (60U * HZ)
 #define SFTL_GC_VICTIMS 4U	/* partly live blocks one compaction moves at most */
 #define SFTL_FOOTER_BYTES (SFTL_FOOTER_CHUNKS * SFTL_CHUNK)
 #define SFTL_GC_MAP_BYTES (8U * 1024 * 1024) /* per map, on the measured 512 MiB P105 */
@@ -716,6 +722,14 @@ struct apple_sftl {
 	/* The selected base's other name when it names two, or U32_MAX. */
 	u32 base_spare;
 	u32 saves, reclaimed;
+	/*
+	 * Retired blocks a reclaim erased, verified blank and accounted beyond
+	 * the one it was asked for, oldest first: the next claims open them as
+	 * they are (sftl_reclaim_retired()). They stay in used meanwhile.
+	 */
+	u32 ready[SFTL_RECLAIM_BATCH];
+	u8 ready_first, nr_ready;
+	u32 reclaim_loads;	/* media replays those reclaims ran */
 	int refused_err;	/* why the last save was refused before a program, or 0 */
 	/* Compaction (sftl_collect): the victim being moved, and totals. */
 	DECLARE_BITMAP(gc, SFTL_MAX_BLOCKS);
@@ -4312,6 +4326,30 @@ static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 static int sftl_reload(struct apple_sftl *sftl, const u32 *refresh, unsigned int nr_refresh,
 		       struct apple_sftl **cold, bool *targeted);
 
+/*
+ * Erase retired blocks and hand out one. The check of each block needs the
+ * media's own replay (sftl_reload()), which on a large disk costs several
+ * times the erase, and which stays true for as long as nothing is
+ * programmed: an erase of a block neither map references changes neither
+ * map, no sequence and no other block's table entry. So one replay serves
+ * up to SFTL_RECLAIM_BATCH blocks, each checked, accounted and erased
+ * exactly as a single one, under the lock the whole time. The first is
+ * claimed; the others wait in sftl->ready, verified blank and in used, and
+ * the next claims take them without a read.
+ *
+ * What stops the batch after its first block without having changed
+ * anything (a check that fails, a read error, no time left) leaves that
+ * block and every later one as they were and returns the blocks already
+ * erased: the same condition then meets the next reclaim at its first
+ * block, as it would have met a reclaim of one. A failed erase or a failed
+ * account of an erase stops the writer, as before.
+ *
+ * A power cut leaves each erased block as a reclaim of one leaves its
+ * block between the erase and the first program: blank, and listed by the
+ * save on the media as the retired block it was, with the wear of before.
+ * A save taken while blocks wait lists them erased and unused, clean with
+ * their new wear (sftl_save_state()).
+ */
 static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 				unsigned long deadline)
 {
@@ -4319,10 +4357,18 @@ static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 	struct apple_sftl *cold = NULL;
 	size_t active_bytes, cold_bytes;
 	u32 block, first_read = sftl->media_reads, reads = 0;
+	u32 got[SFTL_RECLAIM_BATCH], nr = 0, i;
+	unsigned long batch_end = jiffies + SFTL_RECLAIM_BATCH_TIME;
 	ktime_t start = ktime_get();
 	bool targeted = false;
 	int ret = -ENOSPC;
 
+	if (sftl->nr_ready) {
+		*claimed = sftl->ready[sftl->ready_first];
+		sftl->ready_first = (sftl->ready_first + 1) % SFTL_RECLAIM_BATCH;
+		sftl->nr_ready--;
+		return 0;
+	}
 	if (!sftl->ppn->ops->erase_block ||
 	    (sftl->native_context &&
 	     (!sftl->checkpoint_ops || !sftl->checkpoint_ops->account_retired)))
@@ -4333,6 +4379,9 @@ static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 			.block = block, .lanes = sftl->lanes[block], .closed = true,
 		};
 
+		if (nr && (nr == SFTL_RECLAIM_BATCH || time_after_eq(jiffies, batch_end) ||
+			   time_after_eq(jiffies, deadline)))
+			break;
 		if (test_bit(block, sftl->used) || sftl_block_has_live_mapping(sftl, block) ||
 		    !sftl_retired_candidate(sftl, block) || test_bit(block, sftl->unverified))
 			continue;
@@ -4345,6 +4394,7 @@ static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 			 * since the save, not every block's head.
 			 */
 			ret = sftl_reload(sftl, NULL, 0, &cold, &targeted);
+			sftl->reclaim_loads++;
 			if (cold)
 				reads += cold->media_reads;
 			if (ret)
@@ -4413,8 +4463,19 @@ static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 			 "reclaimed retired block %u (wear %u) in %lld ms, %s check, %u reads\n",
 			 block, sftl->wear[block], ktime_ms_delta(ktime_get(), start),
 			 targeted ? "targeted" : "full", sftl->media_reads - first_read + reads);
-		*claimed = block;
-		break;
+		got[nr++] = block;
+		/* The next block's line counts its own time and reads. */
+		start = ktime_get();
+		first_read = sftl->media_reads;
+		reads = 0;
+	}
+	/* Nothing is known of the block a failed erase stopped at: none is used. */
+	if (nr && !sftl->failed) {
+		*claimed = got[0];
+		sftl->ready_first = 0;
+		for (i = 1; i < nr; i++)
+			sftl->ready[sftl->nr_ready++] = got[i];
+		ret = 0;
 	}
 	kvfree(saved.runs);
 	kvfree(active.runs);
@@ -5998,7 +6059,8 @@ static u32 sftl_free_blocks(struct apple_sftl *sftl)
 		     !test_bit(block, sftl->unverified) && sftl->wear[block] != 0xffff))
 			n++;
 	}
-	return n;
+	/* Erased by a reclaim and waiting for their claim: in used, and free. */
+	return n + sftl->nr_ready;
 }
 
 /* A closed data block the next save would retire, with no live page left. */
@@ -6515,6 +6577,7 @@ void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 			  sftl->checkpoint_ops->prepare_native || sftl->checkpoint_ops->install);
 	info->saves = sftl->saves;
 	info->reclaimed = sftl->reclaimed;
+	info->reclaim_loads = sftl->reclaim_loads;
 	info->gc_victims = sftl->gc_victims;
 	info->gc_moved = sftl->gc_moved;
 	info->package_retired = bitmap_weight(sftl->package_retired, sftl->geo->blocks);
