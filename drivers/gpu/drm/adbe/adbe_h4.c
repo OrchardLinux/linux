@@ -1268,7 +1268,13 @@ static int h4_adopt(struct h4 *h4)
 				     "pipe reports errors (status %#x)\n", status);
 
 	h4->stride_tag = stride & UI0_STRIDE_TAG;
-	h4->saved_inten = readl(h4->adp + ADP_INTEN);
+	/*
+	 * VBI is owned by h4_enable_vblank()/h4_disable_vblank(). A warm
+	 * handoff from iOS can leave ADP_ST_VBI enabled in ADP_INTEN, so mask
+	 * it out of the saved baseline; otherwise disabling vblank re-enables
+	 * VBI and IRQ 52 fires at 60 Hz while idle.
+	 */
+	h4->saved_inten = readl(h4->adp + ADP_INTEN) & ~ADP_ST_VBI;
 
 	return 0;
 }
@@ -1374,8 +1380,9 @@ static int h4_kms_init(struct h4 *h4, struct platform_device *pdev)
 		ret = irq;
 		goto put_fb;
 	}
-	/* No packet of ours yet: a latched completion is not ours. */
-	writel(ADP_ST_APPLIED, h4->adp + ADP_STATUS);
+	/* Keep VBI masked until DRM enables vblank; no packet of ours yet. */
+	writel(h4->saved_inten, h4->adp + ADP_INTEN);
+	writel(ADP_ST_APPLIED | ADP_ST_VBI, h4->adp + ADP_STATUS);
 	ret = devm_request_irq(dev, irq, h4_irq, 0, dev_name(dev), h4);
 	if (ret)
 		goto put_fb;
