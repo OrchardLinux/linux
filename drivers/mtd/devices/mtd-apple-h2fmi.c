@@ -162,6 +162,13 @@ static ulong xfer_erases, xfer_erase_us;
 static ulong xfer_prog_batches, xfer_prog_batch_pages, xfer_prog_batch_us;
 static ulong xfer_prog_batch_sizes[17];	/* calls by their number of rows */
 static u64 h2fmi_prog_overlap_us;
+/* And where each bus's part of those calls went: the programs' data phases,
+ * the rest of the programs (confirm, 79 and the package's busy time), the
+ * read-backs; and how long bus 1's work item waited to start.
+ */
+static u64 xfer_batch_data_us[2], xfer_batch_busy_us[2], xfer_batch_readback_us[2];
+static u64 xfer_batch_delay_us;
+static u32 xfer_batch_delay_max_us;
 /* Whole single-page read transactions (0A 37 to 77), and CDMA transfers
  * that failed or pages that differed from their PIO read. */
 static ulong xfer_pages, xfer_page_us, xfer_dma_fallbacks;
@@ -237,6 +244,12 @@ static int h2fmi_stats_show(struct seq_file *m, void *unused)
 	for (i = 1; i <= 8; i++)
 		seq_printf(m, " %u:%lu", i, xfer_prog_batch_sizes[i]);
 	seq_putc(m, '\n');
+	for (i = 0; i < 2; i++)
+		seq_printf(m, "prog_batch_bus%u data_us %llu busy_us %llu readback_us %llu\n",
+			   i, xfer_batch_data_us[i], xfer_batch_busy_us[i],
+			   xfer_batch_readback_us[i]);
+	seq_printf(m, "prog_batch_start_delay_us %llu max %u\n",
+		   xfer_batch_delay_us, xfer_batch_delay_max_us);
 	seq_printf(m, "waits mutate %lu read %lu us mutate %lu read %lu irq %lu %lu misses %lu\n",
 		   xfer_waits[0], xfer_waits[1], xfer_wait_us[0], xfer_wait_us[1],
 		   xfer_irq_waits[0], xfer_irq_waits[1], xfer_irq_misses);
@@ -429,6 +442,8 @@ struct h2fmi_bus {
 	struct h2fmi_geometry geometry;
 	u32 if_ctrl;		/* SDR timing restored by every software reset */
 	u32 nap[H2FMI_NAPS];	/* estimated length of each long wait, us; under lock */
+	/* The last SDR program: its data phase, and from there to ready. */
+	u32 prog_data_us, prog_busy_us;
 	bool sdr;		/* this driver reset the package to SDR */
 	bool failed;		/* block further I/O in this driver instance */
 	int irq;		/* FMC interrupt; 0: none requested */
@@ -1924,7 +1939,7 @@ static int h2fmi_program_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 		/* By CDMA once the bus's CDMA reads have matched their PIO reads. */
 		bool dma = !b->verify_left &&
 			   h2fmi_dma_ok(fmi, b, raw, fmi->page_raw, H2FMI_DMA_PROGRAM);
-		ktime_t start;
+		ktime_t start, sent;
 
 again:
 		/* The confirm follows the last unit with no stop in between. */
@@ -1949,12 +1964,15 @@ again:
 			dma = false;
 			goto again;
 		}
+		sent = ktime_get();
 		if (!ret)
 			ret = h2fmi_cmd1(fmi, b, 0x17);
 		if (!ret)
 			ret = h2fmi_cmd1(fmi, b, 0x79);
 		if (!ret)
 			ret = h2fmi_sdr_poll(fmi, b, &status, H2FMI_NAP_PROGRAM);
+		b->prog_data_us = ktime_us_delta(sent, start);
+		b->prog_busy_us = ktime_us_delta(ktime_get(), sent);
 		if (!ret)
 			ret = h2fmi_program_status(status);
 		writel(0, b->fmc + FMC_CE_CTRL);
@@ -2755,6 +2773,8 @@ struct h2fmi_program_job {
 	struct h2fmi_bus *b;
 	struct apple_ppn_program *pages;
 	u16 rows;	/* this bus's rows of the call, by index */
+	ktime_t queued;	/* when the work item was queued; 0: not a work item */
+	u32 data_us, busy_us, readback_us, delay_us;
 };
 
 /*
@@ -2775,6 +2795,7 @@ static void h2fmi_program_bus(struct h2fmi_program_job *j)
 	unsigned int i, n = 0, done = 0;
 	unsigned long rows = j->rows;
 	u8 status, *expected;
+	ktime_t readback;
 	int ret = 0;
 
 	expected = kmalloc_array(hweight16(j->rows), fmi->page_raw, GFP_KERNEL);
@@ -2812,10 +2833,13 @@ static void h2fmi_program_bus(struct h2fmi_program_job *j)
 			j->pages[i].ret = ret;
 			break;
 		}
+		j->data_us += b->prog_data_us;
+		j->busy_us += b->prog_busy_us;
 		n++;
 	}
 	done = n;
 	n = 0;
+	readback = ktime_get();
 	for_each_set_bit(i, &rows, 16) {
 		if (n == done)
 			break;
@@ -2838,6 +2862,7 @@ static void h2fmi_program_bus(struct h2fmi_program_job *j)
 		n++;
 	}
 	j->time.complete = ktime_get();
+	j->readback_us = ktime_us_delta(j->time.complete, readback);
 	mutex_unlock(&b->lock);
 free:
 	kfree(expected);
@@ -2845,7 +2870,10 @@ free:
 
 static void h2fmi_program_work(struct work_struct *work)
 {
-	h2fmi_program_bus(container_of(work, struct h2fmi_program_job, work));
+	struct h2fmi_program_job *j = container_of(work, struct h2fmi_program_job, work);
+
+	j->delay_us = ktime_us_delta(ktime_get(), j->queued);
+	h2fmi_program_bus(j);
 }
 
 /*
@@ -2876,6 +2904,7 @@ static int h2fmi_ppn_program_erased_pages(void *priv, struct apple_ppn_program *
 		};
 	if (rows[0] && rows[1]) {
 		INIT_WORK_ONSTACK(&jobs[1].work, h2fmi_program_work);
+		jobs[1].queued = ktime_get();
 		queue_work(fmi->wq, &jobs[1].work);
 		h2fmi_program_bus(&jobs[0]);
 		flush_work(&jobs[1].work);
@@ -2889,6 +2918,13 @@ static int h2fmi_ppn_program_erased_pages(void *priv, struct apple_ppn_program *
 	xfer_prog_batch_sizes[n]++;
 	xfer_prog_batch_pages += n;
 	xfer_prog_batch_us += ktime_us_delta(ktime_get(), start);
+	for (bus = 0; bus < H2FMI_BUSES; bus++) {
+		xfer_batch_data_us[bus] += jobs[bus].data_us;
+		xfer_batch_busy_us[bus] += jobs[bus].busy_us;
+		xfer_batch_readback_us[bus] += jobs[bus].readback_us;
+	}
+	xfer_batch_delay_us += jobs[1].delay_us;
+	xfer_batch_delay_max_us = max(xfer_batch_delay_max_us, jobs[1].delay_us);
 	spin_unlock(&h2fmi_stats_lock);
 	for (i = 0; i < n && !ret; i++)
 		ret = pages[i].ret;
