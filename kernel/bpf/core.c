@@ -303,7 +303,8 @@ void __bpf_prog_free(struct bpf_prog *fp)
 	}
 	free_percpu(fp->stats);
 	free_percpu(fp->active);
-	vfree(fp);
+	/* bpf_prog_compact() may have moved it to a kmalloc() allocation. */
+	kvfree(fp);
 }
 
 int bpf_prog_calc_tag(struct bpf_prog *fp)

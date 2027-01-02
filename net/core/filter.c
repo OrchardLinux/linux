@@ -1264,6 +1264,32 @@ bool sk_filter_charge(struct sock *sk, struct sk_filter *fp)
 	return true;
 }
 
+/* A program is built in whole pages, but few classic filters fill even one.
+ * Move a finished one to an allocation of its size, where that is smaller.
+ */
+static struct bpf_prog *bpf_prog_compact(struct bpf_prog *fp)
+{
+	unsigned int size = bpf_prog_size(fp->len);
+	struct bpf_prog *copy;
+
+	/* The interpreter's programs are read-only, which takes whole pages. */
+	if (!fp->jited || kmalloc_size_roundup(size) >= fp->pages * PAGE_SIZE)
+		return fp;
+
+	copy = kmemdup(fp, size, bpf_memcg_flags(GFP_KERNEL | __GFP_NOWARN));
+	if (!copy)
+		return fp;
+	copy->aux->prog = copy;
+
+	/* The copy owns these now. */
+	fp->aux = NULL;
+	fp->stats = NULL;
+	fp->active = NULL;
+	__bpf_prog_free(fp);
+
+	return copy;
+}
+
 static struct bpf_prog *bpf_migrate_filter(struct bpf_prog *fp)
 {
 	struct sock_filter *old_prog;
@@ -1325,7 +1351,7 @@ static struct bpf_prog *bpf_migrate_filter(struct bpf_prog *fp)
 		goto out_err_free;
 
 	kfree(old_prog);
-	return fp;
+	return bpf_prog_compact(fp);
 
 out_err_free:
 	kfree(old_prog);
