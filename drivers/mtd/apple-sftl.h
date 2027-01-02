@@ -9,6 +9,7 @@
 
 struct apple_sftl;
 struct apple_sftl_save;
+struct apple_sftl_lwvm_fence;
 
 enum apple_sftl_retired_phase {
 	APPLE_SFTL_PREPARE_RETIRED,
@@ -145,6 +146,8 @@ int apple_sftl_trim(struct apple_sftl *sftl, u32 logical_page, unsigned int coun
 int apple_sftl_seal(struct apple_sftl *sftl);
 int apple_sftl_check_save(struct apple_sftl *sftl);
 int apple_sftl_flush(struct apple_sftl *sftl);
+void apple_sftl_set_owned(struct apple_sftl *sftl,
+			  const struct apple_sftl_lwvm_fence *fence);
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info);
 bool apple_sftl_block_has_live_mapping(struct apple_sftl *sftl, u32 block);
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Read-only VSVFL + YAFTL backend for Apple S5L8940X raw MLC NAND (K93).
+ * VSVFL + YAFTL backend for Apple S5L8940X raw MLC NAND (K93).
  *
  * Plugs into apple-sftl so the shared block frontend (apple-sftl-block.c),
  * LwVM partition parser (block/partitions/lwvm.c), and scattered-chunk view
@@ -24,6 +24,13 @@
  *   6. Serve 4 KiB logical pages (two per 8 KiB YAFTL LPN) with kernel
  *      cbc(aes) whitening decrypt (cbc-aes-neonbs when available) and batched
  *      dual-bus read_pages() prefetch into DMA-mappable page buffers.
+ *
+ * Writing, where the provider programs and erases, follows Project
+ * Cascadia's k93yaftl (k93-nand-write.md 6): iOS's saved context is
+ * invalidated the way iOS does it itself, then user pages go into whole free
+ * superblocks in iOS's own page format, and iOS's next boot adopts them in
+ * the restore it runs after a crash. Nothing else is written: no index
+ * page, no context, no VSVFL page. See the writer further down.
  */
 
 #include <crypto/skcipher.h>
@@ -38,6 +45,7 @@
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
@@ -54,6 +62,66 @@
 #define YAFTL_TOC_RESIDENT_CAP		96U
 #define YAFTL_PREFETCH_SLOTS		16U
 #define YAFTL_WHITEN_FW			"apple/k93-h2fmi-whiten.bin"
+/* Physical blocks below this hold the partition slices and VSVFL contexts. */
+#define YAFTL_FIRST_DATA_PBLOCK		20U
+#define YAFTL_GC_VICTIMS		16U
+#define YAFTL_PUT_TRIES			3U
+
+/* What the scan at load saw of a superblock. */
+enum {
+	YAFTL_SB_OTHER = 0,
+	YAFTL_SB_FREE,		/* its first page reads erased */
+	YAFTL_SB_DATA,		/* its first readable page is a user page */
+};
+
+/* Whose a data superblock is, for the writer's reclaim. */
+enum {
+	YAFTL_SB_NOT = 0,	/* not the writer's to move */
+	YAFTL_SB_CLOSED,	/* full, with its table of contents */
+	YAFTL_SB_OPEN,
+	YAFTL_SB_GIVEN_UP,	/* a program failed in it: no table */
+};
+
+/* iOS's newest saved context and the page after it. */
+struct yaftl_ctl {
+	bool known;	/* the layout is the one the writer knows */
+	bool marked;	/* the context is invalidated: iOS restores */
+	bool clean;	/* nothing follows the context or its marker */
+	u32 sb;
+	u32 set_off;
+	u32 usn;
+	u32 next;	/* first erased page of the control superblock */
+};
+
+struct yaftl_writer {
+	bool able;
+	bool open;
+	bool in_gc;
+	bool owned;	/* fence holds the frontend's current write fence */
+	bool gc_stale;	/* candidates have to be looked up again */
+	u32 base;	/* the next superblock's usn */
+	u32 usn;
+	u32 sb;
+	u32 off;
+	u32 nfree;
+	u32 last_sb;
+	u8 state[YAFTL_MAX_BLKS];
+	u16 valid[YAFTL_MAX_BLKS];
+	DECLARE_BITMAP(given_up, YAFTL_MAX_BLKS);
+	DECLARE_BITMAP(unusable, YAFTL_MAX_BLKS);
+	u32 toc[APPLE_YAFTL_SUBLK_PAGES];
+	u32 gc_toc[APPLE_YAFTL_SUBLK_PAGES];
+	u8 *plain;	/* a page merged from a half */
+	u8 *enc;	/* a page as it is programmed */
+	u8 *gc_raw;	/* a page the reclaim moves */
+	u8 gc_oob[APPLE_YAFTL_META_BYTES];
+	struct apple_sftl_lwvm_fence *fence;
+	u64 pages;
+	u32 sublks;
+	u32 failed;
+	u32 gc_victims;
+	u32 gc_moved;
+};
 
 struct yaftl_cache_slot {
 	u32 lpn;
@@ -76,6 +144,9 @@ struct apple_yaftl {
 	u32 usable_blks;
 	u32 max_vpn;
 	u16 control_blks[3];
+	/* Every CE's own lists: FTL control superblocks, VSVFL context blocks. */
+	u16 ce_control_blks[APPLE_YAFTL_MAX_CES][3];
+	u16 ce_vfl_cxt_blks[APPLE_YAFTL_MAX_CES][4];
 
 	u32 cxt_vpn;
 	u32 cxt_usn;
@@ -87,6 +158,23 @@ struct apple_yaftl {
 	u64 media_bytes;
 	u32 media_lpns;
 	u32 disk_4k_pages;
+	u32 backup_lpn;
+
+	/*
+	 * Where the index pages do not count: everything the writer programs,
+	 * and after an invalidated context the whole map, restored at load
+	 * from the data superblocks. A leaf per TOC page, APPLE_YAFTL_UNMAPPED
+	 * for an LPN it does not hold.
+	 */
+	u32 *ovl[YAFTL_MAX_TOC];
+	bool restored;
+	struct yaftl_ctl ctl;
+	u8 sb_kind[YAFTL_MAX_BLKS];
+	u32 scan_free;
+	u32 scan_max_usn;
+	u32 scan_newest_data;
+	u32 scan_newest_index;
+	struct yaftl_writer w;
 
 	u8 blk_status[YAFTL_MAX_BLKS];
 	u32 index_blks[YAFTL_MAX_INDEX_BLKS];
@@ -470,8 +558,8 @@ static bool yaftl_soft_error(int err)
 	return err == -ENODATA || err == -EBADMSG;
 }
 
-static int yaftl_decrypt(struct apple_yaftl *yaftl, struct skcipher_request *req,
-			 u32 iv_seed, const u8 *in, u8 *out)
+static int yaftl_crypt(struct apple_yaftl *yaftl, struct skcipher_request *req,
+		       u32 iv_seed, const u8 *in, u8 *out, bool encrypt)
 {
 	DECLARE_CRYPTO_WAIT(wait);
 	struct scatterlist sg;
@@ -484,11 +572,18 @@ static int yaftl_decrypt(struct apple_yaftl *yaftl, struct skcipher_request *req
 	skcipher_request_set_callback(req, CRYPTO_TFM_REQ_MAY_SLEEP,
 				      crypto_req_done, &wait);
 	skcipher_request_set_crypt(req, &sg, &sg, APPLE_YAFTL_PAGE_BYTES, iv);
-	ret = crypto_wait_req(crypto_skcipher_decrypt(req), &wait);
+	ret = crypto_wait_req(encrypt ? crypto_skcipher_encrypt(req) :
+					crypto_skcipher_decrypt(req), &wait);
 	if (ret)
 		return ret;
 	memcpy(out, yaftl->aes_buf, APPLE_YAFTL_PAGE_BYTES);
 	return 0;
+}
+
+static int yaftl_decrypt(struct apple_yaftl *yaftl, struct skcipher_request *req,
+			 u32 iv_seed, const u8 *in, u8 *out)
+{
+	return yaftl_crypt(yaftl, req, iv_seed, in, out, false);
 }
 
 static int yaftl_read_phys(struct apple_yaftl *yaftl, u32 pce, u32 row,
@@ -919,6 +1014,13 @@ static int yaftl_restore(struct apple_yaftl *yaftl)
 		err = yaftl_probe_sublk(yaftl, vblk);
 		if (err == -ENODATA)
 			continue;
+		/*
+		 * After an invalidated context a superblock can begin with a
+		 * page whose program was cut off or failed, iOS's or the
+		 * writer's: iOS's restore takes such a superblock as free.
+		 */
+		if (err == -EBADMSG && yaftl->ctl.known && yaftl->ctl.marked)
+			continue;
 		if (err)
 			return err;
 		apple_yaftl_decode_spare(yaftl->oob_buf, &spare);
@@ -1012,6 +1114,63 @@ static int yaftl_get_toc(struct apple_yaftl *yaftl, u32 toc_page,
 	return 0;
 }
 
+/*
+ * Where an LPN's current page is: the overlay, else iOS's index pages, which
+ * count only while iOS's context is valid.
+ */
+static int yaftl_map_lookup(struct apple_yaftl *yaftl, u32 lpn, u32 *vpn)
+{
+	u32 toc_page = lpn / APPLE_YAFTL_TOC_ENTRIES;
+	const u32 *entries;
+	int err;
+
+	if (toc_page >= yaftl->toc_arr_len || toc_page >= YAFTL_MAX_TOC)
+		return -EIO;
+	if (yaftl->ovl[toc_page]) {
+		*vpn = yaftl->ovl[toc_page][lpn % APPLE_YAFTL_TOC_ENTRIES];
+		if (*vpn != APPLE_YAFTL_UNMAPPED)
+			return 0;
+	}
+	/* Restored from the data superblocks: they hold no page of it. */
+	if (yaftl->restored) {
+		*vpn = APPLE_YAFTL_UNMAPPED;
+		return 0;
+	}
+	err = yaftl_get_toc(yaftl, toc_page, &entries);
+	if (err)
+		return err;
+	*vpn = entries ? entries[lpn % APPLE_YAFTL_TOC_ENTRIES] :
+			 APPLE_YAFTL_UNMAPPED;
+	return 0;
+}
+
+static int yaftl_ovl_leaf(struct apple_yaftl *yaftl, u32 lpn)
+{
+	u32 toc_page = lpn / APPLE_YAFTL_TOC_ENTRIES;
+
+	if (toc_page >= yaftl->toc_arr_len || toc_page >= YAFTL_MAX_TOC)
+		return -EINVAL;
+	if (yaftl->ovl[toc_page])
+		return 0;
+	yaftl->ovl[toc_page] = kvmalloc_array(APPLE_YAFTL_TOC_ENTRIES,
+					      sizeof(u32), GFP_NOIO);
+	if (!yaftl->ovl[toc_page])
+		return -ENOMEM;
+	memset(yaftl->ovl[toc_page], 0xff,
+	       APPLE_YAFTL_TOC_ENTRIES * sizeof(u32));
+	return 0;
+}
+
+static int yaftl_ovl_set(struct apple_yaftl *yaftl, u32 lpn, u32 vpn)
+{
+	int err = yaftl_ovl_leaf(yaftl, lpn);
+
+	if (!err)
+		yaftl->ovl[lpn / APPLE_YAFTL_TOC_ENTRIES]
+			  [lpn % APPLE_YAFTL_TOC_ENTRIES] = vpn;
+	return err;
+}
+
 static bool yaftl_spare_lbn_ok(const u8 oob[APPLE_YAFTL_META_BYTES], u32 lpn)
 {
 	struct apple_yaftl_spare spare;
@@ -1047,7 +1206,6 @@ static int yaftl_read_lpn(struct apple_yaftl *yaftl, u32 lpn,
 			  struct yaftl_cache_slot **out)
 {
 	struct yaftl_cache_slot *slot;
-	const u32 *entries;
 	u32 vpn;
 	int err;
 
@@ -1060,11 +1218,9 @@ static int yaftl_read_lpn(struct apple_yaftl *yaftl, u32 lpn,
 	    lpn / APPLE_YAFTL_TOC_ENTRIES >= yaftl->toc_arr_len)
 		return -EIO;
 
-	err = yaftl_get_toc(yaftl, lpn / APPLE_YAFTL_TOC_ENTRIES, &entries);
+	err = yaftl_map_lookup(yaftl, lpn, &vpn);
 	if (err)
 		return err;
-	vpn = entries ? entries[lpn % APPLE_YAFTL_TOC_ENTRIES] :
-			APPLE_YAFTL_UNMAPPED;
 	slot = yaftl_cache_alloc(yaftl);
 	if (vpn == APPLE_YAFTL_UNMAPPED) {
 		memset(slot->data, 0, APPLE_YAFTL_PAGE_BYTES);
@@ -1150,6 +1306,7 @@ static int yaftl_verify_lwvm(struct apple_yaftl *yaftl)
 	}
 
 	yaftl->media_bytes = media;
+	yaftl->backup_lpn = backup_lpn;
 	yaftl->media_lpns = media >> APPLE_YAFTL_PAGE_SHIFT;
 	yaftl->disk_4k_pages = media >> 12;
 	err = 0;
@@ -1198,14 +1355,1005 @@ static int yaftl_init_crypto(struct apple_yaftl *yaftl,
 	return 0;
 }
 
+static bool yaftl_is_control(const struct apple_yaftl *yaftl, u32 sb)
+{
+	unsigned int ce, i;
+
+	for (ce = 0; ce < yaftl->geom.ces; ce++)
+		for (i = 0; i < 3; i++)
+			if (yaftl->ce_control_blks[ce][i] == sb)
+				return true;
+	return false;
+}
+
+/*
+ * iOS's newest saved context and whether it is still valid
+ * (k93-nand-write.md 6, k93yaftl.c ctl_find()). Contexts sit in slots of
+ * 11 pages from page 0 of a control superblock: 10 pages with the context's
+ * usn and one that stays erased while the context is valid. iOS's mount
+ * takes the first slot whose last page reads erased; before its first
+ * program after a mount it programs that page, a copy of the context's
+ * page 2 with the next usn, and then restores from the data superblocks at
+ * its next boot. Anything that is not exactly this layout leaves the
+ * context unknown: then nothing newer than the index pages is read and
+ * nothing is written.
+ */
+static int yaftl_ctl_find(struct apple_yaftl *yaftl)
+{
+	struct yaftl_ctl *c = &yaftl->ctl;
+	struct apple_yaftl_spare spare;
+	u32 cb = yaftl->cxt_vpn / APPLE_YAFTL_SUBLK_PAGES;
+	u32 base = cb * APPLE_YAFTL_SUBLK_PAGES;
+	u32 set_off = yaftl->cxt_vpn % APPLE_YAFTL_SUBLK_PAGES;
+	u32 usn, pages, after, row, k;
+	unsigned int ce, i;
+	int err;
+
+	c->known = false;
+	if (yaftl->toc_ppb != 1)
+		return -EOPNOTSUPP;
+
+	err = yaftl_read_vpn(yaftl, yaftl->cxt_vpn, &row);
+	if (err)
+		return yaftl_soft_error(err) ? -EOPNOTSUPP : err;
+	apple_yaftl_decode_spare(yaftl->oob_buf, &spare);
+	err = yaftl_decrypt(yaftl, yaftl->sys_req, row, yaftl->raw_buf,
+			    yaftl->plain_buf);
+	if (err)
+		return err;
+	usn = get_unaligned_le32(yaftl->plain_buf + 0x10);
+	pages = get_unaligned_le32(yaftl->plain_buf + 0x2c);
+	if (memcmp(yaftl->plain_buf, "CX01", 4) ||
+	    spare.type != APPLE_YAFTL_PAGETYPE_CXT || spare.usn != usn ||
+	    usn != yaftl->cxt_usn || usn >= APPLE_YAFTL_USN_GUARD ||
+	    pages != APPLE_YAFTL_CXT_PAGES ||
+	    set_off % APPLE_YAFTL_CXT_SLOT_PAGES)
+		return -EOPNOTSUPP;
+
+	/*
+	 * It has to be the context iOS takes: no list of any CE holds a newer
+	 * one, and each list's control superblock with the highest usn in its
+	 * first page is this one.
+	 */
+	for (ce = 0; ce < yaftl->geom.ces; ce++) {
+		u32 best = APPLE_YAFTL_UNMAPPED, best_usn = 0;
+
+		for (i = 0; i < 3; i++) {
+			u32 sb = yaftl->ce_control_blks[ce][i], vpn, other;
+
+			if (sb >= yaftl->usable_blks)
+				continue;
+			if (sb != cb) {
+				err = yaftl_find_cx01(yaftl, sb, &vpn, &other);
+				if (!err && other >= usn)
+					return -EOPNOTSUPP;
+				if (err && err != -ENOENT)
+					return yaftl_soft_error(err) ?
+					       -EOPNOTSUPP : err;
+			}
+			err = yaftl_read_vpn(yaftl, sb * APPLE_YAFTL_SUBLK_PAGES,
+					     NULL);
+			if (yaftl_soft_error(err))
+				continue;
+			if (err)
+				return err;
+			apple_yaftl_decode_spare(yaftl->oob_buf, &spare);
+			if (spare.usn != APPLE_YAFTL_UNMAPPED &&
+			    (best == APPLE_YAFTL_UNMAPPED ||
+			     spare.usn > best_usn)) {
+				best = sb;
+				best_usn = spare.usn;
+			}
+		}
+		if (best != cb)
+			return -EOPNOTSUPP;
+	}
+
+	/* The context is whole. */
+	for (k = 0; k < APPLE_YAFTL_CXT_PAGES; k++) {
+		err = yaftl_read_vpn(yaftl, yaftl->cxt_vpn + k, NULL);
+		if (err)
+			return yaftl_soft_error(err) ? -EOPNOTSUPP : err;
+		apple_yaftl_decode_spare(yaftl->oob_buf, &spare);
+		if (spare.type != APPLE_YAFTL_PAGETYPE_CXT || spare.usn != usn)
+			return -EOPNOTSUPP;
+	}
+	/* Every slot before it is invalidated: iOS would take the first. */
+	for (k = 0; k < set_off; k += APPLE_YAFTL_CXT_SLOT_PAGES) {
+		err = yaftl_read_vpn(yaftl, base + k + APPLE_YAFTL_CXT_PAGES,
+				     NULL);
+		if (err == -ENODATA)
+			return -EOPNOTSUPP;
+		if (err && err != -EBADMSG)
+			return err;
+	}
+
+	after = set_off + APPLE_YAFTL_CXT_PAGES;
+	err = yaftl_read_vpn(yaftl, base + after, NULL);
+	if (err == -ENODATA) {
+		c->marked = false;
+		c->clean = true;
+		c->next = after;
+	} else if (!err) {
+		apple_yaftl_decode_spare(yaftl->oob_buf, &spare);
+		if (spare.type != APPLE_YAFTL_PAGETYPE_CXT ||
+		    spare.usn != usn + 1)
+			return -EOPNOTSUPP;
+		c->marked = true;
+		c->next = after + 1;
+		c->clean = true;
+		if (c->next < APPLE_YAFTL_SUBLK_PAGES) {
+			err = yaftl_read_vpn(yaftl, base + c->next, NULL);
+			if (err && err != -ENODATA && err != -EBADMSG)
+				return err;
+			c->clean = err == -ENODATA;
+		}
+	} else {
+		return err == -EBADMSG ? -EOPNOTSUPP : err;
+	}
+	c->sb = cb;
+	c->set_off = set_off;
+	c->usn = usn;
+	c->known = true;
+	return 0;
+}
+
+/*
+ * Every superblock by its first readable page, as iOS's restore classifies
+ * them (k93yaftl.c yw_init()): erased is free, whatever follows; a user
+ * page makes it a data superblock. @first_usn takes each data superblock's
+ * usn of that page.
+ */
+static int yaftl_scan_sublks(struct apple_yaftl *yaftl, u32 *first_usn)
+{
+	struct apple_yaftl_spare spare;
+	u32 sb, off, newest_data = 0, newest_index = 0;
+	int err;
+
+	yaftl->scan_free = 0;
+	yaftl->scan_max_usn = yaftl->ctl.usn + 1;
+	yaftl->scan_newest_data = APPLE_YAFTL_UNMAPPED;
+	yaftl->scan_newest_index = APPLE_YAFTL_UNMAPPED;
+	for (sb = 0; sb < yaftl->usable_blks; sb++) {
+		bool control = yaftl_is_control(yaftl, sb);
+
+		cond_resched();
+		yaftl->sb_kind[sb] = YAFTL_SB_OTHER;
+		err = -EBADMSG;
+		for (off = 0; off < APPLE_YAFTL_USER_PAGES; off++) {
+			err = yaftl_read_vpn(yaftl,
+					     sb * APPLE_YAFTL_SUBLK_PAGES + off,
+					     NULL);
+			if (err != -EBADMSG)
+				break;
+		}
+		if (err == -ENODATA) {
+			yaftl->sb_kind[sb] = YAFTL_SB_FREE;
+			if (!control)
+				yaftl->scan_free++;
+			continue;
+		}
+		if (err == -EBADMSG)
+			continue;
+		if (err)
+			return err;
+		apple_yaftl_decode_spare(yaftl->oob_buf, &spare);
+		if (control)
+			continue;
+		if (spare.usn != APPLE_YAFTL_UNMAPPED &&
+		    spare.usn > yaftl->scan_max_usn)
+			yaftl->scan_max_usn = spare.usn;
+		if (spare.type == APPLE_YAFTL_PAGETYPE_LBN) {
+			yaftl->sb_kind[sb] = YAFTL_SB_DATA;
+			first_usn[sb] = spare.usn;
+			if (yaftl->scan_newest_data == APPLE_YAFTL_UNMAPPED ||
+			    spare.usn > newest_data) {
+				yaftl->scan_newest_data = sb;
+				newest_data = spare.usn;
+			}
+		} else if (spare.type == APPLE_YAFTL_PAGETYPE_INDEX) {
+			if (yaftl->scan_newest_index == APPLE_YAFTL_UNMAPPED ||
+			    spare.usn > newest_index) {
+				yaftl->scan_newest_index = sb;
+				newest_index = spare.usn;
+			}
+		}
+	}
+	return 0;
+}
+
+struct yaftl_newer {
+	u32 sb;
+	u32 usn;
+};
+
+static int yaftl_newer_cmp(const void *a, const void *b)
+{
+	const struct yaftl_newer *x = a, *y = b;
+
+	if (x->usn != y->usn)
+		return x->usn < y->usn ? -1 : 1;
+	return x->sb < y->sb ? -1 : x->sb > y->sb;
+}
+
+/*
+ * One data superblock's pages into the map: through its table of contents,
+ * which is trusted as iOS's restore trusts it, or without one, the
+ * superblock that was still being filled, page by page.
+ */
+static int yaftl_restore_sublk(struct apple_yaftl *yaftl, u32 sb)
+{
+	u32 base = sb * APPLE_YAFTL_SUBLK_PAGES;
+	u32 limit = yaftl->toc_arr_len * APPLE_YAFTL_TOC_ENTRIES;
+	struct apple_yaftl_spare spare;
+	u32 off, row, lpn;
+	int err;
+
+	err = yaftl_read_vpn(yaftl, base + APPLE_YAFTL_USER_PAGES, &row);
+	if (err && !yaftl_soft_error(err))
+		return err;
+	if (!err)
+		apple_yaftl_decode_spare(yaftl->oob_buf, &spare);
+	if (!err && spare.type == APPLE_YAFTL_PAGETYPE_BTOC) {
+		err = yaftl_decrypt(yaftl, yaftl->sys_req, row, yaftl->raw_buf,
+				    yaftl->plain_buf);
+		if (err)
+			return err;
+		for (off = 0; off < APPLE_YAFTL_USER_PAGES; off++) {
+			lpn = get_unaligned_le32(yaftl->plain_buf + off * 4);
+			if (lpn >= limit)
+				continue;
+			err = yaftl_ovl_set(yaftl, lpn, base + off);
+			if (err)
+				return err;
+		}
+		return 0;
+	}
+	for (off = 0; off < APPLE_YAFTL_USER_PAGES; off++) {
+		cond_resched();
+		err = yaftl_read_vpn(yaftl, base + off, NULL);
+		if (err && !yaftl_soft_error(err))
+			return err;
+		if (err)
+			continue;
+		apple_yaftl_decode_spare(yaftl->oob_buf, &spare);
+		if (spare.type != APPLE_YAFTL_PAGETYPE_LBN || spare.lpn >= limit)
+			continue;
+		err = yaftl_ovl_set(yaftl, spare.lpn, base + off);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+/*
+ * After a context that was invalidated, by iOS before a crash or by the
+ * writer here, the index pages no longer tell where every page is. The map
+ * is then built from the data superblocks alone, as iOS's restore builds it
+ * (k93-nand-write.md 6) and as Project Cascadia's reader does for every
+ * mount (k93iosnand.c build_map()): every data superblock, whatever its
+ * age, and no index page. They walk the superblocks newest first by the
+ * usn of their first page, later pages first, and keep the first copy of an
+ * LPN they see; here it is oldest first and pages in order, so that the
+ * same copy is the one that stays.
+ */
+static int yaftl_restore_map(struct apple_yaftl *yaftl, const u32 *first_usn)
+{
+	struct yaftl_newer *list;
+	u32 sb, n = 0, i;
+	int err = 0;
+
+	list = kvmalloc_array(yaftl->usable_blks, sizeof(*list), GFP_KERNEL);
+	if (!list)
+		return -ENOMEM;
+	for (sb = 0; sb < yaftl->usable_blks; sb++) {
+		if (yaftl->sb_kind[sb] != YAFTL_SB_DATA)
+			continue;
+		list[n].sb = sb;
+		list[n].usn = first_usn[sb];
+		n++;
+	}
+	sort(list, n, sizeof(*list), yaftl_newer_cmp, NULL);
+	for (i = 0; i < n && !err; i++) {
+		cond_resched();
+		err = yaftl_restore_sublk(yaftl, list[i].sb);
+	}
+	kvfree(list);
+	if (!err)
+		yaftl->restored = true;
+	return err;
+}
+
+static bool yaftl_can_program(const struct apple_yaftl *yaftl)
+{
+	return yaftl->ppn->ops->program_page && yaftl->ppn->ops->erase_block;
+}
+
+/*
+ * The map of an invalidated context, where iOS's context is in the known
+ * layout; any other is read through the index pages alone, as before.
+ */
+static int yaftl_load_newer(struct apple_yaftl *yaftl)
+{
+	u32 *first_usn;
+	int err;
+
+	if (!yaftl->ctl.known ||
+	    (!yaftl->ctl.marked && !yaftl_can_program(yaftl)))
+		return 0;
+	first_usn = kvcalloc(yaftl->usable_blks, sizeof(*first_usn), GFP_KERNEL);
+	if (!first_usn)
+		return -ENOMEM;
+	err = yaftl_scan_sublks(yaftl, first_usn);
+	if (!err && yaftl->ctl.marked)
+		err = yaftl_restore_map(yaftl, first_usn);
+	kvfree(first_usn);
+	return err;
+}
+
+/*
+ * The writer (Project Cascadia's k93yaftl.c: yw_init(), yw_mark(),
+ * yw_open(), yw_put_enc(), yw_close() and its GC; k93-nand-write.md 6).
+ *
+ * iOS's restore after a crash classifies every superblock by its first
+ * readable page, takes the data superblocks newest first by that page's
+ * usn, each through its table of contents or page by page, and the first
+ * copy of an LPN it sees wins. The writer makes iOS's next boot such a
+ * restore and leaves it only what that restore reads right:
+ *
+ *  - the page after iOS's context is programmed first, as iOS invalidates
+ *    its context itself, before any other program or erase;
+ *  - only whole superblocks that are verifiably free are taken, each erased
+ *    first, and never the last APPLE_YAFTL_FREE_KEEP of them;
+ *  - user pages in page order with metadata {LPN, usn, 0, 0x10} and the
+ *    user key with the LPN's IV; one superblock is open at a time and its
+ *    usn is above every usn on the flash, so its pages are the newest;
+ *  - the table of contents in the last page once the superblock is full;
+ *  - a failed program gives the superblock up: no page lands past a hole;
+ *  - nothing else: no index page, no context, no VSVFL context.
+ */
+static void yaftl_put_meta(u8 oob[APPLE_YAFTL_META_BYTES], u32 lpn, u32 usn,
+			   u8 type)
+{
+	memset(oob, 0xff, APPLE_YAFTL_META_BYTES);
+	put_unaligned_le32(lpn, oob);
+	put_unaligned_le32(usn, oob + 4);
+	oob[8] = 0;
+	oob[9] = type;
+}
+
+/* Never a block of the partition slices or of a VSVFL context. */
+static bool yaftl_pblock_writable(const struct apple_yaftl *yaftl, u32 pce,
+				  u32 pblock)
+{
+	unsigned int i;
+
+	if (pblock < YAFTL_FIRST_DATA_PBLOCK ||
+	    pblock >= yaftl->geom.blocks_per_ce)
+		return false;
+	for (i = 0; i < 4; i++)
+		if (yaftl->ce_vfl_cxt_blks[pce][i] == pblock)
+			return false;
+	return true;
+}
+
+static int yaftl_program_vpn(struct apple_yaftl *yaftl, u32 vpn, const u8 *data,
+			     const u8 *oob, bool erased)
+{
+	const struct apple_ppn_ops *ops = yaftl->ppn->ops;
+	u32 pce, row, block;
+	int err;
+
+	err = yaftl_vpn_to_phys(yaftl, vpn, &pce, &row);
+	if (err)
+		return err;
+	block = row / yaftl->geom.pages_per_block;
+	if (!yaftl_pblock_writable(yaftl, pce, block))
+		return -EPERM;
+	cond_resched();
+	return (erased && ops->program_erased_page ? ops->program_erased_page :
+		ops->program_page)(yaftl->ppn->priv, pce % APPLE_YAFTL_BUSES,
+				   pce / APPLE_YAFTL_BUSES, block,
+				   row % yaftl->geom.pages_per_block, data, oob);
+}
+
+/*
+ * A superblock the writer may take: no control superblock, and the first
+ * page of every bank's block reads erased (k93yaftl.c sb_free_ok()).
+ */
+static int yaftl_sublk_free(struct apple_yaftl *yaftl, u32 sb)
+{
+	u32 bank, pce, row;
+	int err;
+
+	if (!sb || sb >= yaftl->usable_blks || yaftl_is_control(yaftl, sb))
+		return 0;
+	for (bank = 0; bank < yaftl->geom.banks; bank++) {
+		u32 vpn = sb * APPLE_YAFTL_SUBLK_PAGES + bank;
+
+		err = yaftl_vpn_to_phys(yaftl, vpn, &pce, &row);
+		if (err ||
+		    !yaftl_pblock_writable(yaftl, pce,
+					   row / yaftl->geom.pages_per_block))
+			return 0;
+		err = yaftl_read_vpn(yaftl, vpn, NULL);
+		if (!err || err == -EBADMSG)
+			return 0;
+		if (err != -ENODATA)
+			return err;
+	}
+	return 1;
+}
+
+/* Every bank's block erased, its first page reading erased afterwards. */
+static int yaftl_erase_sublk(struct apple_yaftl *yaftl, u32 sb)
+{
+	u32 bank, pce, row, block;
+	int err;
+
+	for (bank = 0; bank < yaftl->geom.banks; bank++) {
+		u32 vpn = sb * APPLE_YAFTL_SUBLK_PAGES + bank;
+
+		err = yaftl_vpn_to_phys(yaftl, vpn, &pce, &row);
+		if (err)
+			return err;
+		block = row / yaftl->geom.pages_per_block;
+		if (!yaftl_pblock_writable(yaftl, pce, block))
+			return -EPERM;
+		cond_resched();
+		err = yaftl->ppn->ops->erase_block(yaftl->ppn->priv,
+						   pce % APPLE_YAFTL_BUSES,
+						   pce / APPLE_YAFTL_BUSES,
+						   block);
+		if (err)
+			return err;
+		err = yaftl_read_vpn(yaftl, vpn, NULL);
+		if (err != -ENODATA)
+			return err ? err : -EIO;
+	}
+	return 0;
+}
+
+/*
+ * iOS's context is invalidated before anything else is programmed or
+ * erased (k93yaftl.c yw_mark()): the page after it takes a copy of the
+ * context's page 2 with the next usn, as iOS writes it. A marker that
+ * cannot be written ends the writing: what iOS would mount is not known.
+ */
+static int yaftl_mark(struct apple_yaftl *yaftl)
+{
+	struct yaftl_ctl *c = &yaftl->ctl;
+	u32 base = c->sb * APPLE_YAFTL_SUBLK_PAGES;
+	u8 oob[APPLE_YAFTL_META_BYTES];
+	u32 row, pce;
+	int err;
+
+	if (c->marked)
+		return 0;
+	err = yaftl_read_vpn(yaftl, base + c->set_off + 2, &row);
+	if (!err)
+		err = yaftl_decrypt(yaftl, yaftl->sys_req, row, yaftl->raw_buf,
+				    yaftl->plain_buf);
+	if (!err)
+		err = yaftl_vpn_to_phys(yaftl, base + c->next, &pce, &row);
+	if (!err) {
+		err = yaftl_read_vpn(yaftl, base + c->next, NULL);
+		err = err == -ENODATA ? 0 : err ? err : -EEXIST;
+	}
+	if (!err)
+		err = yaftl_crypt(yaftl, yaftl->sys_req, row, yaftl->plain_buf,
+				  yaftl->w.enc, true);
+	if (!err) {
+		yaftl_put_meta(oob, 0, c->usn + 1, APPLE_YAFTL_PAGETYPE_CXT);
+		err = yaftl_program_vpn(yaftl, base + c->next, yaftl->w.enc,
+					oob, false);
+	}
+	if (err) {
+		yaftl->w.able = false;
+		if (yaftl->ppn->dev)
+			dev_err(yaftl->ppn->dev,
+				"YAFTL: iOS's context could not be invalidated (%d), read-only\n",
+				err);
+		return yaftl_soft_error(err) ? -EIO : err;
+	}
+	c->marked = true;
+	c->next++;
+	return 0;
+}
+
+static void yaftl_give_up(struct apple_yaftl *yaftl)
+{
+	struct yaftl_writer *w = &yaftl->w;
+
+	w->state[w->sb] = YAFTL_SB_GIVEN_UP;
+	set_bit(w->sb, w->given_up);
+	w->open = false;
+	w->failed++;
+}
+
+/* The next free superblock below the last one taken, round (yw_open()). */
+static int yaftl_open_sublk(struct apple_yaftl *yaftl)
+{
+	struct yaftl_writer *w = &yaftl->w;
+	u32 nsb = yaftl->usable_blks, sb = APPLE_YAFTL_UNMAPPED, k;
+	int err;
+
+	if (w->nfree <= APPLE_YAFTL_FREE_KEEP)
+		return -ENOSPC;
+	if (w->base >= APPLE_YAFTL_USN_GUARD - APPLE_YAFTL_USN_STEP)
+		return -EROFS;
+	for (k = 1; k < nsb && sb == APPLE_YAFTL_UNMAPPED; k++) {
+		u32 s = (w->last_sb + nsb - k) % nsb;
+
+		if (yaftl->sb_kind[s] != YAFTL_SB_FREE ||
+		    test_bit(s, w->unusable))
+			continue;
+		err = yaftl_sublk_free(yaftl, s);
+		if (err < 0)
+			return err;
+		if (err)
+			sb = s;
+	}
+	if (sb == APPLE_YAFTL_UNMAPPED)
+		return -ENOSPC;
+	w->last_sb = sb;
+	err = yaftl_mark(yaftl);
+	if (err)
+		return err;
+	err = yaftl_erase_sublk(yaftl, sb);
+	if (err) {
+		/* Whatever it holds now, it is not taken again. */
+		set_bit(sb, w->unusable);
+		yaftl->sb_kind[sb] = YAFTL_SB_OTHER;
+		w->nfree--;
+		return yaftl_soft_error(err) ? -EIO : err;
+	}
+	w->sb = sb;
+	w->usn = w->base;
+	w->base += APPLE_YAFTL_USN_STEP;
+	w->off = 0;
+	w->open = true;
+	w->nfree--;
+	w->sublks++;
+	yaftl->sb_kind[sb] = YAFTL_SB_DATA;
+	w->state[sb] = YAFTL_SB_OPEN;
+	w->valid[sb] = 0;
+	clear_bit(sb, w->given_up);
+	memset(w->toc, 0xff, sizeof(w->toc));
+	return 0;
+}
+
+/*
+ * The full superblock's table of contents: its LPNs in page order, FF to
+ * the end of the page, the system key with the row's IV, metadata
+ * {0, 0, 0, 0x08} (yw_close()). If it fails the pages stay mapped and
+ * readable, and iOS's restore reads such a superblock page by page.
+ */
+static int yaftl_close_sublk(struct apple_yaftl *yaftl)
+{
+	struct yaftl_writer *w = &yaftl->w;
+	u32 vpn = w->sb * APPLE_YAFTL_SUBLK_PAGES + APPLE_YAFTL_USER_PAGES;
+	u8 oob[APPLE_YAFTL_META_BYTES];
+	u32 pce, row, off;
+	int err;
+
+	memset(yaftl->plain_buf, 0xff, APPLE_YAFTL_PAGE_BYTES);
+	for (off = 0; off < APPLE_YAFTL_USER_PAGES; off++)
+		put_unaligned_le32(w->toc[off], yaftl->plain_buf + off * 4);
+	err = yaftl_vpn_to_phys(yaftl, vpn, &pce, &row);
+	if (!err)
+		err = yaftl_crypt(yaftl, yaftl->sys_req, row, yaftl->plain_buf,
+				  w->enc, true);
+	if (!err) {
+		yaftl_put_meta(oob, 0, 0, APPLE_YAFTL_PAGETYPE_BTOC);
+		err = yaftl_program_vpn(yaftl, vpn, w->enc, oob, true);
+	}
+	if (err) {
+		yaftl_give_up(yaftl);
+		return err;
+	}
+	w->state[w->sb] = YAFTL_SB_CLOSED;
+	w->open = false;
+	return 0;
+}
+
+static void yaftl_gc(struct apple_yaftl *yaftl);
+
+/*
+ * The next page of the open superblock for @lpn: @plain, encrypted here,
+ * or @raw, a page as the flash holds it (the reclaim's copies: a user
+ * page's encryption follows its LPN, not its place). The provider reads
+ * every program back (yw_put_enc()).
+ */
+static int yaftl_put(struct apple_yaftl *yaftl, u32 lpn, const u8 *plain,
+		     const u8 *raw)
+{
+	struct yaftl_writer *w = &yaftl->w;
+	struct yaftl_cache_slot *slot;
+	u8 oob[APPLE_YAFTL_META_BYTES];
+	u32 vpn, old;
+	int err;
+
+	if (lpn >= yaftl->media_lpns)
+		return -EINVAL;
+	err = yaftl_ovl_leaf(yaftl, lpn);
+	if (err)
+		return err;
+	if (!w->open) {
+		if (!w->in_gc && w->nfree < APPLE_YAFTL_GC_LOW)
+			yaftl_gc(yaftl);	/* may leave one open, with its copies */
+		if (!w->able)
+			return -EROFS;
+		if (!w->open) {
+			err = yaftl_open_sublk(yaftl);
+			if (err)
+				return err;
+		}
+	}
+	err = yaftl_map_lookup(yaftl, lpn, &old);
+	if (err)
+		return err;
+	vpn = w->sb * APPLE_YAFTL_SUBLK_PAGES + w->off;
+	if (!raw) {
+		err = yaftl_crypt(yaftl, yaftl->usr_req, lpn, plain, w->enc,
+				  true);
+		if (err)
+			return err;
+		raw = w->enc;
+	}
+	yaftl_put_meta(oob, lpn, w->usn, APPLE_YAFTL_PAGETYPE_LBN);
+	err = yaftl_program_vpn(yaftl, vpn, raw, oob, true);
+	if (err) {
+		/*
+		 * Never a page past a hole: iOS's restore takes the newest
+		 * superblock only up to its first bad page. This one is given
+		 * up and the next write opens another.
+		 */
+		yaftl_give_up(yaftl);
+		return yaftl_soft_error(err) ? -EIO : err;
+	}
+	yaftl->ovl[lpn / APPLE_YAFTL_TOC_ENTRIES]
+		  [lpn % APPLE_YAFTL_TOC_ENTRIES] = vpn;
+	slot = yaftl_cache_find(yaftl, lpn);
+	if (slot && plain)
+		memcpy(slot->data, plain, APPLE_YAFTL_PAGE_BYTES);
+	w->valid[w->sb]++;
+	if (old != APPLE_YAFTL_UNMAPPED &&
+	    old / APPLE_YAFTL_SUBLK_PAGES < yaftl->usable_blks &&
+	    w->state[old / APPLE_YAFTL_SUBLK_PAGES] != YAFTL_SB_NOT &&
+	    w->valid[old / APPLE_YAFTL_SUBLK_PAGES])
+		w->valid[old / APPLE_YAFTL_SUBLK_PAGES]--;
+	w->pages++;
+	w->toc[w->off++] = lpn;
+	if (w->off == APPLE_YAFTL_USER_PAGES)
+		yaftl_close_sublk(yaftl);	/* a failed table is not this page's */
+	return 0;
+}
+
+/*
+ * Room within a session (k93yaftl.c's GC, k93-nand-write.md 6). iOS frees
+ * space only when it runs, so until then every superblock the writer fills
+ * stays used. Below APPLE_YAFTL_GC_LOW free superblocks, those whose every
+ * page belongs to a partition the frontend's fence lets Linux write give
+ * space back: the one with the fewest current pages first, those copied as
+ * they are into the open superblock, then its blocks erased. The copies'
+ * usn is newer, so iOS's restore takes them wherever a power cut stops
+ * this: before the erase both copies exist and the newer wins, after it one
+ * is left. A superblock holding any page that is not Linux's, the LwVM
+ * header pages included, is never a candidate, and one whose current page
+ * does not read back as listed is left alone.
+ */
+static bool yaftl_page_owned(const struct apple_yaftl *yaftl, u32 page)
+{
+	return yaftl->w.owned &&
+	       apple_sftl_lwvm_lba_writable(yaftl->w.fence, page);
+}
+
+static bool yaftl_lpn_owned(const struct apple_yaftl *yaftl, u32 lpn)
+{
+	return lpn < yaftl->media_lpns && yaftl_page_owned(yaftl, 2 * lpn) &&
+	       yaftl_page_owned(yaftl, 2 * lpn + 1);
+}
+
+/*
+ * A superblock's LPNs in page order: its table of contents, or for one the
+ * writer gave up, which has none, each page's own metadata.
+ */
+static int yaftl_gc_read_toc(struct apple_yaftl *yaftl, u32 sb, u32 *toc)
+{
+	u32 base = sb * APPLE_YAFTL_SUBLK_PAGES, off, row;
+	struct apple_yaftl_spare spare;
+	int err;
+
+	if (test_bit(sb, yaftl->w.given_up)) {
+		for (off = 0; off < APPLE_YAFTL_USER_PAGES; off++) {
+			err = yaftl_read_vpn(yaftl, base + off, NULL);
+			if (err && !yaftl_soft_error(err))
+				return err;
+			if (!err)
+				apple_yaftl_decode_spare(yaftl->oob_buf, &spare);
+			toc[off] = !err && spare.type == APPLE_YAFTL_PAGETYPE_LBN ?
+				   spare.lpn : APPLE_YAFTL_UNMAPPED;
+		}
+		return 0;
+	}
+	err = yaftl_read_vpn(yaftl, base + APPLE_YAFTL_USER_PAGES, &row);
+	if (err)
+		return yaftl_soft_error(err) ? -ENOENT : err;
+	apple_yaftl_decode_spare(yaftl->oob_buf, &spare);
+	if (spare.type != APPLE_YAFTL_PAGETYPE_BTOC)
+		return -ENOENT;
+	err = yaftl_decrypt(yaftl, yaftl->sys_req, row, yaftl->raw_buf,
+			    yaftl->plain_buf);
+	if (err)
+		return err;
+	for (off = 0; off < APPLE_YAFTL_USER_PAGES; off++)
+		toc[off] = get_unaligned_le32(yaftl->plain_buf + off * 4);
+	return 0;
+}
+
+/* Whether every page @toc lists is Linux's; *@valid counts the current ones. */
+static int yaftl_gc_owned(struct apple_yaftl *yaftl, u32 sb, const u32 *toc,
+			  u32 *valid)
+{
+	u32 off, vpn, n = 0;
+	int err;
+
+	for (off = 0; off < APPLE_YAFTL_USER_PAGES; off++) {
+		if (toc[off] == APPLE_YAFTL_UNMAPPED)
+			continue;
+		if (!yaftl_lpn_owned(yaftl, toc[off]))
+			return -EPERM;
+		err = yaftl_map_lookup(yaftl, toc[off], &vpn);
+		if (err)
+			return err;
+		n += vpn == sb * APPLE_YAFTL_SUBLK_PAGES + off;
+	}
+	*valid = n;
+	return 0;
+}
+
+/* Which data superblocks hold only Linux's pages (k93yaftl.c gc_setup()). */
+static void yaftl_gc_setup(struct apple_yaftl *yaftl)
+{
+	struct yaftl_writer *w = &yaftl->w;
+	u32 sb, valid;
+
+	for (sb = 0; sb < yaftl->usable_blks; sb++) {
+		if (yaftl->sb_kind[sb] != YAFTL_SB_DATA ||
+		    w->state[sb] != YAFTL_SB_NOT || yaftl_is_control(yaftl, sb))
+			continue;
+		cond_resched();
+		if (yaftl_gc_read_toc(yaftl, sb, w->gc_toc) ||
+		    yaftl_gc_owned(yaftl, sb, w->gc_toc, &valid))
+			continue;
+		w->state[sb] = test_bit(sb, w->given_up) ? YAFTL_SB_GIVEN_UP :
+							   YAFTL_SB_CLOSED;
+		w->valid[sb] = valid;
+	}
+	w->gc_stale = false;
+}
+
+/* The fewest current pages; none with three quarters or more (gc_pick()). */
+static u32 yaftl_gc_pick(const struct apple_yaftl *yaftl)
+{
+	const struct yaftl_writer *w = &yaftl->w;
+	u32 sb, best = APPLE_YAFTL_UNMAPPED;
+
+	for (sb = 0; sb < yaftl->usable_blks; sb++)
+		if ((w->state[sb] == YAFTL_SB_CLOSED ||
+		     w->state[sb] == YAFTL_SB_GIVEN_UP) &&
+		    w->valid[sb] < APPLE_YAFTL_USER_PAGES * 3 / 4 &&
+		    (best == APPLE_YAFTL_UNMAPPED ||
+		     w->valid[sb] < w->valid[best]))
+			best = sb;
+	return best;
+}
+
+static int yaftl_gc_one(struct apple_yaftl *yaftl, u32 victim)
+{
+	struct yaftl_writer *w = &yaftl->w;
+	u32 base = victim * APPLE_YAFTL_SUBLK_PAGES, off, vpn, valid, pce, row;
+	struct apple_yaftl_spare spare;
+	int err;
+
+	err = yaftl_gc_read_toc(yaftl, victim, w->gc_toc);
+	if (!err)
+		err = yaftl_gc_owned(yaftl, victim, w->gc_toc, &valid);
+	if (err) {
+		w->state[victim] = YAFTL_SB_NOT;
+		return err;
+	}
+	for (off = 0; off < APPLE_YAFTL_USER_PAGES; off++) {
+		u32 lpn = w->gc_toc[off];
+
+		if (lpn == APPLE_YAFTL_UNMAPPED)
+			continue;
+		err = yaftl_map_lookup(yaftl, lpn, &vpn);
+		if (!err && vpn != base + off)
+			continue;
+		if (!err)
+			err = yaftl_vpn_to_phys(yaftl, base + off, &pce, &row);
+		if (!err)
+			err = yaftl_read_phys(yaftl, pce, row, w->gc_raw,
+					      w->gc_oob);
+		if (!err) {
+			apple_yaftl_decode_spare(w->gc_oob, &spare);
+			if (spare.type != APPLE_YAFTL_PAGETYPE_LBN ||
+			    spare.lpn != lpn)
+				err = -EBADMSG;
+		}
+		if (err) {
+			/* Not as listed: left alone. */
+			w->state[victim] = YAFTL_SB_NOT;
+			return err;
+		}
+		err = yaftl_put(yaftl, lpn, NULL, w->gc_raw);
+		if (err)
+			return err;	/* the copy's place failed: again later */
+		w->gc_moved++;
+	}
+	/* Nothing of it may be current any more: checked on the map itself. */
+	err = yaftl_gc_owned(yaftl, victim, w->gc_toc, &valid);
+	w->state[victim] = YAFTL_SB_NOT;
+	w->valid[victim] = 0;
+	if (err || valid)
+		return err ? err : -EBUSY;
+	yaftl->sb_kind[victim] = YAFTL_SB_OTHER;
+	clear_bit(victim, w->given_up);
+	err = yaftl_erase_sublk(yaftl, victim);
+	if (err) {
+		set_bit(victim, w->unusable);
+		return err;
+	}
+	yaftl->sb_kind[victim] = YAFTL_SB_FREE;
+	w->nfree++;
+	w->gc_victims++;
+	return 0;
+}
+
+/* Up to YAFTL_GC_VICTIMS, until 8 more than the low mark are free (yw_gc()). */
+static void yaftl_gc(struct apple_yaftl *yaftl)
+{
+	struct yaftl_writer *w = &yaftl->w;
+	unsigned int k;
+
+	if (!w->owned)
+		return;
+	w->in_gc = true;
+	/* Nothing is erased before iOS's context is invalidated. */
+	if (!yaftl_mark(yaftl)) {
+		if (w->gc_stale)
+			yaftl_gc_setup(yaftl);
+		for (k = 0; k < YAFTL_GC_VICTIMS && w->able &&
+		     w->nfree < APPLE_YAFTL_GC_LOW + 8; k++) {
+			u32 victim = yaftl_gc_pick(yaftl);
+
+			/* No room for its copies: nothing more to gain now. */
+			if (victim == APPLE_YAFTL_UNMAPPED ||
+			    yaftl_gc_one(yaftl, victim) == -ENOSPC)
+				break;
+		}
+	}
+	w->in_gc = false;
+}
+
+/*
+ * Whether the writer may start: the provider programs and erases, iOS's
+ * context is in the known layout with nothing after it or its marker, and
+ * the two keys encrypt iOS's own pages back to what the flash holds. The
+ * first usn is above every usn the flash shows: every superblock's first
+ * page, and every page of the newest data and index superblocks.
+ */
+static void yaftl_writer_init(struct apple_yaftl *yaftl)
+{
+	struct yaftl_writer *w = &yaftl->w;
+	struct apple_yaftl_spare spare;
+	u32 max_usn = yaftl->scan_max_usn, k, off, vpn, row;
+	const char *why = NULL;
+	int err;
+
+	if (!yaftl_can_program(yaftl))
+		return;
+	if (!yaftl->ctl.known || !yaftl->ctl.clean) {
+		why = "iOS's saved context is not in the known layout";
+		goto out;
+	}
+	w->plain = kmalloc(APPLE_YAFTL_PAGE_BYTES, GFP_KERNEL);
+	w->enc = kmalloc(APPLE_YAFTL_PAGE_BYTES, GFP_KERNEL);
+	w->gc_raw = kmalloc(APPLE_YAFTL_PAGE_BYTES, GFP_KERNEL);
+	w->fence = kzalloc_obj(*w->fence);
+	if (!w->plain || !w->enc || !w->gc_raw || !w->fence) {
+		why = "no memory";
+		goto out;
+	}
+	for (k = 0; k < 2; k++) {
+		u32 sb = k ? yaftl->scan_newest_index : yaftl->scan_newest_data;
+
+		for (off = 0; sb != APPLE_YAFTL_UNMAPPED &&
+		     off < APPLE_YAFTL_SUBLK_PAGES; off++) {
+			err = yaftl_read_vpn(yaftl,
+					     sb * APPLE_YAFTL_SUBLK_PAGES + off,
+					     NULL);
+			if (err && !yaftl_soft_error(err)) {
+				why = "a superblock does not read";
+				goto out;
+			}
+			if (err)
+				continue;
+			apple_yaftl_decode_spare(yaftl->oob_buf, &spare);
+			if (spare.usn != APPLE_YAFTL_UNMAPPED &&
+			    spare.usn > max_usn)
+				max_usn = spare.usn;
+		}
+	}
+	if (max_usn >= APPLE_YAFTL_USN_GUARD - 2 * APPLE_YAFTL_USN_STEP) {
+		why = "the sequence numbers are used up";
+		goto out;
+	}
+
+	/* The encoder, on iOS's own pages: the context's page 2 and LPN 0. */
+	err = yaftl_read_vpn(yaftl, yaftl->cxt_vpn + 2, &row);
+	if (!err)
+		err = yaftl_decrypt(yaftl, yaftl->sys_req, row, yaftl->raw_buf,
+				    yaftl->plain_buf);
+	if (!err)
+		err = yaftl_crypt(yaftl, yaftl->sys_req, row, yaftl->plain_buf,
+				  w->enc, true);
+	if (!err && memcmp(w->enc, yaftl->raw_buf, APPLE_YAFTL_PAGE_BYTES))
+		err = -EBADMSG;
+	if (!err)
+		err = yaftl_map_lookup(yaftl, 0, &vpn);
+	if (!err && vpn == APPLE_YAFTL_UNMAPPED)
+		err = -ENODATA;
+	if (!err)
+		err = yaftl_read_vpn(yaftl, vpn, NULL);
+	if (!err)
+		err = yaftl_decrypt(yaftl, yaftl->usr_req, 0, yaftl->raw_buf,
+				    yaftl->plain_buf);
+	if (!err)
+		err = yaftl_crypt(yaftl, yaftl->usr_req, 0, yaftl->plain_buf,
+				  w->enc, true);
+	if (!err && memcmp(w->enc, yaftl->raw_buf, APPLE_YAFTL_PAGE_BYTES))
+		err = -EBADMSG;
+	if (err) {
+		why = "iOS's own pages do not encrypt back to what the flash holds";
+		goto out;
+	}
+
+	w->base = max_usn + APPLE_YAFTL_USN_STEP;
+	w->nfree = yaftl->scan_free;
+	w->last_sb = yaftl->usable_blks;
+	w->sb = APPLE_YAFTL_UNMAPPED;
+	w->gc_stale = true;
+	w->able = true;
+out:
+	if (!yaftl->ppn->dev)
+		return;
+	if (why)
+		dev_warn(yaftl->ppn->dev, "YAFTL: %s, read-only\n", why);
+	else
+		dev_info(yaftl->ppn->dev,
+			 "YAFTL writer: %u free superblocks (%u kept for iOS), usn from %#x, iOS's context %s\n",
+			 w->nfree, APPLE_YAFTL_FREE_KEEP, w->base,
+			 yaftl->ctl.marked ? "already invalidated" :
+					     "valid until the first write");
+}
+
 void apple_yaftl_free(struct apple_yaftl *yaftl)
 {
 	unsigned int i;
 
 	if (!yaftl)
 		return;
-	for (i = 0; i < YAFTL_MAX_TOC; i++)
+	for (i = 0; i < YAFTL_MAX_TOC; i++) {
 		kfree(yaftl->toc_pages[i]);
+		kvfree(yaftl->ovl[i]);
+	}
+	kfree_sensitive(yaftl->w.plain);
+	kfree_sensitive(yaftl->w.enc);
+	kfree_sensitive(yaftl->w.gc_raw);
+	kfree(yaftl->w.fence);
 	for (i = 0; i < APPLE_YAFTL_MAX_CES; i++)
 		kvfree(yaftl->remap_lut[i]);
 	for (i = 0; i < YAFTL_PREFETCH_SLOTS; i++)
@@ -1299,6 +2447,10 @@ int apple_yaftl_load_with_keys(struct apple_ppn *provider,
 			best = sum;
 			have = true;
 		}
+		memcpy(yaftl->ce_control_blks[pce], sum.control_blks,
+		       sizeof(sum.control_blks));
+		memcpy(yaftl->ce_vfl_cxt_blks[pce], sum.vfl_cxt_blks,
+		       sizeof(sum.vfl_cxt_blks));
 		yaftl->remap_lut[pce] = kvmalloc(geom.blocks_per_ce *
 						 sizeof(u16), GFP_KERNEL);
 		if (!yaftl->remap_lut[pce]) {
@@ -1319,12 +2471,19 @@ int apple_yaftl_load_with_keys(struct apple_ppn *provider,
 	err = yaftl_load_cx01(yaftl);
 	if (err)
 		goto fail;
+	err = yaftl_ctl_find(yaftl);
+	if (err && err != -EOPNOTSUPP)
+		goto fail;
 	err = yaftl_restore(yaftl);
+	if (err)
+		goto fail;
+	err = yaftl_load_newer(yaftl);
 	if (err)
 		goto fail;
 	err = yaftl_verify_lwvm(yaftl);
 	if (err)
 		goto fail;
+	yaftl_writer_init(yaftl);
 
 	*out = yaftl;
 	return 0;
@@ -1397,7 +2556,6 @@ void apple_yaftl_prefetch(struct apple_yaftl *yaftl, const u32 *logical,
 
 	mutex_lock(&yaftl->lock);
 	for (i = 0; i < count && n < YAFTL_PREFETCH_SLOTS; i++) {
-		const u32 *entries;
 		u32 lpn = logical[i] >> 1;
 		u32 vpn, pce, row;
 		bool dup = false;
@@ -1415,11 +2573,8 @@ void apple_yaftl_prefetch(struct apple_yaftl *yaftl, const u32 *logical,
 		}
 		if (dup)
 			continue;
-		if (yaftl_get_toc(yaftl, lpn / APPLE_YAFTL_TOC_ENTRIES,
-				  &entries))
+		if (yaftl_map_lookup(yaftl, lpn, &vpn))
 			continue;
-		vpn = entries ? entries[lpn % APPLE_YAFTL_TOC_ENTRIES] :
-				APPLE_YAFTL_UNMAPPED;
 		if (vpn == APPLE_YAFTL_UNMAPPED)
 			continue;
 		if (yaftl_vpn_to_phys(yaftl, vpn, &pce, &row))
@@ -1514,7 +2669,22 @@ void apple_yaftl_get_info(const struct apple_yaftl *yaftl,
 			  struct apple_sftl_info *info)
 {
 	memset(info, 0, sizeof(*info));
-	info->read_only = true;
+	info->read_only = !yaftl->w.able;
+	if (yaftl->w.able) {
+		u32 spare = yaftl->w.nfree > APPLE_YAFTL_FREE_KEEP ?
+			    yaftl->w.nfree - APPLE_YAFTL_FREE_KEEP : 0;
+
+		/* Only Linux's own LwVM partitions and the two header pages. */
+		info->fenced_write = true;
+		info->write_pages = APPLE_YAFTL_WRITE_PAGES;
+
+		info->free_clean = yaftl->w.nfree;
+		info->free_clean_bytes = (u64)spare * APPLE_YAFTL_USER_PAGES *
+					 APPLE_YAFTL_PAGE_BYTES;
+		info->reclaim = true;
+		info->gc_victims = yaftl->w.gc_victims;
+		info->gc_moved = yaftl->w.gc_moved;
+	}
 	info->lpp = 2;
 	info->logical_pages = yaftl->disk_4k_pages;
 	info->disk_pages = yaftl->disk_4k_pages;
@@ -1523,3 +2693,94 @@ void apple_yaftl_get_info(const struct apple_yaftl *yaftl,
 	info->journal_sequence = yaftl->cxt_usn;
 }
 EXPORT_SYMBOL_GPL(apple_yaftl_get_info);
+
+/*
+ * The frontend's write fence, or NULL while it has none: what the reclaim
+ * may move, and which 4 KiB pages a write may change besides the two LwVM
+ * header pages.
+ */
+void apple_yaftl_set_owned(struct apple_yaftl *yaftl,
+			   const struct apple_sftl_lwvm_fence *fence)
+{
+	if (!yaftl)
+		return;
+	mutex_lock(&yaftl->lock);
+	if (yaftl->w.fence) {
+		yaftl->w.owned = fence != NULL;
+		if (fence)
+			*yaftl->w.fence = *fence;
+		yaftl->w.gc_stale = true;
+	}
+	mutex_unlock(&yaftl->lock);
+}
+EXPORT_SYMBOL_GPL(apple_yaftl_set_owned);
+
+static bool yaftl_page_header(const struct apple_yaftl *yaftl, u32 page)
+{
+	return page == 0 || page == 2 * yaftl->backup_lpn;
+}
+
+/*
+ * Write whole 4 KiB pages. An LPN is two of them: a half keeps the other
+ * half as it reads now. The frontend's fence decides what may be written;
+ * here a page outside it is refused once more, and so is a half whose
+ * other half is not Linux's too. A page whose program fails is tried again
+ * in the next superblock.
+ */
+int apple_yaftl_write_pages(struct apple_yaftl *yaftl, u32 logical_page,
+			    const u8 *data, unsigned int count)
+{
+	struct yaftl_writer *w;
+	int err = 0;
+
+	if (!yaftl || !data || !count ||
+	    logical_page >= yaftl->disk_4k_pages ||
+	    count > yaftl->disk_4k_pages - logical_page)
+		return -EINVAL;
+	w = &yaftl->w;
+	mutex_lock(&yaftl->lock);
+	while (count && !err) {
+		u32 lpn = logical_page >> 1, half = logical_page & 1U;
+		unsigned int n = !half && count >= 2 ? 2 : 1, try;
+		const u8 *plain = data;
+		u32 failed;
+
+		if (!w->able) {
+			err = -EROFS;
+			break;
+		}
+		if ((!yaftl_page_header(yaftl, logical_page) &&
+		     !yaftl_page_owned(yaftl, logical_page)) ||
+		    (n == 2 && !yaftl_page_owned(yaftl, logical_page + 1))) {
+			err = -EROFS;
+			break;
+		}
+		if (n == 1) {
+			struct yaftl_cache_slot *slot;
+
+			if (!yaftl_page_header(yaftl, 2 * lpn) &&
+			    !yaftl_page_owned(yaftl, logical_page ^ 1U)) {
+				err = -EROFS;
+				break;
+			}
+			err = yaftl_read_lpn(yaftl, lpn, &slot);
+			if (err)
+				break;
+			memcpy(w->plain, slot->data, APPLE_YAFTL_PAGE_BYTES);
+			memcpy(w->plain + half * 4096U, data, 4096U);
+			plain = w->plain;
+		}
+		for (try = 0; try < YAFTL_PUT_TRIES; try++) {
+			failed = w->failed;
+			err = yaftl_put(yaftl, lpn, plain, NULL);
+			if (!err || failed == w->failed || !w->able)
+				break;
+		}
+		logical_page += n;
+		data += n * 4096U;
+		count -= n;
+	}
+	mutex_unlock(&yaftl->lock);
+	return err;
+}
+EXPORT_SYMBOL_GPL(apple_yaftl_write_pages);

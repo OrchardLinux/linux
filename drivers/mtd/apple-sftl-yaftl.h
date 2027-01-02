@@ -29,6 +29,7 @@
 
 /* On-media YAFTL spare type flags (OpeniBoot / live K93AP verified). */
 #define APPLE_YAFTL_PAGETYPE_INDEX	0x04U
+#define APPLE_YAFTL_PAGETYPE_BTOC	0x08U
 #define APPLE_YAFTL_PAGETYPE_LBN	0x10U
 #define APPLE_YAFTL_PAGETYPE_CXT	0x20U
 
@@ -43,7 +44,24 @@
 #define APPLE_YAFTL_USN_GUARD		0xffff0000U
 #define APPLE_YAFTL_MAX_USN_DELTA	0x01000000U
 
+/*
+ * The writer (k93-nand-write.md 6). A superblock's last page is its table of
+ * contents; a context is 10 pages and the page after it, which stays erased
+ * while the context is valid.
+ */
+#define APPLE_YAFTL_USER_PAGES		(APPLE_YAFTL_SUBLK_PAGES - 1U)
+#define APPLE_YAFTL_CXT_PAGES		10U
+#define APPLE_YAFTL_CXT_SLOT_PAGES	(APPLE_YAFTL_CXT_PAGES + 1U)
+/* Free superblocks the writer never takes: iOS's next boot needs them. */
+#define APPLE_YAFTL_FREE_KEEP		32U
+/* Below this many free superblocks the writer gives space back. */
+#define APPLE_YAFTL_GC_LOW		48U
+#define APPLE_YAFTL_USN_STEP		16U
+/* 4 KiB pages one apple_yaftl_write_pages() takes: a whole request. */
+#define APPLE_YAFTL_WRITE_PAGES		512U
+
 struct apple_yaftl;
+struct apple_sftl_lwvm_fence;
 
 struct apple_yaftl_geom {
 	u32 ces;		/* across both buses */
@@ -148,5 +166,9 @@ void apple_yaftl_prefetch(struct apple_yaftl *yaftl, const u32 *logical,
 			  unsigned int count);
 void apple_yaftl_get_info(const struct apple_yaftl *yaftl,
 			  struct apple_sftl_info *info);
+int apple_yaftl_write_pages(struct apple_yaftl *yaftl, u32 logical_page,
+			    const u8 *data, unsigned int count);
+void apple_yaftl_set_owned(struct apple_yaftl *yaftl,
+			   const struct apple_sftl_lwvm_fence *fence);
 
 #endif /* _APPLE_SFTL_YAFTL_H */
