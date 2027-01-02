@@ -68,6 +68,7 @@ u32 pvr_apple_layout_init_offset(void);
 u32 pvr_apple_layout_compute_producer(void);
 u32 pvr_apple_layout_stamp_offset(void);
 u32 pvr_apple_layout_debug_flags_offset(void);
+void pvr_apple_layout_set_gpu_size(u8 *heap, u32 size);
 u32 pvr_apple_layout_sku_index(void);
 u32 pvr_apple_layout_sku_record(unsigned int i);
 u32 pvr_apple_layout_event_consumer(void);
