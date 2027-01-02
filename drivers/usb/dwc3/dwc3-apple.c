@@ -12,11 +12,13 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/reset.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/otg.h>
 
 #include "glue.h"
+#include "io.h"
 
 /*
  * This platform requires a very specific sequence of operations to bring up dwc3 and its USB3 PHY:
@@ -87,6 +89,9 @@ enum dwc3_apple_state {
  * @role_sw: USB role switch
  * @lock: Mutex for synchronizing access
  * @state: Current state of the controller, see documentation for the enum for details
+ * @pending_role: Deferred USB role recorded while @suspended is true
+ * @has_pending_role: True if @pending_role should be applied after resume
+ * @suspended: True while system sleep has suspended the controller or cleared its reset
  */
 struct dwc3_apple {
 	struct dwc3 dwc;
@@ -101,6 +106,9 @@ struct dwc3_apple {
 	struct mutex lock;
 
 	enum dwc3_apple_state state;
+	enum usb_role pending_role;
+	bool has_pending_role;
+	bool suspended;
 };
 
 #define to_dwc3_apple(d) container_of((d), struct dwc3_apple, dwc)
@@ -176,6 +184,28 @@ static bool dwc3_apple_has_usb3(struct dwc3_apple *appledwc)
 	       appledwc->dwc.maximum_speed >= USB_SPEED_SUPER;
 }
 
+static void dwc3_apple_configure_20_30_clk(struct dwc3_apple *appledwc,
+					   enum dwc3_apple_state state)
+{
+	struct dwc3 *dwc = &appledwc->dwc;
+	u32 reg;
+
+	/*
+	 * USB2-only DWC31 cores on Apple SoCs (e.g. T8027) require the 20/30
+	 * clock workaround in device mode. Keep it scoped to dwc3-apple rather
+	 * than core.c so other non-DWC3 SoCs are unaffected.
+	 */
+	if (dwc3_apple_has_usb3(appledwc) || DWC3_IP_IS(DWC3))
+		return;
+
+	reg = dwc3_readl(dwc, DWC3_GUCTL1);
+	if (state == DWC3_APPLE_DEVICE)
+		reg |= DWC3_GUCTL1_DEV_FORCE_20_CLK_FOR_30_CLK;
+	else
+		reg &= ~DWC3_GUCTL1_DEV_FORCE_20_CLK_FOR_30_CLK;
+	dwc3_writel(dwc, DWC3_GUCTL1, reg);
+}
+
 static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 {
 	struct dwc3_probe_data probe_data = {};
@@ -190,6 +220,7 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 	probe_data.ignore_clocks_and_resets = true;
 	probe_data.skip_core_init_mode = true;
 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
+	probe_data.properties.needs_full_reinit = 1;
 
 	ret = dwc3_core_probe(&probe_data);
 	if (ret)
@@ -228,6 +259,7 @@ static int dwc3_apple_core_init(struct dwc3_apple *appledwc)
 
 static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state state)
 {
+	enum dwc3_apple_state old_state = appledwc->state;
 	int ret, ret_reset;
 
 	lockdep_assert_held(&appledwc->lock);
@@ -251,6 +283,14 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		return -EINVAL;
 	}
 
+	/*
+	 * Tell dwc3 the real role before (re)initialising the core so its
+	 * role-dependent register setup runs for host or device rather than
+	 * for the DT default (OTG on dual-role ports).
+	 */
+	appledwc->dwc.dr_mode = (state == DWC3_APPLE_HOST) ?
+		USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
+
 	ret = reset_control_deassert(appledwc->reset);
 	if (ret) {
 		dev_err(appledwc->dev, "Failed to deassert reset, err=%d\n", ret);
@@ -260,6 +300,19 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 	ret = dwc3_apple_core_init(appledwc);
 	if (ret)
 		goto reset_assert;
+
+	/*
+	 * On the first connection the USB2 PHY was only acquired inside
+	 * dwc3_core_probe(), so the phy_set_mode() above ran on a NULL PHY.
+	 * Apply the role to the freshly acquired PHY before bringing up host
+	 * or gadget.
+	 */
+	if (old_state == DWC3_APPLE_PROBE_PENDING)
+		phy_set_mode(appledwc->dwc.usb2_generic_phy[0],
+			     state == DWC3_APPLE_HOST ? PHY_MODE_USB_HOST :
+							PHY_MODE_USB_DEVICE);
+
+	dwc3_apple_configure_20_30_clk(appledwc, state);
 
 	/*
 	 * Now that the core is initialized and already went through dwc3_core_soft_reset we can
@@ -277,8 +330,11 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		 * configure the PHY and switch dwc3's PIPE interface to USB3 PHY. The USB2 PHY
 		 * has already been configured to the correct mode earlier.
 		 */
-		dwc3_enable_susphy(&appledwc->dwc, true);
-		phy_set_mode(appledwc->dwc.usb3_generic_phy[0], PHY_MODE_USB_HOST);
+		if (dwc3_apple_has_usb3(appledwc)) {
+			dwc3_enable_susphy(&appledwc->dwc, true);
+			phy_set_mode(appledwc->dwc.usb3_generic_phy[0],
+				     PHY_MODE_USB_HOST);
+		}
 		ret = dwc3_host_init(&appledwc->dwc);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to initialize host, ret=%d\n", ret);
@@ -363,12 +419,11 @@ static int dwc3_apple_exit(struct dwc3_apple *appledwc)
 	return 0;
 }
 
-static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role role)
+static int dwc3_apple_set_role_locked(struct dwc3_apple *appledwc, enum usb_role role)
 {
-	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
 	int ret;
 
-	guard(mutex)(&appledwc->lock);
+	lockdep_assert_held(&appledwc->lock);
 
 	/*
 	 * Skip role switches if appledwc is already in the desired state. The
@@ -378,7 +433,7 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	 * Ignore those calls here to ensure the USB-C port controller and
 	 * appledwc are in a consistent state.
 	 * This matches the behaviour in __dwc3_set_mode().
-	 * Do no handle USB_ROLE_NONE for DWC3_APPLE_NO_CABLE and
+	 * Do not handle USB_ROLE_NONE for DWC3_APPLE_NO_CABLE and
 	 * DWC3_APPLE_PROBE_PENDING since that is no-op anyway.
 	 */
 	if (appledwc->state == DWC3_APPLE_HOST && role == USB_ROLE_HOST)
@@ -409,11 +464,29 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 	}
 }
 
+static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
+
+	guard(mutex)(&appledwc->lock);
+
+	if (appledwc->suspended) {
+		appledwc->pending_role = role;
+		appledwc->has_pending_role = true;
+		return 0;
+	}
+
+	return dwc3_apple_set_role_locked(appledwc, role);
+}
+
 static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 {
 	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
 
 	guard(mutex)(&appledwc->lock);
+
+	if (appledwc->has_pending_role)
+		return appledwc->pending_role;
 
 	switch (appledwc->state) {
 	case DWC3_APPLE_HOST:
@@ -457,6 +530,7 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	appledwc->dev = &pdev->dev;
+	platform_set_drvdata(pdev, &appledwc->dwc);
 	mutex_init(&appledwc->lock);
 	dr_mode = usb_get_dr_mode(dev);
 
@@ -536,6 +610,142 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 		dwc3_core_remove(&appledwc->dwc);
 }
 
+static int dwc3_apple_suspend(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+	int ret;
+
+	guard(mutex)(&appledwc->lock);
+
+	if (appledwc->suspended)
+		return 0;
+
+	switch (appledwc->state) {
+	case DWC3_APPLE_PROBE_PENDING:
+	case DWC3_APPLE_NO_CABLE:
+		/*
+		 * Do not leave APPLE_PMGR_RESET asserted while genpd powers
+		 * off the USB31DRD domain across system sleep.
+		 */
+		ret = reset_control_deassert(appledwc->reset);
+		if (ret)
+			return ret;
+		break;
+	case DWC3_APPLE_HOST:
+	case DWC3_APPLE_DEVICE:
+		if (dwc3_apple_has_usb3(appledwc))
+			dwc3_enable_susphy(dwc, true);
+		ret = dwc3_pm_suspend(dwc);
+		if (ret)
+			return ret;
+		break;
+	}
+
+	appledwc->suspended = true;
+	return 0;
+}
+
+static int dwc3_apple_resume(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+	enum phy_mode mode;
+	bool defer_gadget_connect;
+	int ret;
+
+	guard(mutex)(&appledwc->lock);
+
+	if (!appledwc->suspended)
+		return 0;
+
+	switch (appledwc->state) {
+	case DWC3_APPLE_PROBE_PENDING:
+	case DWC3_APPLE_NO_CABLE:
+		ret = reset_control_assert(appledwc->reset);
+		if (ret) {
+			dev_err(dev, "Failed to assert reset on resume, err=%d\n", ret);
+			return ret;
+		}
+		break;
+	case DWC3_APPLE_HOST:
+	case DWC3_APPLE_DEVICE:
+		mode = appledwc->state == DWC3_APPLE_HOST ?
+		       PHY_MODE_USB_HOST : PHY_MODE_USB_DEVICE;
+		dwc->dr_mode = appledwc->state == DWC3_APPLE_HOST ?
+			       USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
+
+		ret = phy_set_mode(dwc->usb2_generic_phy[0], mode);
+		if (ret)
+			dev_warn(dev, "Failed to set USB2 PHY mode on resume, err=%d\n", ret);
+
+		/*
+		 * On USB3-capable Apple cores, CIO tunables, SUSPHY, and the
+		 * USB3 PHY PIPE mux must be configured after dwc3_core_init()
+		 * and before gadget soft-connect touches device registers.
+		 * On USB2-only DWC31 cores, GUCTL1 20/30 clock programming must
+		 * also run before gadget soft-connect.
+		 */
+		defer_gadget_connect = (dwc3_apple_has_usb3(appledwc) ||
+					!DWC3_IP_IS(DWC3)) &&
+				       appledwc->state == DWC3_APPLE_DEVICE &&
+				       dwc->gadget && dwc->gadget_driver &&
+				       dwc->softconnect;
+		if (defer_gadget_connect)
+			dwc->softconnect = false;
+
+		ret = dwc3_pm_resume(dwc);
+		if (ret) {
+			if (defer_gadget_connect)
+				dwc->softconnect = true;
+			dev_err(dev, "Failed to resume DWC3 core, err=%d\n", ret);
+			return ret;
+		}
+
+		dwc3_apple_configure_20_30_clk(appledwc, appledwc->state);
+
+		if (dwc3_apple_has_usb3(appledwc)) {
+			dwc3_apple_setup_cio(appledwc);
+			dwc3_enable_susphy(dwc, true);
+			ret = phy_set_mode(dwc->usb3_generic_phy[0], mode);
+			if (ret)
+				dev_warn(dev, "Failed to set USB3 PHY mode on resume, err=%d\n",
+					 ret);
+		}
+
+		if (defer_gadget_connect) {
+			dwc->softconnect = true;
+			if (dwc->gadget->ops && dwc->gadget->ops->pullup) {
+				ret = dwc->gadget->ops->pullup(dwc->gadget, 1);
+				if (ret)
+					dev_warn(dev,
+						 "Failed to reconnect gadget on resume, err=%d\n",
+						 ret);
+			}
+		}
+		break;
+	}
+
+	appledwc->suspended = false;
+
+	if (appledwc->has_pending_role) {
+		enum usb_role role = appledwc->pending_role;
+
+		appledwc->has_pending_role = false;
+		ret = dwc3_apple_set_role_locked(appledwc, role);
+		if (ret) {
+			dev_err(dev, "Failed to apply deferred USB role %d on resume, err=%d\n",
+				role, ret);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dwc3_apple_pm_ops,
+				dwc3_apple_suspend, dwc3_apple_resume);
+
 static const struct of_device_id dwc3_apple_of_match[] = {
 	{ .compatible = "apple,t8103-dwc3" },
 	{}
@@ -548,6 +758,7 @@ static struct platform_driver dwc3_apple_driver = {
 	.driver		= {
 		.name	= "dwc3-apple",
 		.of_match_table	= dwc3_apple_of_match,
+		.pm	= pm_sleep_ptr(&dwc3_apple_pm_ops),
 	},
 };
 

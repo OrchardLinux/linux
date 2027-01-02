@@ -70,6 +70,17 @@ properties:
       The DWC3 controller that takes the port in the host role. It is
       unbound and bound again on every role change.
 
+  apple,usb2-port-dwc3:
+    type: boolean
+    description:
+      Route the USB 2.0 peripheral path to the DWC3 DRD controller
+      instead of the legacy DWC2 device controller, keeping AUSB_PORT_CTL
+      in DRD mode and driving the DWC3 device-mode AUSB_SIG bits on
+      power-on and mode switch. This is per-board wiring on T8027; boards
+      such as iPad Pro 3rd gen (J320) run USB 2.0 gadget mode on DWC31,
+      while other T8027 boards (such as J417/J420) route USB 2.0 device
+      mode through DWC2 and only hand the port to DWC3 for host mode.
+
   apple,cfg0-device:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
@@ -117,6 +128,7 @@ allOf:
         reg-names: false
         usb-role-switch: false
         apple,drd: false
+        apple,usb2-port-dwc3: false
 
 dependentRequired:
   usb-role-switch: [ "apple,drd" ]
