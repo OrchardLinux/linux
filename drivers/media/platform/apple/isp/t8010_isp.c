@@ -141,6 +141,8 @@
 #define CMD_CH_RECYCLE_MODE	0x10e	/* CH_BUFFER_RECYCLE_MODE_SET */
 #define CMD_CH_RECYCLE_START	0x10f	/* CH_BUFFER_RECYCLE_START */
 #define CMD_CH_CROP		0x801	/* CH_CROP_SET: x, y, width, height in the preset */
+#define CMD_CH_FES_CROP		0x900	/* CH_FES_CROP_SET: the same, in the front end */
+#define CMD_CH_FES_SIZE		0x901	/* CH_FES_OUTPUT_SIZE_SET: width, height */
 #define CMD_CH_SIF_PIXEL_FORMAT	0x115	/* u8 format, u8: {1, 0} = raw buffers 10-bit packed */
 #define CMD_CH_INFO_GET		0x10d
 #define CMD_CH_POOL_CONFIG_GET	0x116	/* CH_BUFFER_POOL_CONFIG_GET */
@@ -356,6 +358,7 @@ struct isp_soc {
 	 * accepted while streaming, with their own set-files and metadata
 	 */
 	bool has_3a;
+	bool back_crop;			/* the front end can't crop, see isp_start_crop() */
 	/* the torch's top level (the rear's flash controls, the torch LED); 0: none */
 	u32 torch_max;
 	/* the firmware's level for each step 1..torch_max; NULL: the step itself */
@@ -415,7 +418,10 @@ struct isp_mode {
 	u16 win_mb, raw_mb;
 	bool unlisted;		/* taken when asked for (a size or a rate), not enumerated */
 	bool uhd;		/* 3840x2160: only with the "UHD Video" control */
+	bool fine;		/* only for a crop that the size's binned mode is too coarse for */
+	u8 bin;			/* the preset's binning, where the crop goes by it; or 0 */
 	u16 crop_w, crop_h;	/* the preset's size, the crop of the A8's stream setup */
+	s16 view_x, view_y;	/* a fine mode: where the view of crop_w x crop_h starts in it */
 };
 
 /* a frame's metadata (H9ISPServices' layout), for the controls */
@@ -444,6 +450,7 @@ struct isp_video {
 	unsigned int n_modes;
 	struct v4l2_pix_format fmt;
 	struct v4l2_rect crop;		/* what of the preset is scaled to fmt */
+	bool front_crop;		/* the running stream's front end makes the crop */
 	unsigned int fps;		/* AE's frame-rate cap */
 	unsigned int want_fps;		/* the rate asked for (it picks the sensor mode) */
 	bool hfr;			/* "High Frame Rate": rates above 60 fps offered */
@@ -2513,16 +2520,27 @@ static void isp_off_work(struct work_struct *work)
  * 3120x2336 and 3088x2320 9.1 MB), then the frames.
  */
 static const struct isp_mode isp_rear_modes[] = {
-	{ 1920, 1080, 5, 120, 192, 24 }, { 1280, 720, 5, 120, 192, 24 },
-	{ 640, 360, 5, 120, 192, 24 }, { 2048, 1152, 5, 120, 192, 24, true },
+	{ 1920, 1080, 5, 120, 192, 24, .bin = 2 }, { 1280, 720, 5, 120, 192, 24, .bin = 2 },
+	{ 640, 360, 5, 120, 192, 24, .bin = 2 },
+	{ 2048, 1152, 5, 120, 192, 24, true, .bin = 2 },
 	{ 1600, 1200, 8, 60, 192, 24 }, { 1024, 768, 8, 60, 192, 24 },
 	{ 640, 480, 8, 60, 192, 24 }, { 2048, 1536, 8, 60, 192, 24 },
 	/* 4K (six 11.8 MB raw buffers) */
 	{ 3840, 2160, 2, 30, 288, 80, .uhd = true },
+	/*
+	 * For a crop of less than mode 5's pixels, not binned: from the 12 MP mode, which
+	 * has mode 5's view but for 32 of 4096 pixels at each side. Mode 2 has all of it,
+	 * but the ISP hangs on a crop right of or below its middle.
+	 */
+	{ 1920, 1080, 1, 30, 288, 96, .fine = true,
+	  .crop_w = 4096, .crop_h = 2304, .view_x = -32, .view_y = 360 },
+	{ 1280, 720, 1, 30, 288, 96, .fine = true,
+	  .crop_w = 4096, .crop_h = 2304, .view_x = -32, .view_y = 360 },
 	/* full resolution, 12 MP */
 	{ 4032, 3024, 1, 30, 288, 96 },
 	/* above 120 fps: mode 3 (eight raw buffers at these rates) */
-	{ 1280, 720, 3, 240, 192, 24, true }, { 640, 360, 3, 240, 192, 24, true },
+	{ 1280, 720, 3, 240, 192, 24, true, .bin = 2 },
+	{ 640, 360, 3, 240, 192, 24, true, .bin = 2 },
 };
 
 static const struct isp_mode isp_front_modes[] = {
@@ -2711,7 +2729,7 @@ static void isp_video_fmt(struct isp_video *v, const struct isp_mode *m, u32 pix
  */
 static bool isp_mode_visible(struct isp_video *v, const struct isp_mode *m)
 {
-	return !m->uhd || READ_ONCE(v->uhd);
+	return !m->fine && (!m->uhd || READ_ONCE(v->uhd));
 }
 
 static const struct isp_mode *isp_find_mode(struct isp_video *v, u32 w, u32 h)
@@ -2930,33 +2948,153 @@ static int isp_apply_controls(struct t8010_isp *isp, struct isp_video *v)
 	return ret;
 }
 
-/* the area a crop of @v's mode can take, all of its preset; empty if not known */
+static unsigned int isp_bin(const struct isp_mode *m)
+{
+	return m->bin ?: 1;
+}
+
+/*
+ * The area a crop of @v's mode can take, all of its preset; empty if not known.
+ * In the sensor's pixels where the mode's binning is, so that it is the same
+ * for a size's binned and fine modes.
+ */
 static struct v4l2_rect isp_crop_bounds(const struct isp_video *v)
 {
 	const struct isp_mode *m = v->mode;
 	struct v4l2_rect r = { .width = m->crop_w, .height = m->crop_h };
 
 	if (!r.width && m->preset < v->cam->n_presets) {
-		r.width = v->cam->presets[m->preset].width;
-		r.height = v->cam->presets[m->preset].height;
+		r.width = v->cam->presets[m->preset].width * isp_bin(m);
+		r.height = v->cam->presets[m->preset].height * isp_bin(m);
 	}
 	return r;
 }
 
+/* whether @m has the pixels for a crop of @r: the ISP is not asked to enlarge */
+static bool isp_mode_covers(const struct isp_mode *m, const struct v4l2_rect *r)
+{
+	return r->width >= m->width * isp_bin(m) && r->height >= m->height * isp_bin(m);
+}
+
+/* the nearest crop to @r that @v's mode takes, in fours of the preset's pixels */
+static struct v4l2_rect isp_fit_crop(const struct isp_video *v, struct v4l2_rect r)
+{
+	const struct isp_mode *m = v->mode;
+	const unsigned int bin = isp_bin(m), step = 4 * bin;
+	const struct v4l2_rect least = { .width = m->width * bin, .height = m->height * bin };
+	const struct v4l2_rect view = isp_crop_bounds(v);
+	struct v4l2_rect all = view;
+
+	if (m->fine) {
+		const struct v4l2_rect preset = {
+			.left = -m->view_x, .top = -m->view_y,
+			.width = v->cam->presets[m->preset].width,
+			.height = v->cam->presets[m->preset].height,
+		};
+
+		v4l2_rect_intersect(&all, &view, &preset);
+	}
+	r.width = round_down(r.width, step);
+	r.height = round_down(r.height, step);
+	v4l2_rect_set_min_size(&r, &least);
+	v4l2_rect_set_max_size(&r, &all);
+	/* the A10's ISP hangs on a 4K crop right of or below the middle */
+	if (m->uhd) {
+		all.width = (all.width + r.width) / 2;
+		all.height = (all.height + r.height) / 2;
+	}
+	v4l2_rect_map_inside(&r, &all);
+	r.left = round_down(r.left, step);
+	r.top = round_down(r.top, step);
+	return r;
+}
+
+/* @m for @v; the crop stays if @m has the same view */
 static void isp_set_mode(struct isp_video *v, const struct isp_mode *m)
 {
+	const struct v4l2_rect old = v->mode ? isp_crop_bounds(v) : (struct v4l2_rect){ };
+	struct v4l2_rect all;
+
 	if (v->mode == m)
 		return;
 	v->mode = m;
-	v->crop = isp_crop_bounds(v);
+	all = isp_crop_bounds(v);
+	v->crop = all.width && v4l2_rect_equal(&all, &old) ? isp_fit_crop(v, v->crop) : all;
+}
+
+/*
+ * The mode of @v's size for a crop of @r: the one for the rate, or the size's
+ * fine one where that is too coarse, if it reaches the rate.
+ */
+static const struct isp_mode *isp_mode_for_crop(struct isp_video *v, const struct v4l2_rect *r)
+{
+	unsigned int i, fps = min(v->want_fps, isp_rate_cap(v));
+	const struct isp_mode *m = v->mode;
+
+	if (m->fine)	/* back to the size's binned one */
+		m = isp_find_mode(v, m->width, m->height);
+	m = isp_mode_for_rate(v, m, fps);
+	if (!m->bin || isp_mode_covers(m, r))
+		return m;
+	for (i = 0; i < v->n_modes; i++) {
+		const struct isp_mode *c = &v->modes[i];
+
+		if (c->fine && c->width == m->width && c->height == m->height && c->max_fps >= fps)
+			return c;
+	}
+	return m;
 }
 
 /* under isp->lock */
 static int isp_set_crop(struct t8010_isp *isp, struct isp_video *v)
 {
-	u32 crop[5] = { v->ch, v->crop.left, v->crop.top, v->crop.width, v->crop.height };
+	const struct isp_mode *m = v->mode;
+	const unsigned int bin = isp_bin(m);
+	u32 crop[5] = { v->ch, v->crop.left / bin + m->view_x, v->crop.top / bin + m->view_y,
+			v->crop.width / bin, v->crop.height / bin };
 
-	return isp_cmd_simple(isp, CMD_CH_CROP, 0x1c, crop, 5, NULL);
+	if (!v->front_crop)
+		return isp_cmd_simple(isp, CMD_CH_CROP, 0x1c, crop, 5, NULL);
+	/*
+	 * A crop of the frame's size at 0,0 comes from another place, with the
+	 * A10's front camera. 4 pixels off, it is right.
+	 */
+	if (!crop[1] && !crop[2] && crop[3] == m->width && crop[4] == m->height)
+		crop[1] = 4;
+	return isp_cmd_simple(isp, CMD_CH_FES_CROP, 0x1c, crop, 5, NULL);
+}
+
+/*
+ * The crop of a stream that starts; under isp->lock, after the preset, which
+ * resets it.
+ *
+ * The front end can crop and scale before the raw buffers, the back end after
+ * them: with its crop the whole picture goes to memory and back. So a stream
+ * that starts with a crop takes the front end's, with raw buffers of the
+ * frame's size. A crop is never smaller than the frame, so it can still move
+ * and change its size while streaming.
+ *
+ * At 4K the crop stays with the back end, whose limits isp_fit_crop() has, and
+ * on the A7 too: its firmware takes the front end's commands, but the picture
+ * is the same stretched strip wherever the crop is.
+ */
+static int isp_start_crop(struct t8010_isp *isp, struct isp_video *v)
+{
+	const struct isp_mode *m = v->mode;
+	struct v4l2_rect all = isp_crop_bounds(v);
+	u32 size[3] = { v->ch, m->width, m->height };
+	u32 raw[5] = { v->ch, 0, 0, m->width, m->height };
+	int ret;
+
+	v->front_crop = !isp->soc->back_crop && !m->uhd && !v4l2_rect_equal(&v->crop, &all);
+	if (!v->front_crop)
+		return isp_set_crop(isp, v);
+	ret = isp_set_crop(isp, v);
+	if (!ret)
+		ret = isp_cmd_simple(isp, CMD_CH_FES_SIZE, 0x14, size, 3, NULL);
+	if (!ret)
+		ret = isp_cmd_simple(isp, CMD_CH_CROP, 0x1c, raw, 5, NULL);
+	return ret;
 }
 
 /*
@@ -3028,8 +3166,9 @@ static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 
 	ret = isp_cmd_simple(isp, CMD_CH_CONFIG_SELECT, 0x10, sel, 2, NULL);
 	/* the preset comes with the crop it has by default */
+	v->front_crop = false;
 	if (!ret && !v4l2_rect_equal(&v->crop, &all))
-		ret = isp_set_crop(isp, v);
+		ret = isp_start_crop(isp, v);
 	if (!ret)
 		ret = isp_cmd_simple(isp, CMD_CH_OUTPUT_CONFIG, 0x38, out, 12, NULL);
 	if (!ret)
@@ -3088,7 +3227,7 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 	if (!ret)
 		ret = isp_cmd_simple(isp, CMD_CH_RECYCLE_START, 0xc, &ch, 1, NULL);
 	if (!ret)
-		ret = isp_set_crop(isp, v);
+		ret = isp_start_crop(isp, v);
 	if (!ret)
 		ret = isp_cmd_simple(isp, CMD_CH_OUTPUT_CONFIG, 0x38, out, 7, NULL);
 	if (!ret)
@@ -3913,36 +4052,30 @@ static int isp_g_selection(struct file *file, void *fh, struct v4l2_selection *s
 /*
  * The part of the sensor mode that the ISP scales to the format's size: a
  * digital zoom that costs the CPU nothing. Never smaller than the frame, the
- * ISP is not asked to enlarge. Also while streaming.
+ * ISP is not asked to enlarge. Also while streaming, but the sensor mode is
+ * chosen before: a deep zoom at a large size has to be set by then.
  */
 static int isp_s_selection(struct file *file, void *fh, struct v4l2_selection *s)
 {
 	struct isp_video *v = video_drvdata(file);
 	struct t8010_isp *isp = v->isp;
-	const struct v4l2_rect all = isp_crop_bounds(v), old = v->crop;
-	const struct v4l2_rect least = { .width = v->mode->width, .height = v->mode->height };
-	struct v4l2_rect r = s->r, in = all;
+	const struct isp_mode *old_mode = v->mode;
+	const struct v4l2_rect old = v->crop;
+	struct v4l2_rect r;
 	int ret = 0;
 
 	if (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || s->target != V4L2_SEL_TGT_CROP ||
-	    !all.width)
+	    !isp_crop_bounds(v).width)
 		return -EINVAL;
-	/* in fours: every size and place of the raw picture the firmware is known to take */
-	r.width = round_down(r.width, 4);
-	r.height = round_down(r.height, 4);
-	v4l2_rect_set_min_size(&r, &least);
-	v4l2_rect_set_max_size(&r, &all);
-	/* the A10's ISP hangs on a 4K crop right of or below the middle */
-	if (v->mode->uhd) {
-		in.width = (all.width + r.width) / 2;
-		in.height = (all.height + r.height) / 2;
-	}
-	v4l2_rect_map_inside(&r, &in);
-	r.left = round_down(r.left, 4);
-	r.top = round_down(r.top, 4);
+	if (!vb2_is_busy(&v->queue))
+		isp_set_mode(v, isp_mode_for_crop(v, &s->r));
+	r = isp_fit_crop(v, s->r);
 	if ((s->flags & V4L2_SEL_FLAG_GE && !v4l2_rect_enclosed(&s->r, &r)) ||
-	    (s->flags & V4L2_SEL_FLAG_LE && !v4l2_rect_enclosed(&r, &s->r)))
+	    (s->flags & V4L2_SEL_FLAG_LE && !v4l2_rect_enclosed(&r, &s->r))) {
+		v->mode = old_mode;
+		v->crop = old;
 		return -ERANGE;
+	}
 
 	mutex_lock(&isp->lock);
 	v->crop = r;
@@ -3951,6 +4084,7 @@ static int isp_s_selection(struct file *file, void *fh, struct v4l2_selection *s
 	if (ret)
 		v->crop = old;
 	mutex_unlock(&isp->lock);
+	v->fps = isp_pick_rate(v, v->mode, min(v->want_fps, isp_rate_cap(v)));
 	s->r = v->crop;
 	return ret;
 }
@@ -5647,6 +5781,7 @@ static const struct isp_soc isp_s5l8960x = {
 	.version = 3,
 	.pre_boot = isp_s5l8960x_pre_boot,
 	.n_pre_boot = ARRAY_SIZE(isp_s5l8960x_pre_boot),
+	.back_crop = true,
 	.stop_drain = 0x10081c,
 	.model = "S5L8960X",
 	.cams = isp_s5l8960x_cams,
