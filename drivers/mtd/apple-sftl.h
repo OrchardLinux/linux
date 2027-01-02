@@ -116,6 +116,9 @@ struct apple_sftl_info {
 	u32 saves;		/* checkpoints this writer published */
 	u32 reclaimed;		/* retired blocks it erased and reused */
 	u32 reclaim_loads;	/* replays of the media those reclaims checked against */
+	u16 write_pages;	/* most 4 KiB pages programmed together by one call */
+	u32 batches;		/* programs of several lanes of a stripe together */
+	u32 batch_pages;	/* physical pages those programmed */
 	u32 gc_victims;		/* partly live blocks it compacted */
 	u32 gc_moved;		/* logical pages those compactions moved */
 	u32 package_retired;	/* blocks whose first page the package retired (45) */
@@ -135,6 +138,8 @@ int apple_sftl_read_pages(struct apple_sftl *sftl, const u32 *logical,
 void apple_sftl_prefetch(struct apple_sftl *sftl, const u32 *logical, unsigned int count);
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
+int apple_sftl_write_pages(struct apple_sftl *sftl, u32 logical_page,
+			   const u8 *data, unsigned int count);
 int apple_sftl_trim(struct apple_sftl *sftl, u32 logical_page, unsigned int count);
 int apple_sftl_seal(struct apple_sftl *sftl);
 int apple_sftl_check_save(struct apple_sftl *sftl);

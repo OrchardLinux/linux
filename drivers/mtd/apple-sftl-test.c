@@ -6810,6 +6810,211 @@ static void sftl_test_32gb_2064_program_rows(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, f->dead);
 }
 
+#define S32_LBA		5000U
+
+static void s32_fill(u8 *data, u32 lba, unsigned int count, u8 round)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		memset(data + i * APPLE_SFTL_CHUNK, 0x40 + round, APPLE_SFTL_CHUNK);
+		put_unaligned_le32(lba + i, data + i * APPLE_SFTL_CHUNK);
+	}
+}
+
+/* How many of the logical pages read as s32_fill() wrote them. */
+static u32 s32_filled(struct apple_sftl *sftl, u8 *page, u32 lba, unsigned int count, u8 round)
+{
+	u32 i, good = 0;
+
+	for (i = 0; i < count; i++)
+		good += !apple_sftl_read(sftl, lba + i, page) &&
+			get_unaligned_le32(page) == lba + i &&
+			page[APPLE_SFTL_CHUNK - 1] == 0x40 + round;
+	return good;
+}
+
+static int s32_load_writer(struct s32_fixture *f, struct apple_sftl **out)
+{
+	int ret = apple_sftl_load(&f->provider, out);
+
+	if (!ret)
+		apple_sftl_set_checkpoint_ops(*out, apple_sftl_layout_checkpoint_ops(*out), NULL);
+	return ret;
+}
+
+/* A load of the medium as it is now gives the writer's sequence and map. */
+static void s32_expect_cold(struct kunit *test, struct s32_fixture *f, struct apple_sftl *sftl,
+			    const char *what)
+{
+	struct apple_sftl_snapshot *live = NULL, *loaded = NULL;
+	struct apple_sftl *cold = NULL;
+	struct apple_sftl_info a, b;
+
+	KUNIT_ASSERT_EQ_MSG(test, apple_sftl_load(&f->provider, &cold), 0, "%s", what);
+	apple_sftl_get_info(sftl, &a);
+	apple_sftl_get_info(cold, &b);
+	KUNIT_EXPECT_EQ_MSG(test, a.sequence, b.sequence, "%s", what);
+	KUNIT_EXPECT_EQ_MSG(test, a.journal_sequence, b.journal_sequence, "%s", what);
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, SZ_16M, &live), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(cold, SZ_16M, &loaded), 0);
+	KUNIT_EXPECT_TRUE_MSG(test, apple_sftl_maps_equal(live, loaded), "%s", what);
+	apple_sftl_snapshot_free(live);
+	apple_sftl_snapshot_free(loaded);
+	apple_sftl_free(cold);
+}
+
+/*
+ * A stripe's pages go to the provider together. The writer's first block
+ * is one it erased, so a request of a stripe's 16 logical pages is one call
+ * of 8 rows; a request that starts inside a stripe fills its rest, and the
+ * next stripe is another call. Without the hook the same requests program
+ * page by page and end with the same map.
+ */
+static void sftl_test_32gb_2064_write_stripes(struct kunit *test)
+{
+	unsigned int batched;
+
+	for (batched = 0; batched < 2; batched++) {
+		struct s32_fixture *f = s32_writer(test);
+		u8 *data = kunit_kmalloc(test, 24 * APPLE_SFTL_CHUNK, GFP_KERNEL);
+		struct apple_sftl *sftl = NULL;
+		struct apple_sftl_info info;
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		if (!batched)
+			f->ops.program_erased_pages = NULL;
+		KUNIT_ASSERT_EQ(test, s32_load_writer(f, &sftl), 0);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_ASSERT_FALSE(test, info.read_only);
+		KUNIT_EXPECT_EQ(test, info.write_pages, batched ? 16 : 2);
+		s32_fill(data, S32_LBA, 16, 0);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write_pages(sftl, S32_LBA, data, 16), 0);
+		KUNIT_EXPECT_EQ(test, f->batches, batched);
+		KUNIT_EXPECT_EQ(test, f->batch_rows, batched * 8);
+		/* Three pages of the next stripe one at a time and in part, then
+		 * 24 logical pages: the stripe's other five, and seven of the next.
+		 */
+		s32_fill(data, S32_LBA + 16, 5, 0);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, S32_LBA + 16, data, 2), 0);
+		KUNIT_ASSERT_EQ(test,
+				apple_sftl_write(sftl, S32_LBA + 18, data + 2 * APPLE_SFTL_CHUNK,
+						 2), 0);
+		KUNIT_ASSERT_EQ(test,
+				apple_sftl_write(sftl, S32_LBA + 20, data + 4 * APPLE_SFTL_CHUNK,
+						 1), 0);
+		s32_fill(data, S32_LBA + 21, 24, 0);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write_pages(sftl, S32_LBA + 21, data, 24), 0);
+		KUNIT_EXPECT_EQ(test, f->batches, batched * 3);
+		KUNIT_EXPECT_EQ(test, f->batch_rows, batched * (8 + 5 + 7));
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ(test, info.batches, batched * 3);
+		KUNIT_EXPECT_EQ(test, info.batch_pages, batched * 20);
+		KUNIT_EXPECT_EQ(test, f->programs, 8U + 3 + 12);
+		KUNIT_EXPECT_EQ(test, s32_filled(sftl, data, S32_LBA, 45, 0), 45U);
+		s32_expect_cold(test, f, sftl, batched ? "together" : "page by page");
+		apple_sftl_free(sftl);
+	}
+}
+
+/*
+ * One row of a stripe fails, blank or torn, at every position. Its bus
+ * starts no later row; the other bus's rows are programmed, also behind the
+ * failed one, and are published. The block is given up, its pages move out,
+ * and the rows that are not on the media are written again: the request
+ * succeeds, every page reads, and a load of the medium gives the writer's
+ * sequence and map, so its next reclaim and save checks pass.
+ */
+static void sftl_test_32gb_2064_stripe_row_fails(struct kunit *test)
+{
+	unsigned int row, torn;
+
+	for (torn = 0; torn < 2; torn++) {
+		for (row = 0; row < S32_LANES; row++) {
+			struct s32_fixture *f = s32_writer(test);
+			u8 *data = kunit_kmalloc(test, 16 * APPLE_SFTL_CHUNK, GFP_KERNEL);
+			struct apple_sftl *sftl = NULL;
+			char what[32];
+
+			KUNIT_ASSERT_NOT_NULL(test, f);
+			KUNIT_ASSERT_NOT_NULL(test, data);
+			snprintf(what, sizeof(what), "row %u %s", row, torn ? "torn" : "blank");
+			KUNIT_ASSERT_EQ(test, s32_load_writer(f, &sftl), 0);
+			/* A whole stripe first, so the failing one has records before it. */
+			s32_fill(data, S32_LBA, 16, 0);
+			KUNIT_ASSERT_EQ(test, apple_sftl_write_pages(sftl, S32_LBA, data, 16), 0);
+			f->fail_row = row;
+			f->fail_torn = torn;
+			s32_fill(data, S32_LBA + 16, 16, 1);
+			KUNIT_ASSERT_EQ_MSG(test,
+					    apple_sftl_write_pages(sftl, S32_LBA + 16, data, 16),
+					    0, "%s", what);
+			KUNIT_EXPECT_EQ_MSG(test, f->fail_row, -1, "%s", what);
+			KUNIT_EXPECT_EQ_MSG(test, s32_filled(sftl, data, S32_LBA, 16, 0), 16U,
+					    "%s", what);
+			KUNIT_EXPECT_EQ_MSG(test, s32_filled(sftl, data, S32_LBA + 16, 16, 1),
+					    16U, "%s", what);
+			s32_expect_cold(test, f, sftl, what);
+			/* The writer goes on, in another block. */
+			s32_fill(data, S32_LBA + 32, 16, 2);
+			KUNIT_EXPECT_EQ_MSG(test,
+					    apple_sftl_write_pages(sftl, S32_LBA + 32, data, 16),
+					    0, "%s", what);
+			s32_expect_cold(test, f, sftl, what);
+			apple_sftl_free(sftl);
+			kunit_kfree(test, data);
+			kunit_release_action(test, s32_store_free, f);
+			kunit_kfree(test, f);
+		}
+	}
+}
+
+/*
+ * Power goes while a stripe is programmed, after any set of its rows. The
+ * medium loads, and every page whose row was programmed reads: the blank
+ * rows before it are passed over with their sequences.
+ */
+static void sftl_test_32gb_2064_stripe_power_cut(struct kunit *test)
+{
+	unsigned int mask, row;
+
+	for (mask = 0; mask < BIT(S32_LANES); mask++) {
+		struct s32_fixture *f = s32_writer(test);
+		u8 *data = kunit_kmalloc(test, 16 * APPLE_SFTL_CHUNK, GFP_KERNEL);
+		struct apple_sftl *sftl = NULL;
+		u32 good = 0;
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		KUNIT_ASSERT_EQ(test, s32_load_writer(f, &sftl), 0);
+		s32_fill(data, S32_LBA, 16, 0);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write_pages(sftl, S32_LBA, data, 16), 0);
+		f->cut_armed = true;
+		f->cut_mask = mask;
+		s32_fill(data, S32_LBA + 16, 16, 1);
+		KUNIT_EXPECT_NE_MSG(test, apple_sftl_write_pages(sftl, S32_LBA + 16, data, 16),
+				    0, "rows %#x", mask);
+		apple_sftl_free(sftl);
+		sftl = NULL;
+		KUNIT_ASSERT_EQ_MSG(test, apple_sftl_load(&f->provider, &sftl), 0, "rows %#x",
+				    mask);
+		KUNIT_EXPECT_EQ_MSG(test, s32_filled(sftl, data, S32_LBA, 16, 0), 16U,
+				    "rows %#x", mask);
+		for (row = 0; row < S32_LANES; row++)
+			if (mask & BIT(row))
+				good += s32_filled(sftl, data, S32_LBA + 16 + row * S32_LPP,
+						   S32_LPP, 1);
+		KUNIT_EXPECT_EQ_MSG(test, good, hweight32(mask) * S32_LPP, "rows %#x", mask);
+		KUNIT_EXPECT_EQ_MSG(test, s32_filled(sftl, data, S32_LBA + 16, 16, 1), good,
+				    "rows %#x", mask);
+		apple_sftl_free(sftl);
+		kunit_kfree(test, data);
+		kunit_release_action(test, s32_store_free, f);
+		kunit_kfree(test, f);
+	}
+}
+
 static void sftl_test_32gb_2064_load(struct kunit *test)
 {
 	struct s32_fixture *f = s32_fixture_init(test);
@@ -9339,6 +9544,9 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_32gb_2064_stripe_hole),
 	KUNIT_CASE(sftl_test_32gb_2064_stripe_cut),
 	KUNIT_CASE(sftl_test_32gb_2064_program_rows),
+	KUNIT_CASE(sftl_test_32gb_2064_write_stripes),
+	KUNIT_CASE(sftl_test_32gb_2064_stripe_row_fails),
+	KUNIT_CASE_SLOW(sftl_test_32gb_2064_stripe_power_cut),
 	KUNIT_CASE(sftl_test_32gb_2064_refusals),
 	KUNIT_CASE(sftl_test_live_refs_8k_map),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),

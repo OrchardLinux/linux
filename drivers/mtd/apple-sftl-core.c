@@ -693,6 +693,9 @@ struct apple_sftl {
 	u32 failures;
 	bool evacuate;
 	u8 *stage, *move;	/* the page being appended, a page being moved */
+	/* The pages of a stripe being programmed together (sftl_append_batch()). */
+	u8 *batch, *batch_oob;
+	u32 batches, batch_pages;
 	u8 stage_oob[APPLE_PPN_OOB_SIZE], move_oob[APPLE_PPN_OOB_SIZE];
 	struct mutex lock; /* serializes reads and the shared page buffer */
 	bool failed;
@@ -3537,6 +3540,8 @@ void apple_sftl_free(struct apple_sftl *sftl)
 	kvfree(sftl->footer);
 	kvfree(sftl->stage);
 	kvfree(sftl->move);
+	kvfree(sftl->batch);
+	kvfree(sftl->batch_oob);
 	kvfree(sftl->context.items);
 	kvfree(sftl->closed_user_seq);
 	kvfree(sftl->live_refs);
@@ -3958,6 +3963,7 @@ EXPORT_SYMBOL_GPL(apple_sftl_prefetch);
 
 /* Caller holds sftl->lock. Every candidate is checked in full before use. */
 static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long deadline);
+static bool sftl_batch_provider(const struct apple_sftl *sftl);
 
 static int sftl_writer_prepare(struct apple_sftl *sftl)
 {
@@ -3976,6 +3982,11 @@ static int sftl_writer_prepare(struct apple_sftl *sftl)
 	sftl->move = kvmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
 	if (!sftl->footer || !sftl->stage || !sftl->move)
 		return -ENOMEM;
+	/* Without them the writer programs page by page. */
+	if (sftl_batch_provider(sftl)) {
+		sftl->batch = kvmalloc_array(sftl->geo->lanes, sftl->psize, GFP_KERNEL);
+		sftl->batch_oob = kvmalloc_array(sftl->geo->lanes, sftl->osize, GFP_KERNEL);
+	}
 	for (block = 0; block < sftl->geo->blocks; block++)
 		if (test_bit(block, sftl->reserved) || test_bit(block, sftl->vfl_reserved) ||
 		    block >= sftl->geo->subblocks)
@@ -4261,6 +4272,18 @@ static bool sftl_retired_candidate(struct apple_sftl *sftl, u32 block)
 static bool sftl_erase_trusted(const struct apple_sftl *sftl)
 {
 	return sftl->ppn->ops->program_erased_page && !sftl->ppn->clean_by_status;
+}
+
+/*
+ * Whether the lanes of a stripe may be programmed together: the provider has
+ * the hook for a block erased here, and the layout's load takes what a stop
+ * inside such a stripe leaves (stripe_holes).
+ */
+static bool sftl_batch_provider(const struct apple_sftl *sftl)
+{
+	return sftl->ppn->ops->program_erased_pages && sftl_erase_trusted(sftl) &&
+	       sftl->geo->stripe_holes && sftl->geo->lanes <= 16 &&
+	       sftl->psize == sftl->lpp * SFTL_CHUNK;
 }
 
 /* The core reads the erased block back itself: a provider that reports a
@@ -6396,14 +6419,206 @@ static int sftl_append(struct apple_sftl *sftl, const u8 *page, u8 *oob, bool re
 	return ret;
 }
 
-int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
-		     const u8 *data, unsigned int count)
+/* One physical page of up to lpp logical pages. Caller holds the lock. */
+static int sftl_write_one(struct apple_sftl *sftl, u32 logical_page,
+			  const u8 *data, unsigned int count)
 {
 	unsigned int chunk;
+
+	if (sftl->sequence > SFTL_SEQUENCE - sftl->lpp)
+		return -EOVERFLOW;
+	for (chunk = 0; chunk < sftl->lpp; chunk++) {
+		unsigned int index = min(chunk, count - 1);
+
+		memcpy(sftl->stage + chunk * SFTL_CHUNK, data + index * SFTL_CHUNK, SFTL_CHUNK);
+		sftl_data_meta(sftl->stage_oob + chunk * SFTL_META, 0, logical_page + index);
+	}
+	return sftl_append(sftl, sftl->stage, sftl->stage_oob, false);
+}
+
+/*
+ * How many pages the append point takes together now: the rest of its
+ * stripe, in a block this writer erased. What runs before every append
+ * runs here first, and a block is claimed if none is open. Zero where the
+ * pages go one at a time.
+ */
+static int sftl_batch_room(struct apple_sftl *sftl, unsigned int *pages)
+{
+	u32 lanes, position;
 	int ret;
 
-	if (!sftl || !data || !count || count > sftl->lpp ||
-	    logical_page >= sftl->geo->disk_pages ||
+	*pages = 0;
+	if (!sftl->batch || !sftl->batch_oob)
+		return 0;
+	ret = sftl_evacuate(sftl);
+	if (!ret)
+		ret = sftl_refresh_move(sftl);
+	if (!ret)
+		ret = sftl_collect(sftl);
+	if (!ret && sftl->append_block == U32_MAX)
+		ret = sftl_claim_block(sftl);
+	if (ret || sftl->evacuate || !test_bit(sftl->append_block, sftl->erased_here))
+		return ret;
+	lanes = hweight16(sftl->lanes[sftl->append_block]);
+	position = sftl->append_position / sftl->lpp;
+	*pages = min(lanes - position % lanes,
+		     (sftl->append_capacity - sftl->append_position) / sftl->lpp);
+	return 0;
+}
+
+/* What a row that did not pass its program left on the media. */
+enum sftl_row { SFTL_ROW_OK, SFTL_ROW_BLANK, SFTL_ROW_TORN };
+
+/*
+ * Program @pages whole pages of new data into the rest of the append
+ * point's stripe, together (program_erased_pages), and publish them.
+ *
+ * The rows are stamped with consecutive sequences in position order before
+ * anything is programmed. Afterwards every row is judged by what is on the
+ * media, as a load would judge it: one that passed, or failed and still
+ * reads back as sent, is a record and is published, also behind a failed
+ * row; one that reads blank keeps its sequences if a record follows it in
+ * the stripe and is as if never programmed otherwise; any other is torn
+ * and keeps its sequences. The sequence the writer goes on from is the one
+ * a load of this stripe ends with (sftl_journal()).
+ *
+ * If a row failed, the block is given up as after any failed program: the
+ * published rows move out with the rest of its live pages, and @retry names
+ * the rows whose data is not on the media, for the caller to write again.
+ */
+static int sftl_append_batch(struct apple_sftl *sftl, u32 logical_page, const u8 *data,
+			     unsigned int pages, unsigned long *retry)
+{
+	struct apple_ppn_program rows[16];
+	enum sftl_row state[16];
+	u32 block = sftl->append_block;
+	u32 first = block * sftl_stride(sftl) + sftl->append_position;
+	unsigned int i, chunk, records = 0, torn = 0, failed = 0;
+	u64 base = sftl->sequence;
+	int ret, err = 0;
+
+	*retry = 0;
+	if (pages > ARRAY_SIZE(rows))
+		return -EINVAL;
+	if (sftl->sequence > SFTL_SEQUENCE - pages * sftl->lpp)
+		return -EOVERFLOW;
+	if (sftl_block_protected(sftl, block))
+		return -EPERM;
+	for (i = 0; i < pages; i++) {
+		u8 *page = sftl->batch + i * sftl->psize, *oob = sftl->batch_oob + i * sftl->osize;
+		struct apple_ppn_program *row = &rows[i];
+
+		memcpy(page, data + i * sftl->psize, sftl->psize);
+		for (chunk = 0; chunk < sftl->lpp; chunk++) {
+			u64 sequence = base + 1 + i * sftl->lpp + chunk;
+			u8 *meta = oob + chunk * SFTL_META;
+
+			sftl_data_meta(meta, sequence, logical_page + i * sftl->lpp + chunk);
+		}
+		ret = sftl_translate(sftl, first + i * sftl->lpp, &row->bus, &row->cau,
+				     &row->block, &row->page, &chunk);
+		if (ret)
+			return ret;
+		if (chunk || row->block != block)
+			return -EINVAL;
+		row->data = page;
+		row->oob = oob;
+		row->ret = -ECANCELED;
+	}
+	__clear_bit(block, sftl->wiped);
+	sftl->cached_page = U32_MAX;
+	sftl_prefetch_drop(sftl);
+	sftl->ppn->ops->program_erased_pages(sftl->ppn->priv, rows, pages);
+	sftl->batches++;
+	sftl->batch_pages += pages;
+	for (i = 0; i < pages; i++) {
+		const u8 *page = rows[i].data, *oob = rows[i].oob;
+
+		state[i] = SFTL_ROW_OK;
+		if (!rows[i].ret)
+			continue;
+		if (rows[i].ret == -EINVAL || rows[i].ret == -ERANGE) {
+			sftl->failed = true;
+			return rows[i].ret;
+		}
+		err = err ?: rows[i].ret;
+		ret = sftl_read_address(sftl, first + i * sftl->lpp, &chunk);
+		if (!ret && sftl_erased(sftl->oob, sftl->osize) &&
+		    sftl_erased(sftl->page, sftl->psize))
+			state[i] = SFTL_ROW_BLANK;
+		else if (ret || memcmp(sftl->oob, oob, sftl->osize) ||
+			 memcmp(sftl->page, page, sftl->psize))
+			state[i] = SFTL_ROW_TORN;
+		failed++;
+	}
+	/* Records first, in sequence order; then what is known of the rest. */
+	for (i = 0; i < pages; i++) {
+		const u8 *oob = rows[i].oob;
+
+		if (state[i] != SFTL_ROW_OK)
+			continue;
+		sftl_known_programmed(sftl, first + i * sftl->lpp, oob, true);
+		for (chunk = 0; chunk < sftl->lpp; chunk++) {
+			ret = sftl_replace(sftl, get_unaligned_le32(oob + chunk * SFTL_META + 8), 1,
+					   first + i * sftl->lpp + chunk);
+			if (ret) {
+				sftl->failed = true;
+				return ret;
+			}
+			if (!failed)
+				sftl_append_summary(sftl, oob + chunk * SFTL_META);
+		}
+		records = i + 1;
+		torn = 0;
+	}
+	for (i = 0; i < pages; i++) {
+		if (state[i] == SFTL_ROW_OK)
+			continue;
+		sftl_known_programmed(sftl, first + i * sftl->lpp, rows[i].oob, false);
+		__set_bit(i, retry);
+		/* Behind the last record a torn page keeps its sequences, a blank one none. */
+		if (i >= records && state[i] == SFTL_ROW_TORN)
+			torn++;
+	}
+	sftl->sequence = base + (records + torn) * sftl->lpp;
+	sftl->journal_sequence = sftl->sequence;
+	if (!failed) {
+		sftl->append_position += pages * sftl->lpp;
+		if (sftl->append_position == sftl->append_capacity) {
+			ret = sftl_close_block(sftl);
+			if (ret)
+				sftl->failed = true;
+			return ret;
+		}
+		return 0;
+	}
+	__clear_bit(block, sftl->erased_here);
+	if (++sftl->failures > SFTL_FAIL_MAX) {
+		sftl->failed = true;
+		return err;
+	}
+	dev_warn(sftl->ppn->dev,
+		 "program of %u pages at %#x: %u failed (%d), block %u given up\n",
+		 pages, first, failed, err, block);
+	__set_bit(block, sftl->abandoned);
+	sftl->append_block = U32_MAX;
+	sftl->evacuate = true;
+	return 0;
+}
+
+/*
+ * Write @count consecutive logical pages. Where the provider programs the
+ * lanes of a stripe together, whole pages go to the rest of the append
+ * point's stripe in one call to it, never across a stripe; everything else,
+ * and every provider without that, takes apple_sftl_write()'s path, lpp
+ * logical pages at a time in the same order.
+ */
+int apple_sftl_write_pages(struct apple_sftl *sftl, u32 logical_page,
+			   const u8 *data, unsigned int count)
+{
+	int ret;
+
+	if (!sftl || !data || !count || logical_page >= sftl->geo->disk_pages ||
 	    count > sftl->geo->disk_pages - logical_page)
 		return -EINVAL;
 	if ((sftl->lpp != 4 && sftl->lpp != 2) || !sftl->geo->writer)
@@ -6413,23 +6628,47 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		ret = -EIO;
 		goto out;
 	}
-	if (sftl->sequence > SFTL_SEQUENCE - sftl->lpp) {
-		ret = -EOVERFLOW;
-		goto out;
-	}
 	ret = sftl_writer_prepare(sftl);
-	if (ret)
-		goto out;
-	for (chunk = 0; chunk < sftl->lpp; chunk++) {
-		unsigned int index = min(chunk, count - 1);
+	while (!ret && count) {
+		unsigned int pages = 0, n = min(count, sftl->lpp), i;
+		unsigned long retry;
 
-		memcpy(sftl->stage + chunk * SFTL_CHUNK, data + index * SFTL_CHUNK, SFTL_CHUNK);
-		sftl_data_meta(sftl->stage_oob + chunk * SFTL_META, 0, logical_page + index);
+		if (count >= 2 * sftl->lpp) {
+			ret = sftl_batch_room(sftl, &pages);
+			if (ret)
+				break;
+			pages = min(pages, count / sftl->lpp);
+		}
+		if (pages < 2) {
+			ret = sftl_write_one(sftl, logical_page, data, n);
+		} else {
+			n = pages * sftl->lpp;
+			ret = sftl_append_batch(sftl, logical_page, data, pages, &retry);
+			for_each_set_bit(i, &retry, pages) {
+				if (ret)
+					break;
+				ret = sftl_write_one(sftl, logical_page + i * sftl->lpp,
+						     data + i * sftl->psize, sftl->lpp);
+			}
+			if (!ret)
+				ret = sftl_evacuate(sftl);
+		}
+		logical_page += n;
+		data += n * SFTL_CHUNK;
+		count -= n;
 	}
-	ret = sftl_append(sftl, sftl->stage, sftl->stage_oob, false);
 out:
 	mutex_unlock(&sftl->lock);
 	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_write_pages);
+
+int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
+		     const u8 *data, unsigned int count)
+{
+	if (!sftl || count > sftl->lpp)
+		return -EINVAL;
+	return apple_sftl_write_pages(sftl, logical_page, data, count);
 }
 EXPORT_SYMBOL_GPL(apple_sftl_write);
 
@@ -6672,6 +6911,9 @@ void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 	info->saves = sftl->saves;
 	info->reclaimed = sftl->reclaimed;
 	info->reclaim_loads = sftl->reclaim_loads;
+	info->write_pages = sftl_batch_provider(sftl) ? sftl->geo->lanes * sftl->lpp : sftl->lpp;
+	info->batches = sftl->batches;
+	info->batch_pages = sftl->batch_pages;
 	info->gc_victims = sftl->gc_victims;
 	info->gc_moved = sftl->gc_moved;
 	info->package_retired = bitmap_weight(sftl->package_retired, sftl->geo->blocks);
