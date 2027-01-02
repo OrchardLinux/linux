@@ -338,6 +338,17 @@
 		 * phone's package for the SFTL only, and only with
 		 * mtd_apple_h2fmi.narrow_write=1 on the kernel command line;
 		 * its raw MTDs never do.
+		 *
+		 * Page data moves by CDMA, the engine at 0x7000000 (ADT
+		 * /arm-io/cdma, cdma-version 3) that the audio controller
+		 * below also maps; each drives only its own channels.  The
+		 * ADT gives the flash controller no dma-channels and leaves
+		 * channels 5 to 8 to no one.  The pairs here are the A5X's
+		 * and the A6's: FMI0's data FIFO on channel 5, request 0,
+		 * FMI1's on channel 7, request 2.  Measured on this phone:
+		 * the first 64 pages each bus read by CDMA matched their PIO
+		 * reads, and a whole session of reads and programs went
+		 * through them without one failed transfer.
 		 */
 		nand: flash-controller@1200000 {
 			compatible = "apple,s5l8940x-fmi";
@@ -346,8 +357,10 @@
 			      <0x1280000 0x1000>,	/* ECC0 */
 			      <0x1300000 0x1000>,	/* FMI1 */
 			      <0x1340000 0x1000>,	/* FMC1 */
-			      <0x1380000 0x1000>;	/* ECC1 */
+			      <0x1380000 0x1000>,	/* ECC1 */
+			      <0x7000000 0x2d000>;	/* CDMA */
 			interrupts = <33>, <34>;
+			apple,dma-channels = <5 0>, <7 2>;
 			status = "okay";
 		};
 
