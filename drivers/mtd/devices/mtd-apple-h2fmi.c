@@ -2645,7 +2645,7 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 {
 	struct h2fmi *fmi = priv;
 	struct h2fmi_bus *b;
-	unsigned int page;
+	unsigned int page, pages;
 	ktime_t start;
 	u32 row;
 	u8 status;
@@ -2656,6 +2656,14 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	if (bus >= H2FMI_BUSES)
 		return -EINVAL;
 	b = &fmi->bus[bus];
+	/*
+	 * The SFTL, the only caller, reads every page of an erased block back
+	 * blank itself before the block is used (sftl_erase_verified()), and
+	 * no page is programmed unless it first reads erased here
+	 * (h2fmi_program_page()).  A second read of the whole block here only
+	 * costs its time.  The A6 keeps it: the sequence its installs ran.
+	 */
+	pages = fmi->a6 ? b->geometry.pages : 0;
 	ret = h2fmi_write_row(fmi, b, cau, block, 0, true, &row);
 	if (ret)
 		return ret;
@@ -2672,7 +2680,7 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 		return ret;
 	start = ktime_get();
 	ret = h2fmi_erase_transaction(fmi, b, row);
-	for (page = 0; !ret && page < b->geometry.pages; page++) {
+	for (page = 0; !ret && page < pages; page++) {
 		ret = h2fmi_read_raw_page(fmi, b, row + page, &status);
 		if (!ret && !h2fmi_page_erased(fmi, status, b->page)) {
 			h2fmi_fail(fmi);

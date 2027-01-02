@@ -34,9 +34,11 @@ struct apple_ppn_ops {
 			 unsigned int block, unsigned int page, bool context,
 			 u8 *data, u8 *oob, u8 *status);
 	/* Optional. Caller owns the complete physical erase extent in all views.
-	 * Success means one normal-view CAU/block was erased and every byte
-	 * of data and OOB read back blank. On failure the extent may have
-	 * changed and must not be returned to the allocator.
+	 * Success means the package reported one normal-view CAU/block erased;
+	 * a provider may also have read it back blank, and the caller reads
+	 * every byte of data and OOB back blank itself before it uses the
+	 * block. On failure the extent may have changed and must not be
+	 * returned to the allocator.
 	 */
 	int (*erase_block)(void *priv, unsigned int bus, unsigned int cau,
 			   unsigned int block);
