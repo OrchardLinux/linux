@@ -87,6 +87,7 @@
 #define SLOT_SIZE		0x40
 #define MAX_CHANS		32
 #define MAX_SMALLOC		32
+#define IO_KEEP			8	/* the last commands, whose memory stays */
 #define SHARED_ORDER		6		/* 64-byte granules */
 
 enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
@@ -343,6 +344,7 @@ enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
 #define H7_CMD_AVC_INIT		0x0e03
 #define H7_CMD_AVC_ENCODE	0x0e04
 #define H7_CMD_STOP		0x0e06
+#define H7_CMD_POWERDOWN	0x0e08	/* A9 only */
 #define H7_ANS_ENCODE		0x0e09
 #define H7_ANS_CONFIG		0x0e0a
 #define H7_ANS_START		0x0e0b
@@ -351,6 +353,7 @@ enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
 #define H7_ANS_STOP		0x0e0e
 #define H7_ANS_COMPLETE		0x0e0f
 #define H7_PLANE_STOP		6
+#define H7_PLANE_POWERDOWN	7
 #define H7_HDR_SIZE		0x14
 
 #define H7_CONFIG_SIZE		0x24
@@ -796,11 +799,14 @@ struct ave_session {
 /*
  * What differs between the chips beside the firmware: H7 (A8/A8X) is H.264
  * only with packed KF registers, +4 shifted SVE mailbox registers, compact IPC
- * structs, and 4 power domains (no pipe5); A10/A11 (AVE2) differ in two CPU
- * start registers and whether the DART driver owns the SMMU.
+ * structs, and 4 power domains (no pipe5); the A9 is an H7 whose CPU starts
+ * like the A10's and whose firmware takes a POWERDOWN; A10/A11 (AVE2) differ
+ * in two CPU start registers and whether the DART driver owns the SMMU.
  */
 struct ave_hw_info {
-	bool h7;		/* A8/A8X H7 ("Hermes"): compact IPC, packed KF, +4 SVE */
+	bool h7;		/* A8/A8X H7 ("Hermes"), A9 ("Zeus"): compact IPC, +4 SVE */
+	bool packed_kf;		/* the CPU's remap registers without gaps (A8/A8X) */
+	bool powerdown;		/* the firmware has a POWERDOWN command */
 	bool hevc;		/* HEVC codec support */
 	bool smmu;
 	bool stitch;		/* HEVC: the firmware joins two transcoders' output */
@@ -822,6 +828,7 @@ struct ave_hw_info {
 
 static const struct ave_hw_info ave_h7_info = {
 	.h7 = true,
+	.packed_kf = true,
 	.hevc = false,
 	.smmu = false,
 	.start = { 0x1000, 0x1020 },
@@ -839,8 +846,27 @@ static const struct ave_hw_info ave_h7_info = {
 	.fw_name = "apple/ave-t7001.bin",
 };
 
+static const struct ave_hw_info ave_s8000_info = {
+	.h7 = true,
+	.powerdown = true,
+	.start = { 0xb80, 0xba0 },
+	.cpu_run = CPU_RUN,
+	.mb_doorbell = H7_MB_DOORBELL,
+	.mb_status = H7_MB_STATUS,
+	.mb_scratch = H7_MB_SCRATCH_BASE,
+	.mb_idle = H7_MB_IDLE,
+	.fw_size = H7_FW_SIZE,
+	.win_cpu_max = H7_WIN_CPU_MAX,
+	.pd_count = 4,
+	.pd_on = { H7_PD_SYS, H7_PD_PIPE4, H7_PD_ME0, H7_PD_ME1 },
+	.pd_off = { H7_PD_ME1, H7_PD_ME0, H7_PD_PIPE4, H7_PD_SYS },
+	.card = "Apple S8000 video encoder",
+	.fw_name = "apple/ave-s8000.bin",
+};
+
 static const struct ave_hw_info ave_t8010_info = {
 	.hevc = true,
+	.powerdown = true,
 	.start = { 0xb80, 0xba0 },
 	.cpu_run = CPU_RUN,
 	.mb_doorbell = MB_DOORBELL,
@@ -859,6 +885,7 @@ static const struct ave_hw_info ave_t8010_info = {
 
 static const struct ave_hw_info ave_t8015_info = {
 	.hevc = true,
+	.powerdown = true,
 	.stitch = true,
 	.serial = true,
 	.start = { 0x4100, 0x410c },
@@ -1206,20 +1233,6 @@ static void service_return(struct ave_hw *hw, struct ave_chan *c)
 	}
 }
 
-/* commands whose slot came back: their memory is free */
-static void service_io(struct ave_hw *hw)
-{
-	struct ave_chan *c = hw->io;
-	unsigned int i;
-
-	for (i = 0; c && i < c->num; i++) {
-		if (c->posted[i] && (READ_ONCE(ring_slot(c, i)[0]) & 1)) {
-			ave_free(hw, &hw->shared, c->posted[i], c->posted_len[i]);
-			c->posted[i] = 0;
-		}
-	}
-}
-
 struct ave_answer {
 	u16 id;
 	u32 client, plane, status;
@@ -1280,7 +1293,6 @@ static void ave_service(struct ave_hw *hw)
 		service_terminal(hw);
 		service_smalloc(hw);
 		service_return(hw, hw->buf_t2h);
-		service_io(hw);
 		n = service_answers(hw, a, ARRAY_SIZE(a));
 		mutex_unlock(&hw->ipc_lock);
 
@@ -1345,23 +1357,29 @@ static void ave_poll_work(struct work_struct *work)
 }
 
 /*
- * Post a command on IO: copied into shared memory (the firmware copies it
- * before it hands the slot back, so the memory goes then).
+ * Post a command on IO: copied into shared memory. The firmware hands the slot
+ * back before it is done with the command, so the slot does not tell when the
+ * memory is free. The last IO_KEEP commands keep theirs; those before them are
+ * long answered, as at most two are in flight.
  */
 static int ave_post(struct ave_hw *hw, const void *cmd, u32 len)
 {
 	struct ave_chan *c = hw->io;
-	u32 *s, rel;
+	u32 *s, rel, old;
 	void *p;
 	int ret = 0;
 
 	mutex_lock(&hw->ipc_lock);
-	service_io(hw);
 	s = ring_slot(c, c->cursor);
 	if (!(READ_ONCE(s[0]) & 1)) {
 		dev_err(hw->dev, "IO slot %u busy\n", c->cursor);
 		ret = -EBUSY;
 		goto out;
+	}
+	old = (c->cursor + c->num - min(c->num, IO_KEEP)) % c->num;
+	if (c->posted[old]) {
+		ave_free(hw, &hw->shared, c->posted[old], c->posted_len[old]);
+		c->posted[old] = 0;
 	}
 	p = ave_alloc(hw, &hw->shared, len, &rel);
 	if (!p) {
@@ -1508,20 +1526,22 @@ static void ave_unboot(struct ave_hw *hw)
 {
 	u32 v;
 
-	if (hw->booted && hw->powered && !hw->info->h7) {
+	if (hw->booted && hw->powered && hw->info->powerdown) {
+		bool h7 = hw->info->h7;
 		u8 cmd[HDR_SIZE] = {};
 
-		ave_cmd_header(hw, cmd, CMD_POWERDOWN, CLIENT_POWERDOWN, CODEC_AVC,
-			       PLANE_POWERDOWN, 0x7fffffff);
+		ave_cmd_header(hw, cmd, h7 ? H7_CMD_POWERDOWN : CMD_POWERDOWN,
+			       CLIENT_POWERDOWN, CODEC_AVC,
+			       h7 ? H7_PLANE_POWERDOWN : PLANE_POWERDOWN, 0x7fffffff);
 		mb_wr(hw, mb_scratch(hw, 0), 0);
-		if (!ave_post(hw, cmd, sizeof(cmd)) &&
+		if (!ave_post(hw, cmd, h7 ? H7_HDR_SIZE : HDR_SIZE) &&
 		    readl_poll_timeout(hw->mbox + mb_scratch(hw, 0), v, v == MAGIC_HOST,
 				       1000, 220000))
 			dev_warn(hw->dev, "no answer to POWERDOWN\n");
 	}
 	/*
 	 * Stop the encoder's CPU itself. POWERDOWN is only a request to the
-	 * firmware (and H7 has no POWERDOWN command at all), and powering the
+	 * firmware (and the A8's has no POWERDOWN command at all), and powering the
 	 * domains off does not stop it: after ~100 back-to-back streams,
 	 * dart-ave faulted on reads inside the firmware image of a window freed
 	 * two streams before (an old firmware still running), and the phone
@@ -1645,7 +1665,7 @@ static int ave_boot(struct ave_hw *hw, size_t area)
 	if (hw->smmu)
 		writel(readl(hw->smmu + 0xc) | 0x80808080, hw->smmu + 0xc);
 
-	if (info->h7) {
+	if (info->packed_kf) {
 		cpu_wr(hw, H7_REMAP_SRC_LO, 0);
 		cpu_wr(hw, H7_REMAP_SRC_HI, 0);
 		cpu_wr(hw, H7_CPU_WINDOW, info->win_cpu_max);
@@ -4326,6 +4346,8 @@ int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 	if (of_device_is_compatible(dev->of_node, "apple,t7001-ave") ||
 	    of_device_is_compatible(dev->of_node, "apple,t7000-ave"))
 		hw->info = &ave_h7_info;
+	else if (of_device_is_compatible(dev->of_node, "apple,s8000-ave"))
+		hw->info = &ave_s8000_info;
 	else if (of_device_is_compatible(dev->of_node, "apple,t8015-ave"))
 		hw->info = &ave_t8015_info;
 	else
