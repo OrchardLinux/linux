@@ -41,6 +41,7 @@
 #define SMC_ID				GENMASK_ULL(15, 12)
 #define SMC_MSG				GENMASK_ULL(7, 0)
 #define SMC_RESULT			SMC_MSG
+#define SMC_RESULT_KEY_NOT_FOUND	0x84
 
 #define SMC_TIMEOUT_MS		500
 
@@ -100,6 +101,38 @@ static const struct mfd_cell apple_smc_t8103_devs[] = {
 	MFD_CELL_OF("macsmc-rtc", NULL, NULL, 0, 0, "apple,smc-rtc"),
 };
 
+static void apple_smc_log_result(struct apple_smc *smc, u64 cmd, u64 arg, u8 result)
+{
+	switch (cmd) {
+	case SMC_MSG_READ_KEY:
+	case SMC_MSG_WRITE_KEY:
+	case SMC_MSG_GET_KEY_INFO:
+	case SMC_MSG_RW_KEY: {
+		smc_key key = (u32)arg;
+
+		if (result == SMC_RESULT_KEY_NOT_FOUND)
+			dev_dbg(smc->dev,
+				"SMC cmd 0x%02llx key %p4ch failed: result=0x%02x\n",
+				cmd, &key, result);
+		else
+			dev_warn_ratelimited(smc->dev,
+					     "SMC cmd 0x%02llx key %p4ch failed: result=0x%02x\n",
+					     cmd, &key, result);
+		break;
+	}
+	default:
+		if (result == SMC_RESULT_KEY_NOT_FOUND)
+			dev_dbg(smc->dev,
+				"SMC cmd 0x%02llx arg 0x%llx failed: result=0x%02x\n",
+				cmd, arg, result);
+		else
+			dev_warn_ratelimited(smc->dev,
+					     "SMC cmd 0x%02llx arg 0x%llx failed: result=0x%02x\n",
+					     cmd, arg, result);
+		break;
+	}
+}
+
 static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 				  u64 size, u64 wsize, u32 *ret_data)
 {
@@ -141,8 +174,10 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 	}
 
 	result = FIELD_GET(SMC_RESULT, smc->cmd_ret);
-	if (result)
+	if (result) {
+		apple_smc_log_result(smc, cmd, arg, result);
 		return -EIO;
+	}
 
 	if (ret_data)
 		*ret_data = FIELD_GET(SMC_DATA, smc->cmd_ret);
@@ -339,8 +374,10 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 	}
 
 	result = FIELD_GET(SMC_RESULT, smc->cmd_ret);
-	if (result)
+	if (result) {
+		apple_smc_log_result(smc, SMC_MSG_WRITE_KEY, key, result);
 		return -EIO;
+	}
 
 	return FIELD_GET(SMC_SIZE, smc->cmd_ret);
 }
