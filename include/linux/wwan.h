@@ -128,6 +128,8 @@ struct wwan_port *wwan_create_port(struct device *parent,
  */
 void wwan_remove_port(struct wwan_port *port);
 
+struct device *wwan_get_dev_by_name(const char *name);
+
 /**
  * wwan_port_rx - Receive data from the WWAN port
  * @port: WWAN port for which data is received
