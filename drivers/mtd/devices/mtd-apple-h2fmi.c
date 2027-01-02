@@ -77,18 +77,24 @@ struct h2fmi_soc {
 	bool sftl_only;
 	bool no_sdr_reset;
 	bool clean_by_status;	/* status 49 means erased (h2fmi_clean_by_status()) */
-	bool cdma;		/* page data may move by the CDMA engine (cdma-version 5) */
+	/*
+	 * The CDMA engine's attribute (bits 24-27) for the CSR and
+	 * memory-to-device commands, and for device-to-memory commands.
+	 * Both zero: this SoC's page data never moves by CDMA.
+	 */
+	u8 cdma_tx, cdma_rx;
 };
 
 /* A5 (P105): the measured platform, writes and SDR recovery as before. */
 static const struct h2fmi_soc h2fmi_s5l8940x = { };
 
-/* A6 (iPhone 5, N42). */
+/* A6 (iPhone 5, N42): cdma-version 5. */
 static const struct h2fmi_soc h2fmi_s5l8950x = {
 	.sftl_only = true,
 	.no_sdr_reset = true,
 	.clean_by_status = true,
-	.cdma = true,
+	.cdma_tx = CDMA_ATTR_V5_TX,
+	.cdma_rx = CDMA_ATTR_V5_RX,
 };
 
 /*
@@ -429,6 +435,7 @@ struct h2fmi {
 	struct workqueue_struct *wq;	/* independent bus requests */
 	struct h2fmi_bus bus[H2FMI_BUSES];
 	void __iomem *cdma;	/* the CDMA engine; NULL: PIO only */
+	u8 cdma_tx, cdma_rx;	/* its attributes (struct h2fmi_soc) */
 	unsigned long dma_off;	/* bit 0: CDMA failed in this boot, PIO only */
 	struct mtd_info *mtd;
 	struct h2fmi_die *die;
@@ -792,7 +799,7 @@ static void h2fmi_cdma_start(struct h2fmi *fmi, unsigned int channel, u32 dcr,
 	writel(len, ch + CDMA_DBR);
 	dma_wmb();
 	writel(commands, ch + CDMA_CAR);
-	writel(CDMA_CSR_START, ch + CDMA_CSR);
+	writel(h2fmi_cdma_csr_start(fmi->cdma_tx), ch + CDMA_CSR);
 }
 
 /*
@@ -814,7 +821,8 @@ static int h2fmi_dma_run(struct h2fmi *fmi, struct h2fmi_bus *b, u32 addr,
 	if (!ret)
 		ret = h2fmi_data_size(len, &size);
 	if (!ret)
-		ret = h2fmi_cdma_commands(b->cmds, b->cmds_bus, addr, len, tx);
+		ret = h2fmi_cdma_commands(b->cmds, b->cmds_bus, addr, len,
+					  tx ? fmi->cdma_tx : fmi->cdma_rx);
 	if (ret)
 		return -EAGAIN;
 
@@ -2151,7 +2159,7 @@ static void h2fmi_read_chain(struct h2fmi_read_job *j, unsigned int stream)
 	unsigned int i;
 
 	for (i = 0; i < count; i++, d += CDMA_CMD_SIZE / sizeof(*d)) {
-		u32 flags = CDMA_ATTR_RX << 24 | CDMA_CMD_MEM;
+		u32 flags = j->fmi->cdma_rx << 24 | CDMA_CMD_MEM;
 
 		if (i + 1 == count)
 			flags |= CDMA_CMD_LAST;
@@ -2163,7 +2171,7 @@ static void h2fmi_read_chain(struct h2fmi_read_job *j, unsigned int stream)
 	d[1] = 0;
 	dma_wmb();
 	writel(base, ch + CDMA_CAR);
-	writel(CDMA_CSR_START, ch + CDMA_CSR);
+	writel(h2fmi_cdma_csr_start(j->fmi->cdma_tx), ch + CDMA_CSR);
 }
 
 static void h2fmi_read_dma_start(struct h2fmi_read_job *j, unsigned int stream)
@@ -3028,8 +3036,10 @@ static void h2fmi_dma_init(struct platform_device *pdev, struct h2fmi *fmi,
 	u32 pair[2 * H2FMI_BUSES];
 	int i;
 
-	if (!soc->cdma)
+	if (!soc->cdma_tx)
 		return;
+	fmi->cdma_tx = soc->cdma_tx;
+	fmi->cdma_rx = soc->cdma_rx;
 	cdma = platform_get_resource(pdev, IORESOURCE_MEM, H2FMI_BUSES * 3);
 	if (!cdma || of_property_read_u32_array(dev->of_node, "apple,dma-channels",
 						pair, ARRAY_SIZE(pair))) {

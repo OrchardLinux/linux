@@ -681,12 +681,12 @@ static void h2fmi_cdma_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 4, 3, false, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 4, 64, false, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0x40, 4, 32, false, &v), -EINVAL);
-	KUNIT_EXPECT_EQ(test, CDMA_CSR_START, 0x0b1c0009U);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_csr_start(CDMA_ATTR_V5_TX), 0x0b1c0009U);
 
 	/* dma_continue_async: one segment that halts, then a zero command */
 	memset(cmds, 0xa5, sizeof(cmds));
 	KUNIT_ASSERT_EQ(test, h2fmi_cdma_commands(cmds, 0x9f000000, 0x80123000,
-						  H2FMI_DMA_BODY, false), 0);
+						  H2FMI_DMA_BODY, CDMA_ATTR_V5_RX), 0);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[0]), 0x9f000020U);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[1]), 0x06000103U);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[2]), 0x80123000U);
@@ -694,11 +694,12 @@ static void h2fmi_cdma_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[8]), 0x9f000040U);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[9]), 0U);
 	KUNIT_ASSERT_EQ(test, h2fmi_cdma_commands(cmds, 0x9f000000, 0x80123000,
-						  H2FMI_DMA_BODY, true), 0);
+						  H2FMI_DMA_BODY, CDMA_ATTR_V5_TX), 0);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[1]), 0x0b000103U);
-	KUNIT_EXPECT_EQ(test, h2fmi_cdma_commands(cmds, 0, 0, 0, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_commands(cmds, 0, 0, 0, CDMA_ATTR_V5_RX),
+			-EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_commands(cmds, 0, 0, CDMA_SEGMENT_MAX + 1,
-						  false), -EINVAL);
+						  CDMA_ATTR_V5_RX), -EINVAL);
 
 	/* FMI +0x34 in h2fmi_read_raw_page's two forms: sectors, then a short one */
 	KUNIT_EXPECT_EQ(test, H2FMI_DMA_BODY + H2FMI_DMA_TAIL, H2FMI_PAGE_RAW);

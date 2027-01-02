@@ -649,19 +649,24 @@ static inline int h2fmi_program_status(u8 status)
 #define CDMA_CSR_HALTED		BIT(19)	/* the command list ran to its end */
 #define CDMA_CSR_CMD_IRQ	BIT(20)
 #define CDMA_CSR_CLEAR		(BIT(18) | BIT(19) | BIT(20))
-/* cdma-version 5: attribute 0xb in the CSR and in memory-to-device commands,
- * 6 in device-to-memory commands (iBEC's per-channel defaults). */
-#define CDMA_ATTR_CSR		0xb
-#define CDMA_ATTR_TX		0xb
-#define CDMA_ATTR_RX		0x6
-#define CDMA_CSR_START		(CDMA_ATTR_CSR << 24 | CDMA_CSR_CLEAR | \
-				 CDMA_CSR_HALT_IE | CDMA_CSR_RUN)
+/* The attribute, bits 24-27 of the CSR and of a memory command, depends on
+ * the engine's version (the ADT's cdma-version).  Version 5: 0xb in the CSR
+ * and in memory-to-device commands, 6 in device-to-memory commands (iBEC's
+ * per-channel defaults). */
+#define CDMA_ATTR_V5_TX		0xb
+#define CDMA_ATTR_V5_RX		0x6
 #define CDMA_DCR_TX		BIT(1)	/* memory to device */
 #define CDMA_CMD_MEM		0x3	/* a memory segment */
 #define CDMA_CMD_LAST		BIT(8)	/* halt after this segment */
 #define CDMA_CMD_SIZE		32
 #define CDMA_CMD_BYTES		(4 * CDMA_CMD_SIZE)	/* a command list */
 #define CDMA_SEGMENT_MAX	0x1000000
+
+/* The CSR value that starts a channel: @attr is the memory-to-device one. */
+static inline u32 h2fmi_cdma_csr_start(u32 attr)
+{
+	return attr << 24 | CDMA_CSR_CLEAR | CDMA_CSR_HALT_IE | CDMA_CSR_RUN;
+}
 
 /* FMI data FIFO channels and request lines out of iBEC's table at
  * 0xbff42c3c: FMI0 data 5/0 (meta 6/1), FMI1 data 7/2 (meta 8/3). */
@@ -720,16 +725,15 @@ static inline int h2fmi_cdma_dcr(u32 req, u32 word, u32 burst, bool tx, u32 *dcr
  * One memory segment and the halt command behind it, as dma_continue_async
  * lays them out: next command, control, bus address, length.  cmds_bus is
  * where the list itself sits; the list is CDMA_CMD_BYTES of zeroed
- * coherent memory.
+ * coherent memory.  @attr is the engine's attribute for the direction.
  */
 static inline int h2fmi_cdma_commands(__le32 *cmds, u32 cmds_bus, u32 addr,
-				      u32 len, bool tx)
+				      u32 len, u32 attr)
 {
 	if (!len || len > CDMA_SEGMENT_MAX)
 		return -EINVAL;
 	cmds[0] = cpu_to_le32(cmds_bus + CDMA_CMD_SIZE);
-	cmds[1] = cpu_to_le32((tx ? CDMA_ATTR_TX : CDMA_ATTR_RX) << 24 |
-			      CDMA_CMD_LAST | CDMA_CMD_MEM);
+	cmds[1] = cpu_to_le32(attr << 24 | CDMA_CMD_LAST | CDMA_CMD_MEM);
 	cmds[2] = cpu_to_le32(addr);
 	cmds[3] = cpu_to_le32(len);
 	cmds[8] = cpu_to_le32(cmds_bus + 2 * CDMA_CMD_SIZE);
