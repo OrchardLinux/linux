@@ -44,6 +44,17 @@
 #define SYNTH_IDX_GC_VBLK		40U
 #define SYNTH_UNLISTED_VBLK		41U
 
+/* The packages the suites run on: iPad2,1's Toshiba and iPad2,2's SanDisk. */
+static const struct apple_yaftl_geom synth_toshiba = {
+	.ces = 4, .banks = 8, .blocks_per_ce = 4100, .pages_per_block = 128,
+};
+
+static const struct apple_yaftl_geom synth_sandisk = {
+	.ces = 2, .banks = 4, .blocks_per_ce = 4096, .pages_per_block = 256,
+};
+
+static const struct apple_yaftl_geom *synth_geom = &synth_toshiba;
+
 struct synth_page {
 	bool used;
 	u32 pce;
@@ -178,11 +189,11 @@ static void synth_put(struct kunit *test, struct synth_flash *sf, u32 pce,
 static void synth_put_vpn_err(struct kunit *test, struct synth_flash *sf,
 			      u32 vpn, int err)
 {
-	u32 vbank = vpn % APPLE_YAFTL_BANKS;
-	u32 vpage = vpn / APPLE_YAFTL_BANKS;
+	u32 vbank = vpn % synth_geom->banks;
+	u32 vpage = vpn / synth_geom->banks;
 	u32 pce = 0, row = 0;
 
-	KUNIT_ASSERT_EQ(test, apple_vsvfl_v2p_150011(vbank, vpage, &pce, &row), 0);
+	KUNIT_ASSERT_EQ(test, apple_vsvfl_v2p_150011(synth_geom, vbank, vpage, &pce, &row), 0);
 	synth_put(test, sf, pce, row, err, 0, NULL, NULL);
 }
 
@@ -200,14 +211,14 @@ static void synth_put_vpn_enc(struct kunit *test, struct synth_flash *sf,
 			      const u8 key[16], u32 vpn, bool iv_is_lpn,
 			      u32 lpn, u32 usn, u8 spare_type, const u8 *plain)
 {
-	u32 vbank = vpn % APPLE_YAFTL_BANKS;
-	u32 vpage = vpn / APPLE_YAFTL_BANKS;
+	u32 vbank = vpn % synth_geom->banks;
+	u32 vpage = vpn / synth_geom->banks;
 	u32 pce = 0, row = 0;
 	u8 *cipher;
 	u8 oob[APPLE_YAFTL_META_BYTES];
 	int err;
 
-	KUNIT_ASSERT_EQ(test, apple_vsvfl_v2p_150011(vbank, vpage, &pce, &row), 0);
+	KUNIT_ASSERT_EQ(test, apple_vsvfl_v2p_150011(synth_geom, vbank, vpage, &pce, &row), 0);
 	cipher = kunit_kzalloc(test, APPLE_YAFTL_PAGE_BYTES, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cipher);
 	err = synth_aes_encrypt_page(key, iv_is_lpn ? lpn : row, plain, cipher);
@@ -283,7 +294,7 @@ static int synth_read_page(void *priv, unsigned int bus, unsigned int cau,
 {
 	struct synth_flash *sf = priv;
 	u32 pce = cau * APPLE_YAFTL_BUSES + bus;
-	u32 row = block * APPLE_YAFTL_PAGES_PER_BLOCK + page;
+	u32 row = block * synth_geom->pages_per_block + page;
 	struct synth_page *p;
 
 	if (context)
@@ -327,7 +338,7 @@ static int synth_read_pages(void *priv, struct apple_ppn_read *pages,
 		return -EIO;
 	for (i = 0; i < n; i++) {
 		u32 pce = pages[i].cau * APPLE_YAFTL_BUSES + pages[i].bus;
-		u32 row = pages[i].block * APPLE_YAFTL_PAGES_PER_BLOCK +
+		u32 row = pages[i].block * synth_geom->pages_per_block +
 			  pages[i].page;
 		struct synth_page *p = synth_find(sf, pce, row);
 
@@ -376,11 +387,11 @@ static struct synth_flash *synth_build_valid_media(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, page_buf);
 	KUNIT_ASSERT_NOT_NULL(test, cipher_buf);
 
-	/* 1. DEVICEINFOBBT at block 4099 page 0 on all 4 CEs. */
+	/* 1. DEVICEINFOBBT in the last block's page 0 on every CE. */
 	memset(page_buf, 0, APPLE_YAFTL_PAGE_BYTES);
 	memcpy(page_buf, "DEVICEINFOBBT", 13);
-	for (pce = 0; pce < APPLE_YAFTL_CES; pce++) {
-		u32 row = (APPLE_YAFTL_BLOCKS_PER_CE - 1) * APPLE_YAFTL_PAGES_PER_BLOCK;
+	for (pce = 0; pce < synth_geom->ces; pce++) {
+		u32 row = (synth_geom->blocks_per_ce - 1) * synth_geom->pages_per_block;
 
 		KUNIT_ASSERT_EQ(test, synth_aes_encrypt_page(synth_keys, row,
 							     page_buf, cipher_buf), 0);
@@ -388,9 +399,9 @@ static struct synth_flash *synth_build_valid_media(struct kunit *test,
 	}
 
 	/*
-	 * 2. VSVFL contexts across 4 CEs (non-index VSVFL spare type 0x80):
-	 * - CE 0..2 carry older usn_inc=10 pointing to old_ctrl ({30,31,32}).
-	 * - CE 3 carries usn_inc=10 in block 16, usn_inc=12 in block 20 slot 0,
+	 * 2. VSVFL contexts across the CEs (non-index VSVFL spare type 0x80):
+	 * - All CEs but the last carry older usn_inc=10 pointing to old_ctrl ({30,31,32}).
+	 * - The last CE carries usn_inc=10 in block 16, usn_inc=12 in block 20 slot 0,
 	 *   and winning usn_inc=25 pointing to new_ctrl ({34,35,36}) in block 20
 	 *   slot 1 copy 3, with copies 0..2 injected as -EBADMSG.
 	 */
@@ -398,8 +409,8 @@ static struct synth_flash *synth_build_valid_media(struct kunit *test,
 		u8 vfl_oob[APPLE_YAFTL_META_BYTES];
 
 		synth_encode_spare(vfl_oob, 0, 0, 0x80U);
-		for (pce = 0; pce < APPLE_YAFTL_CES; pce++) {
-			u32 row = 16U * APPLE_YAFTL_PAGES_PER_BLOCK;
+		for (pce = 0; pce < synth_geom->ces; pce++) {
+			u32 row = 16U * synth_geom->pages_per_block;
 
 			memset(page_buf, 0, APPLE_YAFTL_PAGE_BYTES);
 			synth_build_vsvfl_cxt(page_buf, 10, cxt_blks, SYNTH_USABLE_BLKS,
@@ -409,24 +420,25 @@ static struct synth_flash *synth_build_valid_media(struct kunit *test,
 			synth_put(test, sf, pce, row, 0, PPN_ST_GOOD, cipher_buf, vfl_oob);
 		}
 		{
-			u32 row_s0 = 20U * APPLE_YAFTL_PAGES_PER_BLOCK;
+			u32 row_s0 = 20U * synth_geom->pages_per_block;
 			u32 row_s1 = row_s0 + 8;
+			u32 last = synth_geom->ces - 1;
 
 			memset(page_buf, 0, APPLE_YAFTL_PAGE_BYTES);
 			synth_build_vsvfl_cxt(page_buf, 12, cxt_blks, SYNTH_USABLE_BLKS,
 					      2000, old_ctrl);
 			KUNIT_ASSERT_EQ(test, synth_aes_encrypt_page(synth_keys, row_s0,
 								     page_buf, cipher_buf), 0);
-			synth_put(test, sf, 3, row_s0, 0, PPN_ST_GOOD, cipher_buf, vfl_oob);
+			synth_put(test, sf, last, row_s0, 0, PPN_ST_GOOD, cipher_buf, vfl_oob);
 
 			for (i = 0; i < 3; i++)
-				synth_put(test, sf, 3, row_s1 + i, -EBADMSG, 0, NULL, NULL);
+				synth_put(test, sf, last, row_s1 + i, -EBADMSG, 0, NULL, NULL);
 			memset(page_buf, 0, APPLE_YAFTL_PAGE_BYTES);
 			synth_build_vsvfl_cxt(page_buf, 25, cxt_blks, SYNTH_USABLE_BLKS,
 					      2000, new_ctrl);
 			KUNIT_ASSERT_EQ(test, synth_aes_encrypt_page(synth_keys, row_s1 + 3,
 								     page_buf, cipher_buf), 0);
-			synth_put(test, sf, 3, row_s1 + 3, 0, PPN_ST_GOOD, cipher_buf, vfl_oob);
+			synth_put(test, sf, last, row_s1 + 3, 0, PPN_ST_GOOD, cipher_buf, vfl_oob);
 		}
 	}
 
@@ -525,9 +537,9 @@ static struct synth_flash *synth_build_valid_media(struct kunit *test,
 	provider->ops = &synth_ppn_ops;
 	provider->priv = sf;
 	provider->buses = APPLE_YAFTL_BUSES;
-	provider->caus = APPLE_YAFTL_CES / APPLE_YAFTL_BUSES;
-	provider->blocks = APPLE_YAFTL_BLOCKS_PER_CE;
-	provider->pages = APPLE_YAFTL_PAGES_PER_BLOCK;
+	provider->caus = synth_geom->ces / APPLE_YAFTL_BUSES;
+	provider->blocks = synth_geom->blocks_per_ce;
+	provider->pages = synth_geom->pages_per_block;
 	provider->page_size = APPLE_YAFTL_PAGE_BYTES;
 	provider->oob_size = APPLE_YAFTL_META_BYTES;
 	provider->ftl = APPLE_PPN_FTL_YAFTL;
@@ -559,25 +571,25 @@ static void test_vsvfl_parse_and_remap(struct kunit *test)
 	struct apple_vsvfl_remap *remap;
 	u16 *lut;
 	u8 *raw;
-	u32 pce = 0, row = 0, out_blk = 0;
+	u32 out_blk = 0;
 
 	raw = kunit_kzalloc(test, APPLE_YAFTL_VSVFL_CXT_BYTES, GFP_KERNEL);
 	remap = kunit_kzalloc(test, sizeof(*remap), GFP_KERNEL);
-	lut = kunit_kcalloc(test, APPLE_YAFTL_BLOCKS_PER_CE, sizeof(*lut),
+	lut = kunit_kcalloc(test, synth_geom->blocks_per_ce, sizeof(*lut),
 			    GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, raw);
 	KUNIT_ASSERT_NOT_NULL(test, remap);
 	KUNIT_ASSERT_NOT_NULL(test, lut);
 
 	synth_build_vsvfl_cxt(raw, 42, cxt_blks, 2000, 2000, ctrl_blks);
-	KUNIT_EXPECT_EQ(test, apple_vsvfl_parse_context(raw, &sum), 0);
+	KUNIT_EXPECT_EQ(test, apple_vsvfl_parse_context(synth_geom, raw, &sum), 0);
 	KUNIT_EXPECT_EQ(test, sum.usn_inc, 42U);
 	KUNIT_EXPECT_EQ(test, sum.usable_blks, (u16)2000);
 	KUNIT_EXPECT_EQ(test, sum.control_blks[0], (u16)34);
 
 	/* Corrupt checksum -> -EBADMSG. */
 	raw[0x7f8] ^= 0x01;
-	KUNIT_EXPECT_EQ(test, apple_vsvfl_parse_context(raw, &sum), -EBADMSG);
+	KUNIT_EXPECT_EQ(test, apple_vsvfl_parse_context(synth_geom, raw, &sum), -EBADMSG);
 	raw[0x7f8] ^= 0x01;
 
 	/* Remap pblock 50 -> reserved slot 3 (pblock 2 * (2000 + 3) = 4006). */
@@ -595,20 +607,55 @@ static void test_vsvfl_parse_and_remap(struct kunit *test)
 		put_unaligned_le32(s + 0xaabbccddU, raw + 0x7f8);
 		put_unaligned_le32(x ^ 0xaabbccddU, raw + 0x7fc);
 	}
-	KUNIT_EXPECT_EQ(test, apple_vsvfl_load_remap(raw, remap), 0);
+	KUNIT_EXPECT_EQ(test, apple_vsvfl_load_remap(synth_geom, raw, remap), 0);
 	KUNIT_EXPECT_EQ(test, apple_vsvfl_remap_pblock(remap, 50, &out_blk), 0);
 	KUNIT_EXPECT_EQ(test, out_blk, 4006U);
 	KUNIT_EXPECT_EQ(test, apple_vsvfl_build_remap_lut(remap, lut), 0);
 	KUNIT_EXPECT_EQ(test, lut[50], (u16)4006);
 	KUNIT_EXPECT_EQ(test, lut[51], (u16)51);
+}
 
-	/* Verify v2p mapping for vbank 0..7. */
-	KUNIT_EXPECT_EQ(test, apple_vsvfl_v2p_150011(0, 128, &pce, &row), 0);
+static void test_geom_init(struct kunit *test)
+{
+	struct apple_yaftl_geom geom;
+
+	KUNIT_ASSERT_EQ(test, apple_yaftl_geom_init(4, 4100, 128, &geom), 0);
+	KUNIT_EXPECT_MEMEQ(test, &geom, &synth_toshiba, sizeof(geom));
+	KUNIT_ASSERT_EQ(test, apple_yaftl_geom_init(2, 4096, 256, &geom), 0);
+	KUNIT_EXPECT_MEMEQ(test, &geom, &synth_sandisk, sizeof(geom));
+
+	KUNIT_EXPECT_EQ(test, apple_yaftl_geom_init(2, 4096, 128, &geom), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_yaftl_geom_init(3, 4096, 128, &geom), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_yaftl_geom_init(8, 4096, 64, &geom), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_yaftl_geom_init(0, 4096, 256, &geom), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_yaftl_geom_init(2, 4102, 256, &geom), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_yaftl_geom_init(2, 4095, 256, &geom), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_yaftl_geom_init(2, 4096, 256, NULL), -EINVAL);
+}
+
+static void test_v2p(struct kunit *test)
+{
+	u32 pce = 0, row = 0;
+
+	/* 4 CEs, 8 banks, 128 pages. */
+	KUNIT_EXPECT_EQ(test, apple_vsvfl_v2p_150011(&synth_toshiba, 0, 128, &pce, &row), 0);
 	KUNIT_EXPECT_EQ(test, pce, 0U);
-	KUNIT_EXPECT_EQ(test, row, 2U * APPLE_YAFTL_PAGES_PER_BLOCK);
-	KUNIT_EXPECT_EQ(test, apple_vsvfl_v2p_150011(5, 128, &pce, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 2U * 128U);
+	KUNIT_EXPECT_EQ(test, apple_vsvfl_v2p_150011(&synth_toshiba, 5, 128, &pce, &row), 0);
 	KUNIT_EXPECT_EQ(test, pce, 1U);
-	KUNIT_EXPECT_EQ(test, row, 3U * APPLE_YAFTL_PAGES_PER_BLOCK);
+	KUNIT_EXPECT_EQ(test, row, 3U * 128U);
+	KUNIT_EXPECT_EQ(test, apple_vsvfl_v2p_150011(&synth_toshiba, 8, 0, &pce, &row), -EINVAL);
+
+	/* 2 CEs, 4 banks, 256 pages: page 200 stays in block 0. */
+	KUNIT_EXPECT_EQ(test, apple_vsvfl_v2p_150011(&synth_sandisk, 1, 200, &pce, &row), 0);
+	KUNIT_EXPECT_EQ(test, pce, 1U);
+	KUNIT_EXPECT_EQ(test, row, 200U);
+	KUNIT_EXPECT_EQ(test, apple_vsvfl_v2p_150011(&synth_sandisk, 2, 256, &pce, &row), 0);
+	KUNIT_EXPECT_EQ(test, pce, 0U);
+	KUNIT_EXPECT_EQ(test, row, 3U * 256U);
+	KUNIT_EXPECT_EQ(test, apple_vsvfl_v2p_150011(&synth_sandisk, 4, 0, &pce, &row), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_vsvfl_v2p_150011(&synth_sandisk, 0, 2048 * 256, &pce, &row),
+			-EINVAL);
 }
 
 static void test_replay_engine(struct kunit *test)
@@ -1069,6 +1116,8 @@ static void test_yaftl_rejects_invalid_lwvm_partition_range(struct kunit *test)
 
 static struct kunit_case apple_sftl_yaftl_test_cases[] = {
 	KUNIT_CASE(test_lfsr_iv_vectors),
+	KUNIT_CASE(test_geom_init),
+	KUNIT_CASE(test_v2p),
 	KUNIT_CASE(test_vsvfl_parse_and_remap),
 	KUNIT_CASE(test_replay_engine),
 	KUNIT_CASE(test_yaftl_synthetic_mount_and_prefetch),
@@ -1079,12 +1128,47 @@ static struct kunit_case apple_sftl_yaftl_test_cases[] = {
 	{}
 };
 
-static struct kunit_suite apple_sftl_yaftl_test_suite = {
-	.name = "apple-sftl-yaftl",
+/* The same cases again: KUnit keeps results in the array. */
+static struct kunit_case apple_sftl_yaftl_sandisk_cases[] = {
+	KUNIT_CASE(test_lfsr_iv_vectors),
+	KUNIT_CASE(test_geom_init),
+	KUNIT_CASE(test_v2p),
+	KUNIT_CASE(test_vsvfl_parse_and_remap),
+	KUNIT_CASE(test_replay_engine),
+	KUNIT_CASE(test_yaftl_synthetic_mount_and_prefetch),
+	KUNIT_CASE(test_yaftl_read_pages),
+	KUNIT_CASE(test_yaftl_cx01_selection_and_bounds),
+	KUNIT_CASE(test_yaftl_rejects_uncorrectable_and_malformed_index),
+	KUNIT_CASE(test_yaftl_rejects_invalid_lwvm_partition_range),
+	{}
+};
+
+static int synth_toshiba_init(struct kunit_suite *suite)
+{
+	synth_geom = &synth_toshiba;
+	return 0;
+}
+
+static int synth_sandisk_init(struct kunit_suite *suite)
+{
+	synth_geom = &synth_sandisk;
+	return 0;
+}
+
+static struct kunit_suite apple_sftl_yaftl_toshiba_suite = {
+	.name = "apple-sftl-yaftl-toshiba",
+	.suite_init = synth_toshiba_init,
 	.test_cases = apple_sftl_yaftl_test_cases,
 };
 
-kunit_test_suite(apple_sftl_yaftl_test_suite);
+static struct kunit_suite apple_sftl_yaftl_sandisk_suite = {
+	.name = "apple-sftl-yaftl-sandisk",
+	.suite_init = synth_sandisk_init,
+	.test_cases = apple_sftl_yaftl_sandisk_cases,
+};
+
+kunit_test_suites(&apple_sftl_yaftl_toshiba_suite,
+		  &apple_sftl_yaftl_sandisk_suite);
 
 MODULE_DESCRIPTION("KUnit tests for Apple VSVFL/YAFTL read-only backend");
 MODULE_LICENSE("GPL");
