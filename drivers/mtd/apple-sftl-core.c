@@ -6669,7 +6669,7 @@ int apple_sftl_write_pages(struct apple_sftl *sftl, u32 logical_page,
 	if (!sftl || !data || !count)
 		return -EINVAL;
 	if (sftl->yaftl)
-		return -EROFS;
+		return apple_yaftl_write_pages(sftl->yaftl, logical_page, data, count);
 	if (logical_page >= sftl->geo->disk_pages ||
 	    count > sftl->geo->disk_pages - logical_page)
 		return -EINVAL;
@@ -6729,8 +6729,11 @@ unsigned int apple_sftl_write_room(struct apple_sftl *sftl)
 	unsigned int pages;
 	u32 lanes;
 
-	if (!sftl || sftl->yaftl)
+	if (!sftl)
 		return 0;
+	/* A whole request: YAFTL's pages are programmed one at a time. */
+	if (sftl->yaftl)
+		return APPLE_YAFTL_WRITE_PAGES;
 	mutex_lock(&sftl->lock);
 	pages = sftl->lpp;
 	if (sftl_batch_provider(sftl)) {
@@ -6762,8 +6765,9 @@ int apple_sftl_trim(struct apple_sftl *sftl, u32 logical_page, unsigned int coun
 
 	if (!sftl || !count)
 		return -EINVAL;
+	/* YAFTL keeps its trims in index pages, which Linux never writes. */
 	if (sftl->yaftl)
-		return -EROFS;
+		return -EOPNOTSUPP;
 	if (logical_page >= sftl->geo->disk_pages ||
 	    count > sftl->geo->disk_pages - logical_page)
 		return -EINVAL;
@@ -6817,7 +6821,13 @@ int apple_sftl_seal(struct apple_sftl *sftl)
 
 	if (!sftl)
 		return -EINVAL;
-	if (sftl->yaftl || (sftl->lpp != 4 && sftl->lpp != 2) || !sftl->geo->writer)
+	/*
+	 * A YAFTL superblock gets its table of contents only when it is full.
+	 * A partial one stays as it is: iOS's restore reads it page by page.
+	 */
+	if (sftl->yaftl)
+		return 0;
+	if ((sftl->lpp != 4 && sftl->lpp != 2) || !sftl->geo->writer)
 		return -EROFS;
 	mutex_lock(&sftl->lock);
 	if (sftl->failed) {
@@ -6967,6 +6977,19 @@ int apple_sftl_flush(struct apple_sftl *sftl)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_flush);
+
+/*
+ * The frontend's LwVM write fence as it stands, NULL for none. Only the
+ * YAFTL writer needs it: its reclaim moves no superblock that holds a page
+ * outside it. SwissPPNFTL's writer is not told.
+ */
+void apple_sftl_set_owned(struct apple_sftl *sftl,
+			  const struct apple_sftl_lwvm_fence *fence)
+{
+	if (sftl && sftl->yaftl)
+		apple_yaftl_set_owned(sftl->yaftl, fence);
+}
+EXPORT_SYMBOL_GPL(apple_sftl_set_owned);
 
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 {
