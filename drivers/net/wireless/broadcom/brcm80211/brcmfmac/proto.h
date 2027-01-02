@@ -38,6 +38,7 @@ struct brcmf_proto {
 	void (*reset_if)(struct brcmf_if *ifp);
 	int (*init_done)(struct brcmf_pub *drvr);
 	void (*debugfs_create)(struct brcmf_pub *drvr);
+	void (*bus_down)(struct brcmf_pub *drvr);
 	void *pd;
 };
 
@@ -150,6 +151,13 @@ static inline void
 brcmf_proto_debugfs_create(struct brcmf_pub *drvr)
 {
 	drvr->proto->debugfs_create(drvr);
+}
+
+static inline void
+brcmf_proto_bus_down(struct brcmf_pub *drvr)
+{
+	if (drvr->proto && drvr->proto->bus_down)
+		drvr->proto->bus_down(drvr);
 }
 
 #endif /* BRCMFMAC_PROTO_H */

@@ -1690,9 +1690,11 @@ void brcmf_bus_change_state(struct brcmf_bus *bus, enum brcmf_bus_state state)
 		return;
 	}
 
-	bus->state = state;
+	WRITE_ONCE(bus->state, state);
 
-	if (state == BRCMF_BUS_UP) {
+	if (state == BRCMF_BUS_DOWN) {
+		brcmf_proto_bus_down(drvr);
+	} else if (state == BRCMF_BUS_UP) {
 		for (ifidx = 0; ifidx < BRCMF_MAX_IFS; ifidx++) {
 			if ((drvr->iflist[ifidx]) &&
 			    (drvr->iflist[ifidx]->ndev)) {

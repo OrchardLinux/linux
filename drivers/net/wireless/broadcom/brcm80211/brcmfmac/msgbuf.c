@@ -532,7 +532,8 @@ static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
 static int brcmf_msgbuf_ioctl_resp_wait(struct brcmf_msgbuf *msgbuf)
 {
 	return wait_event_timeout(msgbuf->ioctl_resp_wait,
-				  msgbuf->ctl_completed,
+				  msgbuf->ctl_completed ||
+				  READ_ONCE(msgbuf->drvr->bus_if->state) != BRCMF_BUS_UP,
 				  MSGBUF_IOCTL_RESP_TIMEOUT);
 }
 
@@ -543,6 +544,14 @@ static void brcmf_msgbuf_ioctl_resp_wake(struct brcmf_msgbuf *msgbuf)
 	wake_up(&msgbuf->ioctl_resp_wait);
 }
 
+
+static void brcmf_msgbuf_bus_down(struct brcmf_pub *drvr)
+{
+	struct brcmf_msgbuf *msgbuf = drvr->proto->pd;
+
+	if (msgbuf)
+		wake_up(&msgbuf->ioctl_resp_wait);
+}
 
 static int brcmf_msgbuf_query_dcmd(struct brcmf_pub *drvr, int ifidx,
 				   uint cmd, void *buf, uint len, int *fwerr)
@@ -560,7 +569,9 @@ static int brcmf_msgbuf_query_dcmd(struct brcmf_pub *drvr, int ifidx,
 		return err;
 
 	timeout = brcmf_msgbuf_ioctl_resp_wait(msgbuf);
-	if (!timeout) {
+	if (!timeout || !msgbuf->ctl_completed) {
+		if (READ_ONCE(drvr->bus_if->state) != BRCMF_BUS_UP)
+			return -EIO;
 		bphy_err(drvr, "Timeout on response for query command\n");
 		if (++msgbuf->ioctl_timeouts >= BRCMF_MSGBUF_DCMD_TIMEOUT_MAX) {
 			msgbuf->ioctl_timeouts = 0;
@@ -1797,6 +1808,7 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 	drvr->proto->add_tdls_peer = brcmf_msgbuf_add_tdls_peer;
 	drvr->proto->rxreorder = brcmf_msgbuf_rxreorder;
 	drvr->proto->debugfs_create = brcmf_msgbuf_debugfs_create;
+	drvr->proto->bus_down = brcmf_msgbuf_bus_down;
 	drvr->proto->pd = msgbuf;
 
 	init_waitqueue_head(&msgbuf->ioctl_resp_wait);
