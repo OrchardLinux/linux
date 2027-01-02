@@ -19,7 +19,8 @@
  * The A10X (T8011) has only an xHCI, whose PHYs program USB_CTL themselves.
  * There the data lanes are routed only when the accessory asks for a host
  * (apple_s8000_usb_role_connect_usb()): the USB 3 camera adapter talks over
- * the ID bus first.
+ * the ID bus first. An accessory that is powered before host entry needs both
+ * pairs at that time, as on the other SoCs: the second one is its serial line.
  */
 
 #include <linux/bitfield.h>
@@ -197,6 +198,7 @@ struct apple_usb_role {
 	struct device_node *ohci_np;
 	struct device_node *xhci_np;
 	struct gpio_desc *hs_enable;
+	struct gpio_desc *hs_disable;
 	struct regmap *pmic;
 	const struct apple_usb_role_pmic *pmic_regs;
 	struct i2c_client *tristar;
@@ -219,6 +221,8 @@ struct apple_usb_role {
 	bool sleep_power_on;
 	/* Accessory power was applied before the policy's ID-bus reads. */
 	bool accessory_power_prepared;
+	/* The accessory's second pair is a serial line, not SuperSpeed. */
+	bool serial;
 	/* Tristar 0x01/0x02 were changed for the adapter; the saved bytes restore them. */
 	bool acc_applied;
 	u8 acc_saved;
@@ -307,6 +311,21 @@ static int apple_usb_role_ldo5_sleep(struct apple_usb_role *ur, bool on)
 				  on ? mask : 0);
 }
 
+/* The dock's switch for the second pair keeps its state; a pulse sets it. */
+static void apple_usb_role_hs_pulse(struct gpio_desc *line)
+{
+	if (!line)
+		return;
+	gpiod_set_value_cansleep(line, 1);
+	usleep_range(1000, 1500);
+	gpiod_set_value_cansleep(line, 0);
+}
+
+static const struct tristar_route_targets *apple_usb_role_route(struct apple_usb_role *ur)
+{
+	return ur->serial ? &tristar_route_camera : ur->soc->route;
+}
+
 /*
  * iOS applies the ACC and route configuration when the accessory attaches
  * and again before it enables accessory power, so that the ACC pin carries
@@ -339,15 +358,18 @@ static int apple_usb_role_acc_config(struct apple_usb_role *ur)
 	if (ret < 0)
 		return ret;
 	ur->acc_saved = ret;
-	if (!tristar_route_plan_for(status, ur->dx_saved, ur->soc->route, &plan)) {
+	if (!tristar_route_plan_for(status, ur->dx_saved, apple_usb_role_route(ur), &plan)) {
 		dev_warn(ur->dev, "Tristar reports no plug (status %#04x)\n", status);
 		return -ENOLINK;
 	}
 	/* From the first write on, teardown restores both registers. */
 	ur->acc_applied = true;
+	/* As iOS does before it gives the second pair anything but SuperSpeed */
+	if (ur->serial)
+		apple_usb_role_hs_pulse(ur->hs_disable);
 	ret = 0;
-	/* On the xHCI ports the data lanes wait for the accessory's request. */
-	if (plan.dx_write && !ur->soc->xhci) {
+	/* On the xHCI ports the USB 3 adapter's data lanes wait for its request. */
+	if (plan.dx_write && (!ur->soc->xhci || ur->serial)) {
 		if (plan.dx_two_steps)
 			ret = apple_usb_role_tristar_write(ur, TRISTAR_DX_CONTROL, plan.dx_first);
 		if (!ret)
@@ -405,6 +427,7 @@ static void apple_usb_role_acc_power_off(struct apple_usb_role *ur)
 		ur->acc_power = false;
 	}
 	apple_usb_role_acc_restore(ur);
+	ur->serial = false;
 }
 
 /*
@@ -454,13 +477,11 @@ static int apple_usb_role_route_usb(struct apple_usb_role *ur)
 	dx = apple_usb_role_tristar_read(ur, TRISTAR_DX_CONTROL);
 	if (dx < 0)
 		return dx;
-	if (!tristar_route_plan_for(status, dx, ur->soc->route, &plan))
+	if (!tristar_route_plan_for(status, dx, apple_usb_role_route(ur), &plan))
 		return -ENOLINK;
-	if (ur->hs_enable) {
-		gpiod_set_value_cansleep(ur->hs_enable, 1);
-		usleep_range(1000, 1500);
-		gpiod_set_value_cansleep(ur->hs_enable, 0);
-	}
+	/* iOS does this only when the second pair carries SuperSpeed. */
+	if (!ur->serial)
+		apple_usb_role_hs_pulse(ur->hs_enable);
 	ret = 0;
 	if (plan.dx_write) {
 		if (plan.dx_two_steps)
@@ -772,6 +793,10 @@ static struct apple_usb_role *apple_usb_role_from_switch(struct usb_role_switch 
  * it sends nothing on the ID bus. A successful host entry takes the power
  * over, and leaving host mode turns it off.
  *
+ * It also selects the data route with a serial line on the plug's second pair.
+ * The USB 3 camera adapter, which has none, gets its power and its route from
+ * host entry instead.
+ *
  * Return: 0, -EBUSY outside the device role, -ESHUTDOWN while the switch
  * goes away, -ENODEV if @sw is not this driver's switch, or the error of a
  * failed PMIC or Tristar access.
@@ -790,6 +815,7 @@ int apple_s8000_usb_role_accessory_power(struct usb_role_switch *sw, bool on)
 		} else if (ur->role != USB_ROLE_DEVICE) {
 			ret = -EBUSY;
 		} else if (on && !ur->accessory_power_prepared) {
+			ur->serial = true;
 			ret = apple_usb_role_acc_power_on(ur);
 			if (ret)
 				apple_usb_role_acc_power_off(ur);
@@ -1016,7 +1042,6 @@ static void apple_usb_role_teardown(void *data)
 static int apple_usb_role_probe(struct platform_device *pdev)
 {
 	struct usb_role_switch_desc desc = {};
-	struct gpio_desc *hs_disable = NULL;
 	struct device *dev = &pdev->dev;
 	struct apple_usb_role *ur;
 	int ret;
@@ -1048,10 +1073,10 @@ static int apple_usb_role_probe(struct platform_device *pdev)
 							GPIOD_OUT_LOW);
 		if (IS_ERR(ur->hs_enable))
 			return dev_err_probe(dev, PTR_ERR(ur->hs_enable), "usb_hs_enable\n");
-		hs_disable = devm_gpiod_get_optional(dev, "apple,usb-hs-disable",
-						     GPIOD_OUT_LOW);
-		if (IS_ERR(hs_disable))
-			return dev_err_probe(dev, PTR_ERR(hs_disable), "usb_hs_disable\n");
+		ur->hs_disable = devm_gpiod_get_optional(dev, "apple,usb-hs-disable",
+							 GPIOD_OUT_LOW);
+		if (IS_ERR(ur->hs_disable))
+			return dev_err_probe(dev, PTR_ERR(ur->hs_disable), "usb_hs_disable\n");
 	}
 
 	ret = apple_usb_role_get_udc(ur);
@@ -1072,11 +1097,7 @@ static int apple_usb_role_probe(struct platform_device *pdev)
 	 * 10.5-inch started from DFU, whose gadget then lost full-size packets.
 	 * Pulse it once, as iOS does when it sets the port to ordinary USB.
 	 */
-	if (hs_disable) {
-		gpiod_set_value_cansleep(hs_disable, 1);
-		usleep_range(1000, 1500);
-		gpiod_set_value_cansleep(hs_disable, 0);
-	}
+	apple_usb_role_hs_pulse(ur->hs_disable);
 
 	/* No register access here: device mode must work as without the switch. */
 	desc.fwnode = dev_fwnode(dev);
