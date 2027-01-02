@@ -437,12 +437,32 @@ patternProperties:
 
       apple,als-calibration:
         $ref: /schemas/types.yaml#/definitions/uint8-array
-        maxItems: 1024
+        maxItems: 9992
         description:
-          The unit's light sensor calibration from the Apple device tree.
-          No bootloader sets this property on A11 or A12 devices yet. The driver
+          The unit's light sensor calibration from the Apple device tree,
+          either a raw firmware payload or a multi-sensor CSCI v3 container
+          (up to 9,992 bytes). On dual-sensor boards such as J320, the
+          property on the als node contains the shared CSCI v3 container
+          with records for both sensors, and a sibling als2 node reads it
+          from the als node when apple,als-orientation is set. The driver
           hands the calibration to the firmware as a property of the als
           service.
+
+      apple,als-placement:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description:
+          The placement index of this sensor's record in a multi-sensor
+          CSCI v3 calibration container (byte 3 of each record). Defaults
+          to 1 when omitted.
+
+      apple,als-orientation:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description:
+          The orientation index of this sensor's record in a multi-sensor
+          CSCI v3 calibration container (byte 2 of each record). When set
+          on a sibling als2 node without its own apple,als-calibration, the
+          driver reads the shared CSCI v3 container from the sibling als
+          node.
 
       mount-matrix:
         description: The sensor's mounting rotation in the device.
@@ -459,6 +479,8 @@ patternProperties:
         then:
           properties:
             apple,als-calibration: false
+            apple,als-placement: false
+            apple,als-orientation: false
 
     patternProperties:
       "^apple,(low-temp-accel-offset|(accel|gyro)-(sensitivity|interrupt)-calibration|(accel|gyro)-range-sensitivity-cal|gyro-trim-calibration|pressure-(offset-calibration|accel-sensitivity|heater-resistance)|compass-(calibration|orientation|sens-calibration))$":
