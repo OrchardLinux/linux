@@ -3091,7 +3091,11 @@ static int apple_z2_d21_send_firmware_blob(struct apple_z2_d21 *z2, const u8 *da
 		apple_z2_d21_irq_on(z2);
 	}
 
-	if (!defer_irq_wait)
+	/*
+	 * While upload_irq_masked is set, boot_irq cannot fire; waiting for it
+	 * just burns a 20 ms timeout on every blob after SPI ACK already passed.
+	 */
+	if (!defer_irq_wait && !z2->upload_irq_masked)
 		wait_for_completion_timeout(&z2->boot_irq,
 					    msecs_to_jiffies(20));
 
