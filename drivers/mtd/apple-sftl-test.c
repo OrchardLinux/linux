@@ -6415,6 +6415,13 @@ struct s32_fixture {
 	u8 open_meta[S32_OPEN_RECORDS][APPLE_SFTL_META];
 	u32 header_word;	/* the VFL header's +4 and +8 */
 	bool hole;		/* the open block's lane 1 is blank, its records in lane 2 */
+	/*
+	 * More pages of the open block, in its first two stripes: 'r' a page
+	 * of two records with the sequences cut_seq and the next one, keys
+	 * from 200, 't' a page whose metadata is no record, 0 as without.
+	 */
+	char cut[2][S32_LANES];
+	u64 cut_seq[2][S32_LANES];
 };
 
 static int s32_vfl_read(const struct s32_fixture *f, unsigned int lane, unsigned int page,
@@ -6474,6 +6481,17 @@ static int s32_read_page(void *priv, unsigned int bus, unsigned int cau,
 		for (c = 0; c < S32_LPP; c++) {
 			memcpy(data + c * APPLE_SFTL_CHUNK, f->ctx[rec + c].data, APPLE_SFTL_CHUNK);
 			memcpy(oob + c * APPLE_SFTL_META, f->ctx[rec + c].meta, APPLE_SFTL_META);
+		}
+		*status = 0x40;
+	} else if (block == S32_OPEN_BLOCK && page < 2 && f->cut[page][lane]) {
+		for (c = 0; c < S32_LPP; c++) {
+			memset(data + c * APPLE_SFTL_CHUNK, 0xc0 + lane, APPLE_SFTL_CHUNK);
+			if (f->cut[page][lane] == 'r')
+				sftl_test_meta(oob + c * APPLE_SFTL_META, 1, 0,
+					       f->cut_seq[page][lane] + c,
+					       200 + (page * S32_LANES + lane) * S32_LPP + c);
+			else
+				memset(oob + c * APPLE_SFTL_META, 0x77, APPLE_SFTL_META);
 		}
 		*status = 0x40;
 	} else if (block == S32_OPEN_BLOCK && !page &&
@@ -6623,6 +6641,82 @@ static void sftl_test_32gb_2064_stripe_hole(struct kunit *test)
 	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 7, 103);
 	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
 	KUNIT_EXPECT_NULL(test, sftl);
+}
+
+/*
+ * What a stop leaves in the last stripe when its lanes are programmed on
+ * both buses at once: the two buses stop at different lanes, and each may
+ * stop inside a program. Lanes 0 and 1 hold the block's first four records.
+ */
+static void sftl_test_32gb_2064_stripe_cut(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		char cut[2][S32_LANES];
+		u8 seq[2][S32_LANES];	/* of an 'r' page, from the open block's first */
+		int ret;
+		u8 sequence;		/* the loaded one, from the open block's first */
+		u8 mapped;		/* pages of keys 200 + 2 * position that read */
+	} cases[] = {
+		{ "two blank pages before a programmed one",
+		  { { 0, 0, 0, 0, 'r' } }, { { 0, 0, 0, 0, 8 } }, 0, 9, 1 },
+		{ "a torn page before a programmed one",
+		  { { 0, 0, 't', 'r' } }, { { 0, 0, 0, 6 } }, 0, 7, 1 },
+		{ "two torn pages at the end",
+		  { { 0, 0, 't', 't' } }, { }, 0, 7, 0 },
+		{ "torn, programmed, blank, programmed, blank, programmed",
+		  { { 0, 0, 't', 'r', 0, 'r', 0, 'r' } }, { { 0, 0, 0, 6, 0, 10, 0, 14 } },
+		  0, 15, 3 },
+		{ "a blank page, a torn one, a programmed one",
+		  { { 0, 0, 0, 't', 'r' } }, { { 0, 0, 0, 0, 8 } }, 0, 9, 1 },
+		{ "sequences missing for more pages than are missing",
+		  { { 0, 0, 0, 0, 'r' } }, { { 0, 0, 0, 0, 10 } }, -EBADMSG },
+		{ "blank pages to the end of the stripe, the next one programmed",
+		  { { 0 }, { 'r' } }, { { 0 }, { 16 } }, -EBADMSG },
+		{ "a torn page, the next stripe programmed",
+		  { { 0, 0, 't' }, { 'r' } }, { { 0 }, { 16 } }, -EBADMSG },
+		{ "a torn page in each of two stripes",
+		  { { 0, 0, 't' }, { 't' } }, { }, -EBADMSG },
+	};
+	struct s32_fixture *f = s32_fixture_init(test);
+	u8 *buf = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	struct apple_sftl_info info;
+	unsigned int i, page, lane;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	/* Four ordinary records, as a writer's own. */
+	sftl_test_meta(f->open_meta[2], 1, 0, S32_OPEN_FIRST_SEQ + 2, 102);
+	sftl_test_meta(f->open_meta[3], 1, 0, S32_OPEN_FIRST_SEQ + 3, 103);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct apple_sftl *sftl = NULL;
+		u32 mapped = 0;
+
+		memcpy(f->cut, cases[i].cut, sizeof(f->cut));
+		for (page = 0; page < 2; page++)
+			for (lane = 0; lane < S32_LANES; lane++)
+				f->cut_seq[page][lane] = S32_OPEN_FIRST_SEQ + cases[i].seq[page][lane];
+		KUNIT_EXPECT_EQ_MSG(test, apple_sftl_load(&f->provider, &sftl), cases[i].ret,
+				    "%s", cases[i].name);
+		if (cases[i].ret || !sftl) {
+			KUNIT_EXPECT_NULL(test, sftl);
+			apple_sftl_free(sftl);
+			continue;
+		}
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ_MSG(test, info.sequence, S32_OPEN_FIRST_SEQ + cases[i].sequence,
+				    "%s", cases[i].name);
+		for (lane = 2; lane < S32_LANES; lane++) {
+			if (apple_sftl_read(sftl, 200 + lane * S32_LPP, buf) || buf[0] != 0xc0 + lane)
+				continue;
+			mapped++;
+		}
+		KUNIT_EXPECT_EQ_MSG(test, mapped, (u32)cases[i].mapped, "%s", cases[i].name);
+		/* The records before the stripe's gaps are still there. */
+		KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, 103, buf), 0);
+		KUNIT_EXPECT_EQ(test, buf[0], 0xa3);
+		apple_sftl_free(sftl);
+	}
 }
 
 static void sftl_test_32gb_2064_refusals(struct kunit *test)
@@ -9007,6 +9101,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_64gb_8k_program_failure_evacuate),
 	KUNIT_CASE(sftl_test_32gb_2064_load),
 	KUNIT_CASE(sftl_test_32gb_2064_stripe_hole),
+	KUNIT_CASE(sftl_test_32gb_2064_stripe_cut),
 	KUNIT_CASE(sftl_test_32gb_2064_refusals),
 	KUNIT_CASE(sftl_test_live_refs_8k_map),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
