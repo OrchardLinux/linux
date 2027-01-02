@@ -4637,6 +4637,12 @@ struct t16_fixture {
 	bool cut_hit;
 	u32 pad_block;		/* the block of the last pad record programmed */
 	DECLARE_BITMAP(erased_since, T16_MAX_BLOCKS);
+	/* One read error on the last page of tail_fault_block, armed by the
+	 * erase of tail_arm_block (t16_tail_fault_read()).
+	 */
+	u16 tail_arm_block, tail_fault_block;
+	bool tail_fault_armed;
+	u32 tail_faults;
 	u32 reads;		/* pages the SFTL read through read_page */
 	/* A disturb after the stage's readback: the second read of the first
 	 * range page programmed since this was set changes one of its runs.
@@ -7757,6 +7763,181 @@ static void sftl_test_n42_trim_fill(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+static void t16_expect_full_load(struct kunit *test, struct t16_fixture *f,
+				 struct apple_sftl *sftl);
+
+/* The TRIM fill's start: a set in three one-lane blocks, then discarded. */
+static void t16_trimmed_set(struct kunit *test, struct t16_fixture *f, struct apple_sftl **sftl,
+			    u8 *data, unsigned long *set_blocks)
+{
+	u32 block, filled = 0;
+
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, sftl), 0);
+	KUNIT_ASSERT_EQ(test, t16_gc_fill(*sftl, data), 0);
+	for (block = N42_FILL_FIRST; block < N42_FILL_FIRST + N42_FILL_BLOCKS; block++)
+		if (f->sparse[t16_sparse_index(block, 0, 0)]) {
+			__set_bit(block, set_blocks);
+			filled++;
+		}
+	KUNIT_ASSERT_EQ(test, filled, 3U);
+	bitmap_zero(f->erased_since, T16_BLOCKS);
+	KUNIT_ASSERT_EQ(test, apple_sftl_trim(*sftl, N42_GC_LBA, N42_GC_SET), 0);
+}
+
+/*
+ * A reclaim replays the media once for all the retired blocks it erases:
+ * the save that covers the TRIM retires the set's three blocks together,
+ * and the second set's claims take them from one reclaim. Blocks erased
+ * ahead and not yet opened go through a save and a load.
+ */
+static void sftl_test_n42_reclaim_batch(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info before, info;
+	DECLARE_BITMAP(set_blocks, T16_BLOCKS) = {};
+	u32 off, at, bad;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	t16_trimmed_set(test, f, &sftl, data, set_blocks);
+	apple_sftl_get_info(sftl, &before);
+	for (off = 0; off < N42_GC_SET; off += 4) {
+		for (at = 0; at < 4; at++)
+			t16_round_page(data + at * 4096, N42_GC_LBA + N42_GC_SET + off + at, 1);
+		KUNIT_ASSERT_EQ(test,
+				apple_sftl_write(sftl, N42_GC_LBA + N42_GC_SET + off, data, 4), 0);
+	}
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GE(test, info.reclaimed - before.reclaimed, 2U);
+	KUNIT_EXPECT_GE(test, info.reclaim_loads - before.reclaim_loads, 1U);
+	KUNIT_EXPECT_LT(test, info.reclaim_loads - before.reclaim_loads,
+			info.reclaimed - before.reclaimed);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	t16_expect_full_load(test, f, sftl);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	for (off = 0, bad = 0; off < N42_GC_SET; off++) {
+		if (apple_sftl_read(sftl, N42_GC_LBA + off, data) || memchr_inv(data, 0, 4096))
+			bad++;
+		if (apple_sftl_read(sftl, N42_GC_LBA + N42_GC_SET + off, data) ||
+		    get_unaligned_le32(data) != N42_GC_LBA + N42_GC_SET + off ||
+		    get_unaligned_le32(data + 8) != 1)
+			bad++;
+	}
+	KUNIT_EXPECT_EQ(test, bad, 0U);
+	t16_expect_save(test, f, sftl, NULL);
+	apple_sftl_free(sftl);
+}
+
+static int t16_tail_fault_read(void *priv, unsigned int bus, unsigned int cau,
+			       unsigned int block, unsigned int page, bool context,
+			       u8 *data, u8 *oob, u8 *status)
+{
+	struct t16_fixture *f = priv;
+
+	if (f->tail_fault_armed && !context && block == f->tail_fault_block &&
+	    page == f->pages - 1U) {
+		f->tail_fault_armed = false;
+		f->tail_faults++;
+		return -EIO;
+	}
+	return t16_counted_read(priv, bus, cau, block, page, context, data, oob, status);
+}
+
+static int t16_tail_fault_erase(void *priv, unsigned int bus, unsigned int cau,
+				unsigned int block)
+{
+	struct t16_fixture *f = priv;
+	int ret = t16_erase_block(priv, bus, cau, block);
+
+	if (!ret && f->tail_arm_block && block == f->tail_arm_block && !f->tail_faults)
+		f->tail_fault_armed = true;
+	return ret;
+}
+
+/*
+ * A batch that stops in the middle: once the first of the set's three
+ * retired blocks is erased, the summary of the last one does not read. The
+ * reclaim that met it returns the two blocks it had erased, which take the
+ * writes that follow, and leaves the third as it was, unerased; nothing
+ * fails. The third comes back with a later reclaim, when the read works.
+ */
+static void sftl_test_n42_reclaim_batch_stops(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info before, info;
+	DECLARE_BITMAP(set_blocks, T16_BLOCKS) = {};
+	u32 off, at, bad, first, middle, last, block, lane, programmed = 0;
+	bool seen = false;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->ops.read_page = t16_tail_fault_read;
+	f->ops.erase_block = t16_tail_fault_erase;
+	t16_trimmed_set(test, f, &sftl, data, set_blocks);
+	first = find_first_bit(set_blocks, T16_BLOCKS);
+	middle = find_next_bit(set_blocks, T16_BLOCKS, first + 1);
+	last = find_last_bit(set_blocks, T16_BLOCKS);
+	KUNIT_ASSERT_LT(test, first, middle);
+	KUNIT_ASSERT_LT(test, middle, last);
+	f->tail_arm_block = first;
+	f->tail_fault_block = last;
+	apple_sftl_get_info(sftl, &before);
+	for (off = 0; off < N42_GC_SET; off += 4) {
+		for (at = 0; at < 4; at++)
+			t16_round_page(data + at * 4096, N42_GC_LBA + N42_GC_SET + off + at, 1);
+		KUNIT_ASSERT_EQ(test,
+				apple_sftl_write(sftl, N42_GC_LBA + N42_GC_SET + off, data, 4), 0);
+		if (!f->tail_faults || seen)
+			continue;
+		/* The write whose claim ran the batch: two erased, the third not. */
+		seen = true;
+		KUNIT_EXPECT_TRUE(test, test_bit(first, f->erased_since));
+		KUNIT_EXPECT_TRUE(test, test_bit(middle, f->erased_since));
+		KUNIT_EXPECT_FALSE(test, test_bit(last, f->erased_since));
+		KUNIT_EXPECT_NOT_NULL(test, f->sparse[t16_sparse_index(last, 0, 0)]);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_FALSE(test, info.read_only);
+		KUNIT_EXPECT_EQ(test, info.reclaim_loads - before.reclaim_loads, 1U);
+		KUNIT_EXPECT_GE(test, info.reclaimed - before.reclaimed, 2U);
+	}
+	KUNIT_EXPECT_TRUE(test, seen);
+	KUNIT_EXPECT_EQ(test, f->tail_faults, 1U);
+	/*
+	 * The blocks erased before the stop took the set's pages, four LBAs
+	 * each. The batch's first can be a wider block retired ahead of the
+	 * set's three, which holds them all while the set's own two wait,
+	 * blank: count the pages in every block erased since the TRIM. A save
+	 * in an erased site is 14 of them.
+	 */
+	for_each_set_bit(block, f->erased_since, T16_BLOCKS)
+		for (lane = 0; lane < T16_LANES; lane++)
+			for (at = 0; at < T16_PAGES; at++)
+				programmed += !!f->sparse[t16_sparse_index(block, lane, at)];
+	KUNIT_EXPECT_GE(test, programmed, N42_GC_SET / 4);
+	for (off = 0, bad = 0; off < N42_GC_SET; off++) {
+		if (apple_sftl_read(sftl, N42_GC_LBA + off, data) || memchr_inv(data, 0, 4096))
+			bad++;
+		if (apple_sftl_read(sftl, N42_GC_LBA + N42_GC_SET + off, data) ||
+		    get_unaligned_le32(data) != N42_GC_LBA + N42_GC_SET + off ||
+		    get_unaligned_le32(data + 8) != 1)
+			bad++;
+	}
+	KUNIT_EXPECT_EQ(test, bad, 0U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	t16_expect_full_load(test, f, sftl);
+	apple_sftl_free(sftl);
+}
+
 static u64 t16_saved_stat(struct kunit *test, struct apple_sftl *sftl, u32 id)
 {
 	struct apple_sftl_snapshot *snap = NULL;
@@ -8678,6 +8859,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE_SLOW(sftl_test_n42_gc_cut_copy),
 	KUNIT_CASE_SLOW(sftl_test_n42_gc_cut_save),
 	KUNIT_CASE_SLOW(sftl_test_n42_trim_fill),
+	KUNIT_CASE_SLOW(sftl_test_n42_reclaim_batch),
+	KUNIT_CASE_SLOW(sftl_test_n42_reclaim_batch_stops),
 	KUNIT_CASE(sftl_test_64gb_8k_reuse_blank_dirty),
 	KUNIT_CASE(sftl_test_32gb_map_batch_16),
 	KUNIT_CASE(sftl_test_n42_sandisk_read_only),

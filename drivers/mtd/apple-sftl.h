@@ -115,6 +115,7 @@ struct apple_sftl_info {
 	bool can_save;		/* the writer can publish a checkpoint */
 	u32 saves;		/* checkpoints this writer published */
 	u32 reclaimed;		/* retired blocks it erased and reused */
+	u32 reclaim_loads;	/* replays of the media those reclaims checked against */
 	u32 gc_victims;		/* partly live blocks it compacted */
 	u32 gc_moved;		/* logical pages those compactions moved */
 	u32 package_retired;	/* blocks whose first page the package retired (45) */
