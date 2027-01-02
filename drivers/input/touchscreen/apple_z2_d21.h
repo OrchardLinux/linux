@@ -1933,6 +1933,18 @@ static irqreturn_t apple_z2_d21_irq(int irq, void *data)
 
 	if (!z2->booted) {
 		/*
+		 * On D21 the touch IRQ is level-low. Once ATN has signalled
+		 * the boot phase we were waiting on, mask the IRQ immediately
+		 * so the real-time threaded IRQ handler cannot spin at 44 kHz
+		 * and starve a single online CPU during s2idle resume until
+		 * sched_rt_runtime_us throttling kicks in (950 ms).
+		 */
+		if (apple_z2_d21_is_d21(z2)) {
+			if (z2->irq_on)
+				apple_z2_d21_irq_off_nosync(z2);
+			return IRQ_HANDLED;
+		}
+		/*
 		 * Boot-edge storm guard: a dead controller that holds ATN
 		 * asserted re-fires this level IRQ ~44k times a second
 		 * (measured 2026-11-03), and the handler thread crowds out
@@ -3165,6 +3177,8 @@ static bool apple_z2_d21_wait_firmware_irq(struct apple_z2_d21 *z2, u32 timeout_
 	 * earlier phase satisfies the wait immediately.
 	 */
 	reinit_completion(&z2->boot_irq);
+	if (apple_z2_d21_is_d21(z2))
+		apple_z2_d21_irq_on(z2);
 
 	if (!wait_for_completion_timeout(&z2->boot_irq, timeout)) {
 		dev_warn(&z2->spidev->dev,
