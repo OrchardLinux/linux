@@ -1525,6 +1525,16 @@ config REGULATOR_S5M8767
 	 via I2C bus. S5M8767A have 9 Bucks and 28 LDOs output and
 	 supports DVS mode with 8bits of output voltage control.
 
+config REGULATOR_SC2723
+	tristate "Spreadtrum SC2723 power regulator driver"
+	depends on MFD_SC27XX_PMIC || COMPILE_TEST
+	help
+	  This driver provides support for the LDO regulators on the
+	  SC2723 PMIC, which is used with the SC7730 SoC.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called sc2723-regulator.
+
 config REGULATOR_SC2730
 	tristate "Spreadtrum SC2730 power regulator driver"
 	depends on MFD_SC27XX_PMIC || COMPILE_TEST

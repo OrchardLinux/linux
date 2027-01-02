@@ -15,7 +15,8 @@
 #include <uapi/linux/usb/charger.h>
 
 enum sprd_pmic_type {
-	PMIC_TYPE_SC2730 = 1,
+	PMIC_TYPE_SC2723 = 1,
+	PMIC_TYPE_SC2730,
 	PMIC_TYPE_SC2731,
 };
 
@@ -23,6 +24,9 @@ enum sprd_pmic_type {
 #define SPRD_PMIC_INT_RAW_STATUS	0x4
 #define SPRD_PMIC_INT_EN		0x8
 
+#define SPRD_SC2723_IRQ_BASE		0x380
+#define SPRD_SC2723_IRQ_NUMS		11
+#define SPRD_SC2723_CHG_DET		0x914
 #define SPRD_SC2730_IRQ_BASE		0x80
 #define SPRD_SC2730_IRQ_NUMS		10
 #define SPRD_SC2730_CHG_DET		0x1b9c
@@ -55,6 +59,13 @@ struct sprd_pmic_data {
 	u32 charger_det;
 };
 
+static const struct mfd_cell sc2723_devices[] = {
+	MFD_CELL_OF("sc2723-eic", NULL, NULL, 0, 0, "sprd,sc2723-eic"),
+	MFD_CELL_NAME("sc2723-poweroff"),
+	MFD_CELL_NAME("sc2723-regulator"),
+	MFD_CELL_OF("sc2723-rtc", NULL, NULL, 0, 0, "sprd,sc2723-rtc"),
+};
+
 static const struct mfd_cell sc2730_devices[] = {
 	MFD_CELL_OF("sc2730-adc", NULL, NULL, 0, 0, "sprd,sc2730-adc"),
 	MFD_CELL_OF("sc2730-bltc", NULL, NULL, 0, 0, "sprd,sc2730-bltc"),
@@ -84,6 +95,12 @@ static const struct mfd_cell sc2731_devices[] = {
  * base address and irq number, we should save irq number and irq base
  * in the device data structure.
  */
+static const struct sprd_pmic_data sc2723_data = {
+	.irq_base = SPRD_SC2723_IRQ_BASE,
+	.num_irqs = SPRD_SC2723_IRQ_NUMS,
+	.charger_det = SPRD_SC2723_CHG_DET,
+};
+
 static const struct sprd_pmic_data sc2730_data = {
 	.irq_base = SPRD_SC2730_IRQ_BASE,
 	.num_irqs = SPRD_SC2730_IRQ_NUMS,
@@ -189,6 +206,11 @@ static int sprd_pmic_probe(struct spi_device *spi)
 	pmic_type = (uintptr_t)of_device_get_match_data(&spi->dev);
 
 	switch (pmic_type) {
+	case PMIC_TYPE_SC2723:
+		pdata = &sc2723_data;
+		cells = sc2723_devices;
+		num_cells = ARRAY_SIZE(sc2723_devices);
+		break;
 	case PMIC_TYPE_SC2730:
 		pdata = &sc2730_data;
 		cells = sc2730_devices;
@@ -285,6 +307,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(sprd_pmic_pm_ops,
 				sprd_pmic_suspend, sprd_pmic_resume);
 
 static const struct of_device_id sprd_pmic_match[] = {
+	{ .compatible = "sprd,sc2723", .data = (void *)PMIC_TYPE_SC2723 },
 	{ .compatible = "sprd,sc2730", .data = (void *)PMIC_TYPE_SC2730 },
 	{ .compatible = "sprd,sc2731", .data = (void *)PMIC_TYPE_SC2731 },
 	{},
@@ -292,6 +315,7 @@ static const struct of_device_id sprd_pmic_match[] = {
 MODULE_DEVICE_TABLE(of, sprd_pmic_match);
 
 static const struct spi_device_id sprd_pmic_spi_ids[] = {
+	{ .name = "sc2723", .driver_data = PMIC_TYPE_SC2723 },
 	{ .name = "sc2730", .driver_data = PMIC_TYPE_SC2730 },
 	{ .name = "sc2731", .driver_data = PMIC_TYPE_SC2731 },
 	{ }

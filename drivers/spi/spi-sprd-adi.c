@@ -36,6 +36,12 @@
 #define REG_ADI_CHN_ADDR(id)		(0x44 + (id - 2) * 4)
 #define REG_ADI_CHN_EN1			0x20c
 
+/*
+ * The SC7730 has a single channel priority register, so the registers that
+ * follow it are 4 bytes lower than in later versions.
+ */
+#define ADI_SC7730_REG_SHIFT		4
+
 /* Bits definitions for register REG_ADI_GSSI_CFG0 */
 #define BIT_CLK_ALL_ON			BIT(30)
 
@@ -106,6 +112,12 @@
 #define PMIC_CLK_EN			0xc18
 #define PMIC_WDG_BASE			0x80
 
+/* Registers definitions for the SC2723 PMIC */
+#define SC2723_RST_STATUS		0x924
+#define SC2723_MODULE_EN		0x800
+#define SC2723_CLK_EN			0x808
+#define SC2723_WDG_BASE			0x40
+
 /* Definition of PMIC reset status register */
 #define HWRST_STATUS_SECURITY		0x02
 #define HWRST_STATUS_RECOVERY		0x20
@@ -137,6 +149,7 @@ struct sprd_adi_wdg {
 struct sprd_adi_data {
 	u32 slave_offset;
 	u32 slave_addr_size;
+	u32 reg_shift;
 	int (*read_check)(u32 val, u32 reg);
 	int (*restart)(struct sys_off_data *data);
 	void (*wdg_rst)(void *p);
@@ -151,6 +164,11 @@ struct sprd_adi {
 	unsigned long		slave_pbase;
 	const struct sprd_adi_data *data;
 };
+
+static void __iomem *sprd_adi_reg(struct sprd_adi *sadi, u32 reg)
+{
+	return sadi->base + reg - sadi->data->reg_shift;
+}
 
 static int sprd_adi_check_addr(struct sprd_adi *sadi, u32 reg)
 {
@@ -170,7 +188,7 @@ static int sprd_adi_drain_fifo(struct sprd_adi *sadi)
 	u32 sts;
 
 	do {
-		sts = readl_relaxed(sadi->base + REG_ADI_ARM_FIFO_STS);
+		sts = readl_relaxed(sprd_adi_reg(sadi, REG_ADI_ARM_FIFO_STS));
 		if (sts & BIT_FIFO_EMPTY)
 			break;
 
@@ -187,7 +205,7 @@ static int sprd_adi_drain_fifo(struct sprd_adi *sadi)
 
 static int sprd_adi_fifo_is_full(struct sprd_adi *sadi)
 {
-	return readl_relaxed(sadi->base + REG_ADI_ARM_FIFO_STS) & BIT_FIFO_FULL;
+	return readl_relaxed(sprd_adi_reg(sadi, REG_ADI_ARM_FIFO_STS)) & BIT_FIFO_FULL;
 }
 
 static int sprd_adi_read_check(u32 val, u32 addr)
@@ -239,7 +257,7 @@ static int sprd_adi_read(struct sprd_adi *sadi, u32 reg, u32 *read_val)
 	 * Set the slave address offset need to read into RD_CMD register,
 	 * then ADI controller will start to transfer automatically.
 	 */
-	writel_relaxed(reg, sadi->base + REG_ADI_RD_CMD);
+	writel_relaxed(reg, sprd_adi_reg(sadi, REG_ADI_RD_CMD));
 
 	/*
 	 * Wait read operation complete, the BIT_RD_CMD_BUSY will be set
@@ -248,7 +266,7 @@ static int sprd_adi_read(struct sprd_adi *sadi, u32 reg, u32 *read_val)
 	 * completed.
 	 */
 	do {
-		val = readl_relaxed(sadi->base + REG_ADI_RD_DATA);
+		val = readl_relaxed(sprd_adi_reg(sadi, REG_ADI_RD_DATA));
 		if (!(val & BIT_RD_CMD_BUSY))
 			break;
 
@@ -456,6 +474,18 @@ static int sprd_adi_restart_sc9860(struct sys_off_data *data)
 	return sprd_adi_restart(data->cb_data, data->mode, data->cmd, &wdg);
 }
 
+static int sprd_adi_restart_sc7730(struct sys_off_data *data)
+{
+	struct sprd_adi_wdg wdg = {
+		.base = SC2723_WDG_BASE,
+		.rst_sts = SC2723_RST_STATUS,
+		.wdg_en = SC2723_MODULE_EN,
+		.wdg_clk = SC2723_CLK_EN,
+	};
+
+	return sprd_adi_restart(data->cb_data, data->mode, data->cmd, &wdg);
+}
+
 static void sprd_adi_hw_init(struct sprd_adi *sadi)
 {
 	struct device_node *np = sadi->dev->of_node;
@@ -465,6 +495,11 @@ static void sprd_adi_hw_init(struct sprd_adi *sadi)
 
 	/* Set all channels as default priority */
 	writel_relaxed(0, sadi->base + REG_ADI_CHN_PRIL);
+
+	/* On the SC7730 the bootloader sets up the rest */
+	if (sadi->data->reg_shift)
+		return;
+
 	writel_relaxed(0, sadi->base + REG_ADI_CHN_PRIH);
 
 	/* Set clock auto gate mode */
@@ -593,6 +628,14 @@ static int sprd_adi_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static struct sprd_adi_data sc7730_data = {
+	.slave_offset = ADI_10BIT_SLAVE_OFFSET,
+	.slave_addr_size = ADI_10BIT_SLAVE_ADDR_SIZE,
+	.reg_shift = ADI_SC7730_REG_SHIFT,
+	.read_check = sprd_adi_read_check_r2,
+	.restart = sprd_adi_restart_sc7730,
+};
+
 static struct sprd_adi_data sc9860_data = {
 	.slave_offset = ADI_10BIT_SLAVE_OFFSET,
 	.slave_addr_size = ADI_10BIT_SLAVE_ADDR_SIZE,
@@ -614,6 +657,10 @@ static struct sprd_adi_data ums512_data = {
 };
 
 static const struct of_device_id sprd_adi_of_match[] = {
+	{
+		.compatible = "sprd,sc7730-adi",
+		.data = &sc7730_data,
+	},
 	{
 		.compatible = "sprd,sc9860-adi",
 		.data = &sc9860_data,

@@ -42,12 +42,10 @@ description: |
   thus change the hardware spinlock support to be optional to keep backward
   compatibility.
 
-allOf:
-  - $ref: /schemas/spi/spi-controller.yaml#
-
 properties:
   compatible:
     enum:
+      - sprd,sc7730-adi
       - sprd,sc9860-adi
       - sprd,sc9863-adi
       - sprd,ums512-adi
@@ -81,6 +79,17 @@ required:
   - reg
   - '#address-cells'
   - '#size-cells'
+
+allOf:
+  - $ref: /schemas/spi/spi-controller.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: sprd,sc7730-adi
+    then:
+      properties:
+        sprd,hw-channels: false
 
 unevaluatedProperties: false
 
