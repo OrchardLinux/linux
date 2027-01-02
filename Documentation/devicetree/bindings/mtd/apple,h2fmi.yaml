@@ -15,8 +15,8 @@ description:
   and ECC register windows. The S5L8950X (A6) controller must not fall
   back to apple,s5l8940x-fmi. The S5L8955X (A6X) controller is the A6's,
   as its ADT says ("fmi,s5l8955x", "fmi,s5l8950x"), and falls back to it.
-  On these two, page data can also move between the FMI data FIFOs and
-  memory by the SoC's CDMA engine.
+  Page data can also move between the FMI data FIFOs and memory by the
+  SoC's CDMA engine.
 
 properties:
   compatible:
@@ -86,11 +86,8 @@ allOf:
         - clocks
     else:
       properties:
-        reg:
-          maxItems: 6
         clocks:
           maxItems: 5
-        apple,dma-channels: false
 
 additionalProperties: false
 
@@ -105,6 +102,20 @@ examples:
               <0x1340000 0x1000>,
               <0x1380000 0x1000>;
         interrupts = <33>, <34>;
+    };
+
+  - |
+    flash-controller@1200000 {
+        compatible = "apple,s5l8940x-fmi";
+        reg = <0x1200000 0x1000>,
+              <0x1240000 0x1000>,
+              <0x1280000 0x1000>,
+              <0x1300000 0x1000>,
+              <0x1340000 0x1000>,
+              <0x1380000 0x1000>,
+              <0x7000000 0x2d000>;
+        interrupts = <33>, <34>;
+        apple,dma-channels = <5 0>, <7 2>;
     };
 
   - |
