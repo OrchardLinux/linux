@@ -2167,6 +2167,7 @@ F:	drivers/iio/light/apple_aop_als.c
 F:	drivers/iio/pressure/apple_aop_pressure.c
 F:	drivers/iio/proximity/apple_aop_prox.c
 F:	drivers/input/misc/apple-aop-button.c
+F:	drivers/misc/apple-aop-awcs.c
 F:	drivers/soc/apple/aop.c
 F:	include/linux/soc/apple/aop.h
 

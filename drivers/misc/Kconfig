@@ -619,6 +619,17 @@ config TC9564_PCI
 	  quirk causes the ranges property in the endpoint's devicetree
 	  node to be updated dynamically.
 
+config APPLE_AOP_AWCS
+	tristate "Apple AOP Wireless Charging Support (AWCS / Pencil 2)"
+	depends on APPLE_AOP_T8010 && OF
+	help
+	  Support for the Apple AOP wireless_chrg SPU HID service (STM32 Mahi
+	  13.56 MHz NFC-WLC inductive TX charger) for Apple Pencil 2 on iPad
+	  Pro devices (e.g. T8027 J320).
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called apple-aop-awcs.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
