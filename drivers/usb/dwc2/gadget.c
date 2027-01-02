@@ -4160,19 +4160,31 @@ static void dwc2_hsotg_ep_stop_xfr(struct dwc2_hsotg *hsotg,
 		if (!(dwc2_readl(hsotg, GINTSTS) & GINTSTS_GOUTNAKEFF))
 			dwc2_set_bit(hsotg, DCTL, DCTL_SGOUTNAK);
 
-		if (!using_dma(hsotg)) {
+		/*
+		 * Take entries off the RxFIFO up to the GLOBAL OUT NAK status,
+		 * which asserts GOUTNAKEFF. A packet received before it goes
+		 * with its data, or that data is read as status later.
+		 */
+		while (!using_dma(hsotg)) {
+			u32 sts, words;
+
 			/* Wait for GINTSTS_RXFLVL interrupt */
 			if (dwc2_hsotg_wait_bit_set(hsotg, GINTSTS,
 						    GINTSTS_RXFLVL, 100)) {
 				dev_warn(hsotg->dev, "%s: timeout GINTSTS.RXFLVL\n",
 					 __func__);
-			} else {
-				/*
-				 * Pop GLOBAL OUT NAK status packet from RxFIFO
-				 * to assert GOUTNAKEFF interrupt
-				 */
-				dwc2_readl(hsotg, GRXSTSP);
+				break;
 			}
+
+			sts = dwc2_readl(hsotg, GRXSTSP);
+			if ((sts & GRXSTS_PKTSTS_MASK) >> GRXSTS_PKTSTS_SHIFT ==
+			    GRXSTS_PKTSTS_GLOBALOUTNAK)
+				break;
+
+			words = DIV_ROUND_UP((sts & GRXSTS_BYTECNT_MASK) >>
+					     GRXSTS_BYTECNT_SHIFT, 4);
+			while (words--)
+				dwc2_readl(hsotg, EPFIFO(sts & GRXSTS_EPNUM_MASK));
 		}
 
 		/* Wait for global nak to take effect */
