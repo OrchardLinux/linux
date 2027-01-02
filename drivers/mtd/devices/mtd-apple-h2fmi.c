@@ -1873,10 +1873,19 @@ static bool h2fmi_page_erased(const struct h2fmi *fmi, u8 status, const u8 *raw)
 					     H2FMI_CLEAN_MAX_ZERO_BITS);
 }
 
-/* Canonical data and metadata form one complete PPN program unit. */
+/*
+ * Canonical data and metadata form one complete PPN program unit. @erased:
+ * the caller erased the block with a good status and has not programmed the
+ * page since (program_erased_page), so the page is not read erased first.
+ * What the program then shows is the same: the readback below compares the
+ * whole raw page with what was sent and requires status 40, so a page the
+ * erase left programmed fails it and stops the controller, after the
+ * program instead of before it.
+ */
 static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 			      unsigned int cau, unsigned int block,
-			      unsigned int page, const u8 *data, const u8 *oob)
+			      unsigned int page, const u8 *data, const u8 *oob,
+			      bool erased)
 {
 	u32 row;
 	u8 status, *expected;
@@ -1902,12 +1911,14 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 		kfree(expected);
 		return ret;
 	}
-	ret = h2fmi_read_raw_page(fmi, b, row, &status);
-	if (ret)
-		goto out;
-	if (!h2fmi_page_erased(fmi, status, b->page)) {
-		ret = -EEXIST;
-		goto out;
+	if (!erased) {
+		ret = h2fmi_read_raw_page(fmi, b, row, &status);
+		if (ret)
+			goto out;
+		if (!h2fmi_page_erased(fmi, status, b->page)) {
+			ret = -EEXIST;
+			goto out;
+		}
 	}
 	if (h2fmi_inject(h2fmi_fail_program)) {
 		dev_warn(fmi->dev, "PPN program row %08x: injected failure\n", row);
@@ -1964,7 +1975,7 @@ static int h2fmi_mtd_write_oob(struct mtd_info *mtd, loff_t to,
 	if (ret)
 		return ret;
 	ret = h2fmi_program_page(fmi, b, die->cau, block, pg,
-				 ops->datbuf, ops->oobbuf);
+				 ops->datbuf, ops->oobbuf, false);
 	apple_ppn_end_raw_write(&fmi->access);
 	if (!ret) {
 		ops->retlen = H2FMI_PAGE_DATA;
@@ -2578,7 +2589,18 @@ static int h2fmi_ppn_program(void *priv, unsigned int bus, unsigned int cau,
 
 	if (bus >= H2FMI_BUSES)
 		return -EINVAL;
-	return h2fmi_program_page(fmi, &fmi->bus[bus], cau, block, page, data, oob);
+	return h2fmi_program_page(fmi, &fmi->bus[bus], cau, block, page, data, oob, false);
+}
+
+static int h2fmi_ppn_program_erased(void *priv, unsigned int bus, unsigned int cau,
+				    unsigned int block, unsigned int page,
+				    const u8 *data, const u8 *oob)
+{
+	struct h2fmi *fmi = priv;
+
+	if (bus >= H2FMI_BUSES)
+		return -EINVAL;
+	return h2fmi_program_page(fmi, &fmi->bus[bus], cau, block, page, data, oob, true);
 }
 
 /*
@@ -2657,11 +2679,12 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 		return -EINVAL;
 	b = &fmi->bus[bus];
 	/*
-	 * The SFTL, the only caller, reads every page of an erased block back
-	 * blank itself before the block is used (sftl_erase_verified()), and
-	 * no page is programmed unless it first reads erased here
-	 * (h2fmi_program_page()).  A second read of the whole block here only
-	 * costs its time.  The A6 keeps it: the sequence its installs ran.
+	 * The SFTL, the only caller, either reads every page of an erased
+	 * block back blank itself before the block is used, or programs it
+	 * through program_erased_page, where each page's readback shows what
+	 * the erase left (sftl_erase_verified()).  A read of the whole block
+	 * here only costs its time.  The A6 keeps it: the sequence its
+	 * installs ran.
 	 */
 	pages = fmi->a6 ? b->geometry.pages : 0;
 	ret = h2fmi_write_row(fmi, b, cau, block, 0, true, &row);
@@ -2824,6 +2847,15 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 	if (fmi->read_only)
 		goto publish;
 	fmi->ppn_ops.program_page = h2fmi_ppn_program;
+	/*
+	 * Where an erased page reads FF, the program's readback shows a page
+	 * that was not erased, and the SFTL may program a block it erased
+	 * without a read before. Where status 49 stands for erased whatever
+	 * the data phase held (clean_by_status: the S5L8950X, the SanDisk
+	 * package), the reads before a program stay.
+	 */
+	if (!fmi->clean_by_status)
+		fmi->ppn_ops.program_erased_page = h2fmi_ppn_program_erased;
 	/*
 	 * Erase follows the discovered geometry. SFTL verifies every erased
 	 * block blank in both views and checks its accounting before reuse.

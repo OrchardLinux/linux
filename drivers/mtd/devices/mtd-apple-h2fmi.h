@@ -604,8 +604,10 @@ static inline void h2fmi_full_address(u32 row, u32 *addr0, u32 *addr1)
  * other bits are the package's own: the iPhone 5's SanDisk package answers
  * the queue with 44, the iPad mini 1's 64 GB Hynix package with 64
  * (linux#333), both passes, and Project Cascadia's reader takes the 64 GB
- * package's erases by the completion status alone. Every erased page is
- * read back afterwards whatever the statuses said.
+ * package's erases by the completion status alone. So a pass says the
+ * package took the erase and reported no failure, not that the pages read
+ * FF: that is read afterwards, page by page before a program, or shown by
+ * the exact readback of each program (program_erased_page).
  */
 static inline int h2fmi_erase_status(u8 queued, u8 completed)
 {

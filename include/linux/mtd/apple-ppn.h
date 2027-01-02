@@ -30,15 +30,27 @@ struct apple_ppn_ops {
 	int (*program_page)(void *priv, unsigned int bus, unsigned int cau,
 			    unsigned int block, unsigned int page,
 			    const u8 *data, const u8 *oob);
+	/* Optional. program_page for a page of a block this caller erased
+	 * through erase_block or erase_lanes, with success, since it loaded
+	 * the media, and has not programmed since: the provider does not read
+	 * the page erased before it programs, and the caller need not read
+	 * the block blank after the erase. Success means the same exact
+	 * readback, which is then what shows a page the erase left programmed.
+	 * A provider offers it only where that readback can show it: where a
+	 * page reads as the bytes it holds, so never with clean_by_status.
+	 */
+	int (*program_erased_page)(void *priv, unsigned int bus, unsigned int cau,
+				   unsigned int block, unsigned int page,
+				   const u8 *data, const u8 *oob);
 	int (*read_page)(void *priv, unsigned int bus, unsigned int cau,
 			 unsigned int block, unsigned int page, bool context,
 			 u8 *data, u8 *oob, u8 *status);
 	/* Optional. Caller owns the complete physical erase extent in all views.
 	 * Success means the package reported one normal-view CAU/block erased;
-	 * a provider may also have read it back blank, and the caller reads
-	 * every byte of data and OOB back blank itself before it uses the
-	 * block. On failure the extent may have changed and must not be
-	 * returned to the allocator.
+	 * a provider may also have read it back blank. The caller reads every
+	 * byte of data and OOB back blank itself before it uses the block,
+	 * unless it programs the block through program_erased_page. On failure
+	 * the extent may have changed and must not be returned to the allocator.
 	 */
 	int (*erase_block)(void *priv, unsigned int bus, unsigned int cau,
 			   unsigned int block);
