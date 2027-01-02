@@ -116,9 +116,9 @@ static const struct h2fmi_soc h2fmi_s5l8950x = {
  * through the same engine and FIFO the other way (iBEC only transmits
  * through the FMI sequencer, so this pairing is inferred). The iPhone 5 has
  * moved its page data this way since its installs of 2026-11-30. A package
- * that runs in SDR has its page reads moved the same way, as
- * apple-h2fmi-ro.c moves them on the A5X; its programs stay PIO. Without
- * the CDMA window and "apple,dma-channels" in the node, PIO.
+ * that runs in SDR has its page reads and programs moved the same way, as
+ * apple-h2fmi-ro.c moves them on the A5X. Without the CDMA window and
+ * "apple,dma-channels" in the node, PIO.
  */
 #define H2FMI_DMA_READ		BIT(0)
 #define H2FMI_DMA_PROGRAM	BIT(1)
@@ -1888,6 +1888,28 @@ static int h2fmi_write_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *status
 	return h2fmi_poll_status(fmi, b, status, H2FMI_WAIT_MUTATE, state);
 }
 
+/*
+ * A page to the package in SDR with its whole sectors by CDMA and the OOB
+ * bytes behind them by PIO, as apple-h2fmi-ro.c sends it on the A5X
+ * (ro_sdr_transmit(), ro_ddr_data_in()).  -EAGAIN: the CDMA run failed and
+ * its channel is stopped; nothing has been confirmed.
+ */
+static int h2fmi_sdr_transmit_dma(struct h2fmi *fmi, struct h2fmi_bus *b, const u8 *raw)
+{
+	u32 body = h2fmi_page_data(fmi);
+	dma_addr_t addr = dma_map_single(fmi->dev, (void *)raw, body, DMA_TO_DEVICE);
+	int ret;
+
+	if (dma_mapping_error(fmi->dev, addr))
+		return -EAGAIN;
+	h2fmi_sdr_clear(b);
+	ret = h2fmi_dma_run(fmi, b, addr, body, true, 5, 32);
+	dma_unmap_single(fmi->dev, addr, body, DMA_TO_DEVICE);
+	if (ret)
+		return ret;
+	return h2fmi_sdr_burst(fmi, b, (u8 *)raw + body, h2fmi_page_oob(fmi), true);
+}
+
 /* Caller holds the bus lock through completion and any timeout recovery. */
 static int h2fmi_program_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 				     u32 row, const u8 *raw)
@@ -1899,17 +1921,33 @@ static int h2fmi_program_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 	if (b->failed)
 		return -EIO;
 	if (b->sdr) {
+		/* By CDMA once the bus's CDMA reads have matched their PIO reads. */
+		bool dma = !b->verify_left &&
+			   h2fmi_dma_ok(fmi, b, raw, fmi->page_raw, H2FMI_DMA_PROGRAM);
+		ktime_t start;
+
+again:
 		/* The confirm follows the last unit with no stop in between. */
 		h2fmi_sdr_reset(b);
 		writel(1u << H2FMI_CE, b->fmc + FMC_CE_CTRL);
 		h2fmi_sdr_clear(b);
 		ret = h2fmi_write_address(fmi, b, row);
-		if (!ret) {
-			ktime_t start = ktime_get();
-
-			ret = h2fmi_sdr_transmit(fmi, b, raw);
-			if (!ret)
-				h2fmi_count(&xfer_prog_us[0], &xfer_prog_pages[0], start);
+		start = ktime_get();
+		if (!ret)
+			ret = dma ? h2fmi_sdr_transmit_dma(fmi, b, raw) :
+				    h2fmi_sdr_transmit(fmi, b, raw);
+		if (!ret)
+			h2fmi_count(&xfer_prog_us[dma], &xfer_prog_pages[dma], start);
+		/*
+		 * A CDMA run that failed has confirmed nothing. CDMA is off from
+		 * here on and the page is sent again from its address, by PIO;
+		 * the caller's read-back says whether it is there.
+		 */
+		if (dma && ret == -EAGAIN) {
+			writel(0, b->fmc + FMC_CE_CTRL);
+			h2fmi_dma_disable(fmi, b, row, "a CDMA transfer to the FMI failed");
+			dma = false;
+			goto again;
 		}
 		if (!ret)
 			ret = h2fmi_cmd1(fmi, b, 0x17);
