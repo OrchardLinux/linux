@@ -65,6 +65,12 @@ struct drm_asahi_cmd_render;
 struct asc_segment;
 struct drm_gem_object;
 
+enum agx_idle_state {
+	AGX_IDLE_AWAKE = 0,
+	AGX_IDLE_OFF,
+	AGX_IDLE_UNKNOWN,
+};
+
 struct agx_device {
 	struct drm_device drm;
 	struct device *dev;
@@ -107,6 +113,11 @@ struct agx_device {
 	/* a compute command that waits for the one in the firmware, and its record */
 	u32 cp_pend, cp_pend_fl;
 	struct mutex q_lock;	/* the queues' rings and run messages */
+	/* 20G81 host-driven idle power-off, protected by q_lock */
+	u32 devctrl_w;
+	enum agx_idle_state idle_state;
+	u32 idle_cycles;
+	u32 idle_slow;
 
 	/*
 	 * Jobs in the firmware: the render, or up to AGX_CP_FLIGHTS compute
@@ -173,6 +184,9 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 void agx_fw_timeout(struct agx_device *agx);
 unsigned int agx_fw_credits(struct agx_device *agx, bool render);
 void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx);
+int agx_fw_runtime_suspend(struct agx_device *agx);
+int agx_fw_runtime_resume(struct agx_device *agx);
+void agx_fw_suspend(struct agx_device *agx);
 extern const struct apple_rtkit_ops agx_rtk_ops;
 
 /* agx_vm.c */

@@ -25,6 +25,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/sizes.h>
 #include <linux/sysfs.h>
@@ -331,6 +332,7 @@ static int handover(struct agx_device *agx)
 	drm_dev_unplug(&agx->drm);
 	drm_sched_wqueue_stop(&agx->sched);
 	cancel_delayed_work_sync(&agx->sched.work_tdr);
+	pm_runtime_disable(agx->dev);
 	for (i = 0; i < 100 && !agx->wedged && !agx_fw_idle(agx); i++)
 		msleep(20);
 	if (agx->wedged || !agx_fw_idle(agx))
