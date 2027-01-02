@@ -1399,6 +1399,25 @@ static int h4_kms_init(struct h4 *h4, struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "cannot take over the boot framebuffer\n");
 
+	/*
+	 * On warm handoff from iOS, UI0 may still be scanning out through
+	 * inherited MMU page tables (or a surface) in unreserved system RAM.
+	 * Park the layer onto our coherent black table before the page
+	 * allocator reuses those pages and triggers an MstErr/UI0-MMU storm.
+	 */
+	if ((readl(h4->adp + UI0_MMU) & 1) ||
+	    (of_chosen && of_property_present(of_chosen, "linux,booted-from-ios"))) {
+		u32 mmu = readl(h4->adp + UI0_MMU);
+		u32 base = readl(h4->adp + UI0_BASE);
+		u32 enable = readl(h4->adp + ADP_ENABLE);
+		u32 inten = readl(h4->adp + ADP_INTEN);
+
+		h4_park(h4);
+		writel(ADP_ST_ERRORS | ADP_ST_MMU, h4->adp + ADP_STATUS);
+		dev_info(dev, "parked inherited UI0 onto Linux tables (mmu=%#x base=%#x enable=%#x inten=%#x)\n",
+			 mmu, base, enable, inten);
+	}
+
 	return 0;
 
 put_fb:
