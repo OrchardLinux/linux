@@ -502,10 +502,9 @@ static inline unsigned int h2fmi_narrow_row_bytes(const struct h2fmi_geometry *g
  * erase the iPad 3's PPN 1.3 package, which has this die geometry
  * (apple-h2fmi-ro, linux#167), and the N94 port of Project Cascadia installs
  * to a 16 GB iPhone 4s (PPN 1.0.6) with them. On an iPhone 4s with this
- * package they erased, programmed and erased again one block on four of its
- * eight CAUs, every page read back. A whole install has not run on it, so
- * they are offered to the SFTL only, and only with the driver's narrow_write
- * parameter.
+ * package a whole install of 3.55 GB ran with them without an error
+ * (2027-01-02); the system started from that flash and iOS 9.3.6 after it.
+ * They are offered to the SFTL only.
  *
  * Returns the exclusive upper bound on the blocks that are programmed and
  * erased, the superblocks, or 0 for a package that is only read: what lies

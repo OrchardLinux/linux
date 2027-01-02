@@ -409,10 +409,11 @@ static const struct sftl_geometry sftl_64gb_8k = {
  * on every layout and refuses what differs.
  *
  * Written through the LwVM write fence where the provider programs and
- * erases (apple-h2fmi's narrow_write), with what the iPad 3's layout for the
- * same iOS below runs with (sftl_16gb_8k, linux#776: installs and iOS round
- * trips on that tablet): Linux records after iOS's, blocks closed with one
- * summary chunk for every 256 slots, 12H321's one-site saves, reclaim.
+ * erases (apple-h2fmi does for this package), with what the iPad 3's layout
+ * for the same iOS below runs with (sftl_16gb_8k, linux#776: installs and
+ * iOS round trips on that tablet): Linux records after iOS's, blocks closed
+ * with one summary chunk for every 256 slots, 12H321's one-site saves,
+ * reclaim.
  * Shown on this phone: iOS's own summaries have 2 or 4 chunks, the fewest
  * that hold their entries, and all end with an end entry (so no
  * cut_summaries); a save has 16 range records; iOS numbers on from the last
@@ -420,9 +421,11 @@ static const struct sftl_geometry sftl_64gb_8k = {
  * is further, so appending at the next sequence needs no skip. And once
  * (2026-12-31): Linux rewrote one LwVM header page, closed its block with a
  * 16-chunk summary and saved; iOS then started, kept that block, numbered
- * on from Linux's save + 0x1001 and wrote its own save. Not shown: a whole
- * install, reclaim, and where iOS skips to behind a save of more than 40
- * records, which the loader then takes degraded.
+ * on from Linux's save + 0x1001 and wrote its own save. And a whole
+ * install (2027-01-02): 3.55 GB written without an error, the system
+ * started from it, and iOS 9.3.6 started afterwards. Not shown: reclaim
+ * under a nearly full disk, and where iOS skips to behind a save of more
+ * than 40 records, which the loader then takes degraded.
  */
 static const struct sftl_geometry sftl_32gb_2064 = {
 	.buses = 2, .caus = 4, .lanes = 8, .blocks = 2064, .pages = 256,
