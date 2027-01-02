@@ -6421,7 +6421,8 @@ static void sftl_test_64gb_8k_trim_program_outcomes(struct kunit *test)
 		sftl = NULL;
 		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 		apple_sftl_get_info(sftl, &info);
-		KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+		/* A torn TRIM page still reads as a TRIM by type and LBA. */
+		KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U + cases[i].torn);
 		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 100, data), 0);
 		sftl_test_expect_fill(test, data, 0);
 		apple_sftl_free(sftl);
