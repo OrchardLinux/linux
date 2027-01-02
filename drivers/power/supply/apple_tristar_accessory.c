@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Lightning accessory policy of the Tristar charger: USB host mode for the
- * Lightning-to-USB camera adapter.
+ * Lightning-to-USB camera adapter and the Lightning Digital AV Adapter.
  *
  * The camera adapter announces itself with digital ID 11 f0 (USB, UART and
  * power pins). On it iOS runs the post-ID exchange (interface information,
@@ -52,6 +52,16 @@
  * The session is a module of its own: when the policy first meets the
  * adapter it adds an auxiliary device, which loads the module during host
  * entry, and the session waits for the module to bind.
+ *
+ * The Lightning Digital AV Adapter (A1438, HDMI; digital ID 0b f0) is a small
+ * computer without software of its own. Once it has power and a USB host, its
+ * boot ROM waits there in DFU mode for an upload; that and the picture are up
+ * to user space. iOS routes the plug for it as for 11 f0, and so does the
+ * policy, with these differences: the boot ROM needs nothing from the ID bus,
+ * so an unanswered post-ID exchange does not stop host entry; the adapter is
+ * told that it has power; without accessory power it waits for its unplug; and
+ * with a charger in its socket the input stays at the fallback, since no limit
+ * was validated on it.
  *
  * The digital ID comes first. iOS measures the USB data lines only through
  * the route that the decoded ID selects (its pin-voltage operation refuses
@@ -171,6 +181,7 @@ struct tristar_auto {
 	bool id_valid;
 	bool adapter;			/* id selects host mode */
 	bool usb3;			/* ... the USB 3 adapter's */
+	bool hdmi;			/* ... the HDMI adapter's */
 	unsigned int ph_tries;
 	unsigned long ph_deadline;
 	bool ph_ok;
@@ -271,10 +282,17 @@ static bool tristar_auto_is_usb3_adapter(const u8 *id)
 	return id[0] == 0x18 && id[1] == 0xfe;
 }
 
+/* The Lightning Digital AV Adapter, digital ID 0b f0 ..: USB=1 UART=3 PWR=0xf. */
+static bool tristar_auto_is_hdmi_adapter(const u8 *id)
+{
+	return id[0] == 0x0b && id[1] == 0xf0;
+}
+
 /* The camera adapter, digital ID 11 f0 ..: USB=2 UART=1 PWR=0xf; or the above. */
 static bool tristar_auto_is_host_adapter(const u8 *id)
 {
-	return (id[0] == 0x11 && id[1] == 0xf0) || tristar_auto_is_usb3_adapter(id);
+	return (id[0] == 0x11 && id[1] == 0xf0) || tristar_auto_is_usb3_adapter(id) ||
+	       tristar_auto_is_hdmi_adapter(id);
 }
 
 static bool tristar_auto_attached(int status)
@@ -338,6 +356,7 @@ static void tristar_auto_forget(struct tristar_auto *ta)
 	ta->id_valid = false;
 	ta->adapter = false;
 	ta->usb3 = false;
+	ta->hdmi = false;
 	ta->ph_ok = false;
 	ta->ph_tries = 0;
 }
@@ -487,6 +506,7 @@ tristar_auto_probed(struct tristar_auto *ta, const struct tristar_auto_cfg *cfg,
 			return TRISTAR_AUTO_NONE;
 		/* A fast swap to another accessory, e.g. a computer's cable. */
 		ta->adapter = false;
+		ta->hdmi = false;
 		ta->ph_ok = false;
 		ta->phase = TRISTAR_AUTO_OTHER;
 		ta->next_probe = now + cfg->probe_ms;
@@ -494,6 +514,7 @@ tristar_auto_probed(struct tristar_auto *ta, const struct tristar_auto_cfg *cfg,
 	}
 	ta->adapter = adapter;
 	ta->usb3 = adapter && tristar_auto_is_usb3_adapter(id);
+	ta->hdmi = adapter && tristar_auto_is_hdmi_adapter(id);
 	if (!adapter) {
 		ta->phase = TRISTAR_AUTO_OTHER;
 		return TRISTAR_AUTO_NONE;
@@ -578,7 +599,8 @@ static bool tristar_auto_supply(const struct tristar_auto *ta,
 	    ta->phase != TRISTAR_AUTO_SESSION && ta->phase != TRISTAR_AUTO_HOST)
 		return false;
 	online = status >= 0 && (status & TRISTAR_AUTO_VBUS) == TRISTAR_AUTO_VBUS;
-	*current_ua = !online ? 0 : !ta->ph_ok ? cfg->floor_ua :
+	/* No input limit was validated on the HDMI adapter: keep the fallback. */
+	*current_ua = !online ? 0 : !ta->ph_ok || ta->hdmi ? cfg->floor_ua :
 		      ta->usb3 ? cfg->usb3_input_ua : cfg->input_ua;
 	return true;
 }
@@ -666,8 +688,8 @@ static enum tristar_auto_action tristar_accessory_probe_id(struct tristar_access
 	u8 id[TRISTAR_IDBUS_ID_LEN] = {};
 	enum tristar_auto_phase old;
 	enum tristar_auto_action action;
-	bool need_info = false, powered = false, same = false;
-	int ret;
+	bool need_info = false, powered = false, same = false, hdmi = false;
+	int ret, on;
 
 	mutex_lock(acc->lock);
 	ret = tristar_idbus_identify(&acc->ib, id);
@@ -679,6 +701,7 @@ static enum tristar_auto_action tristar_accessory_probe_id(struct tristar_access
 		/* The USB 3 adapter's exchange follows host entry, in its session. */
 		need_info = tristar_auto_is_host_adapter(id) && !tristar_auto_is_usb3_adapter(id) &&
 			    !acc->info_valid;
+		hdmi = need_info && tristar_auto_is_hdmi_adapter(id);
 		acc->busy = need_info;
 	}
 	mutex_unlock(acc->lock);
@@ -692,6 +715,13 @@ static enum tristar_auto_action tristar_accessory_probe_id(struct tristar_access
 			ret = tristar_idbus_accessory_info(&acc->ib, acc->model, acc->model_len,
 							   (const u8 *)TRISTAR_ACCESSORY_OSVERSION,
 							   strlen(TRISTAR_ACCESSORY_OSVERSION));
+			/* The HDMI adapter's boot ROM needs only power and a host. */
+			if (hdmi) {
+				on = tristar_idbus_accessory_on(&acc->ib);
+				dev_dbg(acc->dev, "HDMI adapter: information %d, told of its power %d\n",
+					ret, on);
+				ret = 0;
+			}
 			mutex_unlock(acc->lock);
 		}
 		if (ret && powered)
@@ -704,9 +734,13 @@ static enum tristar_auto_action tristar_accessory_probe_id(struct tristar_access
 		acc->info_valid = true;
 	old = ta->phase;
 	action = tristar_auto_probed(ta, &tristar_auto_cfg, tristar_accessory_now(), ret, id);
+	/* No power for the HDMI adapter: wait for the unplug, do not try every 2 s. */
+	if (hdmi && ret && (old == TRISTAR_AUTO_DEVICE || old == TRISTAR_AUTO_OTHER))
+		ta->phase = TRISTAR_AUTO_INHIBIT;
 	if (!ret && !same)
 		dev_dbg(acc->dev, "accessory: digital ID %*ph%s\n", (int)sizeof(id), id,
 			ta->usb3 ? " (USB 3 camera adapter)" :
+			ta->hdmi ? " (HDMI adapter)" :
 			ta->adapter ? " (camera adapter)" : "");
 	else if (ret)
 		dev_dbg(acc->dev, "accessory: identification failed (%d)\n", ret);
@@ -893,7 +927,7 @@ tristar_accessory_act(struct tristar_accessory *acc, enum tristar_auto_action ac
 					      msecs_to_jiffies(TRISTAR_ACCESSORY_ID_WINDOW_MS)))
 			ret = -ENOLINK;
 		else
-			ret = tristar_idbus_power_handshake(&acc->ib, false, true);
+			ret = tristar_idbus_power_handshake(&acc->ib, ta->hdmi, true);
 		old = ta->phase;
 		tristar_auto_handshake_done(ta, &tristar_auto_cfg, ret);
 		dev_dbg(acc->dev, "accessory: power handshake %s (%d), try %u\n",
@@ -923,9 +957,9 @@ tristar_accessory_act(struct tristar_accessory *acc, enum tristar_auto_action ac
 		tristar_accessory_phase(acc, old);
 		mutex_unlock(acc->lock);
 		if (ret)
-			dev_warn(acc->dev, "camera adapter: USB host mode failed: %d\n", ret);
+			dev_warn(acc->dev, "accessory: USB host mode failed: %d\n", ret);
 		else
-			dev_dbg(acc->dev, "camera adapter: USB host mode\n");
+			dev_dbg(acc->dev, "accessory: USB host mode\n");
 		break;
 	case TRISTAR_AUTO_TO_DEVICE:
 		tristar_accessory_busy(acc, true);
@@ -1049,7 +1083,8 @@ const char *tristar_accessory_holds(struct tristar_accessory *acc, unsigned int 
 		return NULL;
 	if (tristar_auto_supply(&acc->autop, &tristar_auto_cfg, acc->status, &ua)) {
 		*ma = ua / 1000;
-		return "Lightning camera adapter, USB host mode";
+		return acc->autop.hdmi ? "Lightning HDMI adapter, USB host mode" :
+					 "Lightning camera adapter, USB host mode";
 	}
 	*ma = 0;
 	if (acc->busy)

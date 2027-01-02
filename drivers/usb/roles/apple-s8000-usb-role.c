@@ -11,10 +11,10 @@
  * set while the PHY is powered for the host pair.
  *
  * Device mode is the default. The Lightning accessory policy of the Tristar
- * charger sets the host role while the camera adapter is attached (see
- * <linux/usb/apple-s8000-role.h>). Host entry also powers the accessory
- * through the PMIC's accessory LDO (LDO5) and its switch, after routing the
- * Tristar ACC pin to the power rail, as iOS does.
+ * charger sets the host role while a camera adapter or the Lightning Digital
+ * AV Adapter is attached (see <linux/usb/apple-s8000-role.h>). Host entry also
+ * powers the accessory through the PMIC's accessory LDO (LDO5) and its switch,
+ * after routing the Tristar ACC pin to the power rail, as iOS does.
  *
  * The A10X (T8011) has only an xHCI, whose PHYs program USB_CTL themselves.
  * There the data lanes are routed only when the accessory asks for a host

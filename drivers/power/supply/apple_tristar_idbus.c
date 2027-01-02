@@ -682,6 +682,32 @@ int tristar_idbus_power_handshake(struct tristar_idbus *ib, bool acc_on, bool ne
 }
 EXPORT_SYMBOL_GPL(tristar_idbus_power_handshake);
 
+/**
+ * tristar_idbus_accessory_on - tell the accessory that its supply is on
+ * @ib: ID-bus master
+ *
+ * A power request (0x70) with nothing but the accessory-powered flag,
+ * answered by 0x71. Unlike the power handshake it needs no VBUS.
+ *
+ * Return: 0, or -errno.
+ */
+int tristar_idbus_accessory_on(struct tristar_idbus *ib)
+{
+	static const u8 request[] = { TRISTAR_IDBUS_POWER, TRISTAR_IDBUS_POWER_ACC_ON, 0 };
+	u8 ack[2];
+	int ret;
+
+	ib->io_error = 0;
+	ret = tristar_idbus_check_revision(ib);
+	if (ret)
+		return ret;
+	ret = tristar_idbus_transfer(ib, request, sizeof(request), 1,
+				     TRISTAR_IDBUS_POWER_ACK, false, ack);
+	if (ret == -ETIMEDOUT && !ib->io_error)
+		tristar_idbus_abort(ib);
+	return ret;
+}
+
 /*
  * Powered camera adapters on the A12 use the same reverse TX window
  * and CRC. Require a fresh response and avoid the older controller's
