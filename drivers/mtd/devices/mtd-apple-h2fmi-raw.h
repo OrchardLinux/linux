@@ -4,13 +4,10 @@
 
 #include <linux/types.h>
 
-/* S5L8940X raw MLC H2FMI geometry (Toshiba 2-bus, 4-CE, 8-bank). */
+/* What the supported raw MLC packages behind S5L8940X's H2FMI share. */
 #define H2FMI_RAW_BUSES			2U
 #define H2FMI_RAW_CES_PER_BUS		8U
-#define H2FMI_RAW_CE_BITMAP		0x303U
-#define H2FMI_RAW_CAUS_PER_BUS		2U
-#define H2FMI_RAW_BLOCKS_PER_CE		4100U
-#define H2FMI_RAW_PAGES_PER_BLOCK	128U
+#define H2FMI_RAW_CE_BITMAP_DEFAULT	0x303U
 #define H2FMI_RAW_DATA_BYTES		8192U
 #define H2FMI_RAW_META_BYTES		12U
 #define H2FMI_RAW_META_VALID_BYTES	10U
@@ -78,6 +75,15 @@ enum apple_h2fmi_raw_ecc_state {
 	H2FMI_RAW_ECC_UECC = 4,
 };
 
+struct apple_h2fmi_raw_chip {
+	const char *name;
+	u8 id[H2FMI_RAW_ID_BYTES];
+	u32 ce_bitmap;
+	u32 ces_per_bus;
+	u32 blocks_per_ce;
+	u32 pages_per_block;
+};
+
 struct apple_h2fmi_raw_bus_state {
 	u32 fmc_on;
 	u32 fmc_ce;
@@ -94,7 +100,7 @@ struct apple_h2fmi_raw_ecc_result {
 /* Pure protocol helpers (exported for KUnit tests). */
 int apple_h2fmi_raw_pmgr_gates_on(const u32 gates[H2FMI_RAW_PMGR_GATES]);
 int apple_h2fmi_raw_bus_preflight(const struct apple_h2fmi_raw_bus_state *state);
-int apple_h2fmi_raw_validate_id(const u8 *id, size_t len);
+const struct apple_h2fmi_raw_chip *apple_h2fmi_raw_find_chip(const u8 *id, size_t len);
 int apple_h2fmi_raw_fmc_cmd_allowed(u32 cmd);
 int apple_h2fmi_raw_fmc_rw_allowed(u32 value);
 int apple_h2fmi_raw_fmc_reg_writable(u32 offset);
