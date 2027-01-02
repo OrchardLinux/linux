@@ -190,6 +190,30 @@ static void sftl_test_lwvm_header_as(u8 *header, u32 linux_pages, char second)
 }
 
 /*
+ * Add iOS's one-page HFS+ partition in chunk 3 to a header that
+ * sftl_test_lwvm_header_as() made with a second partition.
+ */
+static void sftl_test_lwvm_header_add_hfs(u8 *header)
+{
+	static const u8 type_hfs[16] = {
+		0x48, 0x46, 0x53, 0x00, 0x00, 0x00, 0x11, 0xaa,
+		0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
+	};
+	u8 *part = header + 0x200 + 2 * 0x80;
+	u64 begin = get_unaligned_le64(part - 0x80 + 40);
+
+	put_unaligned_le32(3, header + 0x28);
+	memcpy(part, type_hfs, sizeof(type_hfs));
+	memset(part + 16, 0x44, 16);
+	put_unaligned_le64(begin, part + 32);
+	put_unaligned_le64(begin + APPLE_SFTL_LWVM_HEADER_BYTES, part + 40);
+	put_unaligned_le16(0x2000, header + 0x800 + 6);
+	put_unaligned_le32(0, header + 0x2c);
+	put_unaligned_le32(~crc32_le(~0, header, APPLE_SFTL_LWVM_HEADER_BYTES),
+			   header + 0x2c);
+}
+
+/*
  * Linux scattered: its first chunk stored in disk chunk 3, its second,
  * two pages long, in disk chunk 1, and iOS's one-page HFS+ partition in
  * chunk 2 between them. linux_pages is Linux's size past its first chunk.
@@ -3569,9 +3593,10 @@ static void sftl_test_block_fence_table_update(struct kunit *test)
 }
 
 /*
- * iOS's partitions stay read-only whatever is written into the table: a
+ * iOS's partitions stay read-only while the table keeps any of them: a
  * header that turns a chunk iOS owned at the probe into a Linux partition
- * is a valid table, and it opens nothing until a reboot reads it.
+ * and still lists an iOS partition is a valid table, and it opens nothing
+ * until a reboot reads it.
  */
 static void sftl_test_block_fence_keeps_ios(struct kunit *test)
 {
@@ -3593,10 +3618,12 @@ static void sftl_test_block_fence_keeps_ios(struct kunit *test)
 	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
 
 	sftl_test_lwvm_header_as(header, 1, 'l');
+	sftl_test_lwvm_header_add_hfs(header);
 	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
 	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
 	programs = f->programs;
 	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 3 * TEST_LINUX_LBA, data), 0);
 	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
 	KUNIT_EXPECT_EQ(test, f->programs, programs);
 
@@ -3606,6 +3633,64 @@ static void sftl_test_block_fence_keeps_ios(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
 	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
 	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	__fput_sync(file);
+	platform_device_unregister(pdev);
+	apple_sftl_checkpoint_free(f->checkpoint);
+}
+
+/*
+ * An install that takes the whole disk: once both copies are the same
+ * table of Linux's partitions and no other, the chunk iOS owned at the
+ * probe is written without a reprobe. While the copies differ it is not,
+ * and a later table that has an iOS partition there shuts it again.
+ */
+static void sftl_test_block_fence_whole_disk(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	u8 *header = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	struct platform_device *pdev = NULL;
+	unsigned int programs;
+	struct file *file;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, header);
+	f->lwvm_second = 'h';
+	file = sftl_test_fenced_disk(test, f, data, &pdev);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	memset(data, 'E', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+
+	/* The copy first: the copies differ and iOS's chunk stays shut. */
+	sftl_test_lwvm_header_as(header, 1, 'l');
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	programs = f->programs;
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+
+	/* Both copies: Linux's page in the chunk iOS had is written. */
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA + 1, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 3 * TEST_LINUX_LBA, data), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_read_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	sftl_test_expect_fill(test, data, 'E');
+
+	/* An iOS partition in that chunk again: shut for the rest of the boot. */
+	sftl_test_lwvm_header_as(header, 1, 'h');
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	sftl_test_lwvm_header_as(header, 1, 'l');
+	sftl_test_lwvm_header_add_hfs(header);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
+	programs = f->programs;
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
 	__fput_sync(file);
 	platform_device_unregister(pdev);
 	apple_sftl_checkpoint_free(f->checkpoint);
@@ -9541,6 +9626,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_block_fence_table_update),
 	KUNIT_CASE(sftl_test_block_scattered_view),
 	KUNIT_CASE(sftl_test_block_fence_keeps_ios),
+	KUNIT_CASE(sftl_test_block_fence_whole_disk),
 	KUNIT_CASE(sftl_test_block_session_end),
 	KUNIT_CASE(sftl_test_gc_native_event_stats),
 	KUNIT_CASE(sftl_test_gc_native_stats_failure),

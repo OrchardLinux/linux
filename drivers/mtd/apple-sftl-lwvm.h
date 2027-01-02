@@ -127,4 +127,27 @@ u32 apple_sftl_lwvm_view_run(const struct apple_sftl_lwvm_view *view, u32 view_p
 bool apple_sftl_lwvm_fence_spares(const struct apple_sftl_lwvm_fence *fence,
 				  const unsigned long *foreign);
 
+/*
+ * The fence of a header pair as the block frontend reads it from the
+ * medium, with the chunks iOS holds or held in @foreign, which the caller
+ * keeps from one header pair to the next. The rule: a chunk is never
+ * written while any header in force gives it, or has given it since the
+ * last table without foreign entries, to an entry that is not Linux's.
+ *
+ * Both copies mark their foreign chunks in @foreign first, sound or torn.
+ * Then the pair has to verify (apple_sftl_lwvm_build_fence()). A verified
+ * table in which every entry is a Linux or XBOOTLDR one without attributes
+ * and no chunk belongs to anything else is the table of a disk given to
+ * Linux as a whole: @foreign is cleared, and *@released (optional) says
+ * whether that released a chunk. Any other table clears nothing.
+ *
+ * Returns 0 when @fence may be used, -EPERM when it gives Linux a chunk in
+ * @foreign (@fence is built but must not be used), or the error of
+ * apple_sftl_lwvm_build_fence() for a pair that does not verify.
+ */
+int apple_sftl_lwvm_fence_update(const u8 *primary, const u8 *backup,
+				 u64 media_bytes,
+				 struct apple_sftl_lwvm_fence *fence,
+				 unsigned long *foreign, bool *released);
+
 #endif
