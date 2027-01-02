@@ -342,12 +342,15 @@ static void dwc2_set_stm32mp15_hsotg_params(struct dwc2_hsotg *hsotg)
  * - iPad Air / Air 2 / mini 2 / mini 4: charger wakes the system on unplug.
  * - The A11 iPhones (T8015): no role-switch driver yet, and ausb forces
  *   VBUSDET high so unplugging leaves the controller in L2 with the PHY on.
+ * - The A12X/A12Z iPad Pros (T8027): a re-plug while asleep resets them on
+ *   wake-up, and their USB-C controller charges without the session.
  */
 static const char *const dwc2_wake_on_unplug[] = {
 	"apple,j71", "apple,j72", "apple,j73",
 	"apple,j85", "apple,j86", "apple,j87",
 	"apple,j81", "apple,j82", "apple,j96", "apple,j97",
 	"apple,t8015",
+	"apple,t8027",
 	NULL
 };
 
