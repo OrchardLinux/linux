@@ -122,6 +122,60 @@ static void h2fmi_n42_geometry_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, h2fmi_erase_block_limit(&g), 2056U);
 }
 
+/* The 16 GB packages reporting cau-bits 1: an iPhone 5 (N42, orchard#1000)
+ * and an iPad mini 1 (P105, orchard#1119).
+ */
+static const u32 ppn_n42_cau1[] = {
+	2, 1, 1056, 11, 256, 128, 8, 1, 2, 16448,
+};
+
+static const u32 ppn_16gb_cau1[] = {
+	2, 1, 1064, 11, 256, 128, 8, 1, 2, 16448,
+};
+
+/* Normal rows are those of cau-bits 4; the SLC view's bit is 20, not 23.
+ * The 1056-block package is written as before, with the same tail; the
+ * 1064-block one stays read-only until a unit has read.
+ */
+static void h2fmi_cau1_geometry_test(struct kunit *test)
+{
+	u8 params[H2FMI_PARAMS_SIZE];
+	struct h2fmi_geometry g;
+	u32 row;
+
+	h2fmi_test_params(params, ppn_n42_cau1);
+	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
+	KUNIT_EXPECT_EQ(test, g.cau_bits, 1U);
+	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
+	KUNIT_EXPECT_TRUE(test, h2fmi_clean_by_status_package(&g));
+	KUNIT_EXPECT_TRUE(test, h2fmi_erase_geometry_valid(&g));
+	KUNIT_EXPECT_EQ(test, h2fmi_program_block_limit(&g), 1046U);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_block_limit(&g), 1046U);
+	KUNIT_ASSERT_EQ(test, h2fmi_page_row(&g, 1, 1055, 255, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0xc1fffU);
+	KUNIT_ASSERT_EQ(test, h2fmi_slc_row(&g, 1, 1055, 127, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x1c1f7fU);
+	KUNIT_ASSERT_EQ(test, h2fmi_slc_row(&g, 0, 1054, 0, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x141e00U);
+	KUNIT_EXPECT_EQ(test, h2fmi_page_row(&g, 2, 0, 0, &row), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_program_row(&g, 0, 1046, 0, &row), -EPERM);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 1, 1046, &row), -EPERM);
+	KUNIT_ASSERT_EQ(test, h2fmi_erase_row(&g, 1, 1045, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0xc1500U);
+
+	h2fmi_test_params(params, ppn_16gb_cau1);
+	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
+	KUNIT_EXPECT_EQ(test, g.blocks, 1064U);
+	KUNIT_EXPECT_FALSE(test, h2fmi_geometry_writable(&g));
+	KUNIT_EXPECT_FALSE(test, h2fmi_clean_by_status_package(&g));
+	KUNIT_ASSERT_EQ(test, h2fmi_slc_row(&g, 1, 1063, 127, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x1c277fU);
+
+	/* Any other cau-bits value stays refused. */
+	params[0x14] = 2;
+	KUNIT_EXPECT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), -EOPNOTSUPP);
+}
+
 static void h2fmi_n41_geometry_test(struct kunit *test)
 {
 	u8 params[H2FMI_PARAMS_SIZE];
@@ -809,6 +863,7 @@ static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_raw_write_ownership_test),
 	KUNIT_CASE(h2fmi_geometry_test),
 	KUNIT_CASE(h2fmi_n41_geometry_test),
+	KUNIT_CASE(h2fmi_cau1_geometry_test),
 	KUNIT_CASE(h2fmi_n42_geometry_test),
 	KUNIT_CASE(h2fmi_invalid_geometry_test),
 	KUNIT_CASE(h2fmi_row_test),
