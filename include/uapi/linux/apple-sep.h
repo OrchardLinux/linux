@@ -130,16 +130,21 @@ struct sep_bio_attest {
 #define SEP_BIO_DELETE_ALL   _IO(SEP_BIO_IOC_MAGIC, 0x09)
 #define SEP_BIO_ATTEST       _IOWR(SEP_BIO_IOC_MAGIC, 0x0a, struct sep_bio_attest)
 
-/* A9 extension. The fixed-width pointer keeps a 64 KiB blob out of _IOC_SIZE. */
+/*
+ * A9 extension. The fixed-width pointer keeps the blob out of _IOC_SIZE. Two
+ * fingers in regular use make a blob of more than BLOB_MAX bytes, so a buffer
+ * for PREPARE should have BLOB_LIMIT bytes, and length say so.
+ */
 #define SEP_BIO_A9_BLOB_MAX    65536U
+#define SEP_BIO_A9_BLOB_LIMIT  262144U
 #define SEP_BIO_A9_USER        0U
 #define SEP_BIO_A9_GLOBAL      1U
 #define SEP_BIO_A9_CAPACITY    3U
 
 struct sep_bio_a9_blob {
 	__u32 kind;		/* PREPARE selector, zero for LOAD */
-	__u32 length;		/* output on PREPARE, input on LOAD */
-	__aligned_u64 data;	/* userspace buffer, BLOB_MAX bytes for PREPARE */
+	__u32 length;		/* input; on PREPARE the buffer's size (0: BLOB_MAX), then output */
+	__aligned_u64 data;	/* userspace buffer */
 };
 
 struct sep_bio_a9_identities {

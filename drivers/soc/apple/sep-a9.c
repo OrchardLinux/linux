@@ -441,14 +441,19 @@ static size_t sep_xart_frame_get(u8 *out, size_t capacity,
 #define SEP_GT_FLAGS_ALLOC	0x6
 
 /*
- * Bounds. 19,668 request bytes and 16,379 reply bytes are proven on the wire;
- * the request cap XNU uses is unknown, so 64 KiB is a self-imposed ceiling.
+ * Bounds. 71,717 request bytes and 75,941 reply bytes are proven on the wire;
+ * the request cap XNU uses is unknown, so 256 KiB is a self-imposed ceiling.
+ * It has to hold the saved fingers: sepOS adds to a finger's templates as it
+ * is used, up to about 43 KB each (measured on an iPhone SE), and a reply
+ * over the ceiling counts as a protocol error, three of which end the mailbox.
+ * The chunk count is that ceiling in buffers of 16 KiB.
  * Chunks are bounded in both directions, and one absolute deadline covers a
  * whole transaction: XNU restarts its 10 s clock at every wait, which is
  * exactly what we do not copy.
  */
-#define SEP_GT_MAX_TOTAL	0x10000
-#define SEP_GT_MAX_CHUNKS	8
+#define SEP_GT_MAX_TOTAL	0x40000
+#define SEP_GT_MAX_CHUNKS	17
+#define SEP_GT_INIT_REPLY_MAX	0x10000
 #define SEP_GT_TIMEOUT_MS	10000
 #define SEP_GT_QUIET_MS		100	/* quarantine after a timeout/-EPROTO */
 
@@ -1646,7 +1651,7 @@ struct sep_a9 {
 	int last_ret;
 	u32 last_status;
 	size_t last_out_len;
-	u8 *last_out;			/* SEP_GT_MAX_TOTAL bytes, devm */
+	u8 *last_out;			/* SEP_GT_INIT_REPLY_MAX bytes, devm */
 
 	/* Raw OOL exchange (SEP_A9_SKS_XFER), one request at a time, under cfg_lock. */
 	struct completion raw_done;
@@ -1719,7 +1724,6 @@ static struct sep_a9 *sep_ctrl_sep;
 static struct sep_a9 *sep_a9_instance;
 static bool sep_a9_no_ios_flag;
 static bool sep_a9_shared_nvram_flag;
-static bool sep_a9_single_user_store;
 
 static bool sep_t7000_write_allowed(const struct sep_a9 *sep)
 {
@@ -5064,32 +5068,35 @@ static int sep_bio_blob(unsigned int cmd, struct sep_bio_a9_blob *req)
 {
 	void __user *user = u64_to_user_ptr(req->data);
 	bool load = cmd == SEP_BIO_A9_CATACOMB_LOAD;
+	u32 capacity = req->length ?: SEP_BIO_A9_BLOB_MAX;
 	void *buf;
 	int ret;
 
-	/* LOAD has no kind selector. On single-user stores (T8010/T7000) the
-	 * empty global blob is represented solely by its length, with no
-	 * userspace pointer.
+	/* LOAD has no kind selector. On single-user stores the empty global
+	 * blob is represented solely by its length, with no userspace pointer.
+	 * The sensor driver knows which store this is, and refuses an empty
+	 * blob on the others.
 	 */
-	if (load && !req->length && !req->kind &&
-	    READ_ONCE(sep_a9_single_user_store))
+	if (load && !req->length && !req->kind)
 		return bio_ops->blob(bio_priv, cmd, req->kind, NULL, &req->length);
 	if (load && (req->kind || req->length < 0x40 ||
-		     req->length > SEP_BIO_A9_BLOB_MAX))
+		     req->length > SEP_BIO_A9_BLOB_LIMIT))
 		return -EINVAL;
 	if (!load && req->kind > SEP_BIO_A9_GLOBAL)
 		return -EINVAL;
-	buf = kvmalloc(load ? req->length : SEP_BIO_A9_BLOB_MAX, GFP_KERNEL);
+	buf = kvmalloc(load ? req->length : SEP_BIO_A9_BLOB_LIMIT, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 	if (load && copy_from_user(buf, user, req->length))
 		ret = -EFAULT;
 	else {
 		ret = bio_ops->blob(bio_priv, cmd, req->kind, buf, &req->length);
+		if (!ret && !load && req->length > capacity)
+			ret = -EMSGSIZE;
 		if (!ret && !load && copy_to_user(user, buf, req->length))
 			ret = -EFAULT;
 	}
-	kvfree_sensitive(buf, load ? req->length : SEP_BIO_A9_BLOB_MAX);
+	kvfree_sensitive(buf, load ? req->length : SEP_BIO_A9_BLOB_LIMIT);
 	return ret;
 }
 
@@ -6356,7 +6363,7 @@ static int sep_ctrl_sbio_init(struct sep_a9 *sep)
 
 	ret = sep_gt_transfer(sep, ep, SEP_CMD_SBIO_INIT, init_payload,
 			      sizeof(init_payload), sep->last_out,
-			      SEP_GT_MAX_TOTAL, &replylen, &status, NULL);
+			      SEP_GT_INIT_REPLY_MAX, &replylen, &status, NULL);
 	if (!ret) {
 		mutex_lock(&sep->lock);
 		sep->sbio_ready = true;
@@ -7464,7 +7471,7 @@ static int sep_probe(struct platform_device *pdev)
 	 * Scratch buffer for one whole GenericTransfer reply, so the engine's
 	 * own limit is what bounds a reply and not this buffer.
 	 */
-	sep->last_out = devm_kzalloc(&pdev->dev, SEP_GT_MAX_TOTAL, GFP_KERNEL);
+	sep->last_out = devm_kzalloc(&pdev->dev, SEP_GT_INIT_REPLY_MAX, GFP_KERNEL);
 	if (!sep->last_out)
 		return -ENOMEM;
 
@@ -7513,8 +7520,6 @@ static int sep_probe(struct platform_device *pdev)
 	sep_ctrl_sep = sep;
 	WRITE_ONCE(sep_a9_no_ios_flag, false);
 	WRITE_ONCE(sep_a9_shared_nvram_flag, false);
-	WRITE_ONCE(sep_a9_single_user_store,
-		   sep->soc == &sep_t8010 || sep->soc == &sep_t7000);
 	up_write(&sep_ctrl_rwsem);
 
 	if (misc_register(&sep_bio_dev)) {
@@ -7562,7 +7567,6 @@ static void sep_remove(struct platform_device *pdev)
 		sep_a9_instance = NULL;
 		WRITE_ONCE(sep_a9_no_ios_flag, false);
 		WRITE_ONCE(sep_a9_shared_nvram_flag, false);
-		WRITE_ONCE(sep_a9_single_user_store, false);
 	}
 	wake_up_all(&sep_ctrl_wq);
 	up_write(&sep_ctrl_rwsem);

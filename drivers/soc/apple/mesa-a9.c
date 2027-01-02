@@ -328,6 +328,7 @@ static inline u32 mesa_a9_modulation_ratio_f32(u16 raw)
  */
 #define MESA_A9_FAILCODE_COLD		4
 #define MESA_A9_FAILCODE_TYPE1		8
+#define MESA_A9_SEP_INVALID		0x16
 #define MESA_A9_SEP_RELOAD_REQUIRED	0x12d
 #define MESA_A9_SEP_CAL_SIGNATURE	0x12e
 #define MESA_A9_SEP_CAL_SERIAL		0x12f
@@ -677,6 +678,8 @@ static int mesa_a9_fresh_optin_next(bool allowed, bool used, bool on,
 /* Proven AppleMesa command frames and bounds. */
 #define MESA_A9_PATCH_MAX		(64 * 1024)
 #define MESA_A9_PATCH_POLL_MS		1000
+#define MESA_A9_PATCH_SETUP_MS		20
+#define MESA_A9_PATCH_RETRIES		2
 #define MESA_A9_CAPTURE_WAIT_MS		600000
 #define MESA_A9_POLL_INTERVAL_MS	10
 #define MESA_A9_FRAME_LEN		19668
@@ -844,6 +847,7 @@ struct mesa_a9 {
 	bool irq_requested;
 	bool irq_enabled;
 	bool mode_supported;
+	bool single_user_store;		/* S8000: sepOS has the single-user set */
 	bool configured;		/* spi_setup() done at first transfer */
 
 	u32 bus_hz;			/* DT spi-max-frequency */
@@ -1307,6 +1311,13 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 				 sizeof(mesa_a9_patch_setup_tx));
 	if (ret)
 		goto done;
+
+	/*
+	 * The sensor raises its interrupt once it has taken the command in, and iOS reads the
+	 * status only then.  A read before that gets nothing but zeroes, and the sensor may then
+	 * refuse the patch until it has been switched off.
+	 */
+	msleep(MESA_A9_PATCH_SETUP_MS);
 
 	/* Apple waits up to one second for kCMDSetupPatchEnable to reach idle. */
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
@@ -2070,6 +2081,22 @@ done:
 	return ret;
 }
 
+/*
+ * LoadPatch in iOS sends 0x19 whenever the patch load fails.  Without it the SEP
+ * refuses the key exchange of a new session (0x15, status 1).
+ */
+static int mesa_a9_session_close_locked(struct mesa_a9 *mesa)
+{
+	size_t out_len = 0;
+	u32 status = 0;
+	int ret;
+
+	ret = mesa_a9_sbio_xfer(0x19, NULL, 0, NULL, 0, &out_len, &status);
+	if (ret)
+		dev_err(mesa->dev, "session not closed: %d (sep_status=%#x)\n", ret, status);
+	return ret;
+}
+
 /* loadPatch normalizes automatic type 4 to LE16 2 for the 0x6e sensor. */
 static int mesa_a9_patch_fetch_locked(struct mesa_a9 *mesa,
 				      struct mesa_a9_flow_result *r)
@@ -2215,6 +2242,7 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 	struct mesa_a9_status st = { };
 	struct mesa_a9_flow_result r = { };
 	enum mesa_a9_step step, ran;
+	unsigned int retries = 0;
 	int ret;
 
 	ret = mesa_a9_guard(mesa, true);
@@ -2268,6 +2296,7 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 	mesa->calibration_gate_met = false;
 	mesa->calibration_params_complete = false;
 
+restart:
 	for (step = mesa_a9_flow_begin(&mesa->flow);
 	     step != MESA_A9_STEP_DONE && step != MESA_A9_STEP_STOP;
 	     step = mesa_a9_flow_next(&mesa->flow, &r)) {
@@ -2308,6 +2337,18 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 		}
 	}
 
+	/* The sensor didn't take its patch: start over, from the rail cycle on. */
+	if (step == MESA_A9_STEP_STOP && mesa->flow.stop_step == MESA_A9_STEP_PATCH_LOAD &&
+	    mesa->flow.stop_ret == -ETIMEDOUT && !mesa->variant->sanddollar &&
+	    retries < MESA_A9_PATCH_RETRIES && !mesa_a9_session_close_locked(mesa)) {
+		retries++;
+		dev_warn(mesa->dev, "patch load timed out, retry %u\n", retries);
+		mesa->patch_attempted = false;
+		mesa->session_exchange_complete = false;
+		mesa->session_counter_complete = false;
+		goto restart;
+	}
+
 	/* A rejected 0x48 is ignored by Apple: the calibration still counts. */
 	mesa->calibration_applied = mesa->flow.calibration_complete;
 	if (mesa->flow.calibration_complete)
@@ -2337,7 +2378,7 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 		return 0;
 	}
 
-	/* One attempt per boot: no retry, rails off, nothing left staged. */
+	/* No further attempt in this boot: rails off, nothing left staged. */
 	mesa_a9_patch_clear_locked(mesa);
 	mesa_a9_power_off_locked(mesa);
 	return mesa->flow.stop_ret ? mesa->flow.stop_ret : -ECANCELED;
@@ -3628,11 +3669,11 @@ static int mesa_t8010_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 			*len = 0;
 			return 0;
 		}
-		ret = mesa_a9_sbio_xfer(0x56, NULL, 0, data, SEP_BIO_A9_BLOB_MAX,
+		ret = mesa_a9_sbio_xfer(0x56, NULL, 0, data, SEP_BIO_A9_BLOB_LIMIT,
 					&length, &status);
 		if (ret)
 			return ret;
-		if (length < 0x80 || length > SEP_BIO_A9_BLOB_MAX)
+		if (length < 0x80 || length > SEP_BIO_A9_BLOB_LIMIT)
 			return -EPROTO;
 		*len = length;
 		return 0;
@@ -3669,6 +3710,23 @@ static int mesa_t8010_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 	}
 }
 
+/*
+ * iPhones of the A9 family: sepOS refuses the multi-user commands of the
+ * iPads (0x6c: status 22) and has the single-user ones, as on T8010. Unlike
+ * there, the saved blob is confirmed with 0x0d, which is what iOS 15.8.8
+ * sends (ConfirmSaveCatacombSU) and what changes the xART store.
+ */
+static int mesa_s8000_single_user_blob(struct mesa_a9 *mesa, unsigned int cmd,
+				       u32 kind, void *data, u32 *len)
+{
+	size_t length;
+	u32 status;
+
+	if (cmd == SEP_BIO_A9_CATACOMB_CONFIRM && kind == SEP_BIO_A9_USER)
+		return mesa_a9_sbio_xfer(0x0d, NULL, 0, NULL, 0, &length, &status);
+	return mesa_t8010_blob(mesa, cmd, kind, data, len);
+}
+
 static int mesa_t7000_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 			   void *data, u32 *len)
 {
@@ -3693,11 +3751,11 @@ static int mesa_t7000_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 			*len = 0;
 			return 0;
 		}
-		ret = mesa_a9_sbio_xfer(0x56, NULL, 0, data, SEP_BIO_A9_BLOB_MAX,
+		ret = mesa_a9_sbio_xfer(0x56, NULL, 0, data, SEP_BIO_A9_BLOB_LIMIT,
 					&length, &status);
 		if (ret)
 			return ret;
-		if (length < 0x40 || length > SEP_BIO_A9_BLOB_MAX)
+		if (length < 0x40 || length > SEP_BIO_A9_BLOB_LIMIT)
 			return -EPROTO;
 		*len = length;
 		return 0;
@@ -3708,7 +3766,7 @@ static int mesa_t7000_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 		if (*len) {
 			bool submitted = false;
 
-			if (*len < 0x40 || *len > SEP_BIO_A9_BLOB_MAX)
+			if (*len < 0x40 || *len > SEP_BIO_A9_BLOB_LIMIT)
 				return -EINVAL;
 			ret = apple_sep_a9_sbio_transfer_ex(0x55, data, *len, NULL, 0,
 							    &length, &status, &submitted);
@@ -3753,14 +3811,30 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 		mutex_unlock(&mesa->lock);
 		return ret;
 	case MESA_CATACOMB_S8000:
+		if (mesa->single_user_store) {
+			ret = mesa_s8000_single_user_blob(mesa, cmd, kind, data, len);
+			mutex_unlock(&mesa->lock);
+			return ret;
+		}
 		break;
 	}
 	put_unaligned_le32(kind == SEP_BIO_A9_GLOBAL ? U32_MAX : MESA_A9_USER_ID, key);
 	switch (cmd) {
 	case SEP_BIO_A9_CATACOMB_PREPARE:
-		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, SEP_BIO_A9_BLOB_MAX,
+		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, SEP_BIO_A9_BLOB_LIMIT,
 					&length, &status);
-		if (!ret && (length < 0x40 || length > SEP_BIO_A9_BLOB_MAX))
+		if (ret == -EIO && status == MESA_A9_SEP_INVALID) {
+			/* Not the iPads' sepOS: does it have the single-user set? */
+			ret = mesa_s8000_single_user_blob(mesa, cmd, SEP_BIO_A9_USER,
+							  data, len);
+			if (ret)
+				break;
+			mesa->single_user_store = true;
+			if (kind == SEP_BIO_A9_GLOBAL)
+				*len = 0;
+			break;
+		}
+		if (!ret && (length < 0x40 || length > SEP_BIO_A9_BLOB_LIMIT))
 			ret = -EPROTO;
 		if (!ret)
 			*len = length;
@@ -3778,6 +3852,13 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 		}
 		uid = get_unaligned_le32(data + 8);
 		global = uid == U32_MAX;
+		if (!uid) {
+			/* A single-user blob names no user. */
+			ret = mesa_s8000_single_user_blob(mesa, cmd, kind, data, len);
+			if (!ret)
+				mesa->single_user_store = true;
+			break;
+		}
 
 		if ((!global && uid != MESA_A9_USER_ID) || memchr_inv(data + 12, 0, 20))
 			ret = -EINVAL;
