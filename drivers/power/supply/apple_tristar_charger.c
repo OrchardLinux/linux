@@ -86,6 +86,16 @@
 #define D2355_CHARGE_CURRENT		0x456
 #define D2231_CHARGE_CURRENT		0x1f4
 
+/*
+ * D2089 (A7 iPads) system control register 0x0010: bit 0 is the PMIC
+ * standby request (apple-d2365-poweroff.c), bit 2 suspends external
+ * charger input. iOS sleep-to-RAM can leave bit 2 latched across a warm
+ * handoff, preventing charging even when an adapter is attached and the
+ * input-current limit (0x4c0) is programmed.
+ */
+#define D2089_SYS_CTRL			0x0010
+#define D2089_SYS_CTRL_INPUT_SUSPEND	BIT(2)
+
 /* Raw little-endian apple,charge-currents records from the ADT. */
 struct tristar_charge_band {
 	__le16 lo, hi;	/* signed hundredths of a degree Celsius, inclusive */
@@ -2682,6 +2692,66 @@ static bool tristar_has_plug_irq(const struct tristar_charger *chg, int irq)
 	return false;
 }
 
+/*
+ * After a warm handoff from iOS (/chosen/linux,booted-from-ios), iOS can
+ * leave D2089 input-suspend latched (0x0010 bit 2) and the Tristar mux
+ * routed from its previous USB session (0x01/0x03 non-zero), which causes
+ * tristar_identify() to bail out with "mux busy" and leaves the port stuck
+ * at the fallback limit or silently discharging. Clear both once at probe
+ * while USB data is held off, before the first poll. Caller holds chg->lock.
+ */
+static void tristar_warm_boot_prep(struct tristar_charger *chg)
+{
+	unsigned int val;
+	u8 route, state;
+	int ret;
+
+	if (!of_chosen || !of_property_present(of_chosen, "linux,booted-from-ios"))
+		return;
+
+	if (chg->pmic == &tristar_d2089) {
+		ret = regmap_read(chg->regmap, D2089_SYS_CTRL, &val);
+		if (ret) {
+			dev_warn(chg->dev,
+				 "warm boot: failed to read D2089 0x%04x: %d\n",
+				 D2089_SYS_CTRL, ret);
+		} else if (val & D2089_SYS_CTRL_INPUT_SUSPEND) {
+			ret = regmap_update_bits(chg->regmap, D2089_SYS_CTRL,
+						 D2089_SYS_CTRL_INPUT_SUSPEND, 0);
+			if (ret)
+				dev_warn(chg->dev,
+					 "warm boot: failed to clear D2089 input suspend: %d\n",
+					 ret);
+			else
+				dev_info(chg->dev,
+					 "warm boot: cleared inherited D2089 input suspend (0x%02x)\n",
+					 val);
+		}
+	}
+
+	ret = cbtl_read(chg, APPLE_TRISTAR_MUX_ROUTE, &route, 1);
+	if (!ret)
+		ret = cbtl_read(chg, APPLE_TRISTAR_MUX_STATE, &state, 1);
+	if (ret) {
+		dev_warn(chg->dev, "warm boot: failed to read Tristar mux: %d\n", ret);
+		return;
+	}
+	if (route || state) {
+		if (state)
+			ret = cbtl_write(chg, APPLE_TRISTAR_MUX_STATE, 0);
+		if (!ret && route)
+			ret = cbtl_route(chg, 0);
+		if (ret)
+			dev_warn(chg->dev,
+				 "warm boot: failed to clear Tristar mux %02x/%02x: %d\n",
+				 route, state, ret);
+		else
+			dev_info(chg->dev,
+				 "warm boot: cleared inherited Tristar mux %02x/%02x\n",
+				 route, state);
+	}
+}
+
 static int tristar_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2872,6 +2942,7 @@ static int tristar_probe(struct platform_device *pdev)
 	mutex_lock(&chg->lock);
 	chg->hold_ns = ktime_get_ns();
 	tristar_set_usb(chg, false);
+	tristar_warm_boot_prep(chg);
 	mutex_unlock(&chg->lock);
 
 	mod_delayed_work(chg->wq, &chg->poll_work, 0);
