@@ -65,7 +65,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
       Bitmask of populated chip enables across both buses (bits 0..7 on
-      bus 0, bits 8..15 on bus 1) for raw MLC H2FMI controllers.
+      bus 0, bits 8..15 on bus 1) for raw MLC H2FMI controllers. Only for
+      a board that ships with one package: where units of one board carry
+      different packages, leave it out, and the layout is the one of the
+      package that identifies itself on bus 0's first chip enable.
 
   apple,dma-channels:
     $ref: /schemas/types.yaml#/definitions/uint32-matrix

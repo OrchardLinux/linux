@@ -906,8 +906,11 @@
 		};
 
 		/*
-		 * Raw MLC NAND behind H2FMI + hardware BCH-30 (Toshiba
-		 * 98 e7 94 32, 4 CEs across 2 buses). Distinct compatible from
+		 * Raw MLC NAND behind H2FMI + hardware BCH-30.  Units carry
+		 * different packages (Toshiba 98 e7 94 32, 4 CEs across 2
+		 * buses; SanDisk 45 2d 94 82, 2 CEs), so there is no
+		 * apple,ce-bitmap: the driver takes the layout from the
+		 * package's READ ID.  Distinct compatible from
 		 * PPN apple,s5l8940x-fmi so the PPN driver never binds here.
 		 * The seventh window maps the four PMGR FMI/BCH clock-gate
 		 * status registers read-only so the driver verifies iBoot left
@@ -923,7 +926,6 @@
 			      <0x1380000 0x1000>,	/* ECC1 */
 			      <0xf1010c4 0x10>;		/* PMGR FMI/BCH gates */
 			interrupts = <33>, <34>;
-			apple,ce-bitmap = <0x303>;
 			status = "okay";
 		};
 	};

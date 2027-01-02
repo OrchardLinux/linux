@@ -228,6 +228,23 @@ const struct apple_h2fmi_raw_chip *apple_h2fmi_raw_find_chip(const u8 *id, size_
 }
 EXPORT_SYMBOL_GPL(apple_h2fmi_raw_find_chip);
 
+/* A layout needs a chip enable on each bus and none past the second bus. */
+bool apple_h2fmi_raw_ce_bitmap_ok(u32 ce_bitmap)
+{
+	return (ce_bitmap & 0xffU) && (ce_bitmap >> H2FMI_RAW_CES_PER_BUS) &&
+	       !(ce_bitmap >> (H2FMI_RAW_BUSES * H2FMI_RAW_CES_PER_BUS));
+}
+EXPORT_SYMBOL_GPL(apple_h2fmi_raw_ce_bitmap_ok);
+
+/* The chip enables of one bus: bits 0..7 are bus 0's, bits 8..15 bus 1's. */
+u32 apple_h2fmi_raw_bus_ces(u32 ce_bitmap, unsigned int bus)
+{
+	if (bus >= H2FMI_RAW_BUSES)
+		return 0;
+	return (ce_bitmap >> (bus * H2FMI_RAW_CES_PER_BUS)) & 0xffU;
+}
+EXPORT_SYMBOL_GPL(apple_h2fmi_raw_bus_ces);
+
 int apple_h2fmi_raw_fmc_cmd_allowed(u32 cmd)
 {
 	return H2FMI_RAW_FMC_CMD_OK(cmd) ? 0 : -EPERM;
@@ -1485,12 +1502,18 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 	struct apple_ppn provider = { };
 	struct resource *pmgr_res;
 	unsigned int bus, ce;
-	u32 ce_bitmap;
+	bool have_ce_bitmap;
+	u32 ce_bitmap = 0;
 	int err;
 
-	if (!of_property_present(pdev->dev.of_node, "apple,ce-bitmap")) {
-		ce_bitmap = H2FMI_RAW_CE_BITMAP_DEFAULT;
-	} else {
+	/*
+	 * Which package a unit carries is not a property of the board: one
+	 * model ships with several. Without apple,ce-bitmap the layout is
+	 * the one of the package that answers on bus 0, CE 0 (below).
+	 */
+	have_ce_bitmap = of_property_present(pdev->dev.of_node,
+					     "apple,ce-bitmap");
+	if (have_ce_bitmap) {
 		err = of_property_read_variable_u32_array(pdev->dev.of_node,
 							  "apple,ce-bitmap",
 							  &ce_bitmap, 1, 1);
@@ -1498,12 +1521,11 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev,
 					     err < 0 ? err : -EINVAL,
 					     "invalid apple,ce-bitmap\n");
+		if (!apple_h2fmi_raw_ce_bitmap_ok(ce_bitmap))
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "unsupported apple,ce-bitmap 0x%x\n",
+					     ce_bitmap);
 	}
-	if (!(ce_bitmap & 0xffU) || !(ce_bitmap >> H2FMI_RAW_CES_PER_BUS) ||
-	    ce_bitmap >> (H2FMI_RAW_BUSES * H2FMI_RAW_CES_PER_BUS))
-		return dev_err_probe(&pdev->dev, -EINVAL,
-				     "unsupported apple,ce-bitmap 0x%x\n",
-				     ce_bitmap);
 
 	raw = devm_kzalloc(&pdev->dev, sizeof(*raw), GFP_KERNEL);
 	if (!raw)
@@ -1536,7 +1558,6 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 		struct apple_h2fmi_raw_bus_state st;
 
 		b->index = bus;
-		b->ce_mask = (ce_bitmap >> (bus * H2FMI_RAW_CES_PER_BUS)) & 0xffU;
 		mutex_init(&b->lock);
 		if (raw->write) {
 			b->verify = devm_kmalloc(&pdev->dev, H2FMI_RAW_DATA_BYTES,
@@ -1569,9 +1590,22 @@ static int apple_h2fmi_raw_probe(struct platform_device *pdev)
 		b->if_ctrl = readl(b->fmc + H2FMI_RAW_FMC_IF_CTRL);
 	}
 
+	if (!have_ce_bitmap) {
+		struct h2fmi_raw_bus *b = &raw->bus[0];
+
+		mutex_lock(&b->lock);
+		err = h2fmi_raw_read_id(raw, b, 0);
+		mutex_unlock(&b->lock);
+		if (err)
+			return dev_err_probe(&pdev->dev, err,
+					     "READ ID bus 0 ce 0 failed\n");
+		ce_bitmap = raw->chip->ce_bitmap;
+	}
+
 	for (bus = 0; bus < H2FMI_RAW_BUSES; bus++) {
 		struct h2fmi_raw_bus *b = &raw->bus[bus];
 
+		b->ce_mask = apple_h2fmi_raw_bus_ces(ce_bitmap, bus);
 		for (ce = 0; ce < H2FMI_RAW_CES_PER_BUS; ce++) {
 			if (!(b->ce_mask & BIT(ce)))
 				continue;
