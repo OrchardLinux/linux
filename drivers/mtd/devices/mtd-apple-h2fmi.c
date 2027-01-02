@@ -83,6 +83,13 @@ struct h2fmi_soc {
 	 * Both zero: this SoC's page data never moves by CDMA.
 	 */
 	u8 cdma_tx, cdma_rx;
+	/*
+	 * The two buses may program at once, each its own rows one after
+	 * another (program_erased_pages). Each bus has its own controller,
+	 * chip enable and CDMA channels; offered where the packages run in
+	 * SDR with the narrow address, the sequence h2fmi_program_bus() runs.
+	 */
+	bool program_buses;
 };
 
 /* A5 (P105): the measured platform, writes and SDR recovery as before.
@@ -90,6 +97,7 @@ struct h2fmi_soc {
 static const struct h2fmi_soc h2fmi_s5l8940x = {
 	.cdma_tx = CDMA_ATTR_V3,
 	.cdma_rx = CDMA_ATTR_V3,
+	.program_buses = true,
 };
 
 /* A6 (iPhone 5, N42): cdma-version 5. */
@@ -147,6 +155,11 @@ static ulong xfer_read_us[2], xfer_read_pages[2], xfer_prog_us[2], xfer_prog_pag
 static ulong xfer_wait_us[2], xfer_waits[2], xfer_irq_waits[2], xfer_irq_misses;
 static ulong xfer_bus_resets;
 static ulong xfer_erases, xfer_erase_us;
+/* program_erased_pages: calls, their pages and time, and the wall time both
+ * buses were inside their part of a call at once (under h2fmi_stats_lock).
+ */
+static ulong xfer_prog_batches, xfer_prog_batch_pages, xfer_prog_batch_us;
+static u64 h2fmi_prog_overlap_us;
 /* Whole single-page read transactions (0A 37 to 77), and CDMA transfers
  * that failed or pages that differed from their PIO read. */
 static ulong xfer_pages, xfer_page_us, xfer_dma_fallbacks;
@@ -169,6 +182,18 @@ struct h2fmi_command_time {
 /* Wall time common to the two observed submit-to-completion intervals.
  * Excludes software staging before submission, cleanup and recovery.
  */
+static void h2fmi_count_overlap_to(u64 *total, const struct h2fmi_command_time *a,
+				   const struct h2fmi_command_time *b)
+{
+	s64 us = ktime_us_delta(min(a->complete, b->complete), max(a->submit, b->submit));
+
+	if (a->submit && b->submit && us > 0) {
+		spin_lock(&h2fmi_stats_lock);
+		*total += us;
+		spin_unlock(&h2fmi_stats_lock);
+	}
+}
+
 static void h2fmi_count_overlap(const struct h2fmi_command_time *a,
 				const struct h2fmi_command_time *b)
 {
@@ -201,6 +226,9 @@ static int h2fmi_stats_show(struct seq_file *m, void *unused)
 		   xfer_read_pages[0], xfer_read_pages[1], xfer_read_us[0], xfer_read_us[1]);
 	seq_printf(m, "prog_pages pio %lu cdma %lu us pio %lu cdma %lu\n",
 		   xfer_prog_pages[0], xfer_prog_pages[1], xfer_prog_us[0], xfer_prog_us[1]);
+	seq_printf(m, "prog_batches %lu pages %lu us %lu overlap_us %llu\n",
+		   xfer_prog_batches, xfer_prog_batch_pages, xfer_prog_batch_us,
+		   h2fmi_prog_overlap_us);
 	seq_printf(m, "waits mutate %lu read %lu us mutate %lu read %lu irq %lu %lu misses %lu\n",
 		   xfer_waits[0], xfer_waits[1], xfer_wait_us[0], xfer_wait_us[1],
 		   xfer_irq_waits[0], xfer_irq_waits[1], xfer_irq_misses);
@@ -461,6 +489,7 @@ struct h2fmi {
 	/* The S5L8950X's FMI: its CDMA channels and PPN sequencer as 12H321's
 	 * iBEC drives them (h2fmi_dma_init(), h2fmi_seq_init()). */
 	bool a6;
+	bool program_buses;	/* the SoC's policy: see struct h2fmi_soc */
 	bool sdr_allowed;	/* the packages may be reset to SDR */
 	bool clean_by_status;	/* a 49 page is erased (h2fmi_clean_by_status()) */
 	unsigned int clean_logged;
@@ -2603,6 +2632,152 @@ static int h2fmi_ppn_program_erased(void *priv, unsigned int bus, unsigned int c
 	return h2fmi_program_page(fmi, &fmi->bus[bus], cau, block, page, data, oob, true);
 }
 
+struct h2fmi_program_job {
+	struct h2fmi_command_time time;
+	struct work_struct work;
+	struct h2fmi *fmi;
+	struct h2fmi_bus *b;
+	struct apple_ppn_program *pages;
+	u16 rows;	/* this bus's rows of the call, by index */
+};
+
+/*
+ * One bus's rows of a program_erased_pages call, under its lock from the
+ * first program to the last readback: the rows are programmed one after
+ * another, each as h2fmi_program_page() programs an erased page, and then
+ * read back in the same order, each compared whole with what was sent. A
+ * program that fails ends the programs: its row has the error, the rows
+ * behind it on this bus were not started, and the rows before it are still
+ * read back. A readback that differs stops the controller as it does for
+ * one page.
+ */
+static void h2fmi_program_bus(struct h2fmi_program_job *j)
+{
+	struct h2fmi *fmi = j->fmi;
+	struct h2fmi_bus *b = j->b;
+	u32 row[16];
+	unsigned int i, n = 0, done = 0;
+	unsigned long rows = j->rows;
+	u8 status, *expected;
+	int ret = 0;
+
+	expected = kmalloc_array(hweight16(j->rows), fmi->page_raw, GFP_KERNEL);
+	for_each_set_bit(i, &rows, 16) {
+		struct apple_ppn_program *p = &j->pages[i];
+
+		/* The boot block and the package's reserved tail stay as they are. */
+		ret = -ENOMEM;
+		if (expected)
+			ret = h2fmi_write_row(fmi, b, p->cau, p->block, p->page, false, &row[n]);
+		if (ret) {
+			p->ret = ret;
+			goto free;
+		}
+		h2fmi_join_chunks(expected + n * fmi->page_raw, p->data, p->oob, h2fmi_chunks(fmi));
+		n++;
+	}
+	cond_resched();
+	ret = h2fmi_lock(fmi, b);
+	if (ret) {
+		j->pages[__ffs(j->rows)].ret = ret;
+		goto free;
+	}
+	j->time.submit = ktime_get();
+	n = 0;
+	for_each_set_bit(i, &rows, 16) {
+		if (h2fmi_inject(h2fmi_fail_program)) {
+			dev_warn(fmi->dev, "PPN program row %08x: injected failure\n", row[n]);
+			ret = -EIO;
+		} else {
+			ret = h2fmi_program_transaction(fmi, b, row[n],
+							expected + n * fmi->page_raw);
+		}
+		if (ret) {
+			j->pages[i].ret = ret;
+			break;
+		}
+		n++;
+	}
+	done = n;
+	n = 0;
+	for_each_set_bit(i, &rows, 16) {
+		if (n == done)
+			break;
+		ret = h2fmi_read_raw_page(fmi, b, row[n], &status);
+		if (ret || status != PPN_ST_GOOD ||
+		    memcmp(b->page, expected + n * fmi->page_raw, fmi->page_raw)) {
+			if (!ret) {
+				h2fmi_fail(fmi);
+				ret = -EIO;
+			}
+			dev_err(fmi->dev, "PPN readback row %08x: status %02x, error %d\n",
+				row[n], status, ret);
+		} else if (h2fmi_inject(h2fmi_fail_program_landed)) {
+			dev_warn(fmi->dev, "PPN program row %08x: injected failure after programming\n",
+				 row[n]);
+			h2fmi_fail(fmi);
+			ret = -EIO;
+		}
+		j->pages[i].ret = ret;
+		n++;
+	}
+	j->time.complete = ktime_get();
+	mutex_unlock(&b->lock);
+free:
+	kfree(expected);
+}
+
+static void h2fmi_program_work(struct work_struct *work)
+{
+	h2fmi_program_bus(container_of(work, struct h2fmi_program_job, work));
+}
+
+/*
+ * program_erased_pages: bus 0's rows in the caller's thread and bus 1's in
+ * a work item at the same time, so one bus moves data or reads back while
+ * the package behind the other is busy with its program.
+ */
+static int h2fmi_ppn_program_erased_pages(void *priv, struct apple_ppn_program *pages,
+					  unsigned int n)
+{
+	struct h2fmi *fmi = priv;
+	struct h2fmi_program_job jobs[H2FMI_BUSES] = {};
+	ktime_t start = ktime_get();
+	unsigned int i, bus;
+	u16 rows[H2FMI_BUSES];
+	int ret;
+
+	if (fmi->read_only)
+		return -EROFS;
+	ret = h2fmi_program_rows(pages, n, fmi->bus[0].geometry.caus, rows);
+	if (ret)
+		return ret;
+	for (i = 0; i < n; i++)
+		pages[i].ret = -ECANCELED;
+	for (bus = 0; bus < H2FMI_BUSES; bus++)
+		jobs[bus] = (struct h2fmi_program_job) {
+			.fmi = fmi, .b = &fmi->bus[bus], .pages = pages, .rows = rows[bus],
+		};
+	if (rows[0] && rows[1]) {
+		INIT_WORK_ONSTACK(&jobs[1].work, h2fmi_program_work);
+		queue_work(fmi->wq, &jobs[1].work);
+		h2fmi_program_bus(&jobs[0]);
+		flush_work(&jobs[1].work);
+		destroy_work_on_stack(&jobs[1].work);
+	} else {
+		h2fmi_program_bus(&jobs[rows[0] ? 0 : 1]);
+	}
+	h2fmi_count_overlap_to(&h2fmi_prog_overlap_us, &jobs[0].time, &jobs[1].time);
+	spin_lock(&h2fmi_stats_lock);
+	xfer_prog_batches++;
+	xfer_prog_batch_pages += n;
+	xfer_prog_batch_us += ktime_us_delta(ktime_get(), start);
+	spin_unlock(&h2fmi_stats_lock);
+	for (i = 0; i < n && !ret; i++)
+		ret = pages[i].ret;
+	return ret;
+}
+
 /*
  * The single-row iBEC erase queue sends 6A/D7, checks queue status (79)
  * and operation status (77/7D), then ends the operation (77). Do not
@@ -2826,6 +3001,7 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 		.oob_size = h2fmi_page_oob(fmi),
 		.clean_by_status = fmi->clean_by_status,
 	};
+	bool both;
 
 	/*
 	 * No other package has a disk (h2fmi_sftl_package()). A package with
@@ -2837,11 +3013,19 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 	    !h2fmi_sftl_package(g, h2fmi_ppn_narrow(fmi->version), fmi->page_raw))
 		return 0;
 	fmi->ppn_ops.read_page = h2fmi_ppn_read;
-	if (fmi->a6)
+	/*
+	 * Both buses program at once where the SoC's policy says so, a program
+	 * needs no read before (program_erased_page below) and the packages
+	 * run in SDR with the narrow address: the iPhone 4s's. The second
+	 * bus's rows run in a work item.
+	 */
+	both = fmi->program_buses && !fmi->read_only && !fmi->clean_by_status &&
+	       h2fmi_ppn_narrow(fmi->version) && fmi->bus[0].sdr && fmi->bus[1].sdr;
+	if (fmi->a6 || both)
 		fmi->wq = alloc_workqueue("h2fmi", WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI, 1);
 	if (fmi->wq && devm_add_action_or_reset(fmi->dev, h2fmi_destroy_wq, fmi->wq))
 		fmi->wq = NULL;
-	if (fmi->wq && h2fmi_read_dma_init(fmi))
+	if (fmi->a6 && fmi->wq && h2fmi_read_dma_init(fmi))
 		fmi->ppn_ops.read_pages = h2fmi_ppn_read_scan_pages;
 	/* A read-only provider has neither program nor erase: SFTL stays read-only. */
 	if (fmi->read_only)
@@ -2856,6 +3040,8 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 	 */
 	if (!fmi->clean_by_status)
 		fmi->ppn_ops.program_erased_page = h2fmi_ppn_program_erased;
+	if (both && fmi->wq)
+		fmi->ppn_ops.program_erased_pages = h2fmi_ppn_program_erased_pages;
 	/*
 	 * Erase follows the discovered geometry. SFTL verifies every erased
 	 * block blank in both views and checks its accounting before reuse.
@@ -3249,6 +3435,7 @@ static int h2fmi_probe(struct platform_device *pdev)
 	fmi->read_only = true;
 	fmi->sdr_allowed = !soc->no_sdr_reset;
 	fmi->clean_by_status = soc->clean_by_status;
+	fmi->program_buses = soc->program_buses;
 	/* What iBoot's DDR state implies; an SDR bring-up reads the package. */
 	fmi->page_raw = H2FMI_PAGE_RAW;
 	fmi->full_bytes = H2FMI_WIDE_FULL_BYTES;

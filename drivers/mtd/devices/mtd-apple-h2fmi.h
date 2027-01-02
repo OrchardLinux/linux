@@ -6,6 +6,7 @@
 #include <linux/bitops.h>
 #include <linux/bits.h>
 #include <linux/math.h>
+#include <linux/mtd/apple-ppn.h>
 #include <linux/errno.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -613,6 +614,37 @@ static inline int h2fmi_erase_status(u8 queued, u8 completed)
 {
 	return (queued & BIT(6)) && !(queued & BIT(4)) &&
 	       (completed & BIT(6)) && !(completed & BIT(4)) ? 0 : -EIO;
+}
+
+/*
+ * The rows of one program_erased_pages call, by bus: the same page of one
+ * block on distinct lanes in ascending order, lane = cau * 2 + bus. Each
+ * mask holds the indices of its bus's rows, which that bus programs in
+ * ascending order: the four CAUs of a bus answer one chip enable, selected
+ * by the row address, so a bus has one program under way at a time.
+ */
+static inline int h2fmi_program_rows(const struct apple_ppn_program *pages, unsigned int n,
+				     unsigned int caus, u16 rows[2])
+{
+	unsigned int i, lane, last = 0;
+
+	rows[0] = 0;
+	rows[1] = 0;
+	if (!pages || !n || n > 16)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		const struct apple_ppn_program *p = &pages[i];
+
+		if (p->bus >= 2 || p->cau >= caus || !p->data || !p->oob ||
+		    p->block != pages[0].block || p->page != pages[0].page)
+			return -EINVAL;
+		lane = p->cau * 2 + p->bus;
+		if (i && lane <= last)
+			return -EINVAL;
+		last = lane;
+		rows[p->bus] |= BIT(i);
+	}
+	return 0;
 }
 
 /* CMD 79 reports ready at bit 6 and program failure at bits 0 and 4. */

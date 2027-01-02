@@ -723,6 +723,55 @@ static void h2fmi_cdma_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, h2fmi_data_size(256 * 1024, &v), -EINVAL);
 }
 
+/* A stripe's rows go to their buses; anything else is refused whole. */
+static void h2fmi_program_rows_test(struct kunit *test)
+{
+	struct apple_ppn_program pages[17];
+	u8 byte = 0;
+	u16 rows[2];
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pages); i++)
+		pages[i] = (struct apple_ppn_program) {
+			.bus = i & 1, .cau = i >> 1, .block = 7, .page = 9,
+			.data = &byte, .oob = &byte,
+		};
+	KUNIT_ASSERT_EQ(test, h2fmi_program_rows(pages, 8, 4, rows), 0);
+	KUNIT_EXPECT_EQ(test, rows[0], 0x55);
+	KUNIT_EXPECT_EQ(test, rows[1], 0xaa);
+	/* The rest of a stripe, from lane 3. */
+	KUNIT_ASSERT_EQ(test, h2fmi_program_rows(pages + 3, 5, 4, rows), 0);
+	KUNIT_EXPECT_EQ(test, rows[0], 0x0a);
+	KUNIT_EXPECT_EQ(test, rows[1], 0x15);
+	KUNIT_ASSERT_EQ(test, h2fmi_program_rows(pages + 6, 1, 4, rows), 0);
+	KUNIT_EXPECT_EQ(test, rows[0], 1);
+	KUNIT_EXPECT_EQ(test, rows[1], 0);
+	KUNIT_EXPECT_EQ(test, h2fmi_program_rows(pages, 0, 4, rows), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_program_rows(pages, 17, 16, rows), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_program_rows(NULL, 8, 4, rows), -EINVAL);
+	/* A CAU the package does not have. */
+	KUNIT_EXPECT_EQ(test, h2fmi_program_rows(pages, 8, 2, rows), -EINVAL);
+	pages[5].page = 10;
+	KUNIT_EXPECT_EQ(test, h2fmi_program_rows(pages, 8, 4, rows), -EINVAL);
+	pages[5].page = 9;
+	pages[5].block = 8;
+	KUNIT_EXPECT_EQ(test, h2fmi_program_rows(pages, 8, 4, rows), -EINVAL);
+	pages[5].block = 7;
+	/* The same lane twice, and lanes out of order. */
+	pages[5].bus = 0;
+	pages[5].cau = 2;
+	KUNIT_EXPECT_EQ(test, h2fmi_program_rows(pages, 8, 4, rows), -EINVAL);
+	pages[5].bus = 0;
+	pages[5].cau = 1;
+	KUNIT_EXPECT_EQ(test, h2fmi_program_rows(pages, 8, 4, rows), -EINVAL);
+	pages[5].bus = 1;
+	pages[5].cau = 2;
+	pages[5].oob = NULL;
+	KUNIT_EXPECT_EQ(test, h2fmi_program_rows(pages, 8, 4, rows), -EINVAL);
+	pages[5].oob = &byte;
+	KUNIT_EXPECT_EQ(test, h2fmi_program_rows(pages, 8, 4, rows), 0);
+}
+
 static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_raw_write_ownership_test),
 	KUNIT_CASE(h2fmi_geometry_test),
@@ -741,6 +790,7 @@ static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_narrow_test),
 	KUNIT_CASE(h2fmi_sftl_package_test),
 	KUNIT_CASE(h2fmi_cdma_test),
+	KUNIT_CASE(h2fmi_program_rows_test),
 	{}
 };
 
