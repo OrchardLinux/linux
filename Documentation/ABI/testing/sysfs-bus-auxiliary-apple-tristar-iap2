@@ -1,0 +1,79 @@
+What:		/sys/bus/auxiliary/devices/apple_tristar_charger.iap2.<N>/pencil_state
+Date:		Dec 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		The Apple Pencil (1st generation) session on the Lightning
+		port, as the apple_tristar_iap2 module last left it:
+
+		none:	     no Pencil session
+		attached:    the Pencil is powered, bulk data is open
+		linked:      its iAP2 link is up
+		identified:  it identified itself (pencil_address is set)
+		authenticated: its authentication was accepted
+		waiting:     it gave its pairing data, and waits for userspace
+			     to write pencil_pair
+		paired:      it was told its Bluetooth pairing is in place,
+			     and advertises so the host can reconnect; after a
+			     new pairing, it was given its new pairing token
+		pairing:     it was put in Bluetooth pairing mode
+		passkey-sent: the passkey from pencil_passkey was sent
+		passkey-accepted: the Pencil acknowledged the passkey
+
+		Readers can poll() for changes.
+
+		Access: Read
+
+What:		/sys/bus/auxiliary/devices/apple_tristar_charger.iap2.<N>/pencil_address
+Date:		Dec 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		The Bluetooth LE identity address the Pencil gave in its
+		identification, as six colon-separated hex bytes. Reading it
+		fails with ENODATA until a Pencil identified itself. Readers
+		can poll() for changes.
+
+		Access: Read
+
+What:		/sys/bus/auxiliary/devices/apple_tristar_charger.iap2.<N>/pencil_pair
+Date:		Dec 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		The answer to an attached Pencil's pairing data: 0 to tell it
+		its pairing is in place, 1 to pair it afresh (put it in
+		Bluetooth pairing mode). The session holds the Pencil in the
+		waiting state of pencil_state until this is written, so
+		userspace can check pencil_address against its bonds or ask
+		the user first. A value written before the Pencil asks answers
+		it at once. The answer holds until the session ends, when the
+		next Pencil waits for its own. Writing it drops any passkey or
+		bond not yet sent. It returns to 0 once a new pairing's token
+		was sent.
+
+		Access: Read, Write
+
+		Valid values: 0, 1 (any kstrtobool() spelling on write)
+
+What:		/sys/bus/auxiliary/devices/apple_tristar_charger.iap2.<N>/pencil_passkey
+Date:		Dec 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		The 6-digit passkey of the host's Bluetooth pairing with the
+		Pencil (Passkey Entry, the host displaying), sent to the Pencil
+		over the Lightning port while it is in pairing mode. The kernel
+		clears it once sent.
+
+		Access: Write
+
+		Valid values: 0 to 999999, in decimal
+
+What:		/sys/bus/auxiliary/devices/apple_tristar_charger.iap2.<N>/pencil_bonded
+Date:		Dec 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		Write 1 once the Bluetooth pairing with the Pencil completed:
+		the session gives the Pencil a new pairing token and ends the
+		pairing.
+
+		Access: Write
+
+		Valid values: 1
