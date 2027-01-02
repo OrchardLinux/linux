@@ -268,6 +268,8 @@ config MTD_APPLE_SFTL_KUNIT_TEST
 	  Exercise native accounting, checkpoint page cuts, interrupted lane
 	  retirement, both replicated VFL banks and fresh-loader replay.
 	  Decode LwVM chunk maps and check the view of scattered partitions.
+	  Run the YAFTL writer on a model flash whose programs and erases
+	  fail, and replay iOS's restore over it at power cuts.
 	  All test media and provider operations are synthetic.
 
 source "drivers/mtd/chips/Kconfig"
