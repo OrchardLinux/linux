@@ -248,6 +248,8 @@ static void sftl_build_fence(struct sftl_disk *sftl, struct device *dev)
 
 	sftl->fence_open = false;
 	sftl->fence_stale = false;
+	/* The YAFTL writer's reclaim moves only what the fence lets Linux write. */
+	apple_sftl_set_owned(sftl->ftl, NULL);
 	ret = apple_sftl_read(sftl->ftl, sftl->header_page[0], primary);
 	if (!ret)
 		ret = apple_sftl_read(sftl->ftl, sftl->header_page[1], backup);
@@ -270,6 +272,7 @@ static void sftl_build_fence(struct sftl_disk *sftl, struct device *dev)
 		return;
 	}
 	sftl->fence_open = true;
+	apple_sftl_set_owned(sftl->ftl, &sftl->fence);
 	if (sftl->fence.writable_count)
 		dev_info(dev, "LwVM write fence: %u Linux-owned chunks and the header pages are writable%s\n",
 			 sftl->fence.writable_count,
@@ -780,7 +783,8 @@ static int sftl_init_fence(struct platform_device *pdev, struct sftl_disk *sftl,
 		return -ENOMEM;
 	sftl->media_bytes = media;
 	sftl->header_page[0] = 0;
-	sftl->header_page[1] = (1U << (shift - 12)) - 1;
+	/* YAFTL's pages are 8 KiB: the copy is the first half of the last one. */
+	sftl->header_page[1] = (1U << (shift - 12)) - (sftl->yaftl ? 2 : 1);
 	sftl->fenced = true;
 	mutex_lock(&sftl->io_lock);
 	noio_flags = memalloc_noio_save();
