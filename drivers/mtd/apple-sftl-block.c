@@ -328,7 +328,9 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request,
 	u64 position = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
 	u64 start = position, end = start + blk_rq_bytes(request);
 	u32 cached = U32_MAX, first = 0;
+	/* Up to the end of the stripe the writer is in: whole stripes after it. */
 	unsigned int count = 0;
+	unsigned int room = clamp(apple_sftl_write_room(sftl->ftl), 1U, sftl->write_pages);
 	bool header = false;
 	int ret;
 
@@ -377,13 +379,14 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request,
 						return -EROFS;
 					logical = disk >> 12;
 				}
-				if (count == sftl->write_pages ||
-				    (count && logical != first + count)) {
+				if (count == room || (count && logical != first + count)) {
 					ret = apple_sftl_write_pages(sftl->ftl, first,
 								     sftl->buffer, count);
 					if (ret)
 						return ret;
 					count = 0;
+					room = clamp(apple_sftl_write_room(sftl->ftl), 1U,
+						     sftl->write_pages);
 				}
 				if (!count)
 					first = logical;

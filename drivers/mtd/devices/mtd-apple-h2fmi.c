@@ -159,6 +159,7 @@ static ulong xfer_erases, xfer_erase_us;
  * buses were inside their part of a call at once (under h2fmi_stats_lock).
  */
 static ulong xfer_prog_batches, xfer_prog_batch_pages, xfer_prog_batch_us;
+static ulong xfer_prog_batch_sizes[17];	/* calls by their number of rows */
 static u64 h2fmi_prog_overlap_us;
 /* Whole single-page read transactions (0A 37 to 77), and CDMA transfers
  * that failed or pages that differed from their PIO read. */
@@ -218,6 +219,8 @@ static void h2fmi_count(ulong *us, ulong *n, ktime_t start)
 
 static int h2fmi_stats_show(struct seq_file *m, void *unused)
 {
+	unsigned int i;
+
 	spin_lock(&h2fmi_stats_lock);
 	seq_printf(m, "multi_reads %lu pages %lu us %lu max_pages %u overlap_us %llu\n",
 		   xfer_multi_reads, xfer_multi_read_pages, xfer_multi_read_us,
@@ -229,6 +232,10 @@ static int h2fmi_stats_show(struct seq_file *m, void *unused)
 	seq_printf(m, "prog_batches %lu pages %lu us %lu overlap_us %llu\n",
 		   xfer_prog_batches, xfer_prog_batch_pages, xfer_prog_batch_us,
 		   h2fmi_prog_overlap_us);
+	seq_puts(m, "prog_batch_rows");
+	for (i = 1; i <= 8; i++)
+		seq_printf(m, " %u:%lu", i, xfer_prog_batch_sizes[i]);
+	seq_putc(m, '\n');
 	seq_printf(m, "waits mutate %lu read %lu us mutate %lu read %lu irq %lu %lu misses %lu\n",
 		   xfer_waits[0], xfer_waits[1], xfer_wait_us[0], xfer_wait_us[1],
 		   xfer_irq_waits[0], xfer_irq_waits[1], xfer_irq_misses);
@@ -2770,6 +2777,7 @@ static int h2fmi_ppn_program_erased_pages(void *priv, struct apple_ppn_program *
 	h2fmi_count_overlap_to(&h2fmi_prog_overlap_us, &jobs[0].time, &jobs[1].time);
 	spin_lock(&h2fmi_stats_lock);
 	xfer_prog_batches++;
+	xfer_prog_batch_sizes[n]++;
 	xfer_prog_batch_pages += n;
 	xfer_prog_batch_us += ktime_us_delta(ktime_get(), start);
 	spin_unlock(&h2fmi_stats_lock);

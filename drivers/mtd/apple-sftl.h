@@ -140,6 +140,7 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
 int apple_sftl_write_pages(struct apple_sftl *sftl, u32 logical_page,
 			   const u8 *data, unsigned int count);
+unsigned int apple_sftl_write_room(struct apple_sftl *sftl);
 int apple_sftl_trim(struct apple_sftl *sftl, u32 logical_page, unsigned int count);
 int apple_sftl_seal(struct apple_sftl *sftl);
 int apple_sftl_check_save(struct apple_sftl *sftl);
