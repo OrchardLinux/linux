@@ -103,7 +103,7 @@ struct aop_mic_hw {
 	unsigned int channels;
 	/* ADT audio-pdm2 channelPolaritySelect */
 	u32 polarity;
-	/* ADT audio-lp-mic-in: the channel masks */
+	/* ADT audio-lp-mic-in: the channel masks; 0 without that input */
 	u32 lpai_enabled;
 	u32 lpai_voice_trigger;
 };
@@ -291,7 +291,7 @@ static int aop_mic_setup(struct aop_mic *mic)
 
 	ret = aop_mic_attach(mic, AUDIO_DEV_PDM0) ?:
 	      aop_mic_attach(mic, AUDIO_DEV_HPAI);
-	if (!ret)
+	if (!ret && mic->hw->lpai_enabled)
 		ret = aop_mic_attach(mic, AUDIO_DEV_LPAI) ?:
 		      aop_mic_set_prop(mic, AUDIO_DEV_LPAI, PROP_LPAI_CHANNELS, &lpai,
 				       sizeof(lpai));
@@ -576,9 +576,20 @@ static const struct aop_mic_hw aop_mic_t8027 = {
 	.lpai_voice_trigger = 0x1,
 };
 
+/* The 2018 iPad Pros: their firmware has no low-power input */
+static const struct aop_mic_hw aop_mic_j317 = {
+	.id = "AOPMic",
+	.name = "AOP microphones",
+	.leap_clkcfg = 0x40004,
+	.leap_block = 0x84000,
+	.channels = 5,
+	.polarity = 0x00010001,
+};
+
 static const struct of_device_id aop_mic_of_match[] = {
 	{ .compatible = "apple,t8020-aop-mic", .data = &aop_mic_t8020 },
 	{ .compatible = "apple,t8027-aop-mic", .data = &aop_mic_t8027 },
+	{ .compatible = "apple,j317-aop-mic", .data = &aop_mic_j317 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, aop_mic_of_match);
