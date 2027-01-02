@@ -101,9 +101,20 @@
 	status = "okay";
 };
 
-/* Tell the USB input supply what the USB host allows. */
+/*
+ * Tell the USB input supply what the USB host allows. The controller cannot
+ * see VBUS; the D2186 driver sets its data role, so that an unplug ends its
+ * session.
+ */
 &usbdev {
 	usb-psy-name = "apple-d2186-usb";
+	usb-role-switch;
+
+	port {
+		usbdev_role: endpoint {
+			remote-endpoint = <&d2186_battery_usb>;
+		};
+	};
 };
 
 &spi2 {
@@ -194,6 +205,13 @@
 					   "ibus";
 			/* The most an Apple host has granted this iPod: 500 + 1000 mA. */
 			input-current-limit-microamp = <1500000>;
+
+			/* USB input present or not: the USB device controller's data role */
+			port {
+				d2186_battery_usb: endpoint {
+					remote-endpoint = <&usbdev_role>;
+				};
+			};
 		};
 
 		rtc@5c0 {

@@ -46,6 +46,14 @@ properties:
       driver sets the PMIC input-current limit to what the USB host
       allows, up to this value; without it, the limit is left alone.
 
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description:
+      Link to the USB device controller's role switch (usb-role-switch),
+      used with input-current-limit-microamp. The controller cannot see
+      VBUS; the driver holds its USB data off while no USB input is
+      present, so that an unplug ends the controller's session.
+
 required:
   - compatible
   - io-channels

@@ -152,6 +152,13 @@
 			/* The Lightning accessory policy: host mode for the camera adapter */
 			apple,tristar = <&tristar>;
 			apple,usb-role-switch = <&usb_role>;
+
+			/* VBUS present or not: the USB device controller's data role */
+			port {
+				sn2400_charger_usb: endpoint {
+					remote-endpoint = <&usbdev_role>;
+				};
+			};
 		};
 
 		hdq_mux: hdq-mux {
@@ -170,9 +177,20 @@
 	monitored-battery = <&battery_info>;
 };
 
-/* The USB device controller tells the SN2400 driver what the USB host allows. */
+/*
+ * The USB device controller tells the SN2400 driver what the USB host
+ * allows. It cannot see VBUS; the charger sets its data role, so that an
+ * unplug ends its session.
+ */
 &usbdev {
 	usb-psy-name = "usb";
+	usb-role-switch;
+
+	port {
+		usbdev_role: endpoint {
+			remote-endpoint = <&sn2400_charger_usb>;
+		};
+	};
 };
 
 /* Lightning host role: accessory power from the D2186, ACC routing by the Tristar. */

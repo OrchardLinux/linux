@@ -62,6 +62,13 @@ properties:
       the charger identifies Lightning accessories over the Tristar ID bus
       and makes the port a USB host while a camera adapter is attached.
 
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description:
+      Link to the USB device controller's role switch (usb-role-switch). The
+      controller cannot see VBUS; the charger holds its USB data off while
+      VBUS is absent, so that an unplug ends the controller's session.
+
 dependencies:
   apple,usb-role-switch: [ "apple,tristar" ]
 
