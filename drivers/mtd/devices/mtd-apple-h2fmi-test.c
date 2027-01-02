@@ -686,7 +686,7 @@ static void h2fmi_cdma_test(struct kunit *test)
 	/* dma_continue_async: one segment that halts, then a zero command */
 	memset(cmds, 0xa5, sizeof(cmds));
 	KUNIT_ASSERT_EQ(test, h2fmi_cdma_commands(cmds, 0x9f000000, 0x80123000,
-						  H2FMI_DMA_BODY, CDMA_ATTR_V5_RX), 0);
+						  H2FMI_PAGE_DATA, CDMA_ATTR_V5_RX), 0);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[0]), 0x9f000020U);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[1]), 0x06000103U);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[2]), 0x80123000U);
@@ -694,19 +694,25 @@ static void h2fmi_cdma_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[8]), 0x9f000040U);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[9]), 0U);
 	KUNIT_ASSERT_EQ(test, h2fmi_cdma_commands(cmds, 0x9f000000, 0x80123000,
-						  H2FMI_DMA_BODY, CDMA_ATTR_V5_TX), 0);
+						  H2FMI_PAGE_DATA, CDMA_ATTR_V5_TX), 0);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[1]), 0x0b000103U);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_commands(cmds, 0, 0, 0, CDMA_ATTR_V5_RX),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_commands(cmds, 0, 0, CDMA_SEGMENT_MAX + 1,
 						  CDMA_ATTR_V5_RX), -EINVAL);
 
-	/* FMI +0x34 in h2fmi_read_raw_page's two forms: sectors, then a short one */
-	KUNIT_EXPECT_EQ(test, H2FMI_DMA_BODY + H2FMI_DMA_TAIL, H2FMI_PAGE_RAW);
-	KUNIT_ASSERT_EQ(test, h2fmi_data_size(H2FMI_DMA_BODY, &v), 0);
+	/* FMI +0x34 in h2fmi_read_raw_page's two forms: sectors, then a short
+	 * one; of a 16448-byte page and of an 8224-byte one.
+	 */
+	KUNIT_EXPECT_EQ(test, H2FMI_PAGE_DATA + H2FMI_PAGE_OOB, H2FMI_PAGE_RAW);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(H2FMI_PAGE_DATA, &v), 0);
 	KUNIT_EXPECT_EQ(test, v, 0x40010U);
-	KUNIT_ASSERT_EQ(test, h2fmi_data_size(H2FMI_DMA_TAIL, &v), 0);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(H2FMI_PAGE_OOB, &v), 0);
 	KUNIT_EXPECT_EQ(test, v, 0x4001U);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(8192, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x40008U);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(32, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x2001U);
 	KUNIT_ASSERT_EQ(test, h2fmi_data_size(1024, &v), 0);
 	KUNIT_EXPECT_EQ(test, v, 0x40001U);
 	KUNIT_EXPECT_EQ(test, h2fmi_data_size(0, &v), -EINVAL);

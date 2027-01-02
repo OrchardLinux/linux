@@ -868,7 +868,7 @@ static bool h2fmi_dma_ok(struct h2fmi *fmi, struct h2fmi_bus *b, const u8 *buf,
 			 u32 len, unsigned int direction)
 {
 	return (H2FMI_DMA & direction) && h2fmi_dma_on(fmi, b) &&
-	       len == H2FMI_PAGE_RAW && virt_addr_valid(buf) &&
+	       len == fmi->page_raw && virt_addr_valid(buf) &&
 	       virt_addr_valid(buf + len - 1);
 }
 
@@ -877,23 +877,25 @@ static bool h2fmi_dma_ok(struct h2fmi *fmi, struct h2fmi_bus *b, const u8 *buf,
  * (0xbff063ac): whole 1024-byte sectors with FMI_CONFIG 5 and bursts of 32
  * words, then the rest as one short sector with FMI_CONFIG 0 and
  * single-word requests.  iBEC takes the two lengths from its fmi state
- * (+0x38 and +0x24 rounded up to words); here they are the 16384 and 64
- * bytes the PIO path already splits a page into.  The same error
+ * (+0x38 and +0x24 rounded up to words); here they are the page's data and
+ * OOB sizes: 16384 and 64 bytes, or 8192 and 32 of an 8224-byte page (the
+ * two runs of apple-h2fmi-ro.c's ro_dma_page_in()).  The same error
  * convention as h2fmi_dma_run.
  */
 static int h2fmi_dma_page_in(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *buf)
 {
+	u32 body = h2fmi_page_data(fmi);
 	dma_addr_t addr;
 	int ret;
 
-	addr = dma_map_single(fmi->dev, buf, H2FMI_PAGE_RAW, DMA_FROM_DEVICE);
+	addr = dma_map_single(fmi->dev, buf, fmi->page_raw, DMA_FROM_DEVICE);
 	if (dma_mapping_error(fmi->dev, addr))
 		return -EAGAIN;
-	ret = h2fmi_dma_run(fmi, b, addr, H2FMI_DMA_BODY, false, 5, 32);
+	ret = h2fmi_dma_run(fmi, b, addr, body, false, 5, 32);
 	if (!ret)
-		ret = h2fmi_dma_run(fmi, b, addr + H2FMI_DMA_BODY, H2FMI_DMA_TAIL,
+		ret = h2fmi_dma_run(fmi, b, addr + body, h2fmi_page_oob(fmi),
 				    false, 0, 1);
-	dma_unmap_single(fmi->dev, addr, H2FMI_PAGE_RAW, DMA_FROM_DEVICE);
+	dma_unmap_single(fmi->dev, addr, fmi->page_raw, DMA_FROM_DEVICE);
 	return ret;
 }
 
@@ -1583,14 +1585,14 @@ static int h2fmi_read_raw_page(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row, 
 		return h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
 					      b->page, fmi->page_raw, st, false);
 	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-				     b->page, H2FMI_PAGE_RAW, st, true);
+				     b->page, fmi->page_raw, st, true);
 	if (ret == -EAGAIN) {
 		h2fmi_dma_disable(fmi, b, row, "a CDMA transfer failed");
 		/* What an aborted run leaves in the FMI is not known: the page
 		 * is read twice by PIO, and the two reads must agree. */
 		fallback = true;
 		ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-					     b->page, H2FMI_PAGE_RAW, st, false);
+					     b->page, fmi->page_raw, st, false);
 		if (ret)
 			return ret;
 	} else if (ret || !b->verify_left ||
@@ -1599,12 +1601,12 @@ static int h2fmi_read_raw_page(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row, 
 	}
 
 	first_st = *st;
-	memcpy(b->verify, b->page, H2FMI_PAGE_RAW);
+	memcpy(b->verify, b->page, fmi->page_raw);
 	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-				     b->page, H2FMI_PAGE_RAW, st, false);
+				     b->page, fmi->page_raw, st, false);
 	if (ret)
 		return ret;
-	if (*st == first_st && !memcmp(b->verify, b->page, H2FMI_PAGE_RAW)) {
+	if (*st == first_st && !memcmp(b->verify, b->page, fmi->page_raw)) {
 		if (!fallback && !--b->verify_left)
 			dev_info(fmi->dev, "bus %u: %u CDMA pages matched their PIO reads\n",
 				 (unsigned int)(b - fmi->bus), H2FMI_DMA_VERIFY);
@@ -1689,10 +1691,10 @@ static int h2fmi_write_address(struct h2fmi *fmi, struct h2fmi_bus *b,
 
 /* Same PIO FIFO used by iBEC's feature writer, with CONTROL=5 for data in.
  * Every chunk must finish before the next one or the program confirm.
- * With dma bit 1, CDMA fills the FIFO for the sixteen whole sectors: the
+ * With dma bit 1, CDMA fills the FIFO for the page's whole sectors: the
  * channel, FIFO, FMI_CONFIG 5 and burst iBEC's fmiss_ppn_write_multi
- * transmits with (0xbff0afda), started by CONTROL=5 as here.  The last 64
- * bytes stay PIO.
+ * transmits with (0xbff0afda), started by CONTROL=5 as here.  The OOB
+ * bytes behind them stay PIO.
  */
 static int h2fmi_data_in(struct h2fmi *fmi, struct h2fmi_bus *b,
 			 const u8 *buffer, u32 length)
@@ -1705,17 +1707,18 @@ static int h2fmi_data_in(struct h2fmi *fmi, struct h2fmi_bus *b,
 	if (!length || length & 3)
 		return -EINVAL;
 	if (by_dma) {
+		u32 body = h2fmi_page_data(fmi);
 		dma_addr_t addr = dma_map_single(fmi->dev, (void *)buffer,
-						 H2FMI_DMA_BODY, DMA_TO_DEVICE);
+						 body, DMA_TO_DEVICE);
 
 		if (dma_mapping_error(fmi->dev, addr))
 			return -ENOMEM;
-		ret = h2fmi_dma_run(fmi, b, addr, H2FMI_DMA_BODY, true, 5, 32);
-		dma_unmap_single(fmi->dev, addr, H2FMI_DMA_BODY, DMA_TO_DEVICE);
+		ret = h2fmi_dma_run(fmi, b, addr, body, true, 5, 32);
+		dma_unmap_single(fmi->dev, addr, body, DMA_TO_DEVICE);
 		/* A program whose data phase failed is a failed program. */
 		if (ret)
 			return ret == -EAGAIN ? -EIO : ret;
-		offset = H2FMI_DMA_BODY;
+		offset = body;
 	}
 	for (; offset < length; ) {
 		u32 bytes = min_t(u32, length - offset, 0x400);
