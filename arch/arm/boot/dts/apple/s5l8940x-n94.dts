@@ -334,10 +334,9 @@
 		 * afterwards is not known -- a NAND reset drops the PPN to SDR and
 		 * only a reboot through iBEC gets DDR back.
 		 *
-		 * Read-only unless asked: the driver programs and erases this
-		 * phone's package for the SFTL only, and only with
-		 * mtd_apple_h2fmi.narrow_write=1 on the kernel command line;
-		 * its raw MTDs never do.
+		 * The driver programs and erases the 32 GB package for the
+		 * SFTL only, behind its LwVM write fence; the raw MTDs never
+		 * do, and a package of another capacity is only read.
 		 *
 		 * Page data moves by CDMA, the engine at 0x7000000 (ADT
 		 * /arm-io/cdma, cdma-version 3) that the audio controller
