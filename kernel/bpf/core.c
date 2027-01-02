@@ -909,6 +909,11 @@ DEFINE_STATIC_KEY_FALSE(bpf_pred_flush_enabled);
 static DEFINE_MUTEX(pack_mutex);
 static LIST_HEAD(pack_list);
 
+static bool bpf_jit_mem_is_rox(void)
+{
+	return execmem_is_rox(EXECMEM_BPF);
+}
+
 /* PMD_SIZE is not available in some special config, e.g. ARCH=arm with
  * CONFIG_MMU=n. Use PAGE_SIZE in these cases.
  */
@@ -916,19 +921,16 @@ static LIST_HEAD(pack_list);
 /* PMD_SIZE is really big for some archs. It doesn't make sense to
  * reserve too much memory in one allocation. Hardcode BPF_PROG_PACK_SIZE to
  * 2MiB * num_possible_nodes(). On most architectures PMD_SIZE will be
- * greater than or equal to 2MB.
+ * greater than or equal to 2MB. Memory that is not ROX is mapped in base pages,
+ * where a pack that large only wastes what it does not use.
  */
-#define BPF_PROG_PACK_SIZE (SZ_2M * num_possible_nodes())
+#define BPF_PROG_PACK_SIZE \
+	(bpf_jit_mem_is_rox() ? SZ_2M * num_possible_nodes() : SZ_256K)
 #else
 #define BPF_PROG_PACK_SIZE PAGE_SIZE
 #endif
 
 #define BPF_PROG_CHUNK_COUNT (BPF_PROG_PACK_SIZE / BPF_PROG_CHUNK_SIZE)
-
-static bool bpf_jit_mem_is_rox(void)
-{
-	return execmem_is_rox(EXECMEM_BPF);
-}
 
 static struct bpf_prog_pack *alloc_new_pack(bpf_jit_fill_hole_t bpf_fill_ill_insns)
 {

@@ -164,7 +164,7 @@ static struct dentry *nbd_dbg_dir;
 
 #define NBD_DEF_BLKSIZE_BITS 10
 
-static unsigned int nbds_max = 16;
+static unsigned int nbds_max = CONFIG_BLK_DEV_NBD_MIN_COUNT;
 static int max_part = 16;
 static int pre_defined_connections = 1;
 static int part_shift;
@@ -2799,7 +2799,8 @@ MODULE_DESCRIPTION("Network Block Device");
 MODULE_LICENSE("GPL");
 
 module_param(nbds_max, int, 0444);
-MODULE_PARM_DESC(nbds_max, "number of network block devices to initialize (default: 16)");
+MODULE_PARM_DESC(nbds_max, "number of network block devices to initialize (default: "
+		 __stringify(CONFIG_BLK_DEV_NBD_MIN_COUNT) ")");
 module_param(max_part, int, 0444);
 MODULE_PARM_DESC(max_part, "number of partitions per device (default: 16)");
 module_param(pre_defined_connections, int, 0444);
