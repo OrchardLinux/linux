@@ -221,6 +221,7 @@ int drm_mode_addfb2(struct drm_device *dev,
 		    void *data, struct drm_file *file_priv);
 int drm_mode_rmfb(struct drm_device *dev, u32 fb_id,
 		  struct drm_file *file_priv);
+int drm_mode_closefb(struct drm_framebuffer *fb, struct drm_file *file_priv);
 
 
 /* IOCTL */

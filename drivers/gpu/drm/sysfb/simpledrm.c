@@ -6,6 +6,7 @@
 #include <linux/iosys-map.h>
 #include <linux/limits.h>
 #include <linux/minmax.h>
+#include <linux/mm.h>
 #include <linux/of_address.h>
 #include <linux/of_clk.h>
 #include <linux/of_reserved_mem.h>
@@ -16,6 +17,8 @@
 #include <linux/pm_domain.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
 
 #include <video/display_timing.h>
 #include <video/of_display_timing.h>
@@ -182,7 +185,7 @@ simplefb_get_format_of(struct drm_device *dev, struct device_node *of_node)
 static struct resource *
 simplefb_get_memory_of(struct drm_device *dev, struct device_node *of_node)
 {
-	struct resource r, *res;
+	struct resource r, reg, *res;
 	int err;
 
 	err = of_reserved_mem_region_to_resource(of_node, 0, &r);
@@ -193,10 +196,38 @@ simplefb_get_memory_of(struct drm_device *dev, struct device_node *of_node)
 	if (!res)
 		return ERR_PTR(-ENOMEM);
 
-	if (of_property_present(of_node, "reg"))
+	/* A loader may give both, "reg" for kernels that know no region. */
+	if (of_property_present(of_node, "reg") &&
+	    (of_address_to_resource(of_node, 0, &reg) || !resource_contains(&r, &reg)))
 		drm_warn(dev, "preferring \"memory-region\" over \"reg\" property\n");
 
 	return res;
+}
+
+static void simpledrm_vunmap(void *vaddr)
+{
+	vunmap(vaddr);
+}
+
+static void *simpledrm_vmap_ram(struct device *dev, const struct resource *mem)
+{
+	unsigned int i, count = PFN_UP(resource_size(mem));
+	struct page **pages;
+	void *vaddr;
+	int ret;
+
+	pages = kvmalloc_objs(*pages, count);
+	if (!pages)
+		return ERR_PTR(-ENOMEM);
+	for (i = 0; i < count; i++)
+		pages[i] = pfn_to_page(PHYS_PFN(mem->start) + i);
+	vaddr = vmap(pages, count, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
+	kvfree(pages);
+	if (!vaddr)
+		return ERR_PTR(-ENOMEM);
+
+	ret = devm_add_action_or_reset(dev, simpledrm_vunmap, vaddr);
+	return ret ? ERR_PTR(ret) : vaddr;
 }
 
 static int __simplefb_get_panel_size_mm_of(struct drm_device *dev,
@@ -1404,9 +1435,15 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 			return ERR_PTR(-EINVAL);
 		}
 
-		screen_base = devm_memremap(dev->dev, mem->start, resource_size(mem), MEMREMAP_WC);
+		/* memremap() gives system RAM no write-combined mapping. */
+		if (region_intersects(mem->start, resource_size(mem), IORESOURCE_SYSTEM_RAM,
+				      IORES_DESC_NONE) == REGION_INTERSECTS)
+			screen_base = simpledrm_vmap_ram(dev->dev, mem);
+		else
+			screen_base = devm_memremap(dev->dev, mem->start, resource_size(mem),
+						    MEMREMAP_WC);
 		if (IS_ERR(screen_base))
-			return screen_base;
+			return ERR_CAST(screen_base);
 
 		iosys_map_set_vaddr(&sysfb->fb_addr, screen_base);
 	} else {

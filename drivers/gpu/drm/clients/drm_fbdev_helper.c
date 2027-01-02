@@ -480,9 +480,6 @@ void drm_fb_helper_fini(struct drm_fb_helper *fb_helper)
 
 	fb_helper->dev->fb_helper = NULL;
 
-	if (!drm_fbdev_emulation)
-		return;
-
 	cancel_work_sync(&fb_helper->resume_work);
 	cancel_work_sync(&fb_helper->damage_work);
 

@@ -17,6 +17,18 @@
 
 #include "drm_internal.h"
 
+static void drm_client_unregister(struct drm_client_dev *client)
+{
+	list_del(&client->list);
+	/*
+	 * Unregistering consumes and frees the client.
+	 */
+	if (client->funcs && client->funcs->unregister)
+		client->funcs->unregister(client);
+	else
+		drm_client_release(client);
+}
+
 /**
  * drm_client_dev_unregister - Unregister clients
  * @dev: DRM device
@@ -37,16 +49,8 @@ void drm_client_dev_unregister(struct drm_device *dev)
 		return;
 
 	mutex_lock(&dev->clientlist_mutex);
-	list_for_each_entry_safe(client, tmp, &dev->clientlist, list) {
-		list_del(&client->list);
-		/*
-		 * Unregistering consumes and frees the client.
-		 */
-		if (client->funcs && client->funcs->unregister)
-			client->funcs->unregister(client);
-		else
-			drm_client_release(client);
-	}
+	list_for_each_entry_safe(client, tmp, &dev->clientlist, list)
+		drm_client_unregister(client);
 	mutex_unlock(&dev->clientlist_mutex);
 }
 EXPORT_SYMBOL(drm_client_dev_unregister);
@@ -140,6 +144,28 @@ void drm_client_dev_acquire_outputs(struct drm_device *dev)
 	mutex_unlock(&dev->clientlist_mutex);
 }
 EXPORT_SYMBOL(drm_client_dev_acquire_outputs);
+
+/* Must not be called with the master_mutex held, clients take it. */
+void drm_client_dev_master_set(struct drm_device *dev)
+{
+	struct drm_client_dev *client, *tmp;
+
+	if (!drm_core_check_feature(dev, DRIVER_MODESET))
+		return;
+
+	mutex_lock(&dev->clientlist_mutex);
+	list_for_each_entry_safe(client, tmp, &dev->clientlist, list) {
+		if (!client->funcs || !client->funcs->master_set)
+			continue;
+
+		if (client->funcs->master_set(client)) {
+			drm_dbg_kms(dev, "%s: no longer used\n", client->name);
+			client->keep_fb = true;
+			drm_client_unregister(client);
+		}
+	}
+	mutex_unlock(&dev->clientlist_mutex);
+}
 
 static int drm_client_suspend(struct drm_client_dev *client)
 {

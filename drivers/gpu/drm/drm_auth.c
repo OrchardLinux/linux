@@ -32,6 +32,7 @@
 #include <linux/slab.h>
 
 #include <drm/drm_auth.h>
+#include <drm/drm_client_event.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
 #include <drm/drm_lease.h>
@@ -242,8 +243,7 @@ drm_master_check_perm(struct drm_device *dev, struct drm_file *file_priv)
 	return 0;
 }
 
-int drm_setmaster_ioctl(struct drm_device *dev, void *data,
-			struct drm_file *file_priv)
+static int drm_setmaster(struct drm_device *dev, struct drm_file *file_priv)
 {
 	int ret;
 
@@ -273,6 +273,18 @@ int drm_setmaster_ioctl(struct drm_device *dev, void *data,
 	}
 
 	drm_set_master(dev, file_priv, false);
+
+	return ret;
+}
+
+int drm_setmaster_ioctl(struct drm_device *dev, void *data,
+			struct drm_file *file_priv)
+{
+	int ret;
+
+	ret = drm_setmaster(dev, file_priv);
+	if (!ret)
+		drm_client_dev_master_set(dev);
 
 	return ret;
 }

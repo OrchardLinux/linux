@@ -23,9 +23,12 @@
  * Disabling the CRTC points the layer at tables whose every entry is one
  * black page.
  *
- * The boot framebuffer is reserved memory that the page allocator never
- * gets, so the console (fbdev emulation) draws into it in place and needs no
- * memory of its own.
+ * The console (fbdev emulation) draws into the boot framebuffer in place and
+ * needs no memory of its own. If the boot framebuffer is reserved system
+ * memory (the device tree gives it a memory-region), the page allocator gets
+ * it once neither the pipe nor the console uses it. The fbdev client drops
+ * the console if userspace takes the display with fbdev emulation turned off
+ * (drm_kms_helper.fbdev_emulation).
  *
  * The back end's pixel backlight block corrects gamma with a table of 257
  * points of 10 bits for each channel, which the boot loader fills with the
@@ -76,6 +79,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -84,10 +88,12 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/refcount.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/timer.h>
+#include <linux/vmalloc.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic.h>
@@ -242,7 +248,7 @@ struct h4_bo {
 	struct h4_map map;
 };
 
-/* The boot framebuffer, which is not system memory, as the console's object. */
+/* The boot framebuffer as the console's object. */
 struct h4_boot_bo {
 	struct drm_gem_object base;
 	struct h4_map map;
@@ -263,6 +269,8 @@ struct h4 {
 	struct drm_display_mode mode;
 	struct resource boot;
 	void __iomem *boot_map;
+	refcount_t boot_users;	/* the pipe until its first update, console objects */
+	bool boot_shown;	/* the pipe has not left the boot loader's scanout */
 	u32 pitch;
 	u32 stride_tag;
 	u32 saved_inten;
@@ -363,13 +371,40 @@ static struct drm_gem_object *h4_gem_create_object(struct drm_device *drm, size_
 	return &bo->base.base;
 }
 
+static bool h4_boot_is_ram(struct h4 *h4)
+{
+	return page_is_ram(PHYS_PFN(h4->boot.start));
+}
+
+/* The last user's put gives the boot framebuffer to the page allocator. */
+static void h4_put_boot(struct h4 *h4)
+{
+	phys_addr_t pa;
+
+	if (!refcount_dec_and_test(&h4->boot_users) || !h4_boot_is_ram(h4))
+		return;
+
+	vunmap((void __force *)h4->boot_map);
+	h4->boot_map = NULL;
+	/*
+	 * Not free_reserved_area(): the range has to stay in memblock.reserved,
+	 * or kexec may load the next kernel where that one finds its framebuffer.
+	 */
+	for (pa = h4->boot.start; pa < h4->boot.end; pa += PAGE_SIZE)
+		free_reserved_page(phys_to_page(pa));
+	drm_info(&h4->drm, "boot framebuffer freed: %lluK\n",
+		 (u64)resource_size(&h4->boot) / SZ_1K);
+}
+
 static void h4_boot_gem_free(struct drm_gem_object *obj)
 {
 	struct h4_boot_bo *bo = container_of(obj, struct h4_boot_bo, base);
+	struct h4 *h4 = to_h4(obj->dev);
 
 	h4_map_free(obj, &bo->map);
 	drm_gem_object_release(obj);
 	kfree(bo);
+	h4_put_boot(h4);
 }
 
 static const struct drm_gem_object_funcs h4_boot_gem_funcs = {
@@ -568,6 +603,10 @@ static void h4_settle(struct h4 *h4)
 	if (!read_poll_timeout(readl, token, (u16)token == h4->token, 1000, 100000,
 			       false, h4->adp + ADP_TOKEN)) {
 		swap(h4->fb_shown, h4->fb_pushed);
+		if (h4->boot_shown) {
+			h4->boot_shown = false;
+			h4_put_boot(h4);
+		}
 	} else {
 		dev_warn_ratelimited(h4->drm.dev, "update not applied\n");
 		if (!h4_fifo_ready(h4))
@@ -1041,10 +1080,30 @@ static int h4_dumb_create(struct drm_file *file, struct drm_device *drm,
 
 /*
  * The console draws straight into the boot framebuffer, which is of no other
- * use: it is reserved memory outside the page allocator, and the pipe goes
- * back to it whenever the console is shown.
+ * use as long as there is a console: the pipe goes back to it whenever the
+ * console is shown.
  */
 #ifdef CONFIG_DRM_FBDEV_EMULATION
+static void __iomem *h4_map_boot(struct h4 *h4, size_t size)
+{
+	unsigned int i, count = size >> PAGE_SHIFT;
+	struct page **pages;
+	void *vaddr;
+
+	if (!h4_boot_is_ram(h4))
+		return devm_ioremap_wc(h4->drm.dev, h4->boot.start, size);
+
+	pages = kvmalloc_objs(*pages, count);
+	if (!pages)
+		return NULL;
+	for (i = 0; i < count; i++)
+		pages[i] = pfn_to_page(PHYS_PFN(h4->boot.start) + i);
+	vaddr = vmap(pages, count, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
+	kvfree(pages);
+
+	return (void __iomem __force *)vaddr;
+}
+
 static void h4_fbdev_destroy(struct fb_info *info)
 {
 	struct drm_fb_helper *helper = info->par;
@@ -1078,22 +1137,21 @@ static int h4_fbdev_probe(struct drm_fb_helper *helper,
 	u32 handle;
 	int ret;
 
-	/* Any other surface gets memory of its own. */
+	/* Any other surface gets memory of its own, and so does a late console. */
 	if (sizes->surface_width != h4->mode.hdisplay ||
 	    sizes->surface_height != h4->mode.vdisplay ||
 	    sizes->surface_bpp != 32 || sizes->surface_depth != 24 ||
-	    size > resource_size(&h4->boot))
+	    size > resource_size(&h4->boot) ||
+	    !refcount_inc_not_zero(&h4->boot_users))
 		return drm_fbdev_shmem_driver_fbdev_probe(helper, sizes);
 
-	if (!h4->boot_map) {
-		h4->boot_map = devm_ioremap_wc(h4->drm.dev, h4->boot.start, size);
-		if (!h4->boot_map)
-			return -ENOMEM;
-	}
-
-	bo = kzalloc_obj(*bo);
-	if (!bo)
+	if (!h4->boot_map)
+		h4->boot_map = h4_map_boot(h4, size);
+	bo = h4->boot_map ? kzalloc_obj(*bo) : NULL;
+	if (!bo) {
+		h4_put_boot(h4);
 		return -ENOMEM;
+	}
 	bo->base.funcs = &h4_boot_gem_funcs;
 	drm_gem_private_object_init(&h4->drm, &bo->base, size);
 
@@ -1392,6 +1450,9 @@ static int h4_kms_init(struct h4 *h4, struct platform_device *pdev)
 		h4->lcd_on = true;
 	}
 
+	refcount_set(&h4->boot_users, 1);
+	h4->boot_shown = true;
+
 	/* From here on simpledrm is gone; the pipe still shows its buffer. */
 	ret = h4_take_boot_fb(h4, fb_np);
 	of_node_put(fb_np);
@@ -1686,6 +1747,12 @@ static int h4_probe(struct platform_device *pdev)
 		return 0;
 	}
 	h4->kms = true;
+
+	/*
+	 * System sleep keeps the picture by itself. A console says so for its
+	 * device; without one, sleep would switch the compositor's VT away.
+	 */
+	pm_vt_switch_required(h4->drm.primary->kdev, false);
 
 	drm_client_setup(&h4->drm, NULL);
 

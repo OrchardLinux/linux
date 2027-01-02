@@ -396,8 +396,8 @@ static void drm_mode_rmfb_work_fn(struct work_struct *w)
 	}
 }
 
-static int drm_mode_closefb(struct drm_framebuffer *fb,
-			    struct drm_file *file_priv)
+/* Like drm_mode_rmfb(), but planes that show the framebuffer keep it. */
+int drm_mode_closefb(struct drm_framebuffer *fb, struct drm_file *file_priv)
 {
 	struct drm_framebuffer *fbl;
 	bool found = false;

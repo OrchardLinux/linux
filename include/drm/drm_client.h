@@ -81,6 +81,17 @@ struct drm_client_funcs {
 	void (*acquire_outputs)(struct drm_client_dev *client);
 
 	/**
+	 * @master_set:
+	 *
+	 * Called after userspace has become the device's DRM master. If it
+	 * returns true, the client is of no more use and gets unregistered. Its
+	 * framebuffer stays on the display until userspace replaces it.
+	 *
+	 * This callback is optional.
+	 */
+	bool (*master_set)(struct drm_client_dev *client);
+
+	/**
 	 * @hotplug:
 	 *
 	 * Called on drm_kms_helper_hotplug_event().
@@ -173,6 +184,15 @@ struct drm_client_dev {
 	 * before. It is usually not tried again.
 	 */
 	bool hotplug_failed;
+
+	/**
+	 * @keep_fb:
+	 *
+	 * The client goes while the device stays. Deleting its buffer leaves
+	 * the planes that show it alone; they hold the framebuffer until their
+	 * next update.
+	 */
+	bool keep_fb;
 };
 
 int drm_client_init(struct drm_device *dev, struct drm_client_dev *client,
